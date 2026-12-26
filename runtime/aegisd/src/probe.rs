@@ -1,0 +1,237 @@
+use aegis_proto::{CgroupProbe, ProbeReport, SecurityTier};
+use std::ffi::CStr;
+use std::fs;
+use std::path::Path;
+
+use crate::landlock::probe_landlock_abi;
+
+fn probe_unshare_flag(flag: libc::c_int) -> bool {
+    unsafe {
+        let pid = libc::fork();
+        if pid < 0 {
+            return false;
+        }
+        if pid == 0 {
+            let rc = libc::unshare(flag);
+            libc::_exit(if rc == 0 { 0 } else { 1 });
+        }
+        let mut status: libc::c_int = 0;
+        let _ = libc::waitpid(pid, &mut status, 0);
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+    }
+}
+
+fn probe_sysvipc() -> bool {
+    // Bionic libc omits SysV IPC wrappers, so invoke the raw kernel syscalls directly.
+    const IPC_PRIVATE: libc::c_int = 0;
+    const IPC_CREAT: libc::c_int = 0o1000;
+    const IPC_RMID: libc::c_int = 0;
+    unsafe {
+        let shmid = libc::syscall(libc::SYS_shmget, IPC_PRIVATE, 4096usize, IPC_CREAT | 0o600);
+        if shmid >= 0 {
+            let _ = libc::syscall(libc::SYS_shmctl, shmid, IPC_RMID, std::ptr::null_mut::<libc::c_void>());
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn probe_seccomp_unotify() -> bool {
+    // Check kernel support via seccomp(SECCOMP_GET_ACTION_AVAIL, 0, &SECCOMP_RET_USER_NOTIF)
+    const SECCOMP_GET_ACTION_AVAIL: libc::c_ulong = 2;
+    const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
+    let action: u32 = SECCOMP_RET_USER_NOTIF;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            SECCOMP_GET_ACTION_AVAIL,
+            0usize,
+            &action as *const u32,
+        )
+    };
+    rc == 0
+}
+
+pub fn probe_cgroups() -> CgroupProbe {
+    let mut v2_root = String::from("/sys/fs/cgroup");
+    let mut v1_memcg_root = None;
+    let mut v1_cpuset_root = None;
+    let mut v1_cpuset_noprefix = false;
+    let mut v1_cpuctl_root = None;
+
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        for line in mounts.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            let mountpoint = parts[1];
+            let fstype = parts[2];
+            let opts = parts[3];
+
+            if fstype == "cgroup2" {
+                v2_root = mountpoint.to_string();
+            } else if fstype == "cgroup" {
+                let opt_list: Vec<&str> = opts.split(',').collect();
+                if opt_list.contains(&"memory") {
+                    v1_memcg_root = Some(mountpoint.to_string());
+                }
+                if opt_list.contains(&"cpuset") {
+                    v1_cpuset_root = Some(mountpoint.to_string());
+                    v1_cpuset_noprefix = opt_list.contains(&"noprefix");
+                }
+                if opt_list.contains(&"cpu") {
+                    v1_cpuctl_root = Some(mountpoint.to_string());
+                }
+            }
+        }
+    }
+
+    let controllers = fs::read_to_string(format!("{v2_root}/cgroup.controllers")).unwrap_or_default();
+    let ctrl_set: Vec<&str> = controllers.split_whitespace().collect();
+    let v2_has_memory = ctrl_set.contains(&"memory");
+    let v2_has_cpuset = ctrl_set.contains(&"cpuset");
+    let v2_has_cpu = ctrl_set.contains(&"cpu");
+
+    // Probe cgroup.kill & cgroup.freeze existence by checking an existing sub-cgroup (e.g. uid_0) or kernel >= 5.14
+    let v2_has_freeze = Path::new(&format!("{v2_root}/uid_0/cgroup.freeze")).exists()
+        || kernel_version_at_least(5, 2);
+    let v2_has_kill = Path::new(&format!("{v2_root}/uid_0/cgroup.kill")).exists()
+        || kernel_version_at_least(5, 14);
+
+    CgroupProbe {
+        v2_root,
+        v2_has_kill,
+        v2_has_freeze,
+        v2_has_memory,
+        v2_has_cpuset,
+        v2_has_cpu,
+        v1_memcg_root,
+        v1_cpuset_root,
+        v1_cpuset_noprefix,
+        v1_cpuctl_root,
+    }
+}
+
+pub fn kernel_version_at_least(req_major: u32, req_minor: u32) -> bool {
+    let rel = get_uname_release();
+    let mut parts = rel.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|s| s.split('-').next())
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    (major, minor) >= (req_major, req_minor)
+}
+
+fn get_uname_release() -> String {
+    unsafe {
+        let mut uts: libc::utsname = std::mem::zeroed();
+        if libc::uname(&mut uts) == 0 {
+            CStr::from_ptr(uts.release.as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::from("unknown")
+        }
+    }
+}
+
+fn get_uname_machine() -> String {
+    unsafe {
+        let mut uts: libc::utsname = std::mem::zeroed();
+        if libc::uname(&mut uts) == 0 {
+            CStr::from_ptr(uts.machine.as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::from("unknown")
+        }
+    }
+}
+
+pub fn statvfs_data() -> (u64, u64) {
+    let path = std::ffi::CString::new("/data").unwrap();
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(path.as_ptr(), &mut st) == 0 {
+            let frsize = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+            let total = (st.f_blocks as u64).saturating_mul(frsize);
+            let avail = (st.f_bavail as u64).saturating_mul(frsize);
+            (total, avail)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+pub fn probe_system() -> ProbeReport {
+    let kernel_release = get_uname_release();
+    let arch = get_uname_machine();
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+
+    let selinux_enforcing = fs::read_to_string("/sys/fs/selinux/enforce")
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+    let selinux_label = fs::read_to_string("/proc/self/attr/current")
+        .unwrap_or_else(|_| "unknown".into())
+        .trim_end_matches('\0')
+        .trim()
+        .to_string();
+
+    let landlock_abi = probe_landlock_abi();
+    let security_tier = if landlock_abi >= 6 {
+        SecurityTier::L3LandlockV6
+    } else if landlock_abi >= 1 {
+        SecurityTier::L2LandlockFs
+    } else {
+        SecurityTier::L1Stock515
+    };
+
+    let has_uts_ns = probe_unshare_flag(libc::CLONE_NEWUTS);
+    let has_pid_ns = probe_unshare_flag(libc::CLONE_NEWPID);
+    let has_ipc_ns = probe_unshare_flag(libc::CLONE_NEWIPC);
+    let has_net_ns = probe_unshare_flag(libc::CLONE_NEWNET);
+    let has_user_ns = probe_unshare_flag(libc::CLONE_NEWUSER);
+    let has_sysvipc = probe_sysvipc();
+    let has_seccomp_unotify = probe_seccomp_unotify();
+    let has_binfmt_misc = Path::new("/proc/sys/fs/binfmt_misc").exists()
+        || fs::read_to_string("/proc/filesystems")
+            .map(|s| s.contains("binfmt_misc"))
+            .unwrap_or(false);
+
+    let has_kgsl = Path::new("/dev/kgsl-3d0").exists();
+    let has_mali = Path::new("/dev/mali0").exists();
+    let has_dma_heap_system = Path::new("/dev/dma_heap/system").exists();
+    let has_dma_heap_qcom = Path::new("/dev/dma_heap/qcom,system").exists();
+
+    let (data_total_bytes, data_avail_bytes) = statvfs_data();
+    let cgroup = probe_cgroups();
+
+    ProbeReport {
+        kernel_release,
+        arch,
+        page_size,
+        selinux_enforcing,
+        selinux_label,
+        landlock_abi,
+        security_tier,
+        has_uts_ns,
+        has_pid_ns,
+        has_ipc_ns,
+        has_net_ns,
+        has_user_ns,
+        has_sysvipc,
+        has_seccomp_unotify,
+        has_binfmt_misc,
+        has_kgsl,
+        has_mali,
+        has_dma_heap_system,
+        has_dma_heap_qcom,
+        data_total_bytes,
+        data_avail_bytes,
+        cgroup,
+    }
+}

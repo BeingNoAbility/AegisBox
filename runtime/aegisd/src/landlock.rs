@@ -1,0 +1,233 @@
+//! Linux Landlock LSM enforcement (ABI v1..v6).
+//! - Dynamic top-level enumeration: readdir("/") \ {"proc", "sys"} gets full RW rights.
+//! - "/" itself gets READ_DIR | READ_FILE | REFER | MAKE_DIR (STRICTLY NO WRITE_FILE).
+//! - "/proc" and "/sys" get STRICTLY 0 write permission -> blocks open("/proc/*/mem", O_RDWR) with EACCES.
+//! - Because host root is detached after pivot_root, /proc/1/root returns EACCES automatically.
+//! - On Landlock ABI >= 6 (GKI 6.12+ / Android 16+): also enables LANDLOCK_SCOPE_SIGNAL
+//!   and LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET.
+
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+
+// Landlock syscall numbers are identical on aarch64 and x86_64 (Linux 5.13+)
+const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+
+const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+
+const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
+const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
+const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
+const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13; // ABI v2
+const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14; // ABI v3
+const LANDLOCK_ACCESS_FS_IOCTL_DEV: u64 = 1 << 15; // ABI v5
+
+const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0; // ABI v6
+const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1; // ABI v6
+
+#[repr(C)]
+struct LandlockRulesetAttr {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+}
+
+#[repr(C, packed)]
+struct LandlockPathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+pub fn probe_landlock_abi() -> i32 {
+    let rc = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if rc < 0 {
+        0
+    } else {
+        rc as i32
+    }
+}
+
+fn handled_fs_for_abi(abi: i32) -> u64 {
+    let mut fs = LANDLOCK_ACCESS_FS_EXECUTE
+        | LANDLOCK_ACCESS_FS_WRITE_FILE
+        | LANDLOCK_ACCESS_FS_READ_FILE
+        | LANDLOCK_ACCESS_FS_READ_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_FILE
+        | LANDLOCK_ACCESS_FS_MAKE_CHAR
+        | LANDLOCK_ACCESS_FS_MAKE_DIR
+        | LANDLOCK_ACCESS_FS_MAKE_REG
+        | LANDLOCK_ACCESS_FS_MAKE_SOCK
+        | LANDLOCK_ACCESS_FS_MAKE_FIFO
+        | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+        | LANDLOCK_ACCESS_FS_MAKE_SYM;
+    if abi >= 2 {
+        fs |= LANDLOCK_ACCESS_FS_REFER;
+    }
+    if abi >= 3 {
+        fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+    if abi >= 5 {
+        fs |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+    }
+    fs
+}
+
+fn add_path_rule(ruleset_fd: i32, path: &str, allowed: u64) -> Result<(), String> {
+    let cpath = CString::new(path).map_err(|_| format!("invalid path {path}"))?;
+    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!(
+            "open O_PATH {path} failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let attr = LandlockPathBeneathAttr {
+        allowed_access: allowed,
+        parent_fd: fd,
+    };
+    let rc = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset_fd,
+            LANDLOCK_RULE_PATH_BENEATH,
+            &attr as *const LandlockPathBeneathAttr,
+            0u32,
+        )
+    };
+    let err = std::io::Error::last_os_error();
+    unsafe {
+        let _ = libc::close(fd);
+    }
+    if rc != 0 {
+        return Err(format!("landlock_add_rule({path}) failed: {err}"));
+    }
+    Ok(())
+}
+
+/// Apply AegisBox Landlock policy AFTER pivot_root("/") + chdir("/").
+/// Requires PR_SET_NO_NEW_PRIVS to have already been set.
+pub fn apply_container_landlock(abi: i32, enable_v6_scopes: bool) -> Result<(), String> {
+    if abi < 1 {
+        return Ok(());
+    }
+
+    let handled_fs = handled_fs_for_abi(abi);
+    let scoped = if abi >= 6 && enable_v6_scopes {
+        LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
+    } else {
+        0
+    };
+
+    // Match attr struct size to kernel ABI so older kernels (ABI 1-3) accept it cleanly.
+    let attr = LandlockRulesetAttr {
+        handled_access_fs: handled_fs,
+        handled_access_net: 0,
+        scoped,
+    };
+    let attr_size = if abi >= 6 && enable_v6_scopes {
+        std::mem::size_of::<LandlockRulesetAttr>()
+    } else if abi >= 4 {
+        16 // handled_access_fs + handled_access_net
+    } else {
+        8 // handled_access_fs only
+    };
+
+    let ruleset_fd = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            &attr as *const LandlockRulesetAttr,
+            attr_size,
+            0u32,
+        )
+    } as i32;
+    if ruleset_fd < 0 {
+        return Err(format!(
+            "landlock_create_ruleset(abi={abi}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    // 1. "/" itself: READ_DIR | READ_FILE | REFER | MAKE_DIR (STRICTLY NO WRITE_FILE / NO TRUNCATE!)
+    let mut root_rights = LANDLOCK_ACCESS_FS_READ_DIR
+        | LANDLOCK_ACCESS_FS_READ_FILE
+        | LANDLOCK_ACCESS_FS_MAKE_DIR;
+    if abi >= 2 {
+        root_rights |= LANDLOCK_ACCESS_FS_REFER;
+    }
+    root_rights &= handled_fs;
+
+    // 2. Normal container top-level dirs (readdir("/") \ {"proc", "sys"}):
+    //    Full RW (excluding MAKE_CHAR/MAKE_BLOCK so device nodes can't be fabricated!)
+    let rw_rights = handled_fs & !(LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_BLOCK);
+
+    // 3. "/proc" and "/sys": STRICTLY read-only (0 WRITE_FILE -> blocks /proc/*/mem write with EACCES!)
+    let ro_rights = (LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_READ_FILE) & handled_fs;
+
+    let res = (|| -> Result<(), String> {
+        add_path_rule(ruleset_fd, "/", root_rights)?;
+
+        if let Ok(entries) = fs::read_dir("/") {
+            for ent in entries.flatten() {
+                let name_os = ent.file_name();
+                let name_bytes = name_os.as_bytes();
+                let name_str = String::from_utf8_lossy(name_bytes);
+                let full_path = format!("/{name_str}");
+                if name_str == "proc" || name_str == "sys" {
+                    let _ = add_path_rule(ruleset_fd, &full_path, ro_rights);
+                } else {
+                    // Follow symlinks (e.g. merged-usr /bin -> usr/bin) so directory rights match O_PATH target
+                    let is_dir = match fs::metadata(&full_path) {
+                        Ok(m) => m.is_dir(),
+                        Err(_) => continue,
+                    };
+                    let rights = if is_dir {
+                        rw_rights
+                    } else {
+                        rw_rights
+                            & (LANDLOCK_ACCESS_FS_EXECUTE
+                                | LANDLOCK_ACCESS_FS_WRITE_FILE
+                                | LANDLOCK_ACCESS_FS_READ_FILE
+                                | LANDLOCK_ACCESS_FS_TRUNCATE
+                                | LANDLOCK_ACCESS_FS_IOCTL_DEV)
+                    };
+                    let _ = add_path_rule(ruleset_fd, &full_path, rights);
+                }
+            }
+        }
+
+        let rc = unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) };
+        if rc != 0 {
+            return Err(format!(
+                "landlock_restrict_self failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    })();
+
+    unsafe {
+        let _ = libc::close(ruleset_fd);
+    }
+    res
+}

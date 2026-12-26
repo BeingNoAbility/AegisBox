@@ -30,7 +30,7 @@
 
 1. **Cross-compilation targets & 16KB page size**:
    - Host privileged daemon (`aegisd`) and presenter (`aegis-presenter`): compile with Android NDK r28+ target **`aarch64-linux-android`** (and `x86_64-linux-android` for AVD), dynamically linked to device `/system/lib64/libc.so` (so `__system_property_wait("sys.shutdown.requested")` works natively) with 16KB ELF alignment (`-Wl,-z,max-page-size=16384`).
-   - Guest helpers (`aegis-init`, `aegis-sudo`): compile statically with **`aarch64-unknown-linux-musl`** (and `x86_64-unknown-linux-musl` for AVD) with 16KB ELF alignment.
+   - Guest helpers (`aegis-init`, `aegis-sudo`): compile 100% statically with Android NDK Bionic (`aarch64-linux-android` & `x86_64-linux-android` + `-C target-feature=+crt-static -C link-arg=-static` + `libclang_rt.builtins-*-android.a` + `-Wl,-z,max-page-size=16384`). Live-verified on Android 16 16KB `x86_64` AVD (`PAGESIZE=16384`): upstream `x86_64-unknown-linux-musl` hardcodes `PAGE_SIZE=4096` and segfaults on 16KB kernels, whereas static 16KB Bionic has zero `.so` dependencies and runs identically inside any Linux distro across 4KB and 16KB kernels!
    - Package `aegisd` and `aegis-presenter` inside APK `jniLibs/<abi>/lib*.so` (`useLegacyPackaging = true`) so they execute from read-only `nativeLibraryDir` and vanish on uninstall.
    - `aegisd` and `aegis-presenter` MUST call **`prctl(PR_SET_DUMPABLE, 0)`** on startup; `aegisd` keeps protected `oom_score_adj = -500`.
 2. **SELinux `Enforcing` zero-AVC IPC & zero-copy presentation**:
@@ -52,6 +52,7 @@
    - Memory 3-tier fallback: v2 `memory.max` -> v1 `/dev/memcg` -> guest-only `oom_score_adj = +500` + `aegisd` RSS monitor (keep `aegisd` at `-500`).
 5. **Storage & Networking**:
    - Sparse `ext4` images formatted uniformly with **`-b 4096`** (cross-4KB/16KB portability). **NEVER enable `LO_FLAGS_DIRECT_IO` on sparse `fscrypt` images**; use buffered I/O + `data=ordered,barrier=1` + `e2fsck -p` + `fstrim` hole-punching + `max(8GB, 10%)` host `/data` reserve.
+   - **SELinux `Enforcing` loop `kworker` vs `installd` intersection (live-verified on AOSP Android 13/15/16)**: Linux loop I/O executes in `kworker` (`u:r:kernel:s0`), which stock AOSP `plat_sepolicy.cil` denies `{ write }` on `app_data_file` (`EIO`), while allowing BOTH `(allow kernel media_rw_data_file (file create_file_perms))` AND `(allow installd media_rw_data_file (file (getattr unlink)))`. Therefore `aegisd` labels `rootfs.img` `u:object_r:media_rw_data_file:s0` right before `LOOP_SET_FD` (while all parent dirs under `/data/user/0/<pkg>/files/vault/` stay `0700` App-UID + `app_data_file` MCS so no other app can traverse) and restores the parent dir's `app_data_file` MCS label on clean unmount. Zero `sepolicy.rule` patches, zero AVC denials, 100% traceless uninstall even after crash or forced uninstall while running!
    - DNS: `aegisd` binds **`127.0.53.1:53`** (satisfies glibc port 53 without colliding with Clash/AdGuard on `127.0.0.1:53`) and forwards to App's `DnsResolver`.
 6. **Graphics Scope Discipline (v1.0)**:
    - Track 1 (Adreno): Turnip KGSL + Zink (whitelist `/dev/kgsl-3d0`, `/dev/dma_heap/system`, and `/dev/dma_heap/qcom,system` when present); `aegis-presenter` blits `DMA-BUF -> App AHB` via Turnip (with `XShmAttachFd` fallback).

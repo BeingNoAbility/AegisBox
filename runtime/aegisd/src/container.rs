@@ -1,0 +1,2031 @@
+//! Hardened AegisBox Container Runtime (M1 Core).
+//! Implements:
+//! - Private Mount NS (MS_PRIVATE) + optional UTS NS + pivot_root + umount2(old_root, MNT_DETACH)
+//! - Minimal synthetic /dev (no /dev/block/*, /dev/mem, /dev/binder) + RO masked /sys + procfs hidepid=2,gid=65533
+//! - Lane A (UID 60000+inst_id, setsid, CapDrop all, NO_NEW_PRIVS, static BPF)
+//! - Lane B (UID 0 via non-SUID aegis-sudo proxy):
+//!   - L3 (Landlock ABI >= 6): shared aegis-anchor domain (FS + SCOPE_SIGNAL + SCOPE_ABSTRACT_UNIX_SOCKET) + static BPF
+//!   - L2 (Landlock ABI 1..5): aegisd setns + dynamic Landlock FS (/proc 0 write) + 4-branch SECCOMP USER_NOTIF
+//!   - L1 (GKI 5.15): aegisd setns + sub-Mount-NS RO procfs + static host UID 0 PID masks + 4-branch SECCOMP USER_NOTIF
+//! - Interactive PTY bridge over reverse-connected Unix socket to App
+
+use aegis_proto::{
+    instance_uid, ExecResult, InstanceState, InstanceSummary, ProbeReport, SecurityTier,
+    StartInstanceParams, SudoProxyRequest, SudoProxyResponse, PROCFS_HIDEPID_GID, PTY_MSG_DATA,
+    PTY_MSG_EXIT, PTY_MSG_RESIZE,
+};
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use crate::caps::{close_fds_from, drop_to_lane_a, drop_to_lane_b, set_no_new_privs, set_non_dumpable};
+use crate::cgroup::HybridCgroupManager;
+use crate::landlock::apply_container_landlock;
+use crate::seccomp::{install_seccomp, serve_seccomp_notif, SeccompProfile};
+use crate::storage::{
+    attach_loop_autoclear, check_host_data_reserve, fstrim_path, mount_ext4_loop,
+    restore_parent_selinux_context, run_e2fsck,
+};
+
+const RLIMIT_NPROC_DEFAULT: u64 = 4096;
+
+pub struct RunningInstance {
+    pub id: u32,
+    pub name: String,
+    pub state: InstanceState,
+    pub leader_pid: i32,
+    pub lane_a_uid: u32,
+    pub mem_controller_active: bool,
+    pub image_path: String,
+    pub host_socket_dir: String,
+    pub sudo_stop: Arc<AtomicBool>,
+    /// On L3 (Landlock ABI >= 6), holds serialized socketpair fd to aegis-anchor for spawning inside shared Landlock domain.
+    pub anchor_ctrl_fd: Option<Arc<Mutex<RawFd>>>,
+}
+
+pub struct SpawnHandle {
+    pub pid: i32,
+    pub wait_fd: Option<RawFd>,
+}
+
+impl SpawnHandle {
+    pub fn wait_exit_code(self) -> i32 {
+        if let Some(fd) = self.wait_fd {
+            let mut buf = [0u8; 4];
+            let mut off = 0;
+            while off < 4 {
+                let n = unsafe {
+                    libc::read(
+                        fd,
+                        buf[off..].as_mut_ptr() as *mut libc::c_void,
+                        4 - off,
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                off += n as usize;
+            }
+            unsafe { libc::close(fd); }
+            if off == 4 {
+                i32::from_ne_bytes(buf)
+            } else {
+                1
+            }
+        } else {
+            let mut status: libc::c_int = 0;
+            let _ = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+            if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else if libc::WIFSIGNALED(status) {
+                128 + libc::WTERMSIG(status)
+            } else {
+                1
+            }
+        }
+    }
+}
+
+pub struct ContainerRuntime {
+    pub probe: ProbeReport,
+    pub cgroups: Arc<HybridCgroupManager>,
+    pub expected_app_uid: u32,
+    pub instances: Mutex<HashMap<u32, RunningInstance>>,
+}
+
+impl ContainerRuntime {
+    pub fn new(probe: ProbeReport, cgroups: Arc<HybridCgroupManager>, expected_app_uid: u32) -> Self {
+        Self {
+            probe,
+            cgroups,
+            expected_app_uid,
+            instances: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn list_instances(&self) -> Vec<InstanceSummary> {
+        let guard = self.instances.lock().unwrap();
+        guard
+            .values()
+            .map(|inst| {
+                let pids = self.cgroups.list_pids(inst.id);
+                let mem = self.cgroups.memory_usage_bytes(inst.id);
+                InstanceSummary {
+                    id: inst.id,
+                    name: inst.name.clone(),
+                    state: inst.state,
+                    lane_a_uid: inst.lane_a_uid,
+                    security_tier: self.probe.security_tier,
+                    leader_pid: Some(inst.leader_pid),
+                    task_count: pids.len(),
+                    memory_bytes: mem,
+                }
+            })
+            .collect()
+    }
+
+    pub fn start_instance(self: &Arc<Self>, params: StartInstanceParams) -> Result<InstanceSummary, String> {
+        {
+            let guard = self.instances.lock().unwrap();
+            if guard.contains_key(&params.id) {
+                return Err(format!("instance {} is already running", params.id));
+            }
+        }
+
+        check_host_data_reserve()?;
+        if !Path::new(&params.image_path).exists() {
+            return Err(format!("image not found: {}", params.image_path));
+        }
+
+        // Run fast journal check before mounting
+        let _ = run_e2fsck(&params.image_path);
+
+        // Prepare per-instance host socket dir (owned by App, chmod 0755 so Lane A can traverse /run/aegis/host/)
+        fs::create_dir_all(&params.host_socket_dir)
+            .map_err(|e| format!("create host_socket_dir failed: {e}"))?;
+        let dir_c = CString::new(params.host_socket_dir.as_str()).unwrap();
+        unsafe {
+            let _ = libc::chmod(dir_c.as_ptr(), 0o755);
+        }
+
+        // Create Hybrid Cgroup slice
+        let mem_active = self
+            .cgroups
+            .create_instance_slice(params.id, params.memory_limit_mb)?;
+
+        let lane_a_uid = instance_uid(params.id);
+        let use_l3_anchor = self.probe.security_tier == SecurityTier::L3LandlockV6;
+
+        // Ready pipe to report mount/pivot_root success/failure cleanly back to aegisd
+        let mut ready_pipe = [0i32; 2];
+        if unsafe { libc::pipe2(ready_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
+            return Err("pipe2 failed".into());
+        }
+
+        // Optional socketpair for L3 aegis-anchor control channel
+        let mut anchor_pair = [-1i32; 2];
+        if use_l3_anchor {
+            if unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    anchor_pair.as_mut_ptr(),
+                )
+            } != 0
+            {
+                unsafe {
+                    libc::close(ready_pipe[0]);
+                    libc::close(ready_pipe[1]);
+                }
+                let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
+                return Err("socketpair for aegis-anchor failed".into());
+            }
+        }
+
+        // Start aegis-sudo listener inside host_socket_dir/sudo.sock BEFORE spawning container
+        let sudo_sock_host = format!("{}/sudo.sock", params.host_socket_dir);
+        let _ = fs::remove_file(&sudo_sock_host);
+        let sudo_listener = UnixListener::bind(&sudo_sock_host)
+            .map_err(|e| format!("bind sudo.sock failed: {e}"))?;
+        let sudo_c = CString::new(sudo_sock_host.as_str()).unwrap();
+        unsafe {
+            let _ = libc::chmod(sudo_c.as_ptr(), 0o666);
+        }
+        let _ = sudo_listener.set_nonblocking(true);
+
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            unsafe {
+                libc::close(ready_pipe[0]);
+                libc::close(ready_pipe[1]);
+                if anchor_pair[0] >= 0 {
+                    libc::close(anchor_pair[0]);
+                    libc::close(anchor_pair[1]);
+                }
+            }
+            let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
+            return Err("fork container leader failed".into());
+        }
+
+        if pid == 0 {
+            unsafe {
+                libc::close(ready_pipe[0]);
+                if anchor_pair[0] >= 0 {
+                    libc::close(anchor_pair[0]);
+                }
+            }
+            drop(sudo_listener);
+
+            // Wait briefly for parent to attach us into cgroup v2/v1 before exec
+            let res = run_container_leader_child(
+                &self.probe,
+                &params,
+                lane_a_uid,
+                ready_pipe[1],
+                if use_l3_anchor { Some(anchor_pair[1]) } else { None },
+            );
+            if let Err(e) = res {
+                let msg = format!("ERR:{e}");
+                unsafe {
+                    let _ = libc::write(
+                        ready_pipe[1],
+                        msg.as_ptr() as *const libc::c_void,
+                        msg.len(),
+                    );
+                    libc::close(ready_pipe[1]);
+                    libc::_exit(1);
+                }
+            }
+            unsafe { libc::_exit(0); }
+        }
+
+        // Parent (aegisd)
+        unsafe {
+            libc::close(ready_pipe[1]);
+            if anchor_pair[1] >= 0 {
+                libc::close(anchor_pair[1]);
+            }
+        }
+
+        // Immediately place leader into Hybrid Cgroup (and set guest oom_score_adj=+500 if no memcg)
+        if let Err(e) = self.cgroups.attach_pid(params.id, pid, !mem_active) {
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGKILL);
+                libc::close(ready_pipe[0]);
+                if anchor_pair[0] >= 0 {
+                    libc::close(anchor_pair[0]);
+                }
+            }
+            let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
+            return Err(e);
+        }
+
+        // Wait for container mount + pivot_root readiness
+        let mut msg_buf = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    ready_pipe[0],
+                    chunk.as_mut_ptr() as *mut libc::c_void,
+                    chunk.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            msg_buf.extend_from_slice(&chunk[..n as usize]);
+        }
+        unsafe { libc::close(ready_pipe[0]); }
+
+        let ready_str = String::from_utf8_lossy(&msg_buf).to_string();
+        if ready_str != "OK" {
+            let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
+            if anchor_pair[0] >= 0 {
+                unsafe { libc::close(anchor_pair[0]); }
+            }
+            let _ = fs::remove_file(&sudo_sock_host);
+            return Err(format!(
+                "container start failed: {}",
+                ready_str.strip_prefix("ERR:").unwrap_or(&ready_str)
+            ));
+        }
+
+        let sudo_stop = Arc::new(AtomicBool::new(false));
+        let inst = RunningInstance {
+            id: params.id,
+            name: params.name.clone(),
+            state: InstanceState::Running,
+            leader_pid: pid,
+            lane_a_uid,
+            mem_controller_active: mem_active,
+            image_path: params.image_path.clone(),
+            host_socket_dir: params.host_socket_dir.clone(),
+            sudo_stop: Arc::clone(&sudo_stop),
+            anchor_ctrl_fd: if use_l3_anchor {
+                Some(Arc::new(Mutex::new(anchor_pair[0])))
+            } else {
+                None
+            },
+        };
+
+        {
+            let mut guard = self.instances.lock().unwrap();
+            guard.insert(params.id, inst);
+        }
+
+        // Spawn sudo proxy listener thread for this instance
+        let rt_clone = Arc::clone(self);
+        let inst_id = params.id;
+        let _ = thread::Builder::new()
+            .name(format!("sudo-ct-{inst_id}"))
+            .spawn(move || {
+                serve_sudo_socket(rt_clone, inst_id, lane_a_uid, sudo_listener, sudo_stop);
+            });
+
+        Ok(InstanceSummary {
+            id: params.id,
+            name: params.name,
+            state: InstanceState::Running,
+            lane_a_uid,
+            security_tier: self.probe.security_tier,
+            leader_pid: Some(pid),
+            task_count: self.cgroups.list_pids(params.id).len(),
+            memory_bytes: self.cgroups.memory_usage_bytes(params.id),
+        })
+    }
+
+    pub fn stop_instance(&self, id: u32, graceful_ms: u64) -> Result<(), String> {
+        let removed = {
+            let mut guard = self.instances.lock().unwrap();
+            guard.remove(&id)
+        };
+        let restore_img = removed.as_ref().map(|i| i.image_path.clone());
+        if let Some(inst) = removed {
+            inst.sudo_stop.store(true, Ordering::SeqCst);
+            if let Some(fd_lock) = inst.anchor_ctrl_fd {
+                if let Ok(fd) = fd_lock.lock() {
+                    unsafe { libc::close(*fd); }
+                }
+            }
+            let _ = fs::remove_file(format!("{}/sudo.sock", inst.host_socket_dir));
+        }
+        self.cgroups.atomic_kill_and_cleanup(id, graceful_ms)?;
+        // Reap any direct child leader zombie
+        unsafe {
+            let mut st: libc::c_int = 0;
+            while libc::waitpid(-1, &mut st, libc::WNOHANG) > 0 {}
+        }
+        if let Some(img) = restore_img {
+            restore_parent_selinux_context(&img);
+        }
+        Ok(())
+    }
+
+    pub fn stop_all(&self, graceful_ms: u64) {
+        let ids: Vec<u32> = {
+            let guard = self.instances.lock().unwrap();
+            guard.keys().copied().collect()
+        };
+        for id in ids {
+            let _ = self.stop_instance(id, graceful_ms);
+        }
+    }
+
+    pub fn freeze_instance(&self, id: u32) -> Result<(), String> {
+        self.cgroups.freeze(id)?;
+        if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
+            inst.state = InstanceState::Frozen;
+        }
+        Ok(())
+    }
+
+    pub fn thaw_instance(&self, id: u32) -> Result<(), String> {
+        self.cgroups.thaw(id)?;
+        if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
+            inst.state = InstanceState::Running;
+        }
+        Ok(())
+    }
+
+    pub fn trim_instance(&self, id: u32) -> Result<u64, String> {
+        let leader_pid = {
+            let guard = self.instances.lock().unwrap();
+            guard
+                .get(&id)
+                .map(|i| i.leader_pid)
+                .ok_or_else(|| format!("instance {id} not running"))?
+        };
+        // Fork a tiny child that setns's into container Mount NS and runs FITRIM on "/"
+        let mut p = [0i32; 2];
+        if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err("pipe2 failed".into());
+        }
+        let cpid = unsafe { libc::fork() };
+        if cpid == 0 {
+            unsafe { libc::close(p[0]); }
+            let r = (|| -> Result<u64, String> {
+                enter_ns(leader_pid, "mnt", libc::CLONE_NEWNS)?;
+                fstrim_path("/")
+            })();
+            let out = match r {
+                Ok(n) => format!("OK:{n}"),
+                Err(e) => format!("ERR:{e}"),
+            };
+            unsafe {
+                let _ = libc::write(p[1], out.as_ptr() as *const libc::c_void, out.len());
+                libc::close(p[1]);
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(p[1]); }
+        let mut buf = [0u8; 256];
+        let n = unsafe { libc::read(p[0], buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        unsafe {
+            libc::close(p[0]);
+            let mut st: libc::c_int = 0;
+            let _ = libc::waitpid(cpid, &mut st, 0);
+        }
+        let s = String::from_utf8_lossy(&buf[..n.max(0) as usize]);
+        if let Some(v) = s.strip_prefix("OK:") {
+            Ok(v.parse::<u64>().unwrap_or(0))
+        } else {
+            Err(s.strip_prefix("ERR:").unwrap_or(&s).to_string())
+        }
+    }
+
+    /// Execute a command inside Lane A (UID 60000+id) or Lane B (UID 0) capturing stdout & stderr.
+    pub fn exec_command(
+        self: &Arc<Self>,
+        id: u32,
+        lane_b: bool,
+        argv: Vec<String>,
+        cwd: Option<String>,
+    ) -> Result<ExecResult, String> {
+        if argv.is_empty() {
+            return Err("empty argv".into());
+        }
+        let mut out_pipe = [0i32; 2];
+        let mut err_pipe = [0i32; 2];
+        let devnull_c = CString::new("/dev/null").unwrap();
+        let devnull_fd = unsafe { libc::open(devnull_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if devnull_fd < 0
+            || unsafe { libc::pipe2(out_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0
+            || unsafe { libc::pipe2(err_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0
+        {
+            if devnull_fd >= 0 {
+                unsafe { libc::close(devnull_fd); }
+            }
+            return Err("pipe creation failed".into());
+        }
+
+        let spawn_res = self.spawn_in_container(
+            id,
+            lane_b,
+            &argv,
+            cwd.as_deref().unwrap_or("/"),
+            &[],
+            [devnull_fd, out_pipe[1], err_pipe[1]],
+            false,
+        );
+
+        unsafe {
+            libc::close(devnull_fd);
+            libc::close(out_pipe[1]);
+            libc::close(err_pipe[1]);
+        }
+
+        let handle = match spawn_res {
+            Ok(h) => h,
+            Err(e) => {
+                unsafe {
+                    libc::close(out_pipe[0]);
+                    libc::close(err_pipe[0]);
+                }
+                return Err(e);
+            }
+        };
+
+        let mut out_file = unsafe { fs::File::from_raw_fd(out_pipe[0]) };
+        let mut err_file = unsafe { fs::File::from_raw_fd(err_pipe[0]) };
+
+        let t_out = thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = out_file.read_to_end(&mut v);
+            v
+        });
+        let t_err = thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = err_file.read_to_end(&mut v);
+            v
+        });
+
+        let exit_code = handle.wait_exit_code();
+
+        let stdout = String::from_utf8_lossy(&t_out.join().unwrap_or_default()).into_owned();
+        let stderr = String::from_utf8_lossy(&t_err.join().unwrap_or_default()).into_owned();
+
+        Ok(ExecResult {
+            exit_code,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// Spawn a process inside Lane A or Lane B wired to the provided [stdin, stdout, stderr] FDs.
+    pub fn spawn_in_container(
+        self: &Arc<Self>,
+        id: u32,
+        lane_b: bool,
+        argv: &[String],
+        cwd: &str,
+        extra_env: &[String],
+        stdio_fds: [RawFd; 3],
+        set_ctty: bool,
+    ) -> Result<SpawnHandle, String> {
+        let (leader_pid, lane_a_uid, mem_active, anchor_fd) = {
+            let guard = self.instances.lock().unwrap();
+            let inst = guard
+                .get(&id)
+                .ok_or_else(|| format!("instance {id} is not running"))?;
+            (
+                inst.leader_pid,
+                inst.lane_a_uid,
+                inst.mem_controller_active,
+                inst.anchor_ctrl_fd.clone(),
+            )
+        };
+
+        // On L3 (Landlock ABI >= 6), delegate spawn to container's shared-domain aegis-anchor!
+        if let Some(ctrl_lock) = anchor_fd {
+            let ctrl_fd = *ctrl_lock.lock().unwrap();
+            return spawn_via_l3_anchor(ctrl_fd, lane_b, argv, cwd, extra_env, stdio_fds, set_ctty);
+        }
+
+        // Snapshot existing host UID 0 PIDs BEFORE setns (for L1 static procfs PID bind-mask)
+        let host_root_pids = if lane_b && self.probe.security_tier == SecurityTier::L1Stock515 {
+            collect_host_uid0_pids(&self.cgroups.list_pids(id))
+        } else {
+            Vec::new()
+        };
+
+        // Socketpair to pass SECCOMP_RET_USER_NOTIF listener FD back to aegisd supervisor thread
+        let need_notif = lane_b
+            && matches!(
+                self.probe.security_tier,
+                SecurityTier::L1Stock515 | SecurityTier::L2LandlockFs
+            );
+        let mut notif_pair = [-1i32; 2];
+        if need_notif {
+            if unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    notif_pair.as_mut_ptr(),
+                )
+            } != 0
+            {
+                return Err("socketpair for seccomp user_notif failed".into());
+            }
+        }
+
+        // Sync pipe so child waits for parent cgroup attach BEFORE running guest code
+        let mut go_pipe = [0i32; 2];
+        if unsafe { libc::pipe2(go_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            if notif_pair[0] >= 0 {
+                unsafe {
+                    libc::close(notif_pair[0]);
+                    libc::close(notif_pair[1]);
+                }
+            }
+            return Err("pipe2 go_pipe failed".into());
+        }
+
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            unsafe {
+                libc::close(go_pipe[0]);
+                libc::close(go_pipe[1]);
+                if notif_pair[0] >= 0 {
+                    libc::close(notif_pair[0]);
+                    libc::close(notif_pair[1]);
+                }
+            }
+            return Err("fork spawn_in_container failed".into());
+        }
+
+        if pid == 0 {
+            unsafe {
+                libc::close(go_pipe[1]);
+                if notif_pair[0] >= 0 {
+                    libc::close(notif_pair[0]);
+                }
+            }
+            // Wait for parent cgroup attachment
+            let mut b = [0u8; 1];
+            let _ = unsafe { libc::read(go_pipe[0], b.as_mut_ptr() as *mut libc::c_void, 1) };
+            unsafe { libc::close(go_pipe[0]); }
+
+            let err = exec_child_in_container(
+                &self.probe,
+                leader_pid,
+                lane_a_uid,
+                lane_b,
+                argv,
+                cwd,
+                extra_env,
+                stdio_fds,
+                set_ctty,
+                &host_root_pids,
+                if need_notif { Some(notif_pair[1]) } else { None },
+            );
+            let msg = format!("aegisd exec error: {err}\n");
+            unsafe {
+                let _ = libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
+                libc::_exit(126);
+            }
+        }
+
+        // Parent (aegisd)
+        unsafe {
+            libc::close(go_pipe[0]);
+            if notif_pair[1] >= 0 {
+                libc::close(notif_pair[1]);
+            }
+        }
+
+        // Attach child to instance cgroup BEFORE unblocking child
+        let _ = self.cgroups.attach_pid(id, pid, !mem_active);
+        unsafe {
+            let _ = libc::write(go_pipe[1], b"G".as_ptr() as *const libc::c_void, 1);
+            libc::close(go_pipe[1]);
+        }
+
+        // Receive SECCOMP_RET_USER_NOTIF listener FD if Lane B L1/L2 and spawn dedicated supervisor thread
+        if need_notif {
+            match recv_single_fd(notif_pair[0]) {
+                Ok(notif_fd) => {
+                    unsafe { libc::close(notif_pair[0]); }
+                    let cg = Arc::clone(&self.cgroups);
+                    let _ = thread::Builder::new()
+                        .name(format!("seccomp-ct-{id}"))
+                        .spawn(move || serve_seccomp_notif(notif_fd, id, cg));
+                }
+                Err(_) => {
+                    unsafe { libc::close(notif_pair[0]); }
+                }
+            }
+        }
+
+        Ok(SpawnHandle { pid, wait_fd: None })
+    }
+
+    /// Open an interactive PTY inside container `id` and reverse-connect to App's `pty_socket_path`.
+    pub fn open_pty(
+        self: &Arc<Self>,
+        id: u32,
+        pty_socket_path: String,
+        cols: u16,
+        rows: u16,
+        shell: Option<String>,
+    ) -> Result<(), String> {
+        let (leader_pid, lane_a_uid) = {
+            let guard = self.instances.lock().unwrap();
+            let inst = guard
+                .get(&id)
+                .ok_or_else(|| format!("instance {id} is not running"))?;
+            (inst.leader_pid, inst.lane_a_uid)
+        };
+
+        // Connect INWARD to App's listening PTY socket and verify SO_PEERCRED == expected_app_uid
+        let mut sock = UnixStream::connect(&pty_socket_path)
+            .map_err(|e| format!("reverse-connect pty socket {pty_socket_path} failed: {e}"))?;
+        verify_peer_uid(sock.as_raw_fd(), self.expected_app_uid)?;
+
+        // Allocate PTY master/slave inside container's private devpts via helper fork
+        let (master_fd, slave_fd) = allocate_container_pty(leader_pid, lane_a_uid, cols, rows)?;
+
+        let sh = shell.unwrap_or_else(|| "/bin/sh".into());
+        let argv = vec![sh, "-l".into()];
+        let env = vec![
+            "TERM=xterm-256color".into(),
+            "COLORTERM=truecolor".into(),
+        ];
+
+        let child_handle = match self.spawn_in_container(
+            id,
+            false, // Always start interactive terminal in safe Lane A (UID 60000+id)
+            &argv,
+            "/home/aegis",
+            &env,
+            [slave_fd, slave_fd, slave_fd],
+            true,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                unsafe {
+                    libc::close(master_fd);
+                    libc::close(slave_fd);
+                }
+                return Err(e);
+            }
+        };
+        unsafe { libc::close(slave_fd); }
+
+        // Spawn bidirectional PTY pump thread
+        let _ = thread::Builder::new()
+            .name(format!("pty-ct-{id}"))
+            .spawn(move || {
+                pump_pty_session(master_fd, &mut sock, child_handle);
+            });
+
+        Ok(())
+    }
+}
+
+/// Set up isolated Mount NS, synthetic /dev, RO /sys, hidepid=2,gid=65533 /proc, pivot_root,
+/// and launch either L3 shared-domain aegis-anchor or Lane A aegis-init.
+fn run_container_leader_child(
+    probe: &ProbeReport,
+    params: &StartInstanceParams,
+    lane_a_uid: u32,
+    ready_fd: RawFd,
+    l3_anchor_ctrl: Option<RawFd>,
+) -> Result<(), String> {
+    // 1. New session & isolated Mount NS (+ UTS NS when supported by kernel)
+    unsafe {
+        let _ = libc::setsid();
+    }
+    let mut ns_flags = libc::CLONE_NEWNS;
+    if probe.has_uts_ns {
+        ns_flags |= libc::CLONE_NEWUTS;
+    }
+    if unsafe { libc::unshare(ns_flags) } != 0 {
+        return Err(format!("unshare failed: {}", std::io::Error::last_os_error()));
+    }
+    if probe.has_uts_ns {
+        let host = format!("aegis-{}", params.id);
+        unsafe {
+            let _ = libc::sethostname(host.as_ptr() as *const libc::c_char, host.len());
+        }
+    }
+
+    // Disconnect mount propagation completely from Android host
+    let slash_c = CString::new("/").unwrap();
+    if unsafe {
+        libc::mount(
+            std::ptr::null(),
+            slash_c.as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err("MS_PRIVATE failed".into());
+    }
+
+    // 2. Stage rootfs in private RAM tmpfs (/mnt inside our private NS only -> zero host EBUSY!)
+    let tmpfs_c = CString::new("tmpfs").unwrap();
+    let stage_c = CString::new("/mnt").unwrap();
+    if unsafe {
+        libc::mount(
+            tmpfs_c.as_ptr(),
+            stage_c.as_ptr(),
+            tmpfs_c.as_ptr(),
+            0,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(format!("mount RAM stage tmpfs failed: {}", std::io::Error::last_os_error()));
+    }
+
+    let newroot = "/mnt/newroot";
+    fs::create_dir_all(newroot).map_err(|e| format!("mkdir newroot: {e}"))?;
+
+    // 3. Attach sparse ext4 -b 4096 image with LO_FLAGS_AUTOCLEAR (never O_DIRECT!)
+    let (loop_fd, dev_path) = attach_loop_autoclear(&params.image_path)?;
+    mount_ext4_loop(&dev_path, newroot)?;
+    unsafe { libc::close(loop_fd); } // Kernel holds mount ref; AUTOCLEAR auto-detaches on NS exit!
+
+    // 4. Populate synthetic minimal /dev (NO /dev/block/*, /dev/mem, /dev/binder!)
+    setup_minimal_dev(newroot, params.enable_gpu_passthrough)?;
+
+    // 5. Mount independent per-superblock /proc with hidepid=2,gid=65533,nosuid,nodev,noexec
+    let proc_dir = format!("{newroot}/proc");
+    let _ = fs::create_dir_all(&proc_dir);
+    mount_hardened_proc(&proc_dir, false)?;
+
+    // 6. Mount read-only masked /sys
+    let sys_dir = format!("{newroot}/sys");
+    let _ = fs::create_dir_all(&sys_dir);
+    mount_hardened_sys(&sys_dir)?;
+
+    // 7. Mount RAM /run + bind-mount RO helper binaries & single empty instance socket dir
+    let run_dir = format!("{newroot}/run");
+    let _ = fs::create_dir_all(&run_dir);
+    mount_tmpfs(&run_dir, "mode=755,size=64M", false, false)?;
+    let bin_dst = format!("{run_dir}/aegis/bin");
+    let host_dst = format!("{run_dir}/aegis/host");
+    fs::create_dir_all(&bin_dst).map_err(|e| format!("mkdir /run/aegis/bin: {e}"))?;
+    fs::create_dir_all(&host_dst).map_err(|e| format!("mkdir /run/aegis/host: {e}"))?;
+
+    // Bind-mount ONLY the single instance socket directory (never vault/ or parent!)
+    bind_mount(&params.host_socket_dir, &host_dst, false, true)?;
+    // Symlink /run/aegis/sudo.sock -> /run/aegis/host/sudo.sock
+    let _ = std::os::unix::fs::symlink("/run/aegis/host/sudo.sock", format!("{run_dir}/aegis/sudo.sock"));
+
+    // Bind-mount read-only (but executable!) aegis-init & aegis-sudo binaries from helper_bin_dir
+    for (src_name, dst_name) in [
+        ("libaegis_init.so", "aegis-init"),
+        ("libaegis_sudo.so", "aegis-sudo"),
+        ("aegis-init", "aegis-init"),
+        ("aegis-sudo", "aegis-sudo"),
+    ] {
+        let src_p = format!("{}/{src_name}", params.helper_bin_dir);
+        let dst_p = format!("{bin_dst}/{dst_name}");
+        if Path::new(&src_p).exists() && !Path::new(&dst_p).exists() {
+            let _ = fs::write(&dst_p, b"");
+            let _ = bind_mount(&src_p, &dst_p, true, false);
+        }
+    }
+
+    // Ensure /etc/resolv.conf points to 127.0.53.1
+    let _ = fs::create_dir_all(format!("{newroot}/etc"));
+    let _ = fs::remove_file(format!("{newroot}/etc/resolv.conf"));
+    let _ = fs::write(format!("{newroot}/etc/resolv.conf"), "nameserver 127.0.53.1\n");
+
+    // 8. pivot_root + detach old host root completely!
+    let put_old = format!("{newroot}/.put_old");
+    fs::create_dir_all(&put_old).map_err(|e| format!("mkdir .put_old: {e}"))?;
+    let nr_c = CString::new(newroot).unwrap();
+    let po_c = CString::new(put_old.as_str()).unwrap();
+    if unsafe { libc::syscall(libc::SYS_pivot_root, nr_c.as_ptr(), po_c.as_ptr()) } != 0 {
+        return Err(format!("pivot_root failed: {}", std::io::Error::last_os_error()));
+    }
+    if unsafe { libc::chdir(slash_c.as_ptr()) } != 0 {
+        return Err("chdir(/) after pivot_root failed".into());
+    }
+    let old_in_new_c = CString::new("/.put_old").unwrap();
+    if unsafe { libc::umount2(old_in_new_c.as_ptr(), libc::MNT_DETACH) } != 0 {
+        return Err(format!("umount2(/.put_old) failed: {}", std::io::Error::last_os_error()));
+    }
+    let _ = fs::remove_dir("/.put_old");
+
+    // Apply RLIMIT_NPROC anti-fork-bomb guardrail
+    let lim = libc::rlimit {
+        rlim_cur: RLIMIT_NPROC_DEFAULT,
+        rlim_max: RLIMIT_NPROC_DEFAULT,
+    };
+    unsafe {
+        let _ = libc::setrlimit(libc::RLIMIT_NPROC, &lim);
+    }
+
+    // Notify parent aegisd that mount + pivot_root succeeded
+    unsafe {
+        let _ = libc::write(ready_fd, b"OK".as_ptr() as *const libc::c_void, 2);
+        libc::close(ready_fd);
+    }
+
+    // 9A. L3 (Landlock ABI >= 6): become shared-domain aegis-anchor!
+    if let Some(ctrl_fd) = l3_anchor_ctrl {
+        set_non_dumpable();
+        // Keep ctrl_fd at fd 3, close everything else >= 4
+        if ctrl_fd != 3 {
+            unsafe {
+                let _ = libc::dup2(ctrl_fd, 3);
+            }
+        }
+        close_fds_from(4);
+        // Apply container-shared Landlock ABI v6 domain (FS + SCOPE_SIGNAL + SCOPE_ABSTRACT_UNIX_SOCKET)
+        set_no_new_privs()?;
+        apply_container_landlock(probe.landlock_abi, true)?;
+        // Permanently drop host-dangerous caps (including CAP_SYS_ADMIN) on the anchor
+        drop_to_lane_b()?;
+
+        // Spawn Lane A aegis-init child inside this shared Landlock domain
+        let init_pid = unsafe { libc::fork() };
+        if init_pid == 0 {
+            unsafe { libc::close(3); }
+            let _ = exec_lane_a_init(lane_a_uid);
+            unsafe { libc::_exit(1); }
+        }
+        // Serve L3 anchor spawn requests on fd 3
+        run_l3_anchor_loop(3, lane_a_uid);
+        return Ok(());
+    }
+
+    // 9B. L1/L2 (GKI 5.15-6.6): drop directly into unprivileged Lane A aegis-init (zero elevated anchor in container!)
+    close_fds_from(3);
+    exec_lane_a_init(lane_a_uid)
+}
+
+fn exec_lane_a_init(lane_a_uid: u32) -> Result<(), String> {
+    drop_to_lane_a(lane_a_uid, &[lane_a_uid, 3003])?;
+    install_seccomp(SeccompProfile::LaneA)?;
+
+    let init_bin = if Path::new("/run/aegis/bin/aegis-init").exists() {
+        "/run/aegis/bin/aegis-init"
+    } else {
+        "/bin/sh"
+    };
+    let prog = CString::new(init_bin).unwrap();
+    let arg0 = CString::new(init_bin).unwrap();
+    let arg1 = CString::new("-c").unwrap();
+    let arg2 = CString::new("while true; do sleep 3600; done").unwrap();
+
+    if init_bin == "/bin/sh" {
+        let argv = [arg0.as_ptr(), arg1.as_ptr(), arg2.as_ptr(), std::ptr::null()];
+        unsafe { libc::execv(prog.as_ptr(), argv.as_ptr()); }
+    } else {
+        let argv = [arg0.as_ptr(), std::ptr::null()];
+        unsafe { libc::execv(prog.as_ptr(), argv.as_ptr()); }
+    }
+    Err(format!("exec {init_bin} failed: {}", std::io::Error::last_os_error()))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AnchorSpawnReq {
+    lane_b: bool,
+    argv: Vec<String>,
+    cwd: String,
+    env: Vec<String>,
+    set_ctty: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AnchorSpawnResp {
+    pid: i32,
+    error: Option<String>,
+}
+
+fn spawn_via_l3_anchor(
+    ctrl_fd: RawFd,
+    lane_b: bool,
+    argv: &[String],
+    cwd: &str,
+    extra_env: &[String],
+    stdio_fds: [RawFd; 3],
+    set_ctty: bool,
+) -> Result<SpawnHandle, String> {
+    let req = AnchorSpawnReq {
+        lane_b,
+        argv: argv.to_vec(),
+        cwd: cwd.to_string(),
+        env: extra_env.to_vec(),
+        set_ctty,
+    };
+    let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    line.push('\n');
+    send_fds_raw(ctrl_fd, &stdio_fds, b"A")?;
+    write_all_fd(ctrl_fd, line.as_bytes())?;
+
+    let wait_fd = recv_single_fd(ctrl_fd)?;
+    let resp_line = read_line_fd(ctrl_fd)?;
+    let resp: AnchorSpawnResp =
+        serde_json::from_str(resp_line.trim()).map_err(|e| format!("anchor resp decode: {e}"))?;
+    if let Some(e) = resp.error {
+        unsafe { libc::close(wait_fd); }
+        Err(e)
+    } else {
+        Ok(SpawnHandle {
+            pid: resp.pid,
+            wait_fd: Some(wait_fd),
+        })
+    }
+}
+
+fn run_l3_anchor_loop(ctrl_fd: RawFd, lane_a_uid: u32) {
+    loop {
+        let fds = match recv_3_fds(ctrl_fd) {
+            Ok(f) => f,
+            Err(_) => break,
+        };
+        let line = match read_line_fd(ctrl_fd) {
+            Ok(l) => l,
+            Err(_) => {
+                for fd in fds {
+                    unsafe { libc::close(fd); }
+                }
+                break;
+            }
+        };
+        let req: AnchorSpawnReq = match serde_json::from_str(line.trim()) {
+            Ok(r) => r,
+            Err(e) => {
+                for fd in fds {
+                    unsafe { libc::close(fd); }
+                }
+                let mut dummy = [0i32; 2];
+                if unsafe { libc::pipe2(dummy.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
+                    let _ = send_single_fd(ctrl_fd, dummy[0]);
+                    unsafe {
+                        libc::close(dummy[0]);
+                        libc::close(dummy[1]);
+                    }
+                }
+                let resp = AnchorSpawnResp {
+                    pid: -1,
+                    error: Some(e.to_string()),
+                };
+                if let Ok(mut s) = serde_json::to_string(&resp) {
+                    s.push('\n');
+                    let _ = write_all_fd(ctrl_fd, s.as_bytes());
+                }
+                continue;
+            }
+        };
+
+        let mut wait_pipe = [0i32; 2];
+        if unsafe { libc::pipe2(wait_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            for fd in fds {
+                unsafe { libc::close(fd); }
+            }
+            continue;
+        }
+
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            unsafe {
+                let _ = libc::setsid();
+                libc::dup2(fds[0], 0);
+                libc::dup2(fds[1], 1);
+                libc::dup2(fds[2], 2);
+                if req.set_ctty {
+                    let _ = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                }
+            }
+            close_fds_from(3);
+
+            let res = (|| -> Result<(), String> {
+                if req.lane_b {
+                    // Already inside shared L3 Landlock ABI v6 domain & Lane B cap set
+                    install_seccomp(SeccompProfile::LaneBL3Static)?;
+                } else {
+                    drop_to_lane_a(lane_a_uid, &[lane_a_uid, 3003])?;
+                    install_seccomp(SeccompProfile::LaneA)?;
+                }
+                do_execve(&req.argv, &req.cwd, &req.env, req.lane_b, lane_a_uid)
+            })();
+            if let Err(e) = res {
+                let m = format!("aegis-anchor exec err: {e}\n");
+                unsafe { let _ = libc::write(2, m.as_ptr() as *const libc::c_void, m.len()); }
+            }
+            unsafe { libc::_exit(126); }
+        }
+
+        for fd in fds {
+            unsafe { libc::close(fd); }
+        }
+
+        if child > 0 {
+            let wr = wait_pipe[1];
+            let _ = thread::spawn(move || {
+                let mut status: libc::c_int = 0;
+                let _ = unsafe { libc::waitpid(child, &mut status, 0) };
+                let code: i32 = if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else if libc::WIFSIGNALED(status) {
+                    128 + libc::WTERMSIG(status)
+                } else {
+                    1
+                };
+                let bytes = code.to_ne_bytes();
+                unsafe {
+                    let _ = libc::write(wr, bytes.as_ptr() as *const libc::c_void, 4);
+                    libc::close(wr);
+                }
+            });
+        } else {
+            unsafe { libc::close(wait_pipe[1]); }
+        }
+
+        let _ = send_single_fd(ctrl_fd, wait_pipe[0]);
+        unsafe { libc::close(wait_pipe[0]); }
+
+        let resp = AnchorSpawnResp {
+            pid: child,
+            error: if child < 0 { Some("fork failed".into()) } else { None },
+        };
+        if let Ok(mut s) = serde_json::to_string(&resp) {
+            s.push('\n');
+            let _ = write_all_fd(ctrl_fd, s.as_bytes());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_child_in_container(
+    probe: &ProbeReport,
+    leader_pid: i32,
+    lane_a_uid: u32,
+    lane_b: bool,
+    argv: &[String],
+    cwd: &str,
+    extra_env: &[String],
+    stdio_fds: [RawFd; 3],
+    set_ctty: bool,
+    host_root_pids: &[i32],
+    notif_send_fd: Option<RawFd>,
+) -> String {
+    if let Err(e) = (|| -> Result<(), String> {
+        // 1. Enter container Mount NS (+ UTS NS if supported)
+        enter_ns(leader_pid, "mnt", libc::CLONE_NEWNS)?;
+        if probe.has_uts_ns {
+            let _ = enter_ns(leader_pid, "uts", libc::CLONE_NEWUTS);
+        }
+
+        // 2. L1 (GKI 5.15) Lane B: sub-Mount-NS RO procfs + static host UID 0 PID bind-masks!
+        if lane_b && probe.security_tier == SecurityTier::L1Stock515 {
+            if unsafe { libc::unshare(libc::CLONE_NEWNS) } == 0 {
+                let slash_c = CString::new("/").unwrap();
+                let _ = unsafe {
+                    libc::mount(
+                        std::ptr::null(),
+                        slash_c.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_REC | libc::MS_PRIVATE,
+                        std::ptr::null(),
+                    )
+                };
+                // Mount native READ-ONLY procfs (EROFS on /proc/*/mem write!)
+                mount_hardened_proc("/proc", true)?;
+                // Static bind-mask all host UID 0 PID directories (init, vold, netd, lmkd, zygote, ksud, aegisd...)
+                mask_host_uid0_proc_dirs(host_root_pids);
+            }
+        }
+
+        // 3. Session separation & stdio wiring
+        unsafe {
+            let _ = libc::setsid();
+            let slash_c = CString::new("/").unwrap();
+            let _ = libc::chdir(slash_c.as_ptr());
+
+            // Move notif_send_fd safely to fd 3 BEFORE dup2/close_range
+            let keep_notif_fd = if let Some(nfd) = notif_send_fd {
+                let target = 3;
+                if nfd != target {
+                    // Make sure stdio_fds don't collide with target
+                    let duped = libc::fcntl(nfd, libc::F_DUPFD_CLOEXEC, 10);
+                    let _ = libc::close(nfd);
+                    duped
+                } else {
+                    nfd
+                }
+            } else {
+                -1
+            };
+
+            // Duplicate stdio_fds cleanly onto 0, 1, 2
+            let s0 = libc::fcntl(stdio_fds[0], libc::F_DUPFD_CLOEXEC, 20);
+            let s1 = libc::fcntl(stdio_fds[1], libc::F_DUPFD_CLOEXEC, 20);
+            let s2 = libc::fcntl(stdio_fds[2], libc::F_DUPFD_CLOEXEC, 20);
+            if s0 >= 0 { libc::dup2(s0, 0); }
+            if s1 >= 0 { libc::dup2(s1, 1); }
+            if s2 >= 0 { libc::dup2(s2, 2); }
+            if set_ctty {
+                let _ = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+            }
+
+            if keep_notif_fd >= 0 {
+                if keep_notif_fd != 3 {
+                    let _ = libc::dup2(keep_notif_fd, 3);
+                }
+                close_fds_from(4);
+            } else {
+                close_fds_from(3);
+            }
+        }
+
+        // 4. Apply RLIMIT_NPROC
+        let lim = libc::rlimit {
+            rlim_cur: RLIMIT_NPROC_DEFAULT,
+            rlim_max: RLIMIT_NPROC_DEFAULT,
+        };
+        unsafe { let _ = libc::setrlimit(libc::RLIMIT_NPROC, &lim); }
+
+        // 5. Drop capabilities, apply Landlock (L2), install Seccomp (+ send USER_NOTIF fd)
+        if lane_b {
+            drop_to_lane_b()?;
+            if probe.security_tier == SecurityTier::L2LandlockFs {
+                apply_container_landlock(probe.landlock_abi, false)?;
+            }
+            if notif_send_fd.is_some() {
+                if let Some(listener_fd) = install_seccomp(SeccompProfile::LaneBUserNotif)? {
+                    let _ = send_single_fd(3, listener_fd);
+                    unsafe {
+                        libc::close(listener_fd);
+                        libc::close(3);
+                    }
+                } else {
+                    unsafe { libc::close(3); }
+                }
+            } else {
+                install_seccomp(SeccompProfile::LaneBL3Static)?;
+            }
+        } else {
+            drop_to_lane_a(lane_a_uid, &[lane_a_uid, 3003])?;
+            install_seccomp(SeccompProfile::LaneA)?;
+        }
+
+        do_execve(argv, cwd, extra_env, lane_b, lane_a_uid)
+    })() {
+        e
+    } else {
+        "unexpected return from execve".into()
+    }
+}
+
+fn do_execve(
+    argv: &[String],
+    cwd: &str,
+    extra_env: &[String],
+    lane_b: bool,
+    lane_a_uid: u32,
+) -> Result<(), String> {
+    if let Ok(cwd_c) = CString::new(cwd) {
+        unsafe {
+            if libc::chdir(cwd_c.as_ptr()) != 0 {
+                let root_c = CString::new("/").unwrap();
+                let _ = libc::chdir(root_c.as_ptr());
+            }
+        }
+    }
+
+    let mut env_list: Vec<String> = vec![
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/aegis/bin".into(),
+        format!("HOME={}", if lane_b { "/root" } else { "/home/aegis" }),
+        format!("USER={}", if lane_b { "root" } else { "aegis" }),
+        format!("AEGIS_LANE={}", if lane_b { "B" } else { "A" }),
+        format!("AEGIS_UID={}", if lane_b { 0 } else { lane_a_uid }),
+        "LANG=C.UTF-8".into(),
+    ];
+    for e in extra_env {
+        if !e.is_empty() && e.contains('=') {
+            env_list.push(e.clone());
+        }
+    }
+
+    let c_args: Vec<CString> = argv
+        .iter()
+        .map(|s| CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
+        .collect();
+    let mut ptr_args: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+    ptr_args.push(std::ptr::null());
+
+    let c_envs: Vec<CString> = env_list
+        .iter()
+        .map(|s| CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
+        .collect();
+    let mut ptr_envs: Vec<*const libc::c_char> = c_envs.iter().map(|s| s.as_ptr()).collect();
+    ptr_envs.push(std::ptr::null());
+
+    // Resolve command in PATH if not containing '/'
+    let cmd = &argv[0];
+    let candidates: Vec<String> = if cmd.contains('/') {
+        vec![cmd.clone()]
+    } else {
+        vec![
+            format!("/usr/local/bin/{cmd}"),
+            format!("/usr/bin/{cmd}"),
+            format!("/bin/{cmd}"),
+            format!("/usr/sbin/{cmd}"),
+            format!("/sbin/{cmd}"),
+            format!("/run/aegis/bin/{cmd}"),
+        ]
+    };
+
+    for cand in candidates {
+        if Path::new(&cand).exists() {
+            if let Ok(prog_c) = CString::new(cand.as_str()) {
+                unsafe {
+                    libc::execve(prog_c.as_ptr(), ptr_args.as_ptr(), ptr_envs.as_ptr());
+                }
+            }
+        }
+    }
+    Err(format!(
+        "command not found or exec failed ({cmd}): {}",
+        std::io::Error::last_os_error()
+    ))
+}
+
+fn setup_minimal_dev(newroot: &str, enable_gpu: bool) -> Result<(), String> {
+    let dev = format!("{newroot}/dev");
+    fs::create_dir_all(&dev).map_err(|e| format!("mkdir /dev: {e}"))?;
+    // /dev MUST allow opening whitelisted pseudo-devices (NO MS_NODEV!), while keeping MS_NOSUID | MS_NOEXEC
+    mount_tmpfs(&dev, "mode=755,size=16M", false, true)?;
+
+    // Minimal safe pseudo-devices ONLY (NO /dev/block/*, /dev/mem, /dev/kmsg, /dev/binder!)
+    for (name, major, minor, mode) in [
+        ("null", 1u32, 3u32, 0o666u32),
+        ("zero", 1, 5, 0o666),
+        ("full", 1, 7, 0o666),
+        ("random", 1, 8, 0o666),
+        ("urandom", 1, 9, 0o666),
+        ("tty", 5, 0, 0o666),
+    ] {
+        let p = CString::new(format!("{dev}/{name}")).unwrap();
+        let rdev = libc::makedev(major, minor);
+        unsafe {
+            let _ = libc::mknod(p.as_ptr(), (libc::S_IFCHR | mode) as _, rdev);
+            let _ = libc::chmod(p.as_ptr(), mode as _);
+        }
+    }
+
+    // Isolated devpts (newinstance) + /dev/ptmx -> pts/ptmx
+    let pts = format!("{dev}/pts");
+    fs::create_dir_all(&pts).map_err(|e| format!("mkdir /dev/pts: {e}"))?;
+    let pts_c = CString::new(pts.as_str()).unwrap();
+    let fstype = CString::new("devpts").unwrap();
+    let opts = CString::new("newinstance,ptmxmode=0666,mode=0620").unwrap();
+    let _ = unsafe {
+        libc::mount(
+            fstype.as_ptr(),
+            pts_c.as_ptr(),
+            fstype.as_ptr(),
+            libc::MS_NOSUID | libc::MS_NOEXEC,
+            opts.as_ptr() as *const libc::c_void,
+        )
+    };
+    let _ = std::os::unix::fs::symlink("pts/ptmx", format!("{dev}/ptmx"));
+
+    // Standard fd symlinks
+    let _ = std::os::unix::fs::symlink("/proc/self/fd", format!("{dev}/fd"));
+    let _ = std::os::unix::fs::symlink("/proc/self/fd/0", format!("{dev}/stdin"));
+    let _ = std::os::unix::fs::symlink("/proc/self/fd/1", format!("{dev}/stdout"));
+    let _ = std::os::unix::fs::symlink("/proc/self/fd/2", format!("{dev}/stderr"));
+
+    // /dev/shm tmpfs (512MB)
+    let shm = format!("{dev}/shm");
+    let _ = fs::create_dir_all(&shm);
+    mount_tmpfs(&shm, "mode=1777,size=512M", false, false)?;
+
+    // Optional Adreno GPU whitelist (/dev/kgsl-3d0 + /dev/dma_heap/system + /dev/dma_heap/qcom,system)
+    if enable_gpu && Path::new("/dev/kgsl-3d0").exists() {
+        let dst = format!("{dev}/kgsl-3d0");
+        let _ = fs::write(&dst, b"");
+        let _ = bind_mount("/dev/kgsl-3d0", &dst, false, true);
+
+        let heap_dir = format!("{dev}/dma_heap");
+        let _ = fs::create_dir_all(&heap_dir);
+        for h in ["system", "qcom,system"] {
+            let src = format!("/dev/dma_heap/{h}");
+            if Path::new(&src).exists() {
+                let d = format!("{heap_dir}/{h}");
+                let _ = fs::write(&d, b"");
+                let _ = bind_mount(&src, &d, false, true);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Mount independent per-superblock procfs with `hidepid=2,gid=65533,nosuid,nodev,noexec`
+/// (explicit non-zero unused gid prevents UID 0 / GID 0 from silently bypassing hidepid=2!).
+fn mount_hardened_proc(target: &str, read_only: bool) -> Result<(), String> {
+    let src = CString::new("proc").unwrap();
+    let dst = CString::new(target).unwrap();
+    let opts = CString::new(format!("hidepid=2,gid={PROCFS_HIDEPID_GID}")).unwrap();
+    let mut flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    if read_only {
+        flags |= libc::MS_RDONLY;
+    }
+
+    if unsafe {
+        libc::mount(
+            src.as_ptr(),
+            dst.as_ptr(),
+            src.as_ptr(),
+            flags,
+            opts.as_ptr() as *const libc::c_void,
+        )
+    } != 0
+    {
+        return Err(format!(
+            "mount hardened procfs({target}, ro={read_only}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    // Mask sensitive kernel files under /proc
+    for rel in [
+        "sysrq-trigger",
+        "kcore",
+        "kmsg",
+        "keys",
+        "acpi",
+        "scsi",
+        "timer_list",
+    ] {
+        let p = format!("{target}/{rel}");
+        if Path::new(&p).exists() {
+            if Path::new(&p).is_dir() {
+                let _ = mount_tmpfs(&p, "mode=000,size=4k", true, false);
+            } else {
+                let _ = bind_mount("/dev/null", &p, true, true);
+            }
+        }
+    }
+    // Remount /proc/sys read-only
+    let proc_sys = format!("{target}/sys");
+    if Path::new(&proc_sys).exists() {
+        let _ = bind_mount(&proc_sys, &proc_sys, true, true);
+    }
+    Ok(())
+}
+
+fn mount_hardened_sys(target: &str) -> Result<(), String> {
+    let src = CString::new("sysfs").unwrap();
+    let dst = CString::new(target).unwrap();
+    let _ = unsafe {
+        libc::mount(
+            src.as_ptr(),
+            dst.as_ptr(),
+            src.as_ptr(),
+            libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            std::ptr::null(),
+        )
+    };
+    for rel in ["power", "firmware", "fs/selinux", "kernel/debug", "block"] {
+        let p = format!("{target}/{rel}");
+        if Path::new(&p).is_dir() {
+            let _ = mount_tmpfs(&p, "mode=000,size=4k", true, false);
+        }
+    }
+    Ok(())
+}
+
+fn collect_host_uid0_pids(container_pids: &HashSet<i32>) -> Vec<i32> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for ent in entries.flatten() {
+            if let Ok(pid) = ent.file_name().to_string_lossy().parse::<i32>() {
+                if container_pids.contains(&pid) {
+                    continue;
+                }
+                if let Ok(st) = fs::read_to_string(format!("/proc/{pid}/status")) {
+                    for line in st.lines() {
+                        if let Some(rest) = line.strip_prefix("Uid:") {
+                            if rest.split_whitespace().next() == Some("0") {
+                                out.push(pid);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// On L1 (GKI 5.15), statically bind-mask every host UID 0 PID directory (/proc/1, vold, netd, aegisd...)
+/// inside Lane B's private sub-Mount-NS using a shared empty read-only tmpfs directory.
+fn mask_host_uid0_proc_dirs(host_root_pids: &[i32]) {
+    let mask_dir = "/run/aegis/.proc_mask";
+    let _ = fs::create_dir_all(mask_dir);
+    if mount_tmpfs(mask_dir, "mode=000,size=4k", true, false).is_err() {
+        return;
+    }
+    for &pid in host_root_pids {
+        let target = format!("/proc/{pid}");
+        if Path::new(&target).is_dir() {
+            let _ = bind_mount(mask_dir, &target, true, true);
+        }
+    }
+}
+
+fn mount_tmpfs(target: &str, opts: &str, read_only: bool, allow_dev: bool) -> Result<(), String> {
+    let src = CString::new("tmpfs").unwrap();
+    let dst = CString::new(target).unwrap();
+    let data = CString::new(opts).unwrap();
+    let mut flags = libc::MS_NOSUID;
+    if allow_dev {
+        flags |= libc::MS_NOEXEC;
+    } else {
+        flags |= libc::MS_NODEV;
+    }
+    if read_only {
+        flags |= libc::MS_RDONLY;
+    }
+    if unsafe {
+        libc::mount(
+            src.as_ptr(),
+            dst.as_ptr(),
+            src.as_ptr(),
+            flags,
+            data.as_ptr() as *const libc::c_void,
+        )
+    } != 0
+    {
+        return Err(format!("mount tmpfs {target} failed: {}", std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn bind_mount(src: &str, dst: &str, read_only: bool, noexec: bool) -> Result<(), String> {
+    let src_c = CString::new(src).unwrap();
+    let dst_c = CString::new(dst).unwrap();
+    if unsafe {
+        libc::mount(
+            src_c.as_ptr(),
+            dst_c.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND | libc::MS_REC,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(format!("bind mount {src} -> {dst} failed: {}", std::io::Error::last_os_error()));
+    }
+    if read_only {
+        let mut rflags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV;
+        if noexec {
+            rflags |= libc::MS_NOEXEC;
+        }
+        let _ = unsafe {
+            libc::mount(
+                std::ptr::null(),
+                dst_c.as_ptr(),
+                std::ptr::null(),
+                rflags,
+                std::ptr::null(),
+            )
+        };
+    }
+    Ok(())
+}
+
+fn enter_ns(pid: i32, ns_name: &str, nstype: libc::c_int) -> Result<(), String> {
+    let p = CString::new(format!("/proc/{pid}/ns/{ns_name}")).unwrap();
+    let fd = unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!(
+            "open /proc/{pid}/ns/{ns_name} failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let rc = unsafe { libc::setns(fd, nstype) };
+    let err = std::io::Error::last_os_error();
+    unsafe { libc::close(fd); }
+    if rc != 0 {
+        return Err(format!("setns({ns_name}) failed: {err}"));
+    }
+    Ok(())
+}
+
+/// Serve container-internal `/run/aegis/sudo.sock` (authenticates SO_PEERCRED == 60000+inst_id).
+fn serve_sudo_socket(
+    rt: Arc<ContainerRuntime>,
+    inst_id: u32,
+    expected_uid: u32,
+    listener: UnixListener,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let rt_c = Arc::clone(&rt);
+                thread::spawn(move || handle_sudo_client(rt_c, inst_id, expected_uid, stream));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+fn handle_sudo_client(
+    rt: Arc<ContainerRuntime>,
+    inst_id: u32,
+    expected_uid: u32,
+    mut stream: UnixStream,
+) {
+    let peer = match get_peer_cred(stream.as_raw_fd()) {
+        Ok(c) => c,
+        Err(e) => {
+            let resp = SudoProxyResponse {
+                ok: false,
+                exit_code: 1,
+                error: Some(format!("SO_PEERCRED failed: {e}")),
+            };
+            if let Ok(mut s) = serde_json::to_string(&resp) {
+                s.push('\n');
+                let _ = stream.write_all(s.as_bytes());
+            }
+            return;
+        }
+    };
+    let in_container = rt.cgroups.list_pids(inst_id).contains(&peer.pid);
+    if !in_container || (peer.uid != expected_uid && peer.uid != 0) {
+        let resp = SudoProxyResponse {
+            ok: false,
+            exit_code: 1,
+            error: Some(format!(
+                "SO_PEERCRED rejected: pid={} uid={} in_container={}",
+                peer.pid, peer.uid, in_container
+            )),
+        };
+        if let Ok(mut s) = serde_json::to_string(&resp) {
+            s.push('\n');
+            let _ = stream.write_all(s.as_bytes());
+        }
+        return;
+    }
+
+    let fds = match recv_3_fds(stream.as_raw_fd()) {
+        Ok(f) => f,
+        Err(e) => {
+            let resp = SudoProxyResponse {
+                ok: false,
+                exit_code: 1,
+                error: Some(format!("recv_3_fds failed: {e}")),
+            };
+            if let Ok(mut s) = serde_json::to_string(&resp) {
+                s.push('\n');
+                let _ = stream.write_all(s.as_bytes());
+            }
+            return;
+        }
+    };
+
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        for fd in fds {
+            unsafe { libc::close(fd); }
+        }
+        return;
+    }
+
+    let req: SudoProxyRequest = match serde_json::from_str(line.trim()) {
+        Ok(r) => r,
+        Err(e) => {
+            for fd in fds {
+                unsafe { libc::close(fd); }
+            }
+            let resp = SudoProxyResponse {
+                ok: false,
+                exit_code: 1,
+                error: Some(format!("invalid sudo request: {e}")),
+            };
+            if let Ok(mut s) = serde_json::to_string(&resp) {
+                s.push('\n');
+                let _ = stream.write_all(s.as_bytes());
+            }
+            return;
+        }
+    };
+
+    let spawn_res = rt.spawn_in_container(
+        inst_id,
+        true, // Lane B (UID 0)!
+        &req.argv,
+        &req.cwd,
+        &req.env,
+        fds,
+        false,
+    );
+    for fd in fds {
+        unsafe { libc::close(fd); }
+    }
+
+    let resp = match spawn_res {
+        Ok(handle) => {
+            let code = handle.wait_exit_code();
+            SudoProxyResponse {
+                ok: true,
+                exit_code: code,
+                error: None,
+            }
+        }
+        Err(e) => SudoProxyResponse {
+            ok: false,
+            exit_code: 126,
+            error: Some(e),
+        },
+    };
+
+    if let Ok(mut s) = serde_json::to_string(&resp) {
+        s.push('\n');
+        let _ = stream.write_all(s.as_bytes());
+    }
+}
+
+/// Allocate a PTY pair inside container's private devpts via short-lived helper fork.
+fn allocate_container_pty(
+    leader_pid: i32,
+    lane_a_uid: u32,
+    cols: u16,
+    rows: u16,
+) -> Result<(RawFd, RawFd), String> {
+    let mut sp = [0i32; 2];
+    if unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+            sp.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Err("socketpair pty failed".into());
+    }
+
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe { libc::close(sp[0]); }
+        let res = (|| -> Result<(), String> {
+            enter_ns(leader_pid, "mnt", libc::CLONE_NEWNS)?;
+            let ptmx_c = CString::new("/dev/ptmx").unwrap();
+            let master = unsafe { libc::open(ptmx_c.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+            if master < 0 {
+                return Err(format!("open /dev/ptmx failed: {}", std::io::Error::last_os_error()));
+            }
+            let mut unlock: libc::c_int = 0;
+            let mut pty_num: libc::c_int = 0;
+            const TIOCSPTLCK: libc::c_ulong = 0x4004_5431;
+            const TIOCGPTN: libc::c_ulong = 0x8004_5430;
+            unsafe {
+                if libc::ioctl(master, TIOCSPTLCK as _, &mut unlock) != 0 {
+                    libc::close(master);
+                    return Err("TIOCSPTLCK failed".into());
+                }
+                if libc::ioctl(master, TIOCGPTN as _, &mut pty_num) != 0 {
+                    libc::close(master);
+                    return Err("TIOCGPTN failed".into());
+                }
+            }
+            let slave_path = CString::new(format!("/dev/pts/{pty_num}")).unwrap();
+            let slave = unsafe { libc::open(slave_path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+            if slave < 0 {
+                unsafe { libc::close(master); }
+                return Err(format!("open /dev/pts/{pty_num} failed: {}", std::io::Error::last_os_error()));
+            }
+            unsafe {
+                let _ = libc::fchown(slave, lane_a_uid, lane_a_uid);
+                let _ = libc::fchmod(slave, 0o620);
+            }
+            let ws = libc::winsize {
+                ws_row: rows.max(10),
+                ws_col: cols.max(20),
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            unsafe { let _ = libc::ioctl(master, libc::TIOCSWINSZ as _, &ws); }
+            send_2_fds(sp[1], [master, slave])?;
+            unsafe {
+                libc::close(master);
+                libc::close(slave);
+            }
+            Ok(())
+        })();
+        unsafe {
+            libc::close(sp[1]);
+            libc::_exit(if res.is_ok() { 0 } else { 1 });
+        }
+    }
+
+    unsafe { libc::close(sp[1]); }
+    let pair = recv_2_fds(sp[0]);
+    unsafe {
+        libc::close(sp[0]);
+        let mut st: libc::c_int = 0;
+        let _ = libc::waitpid(pid, &mut st, 0);
+    }
+    pair
+}
+
+fn pump_pty_session(master_fd: RawFd, sock: &mut UnixStream, child_handle: SpawnHandle) {
+    let sock_reader = match sock.try_clone() {
+        Ok(s) => s,
+        Err(_) => {
+            unsafe { libc::close(master_fd); }
+            return;
+        }
+    };
+    let done = Arc::new(AtomicBool::new(false));
+    let done_r = Arc::clone(&done);
+
+    // Thread: App socket -> PTY master (input + resize)
+    let t_in = thread::spawn(move || {
+        let mut sr = sock_reader;
+        let mut hdr = [0u8; 1];
+        while !done_r.load(Ordering::Relaxed) {
+            if sr.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            match hdr[0] {
+                PTY_MSG_DATA => {
+                    let mut lb = [0u8; 4];
+                    if sr.read_exact(&mut lb).is_err() {
+                        break;
+                    }
+                    let len = u32::from_be_bytes(lb) as usize;
+                    if len > 1024 * 1024 {
+                        break;
+                    }
+                    let mut buf = vec![0u8; len];
+                    if sr.read_exact(&mut buf).is_err() {
+                        break;
+                    }
+                    let _ = write_all_fd(master_fd, &buf);
+                }
+                PTY_MSG_RESIZE => {
+                    let mut rb = [0u8; 4];
+                    if sr.read_exact(&mut rb).is_err() {
+                        break;
+                    }
+                    let cols = u16::from_be_bytes([rb[0], rb[1]]);
+                    let rows = u16::from_be_bytes([rb[2], rb[3]]);
+                    let ws = libc::winsize {
+                        ws_row: rows.max(4),
+                        ws_col: cols.max(10),
+                        ws_xpixel: 0,
+                        ws_ypixel: 0,
+                    };
+                    unsafe { let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ as _, &ws); }
+                }
+                _ => break,
+            }
+        }
+        done_r.store(true, Ordering::SeqCst);
+    });
+
+    // Current thread: PTY master -> App socket
+    let mut buf = [0u8; 4096];
+    while !done.load(Ordering::Relaxed) {
+        let n = unsafe { libc::read(master_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        let mut frame = Vec::with_capacity(5 + n as usize);
+        frame.push(PTY_MSG_DATA);
+        frame.extend_from_slice(&(n as u32).to_be_bytes());
+        frame.extend_from_slice(&buf[..n as usize]);
+        if sock.write_all(&frame).is_err() {
+            break;
+        }
+    }
+
+    done.store(true, Ordering::SeqCst);
+    let code = child_handle.wait_exit_code();
+    let mut exit_frame = [0u8; 5];
+    exit_frame[0] = PTY_MSG_EXIT;
+    exit_frame[1..5].copy_from_slice(&code.to_be_bytes());
+    let _ = sock.write_all(&exit_frame);
+    let _ = sock.shutdown(std::net::Shutdown::Both);
+    unsafe { libc::close(master_fd); }
+    let _ = t_in.join();
+}
+
+fn get_peer_cred(sock_fd: RawFd) -> Result<libc::ucred, String> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len: libc::socklen_t = std::mem::size_of::<libc::ucred>() as _;
+    let rc = unsafe {
+        libc::getsockopt(
+            sock_fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(format!("getsockopt(SO_PEERCRED) failed: {}", std::io::Error::last_os_error()));
+    }
+    Ok(cred)
+}
+
+pub fn verify_peer_uid(sock_fd: RawFd, expected_uid: u32) -> Result<(), String> {
+    let cred = get_peer_cred(sock_fd)?;
+    if cred.uid != expected_uid {
+        return Err(format!(
+            "peer uid {} != expected uid {}",
+            cred.uid, expected_uid
+        ));
+    }
+    Ok(())
+}
+
+fn send_fds_raw(sock_fd: RawFd, fds: &[RawFd], payload: &[u8]) -> Result<(), String> {
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr() as *mut libc::c_void,
+        iov_len: payload.len(),
+    };
+    let fds_bytes = std::mem::size_of_val(fds);
+    let cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes as u32) } as usize;
+    let mut cmsg_buf = vec![0u8; cmsg_space];
+
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cmsg_space as _;
+
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return Err("CMSG_FIRSTHDR null".into());
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes as u32) as _;
+        std::ptr::copy_nonoverlapping(fds.as_ptr() as *const u8, libc::CMSG_DATA(cmsg), fds_bytes);
+        if libc::sendmsg(sock_fd, &msg, 0) < 0 {
+            return Err(format!("sendmsg failed: {}", std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+fn send_single_fd(sock_fd: RawFd, fd: RawFd) -> Result<(), String> {
+    send_fds_raw(sock_fd, &[fd], b"F")
+}
+
+fn send_2_fds(sock_fd: RawFd, fds: [RawFd; 2]) -> Result<(), String> {
+    send_fds_raw(sock_fd, &fds, b"P")
+}
+
+fn recv_fds_raw(sock_fd: RawFd, expected: usize) -> Result<Vec<RawFd>, String> {
+    let mut byte = [0u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr() as *mut libc::c_void,
+        iov_len: 1,
+    };
+    let fds_bytes = expected * std::mem::size_of::<RawFd>();
+    let cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes as u32) } as usize;
+    let mut cmsg_buf = vec![0u8; cmsg_space];
+
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cmsg_space as _;
+
+    let n = unsafe { libc::recvmsg(sock_fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if n <= 0 {
+        return Err("recvmsg EOF or error".into());
+    }
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let mut out = vec![0i32; expected];
+                std::ptr::copy_nonoverlapping(
+                    libc::CMSG_DATA(cmsg),
+                    out.as_mut_ptr() as *mut u8,
+                    fds_bytes,
+                );
+                return Ok(out);
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    Err("no SCM_RIGHTS received".into())
+}
+
+fn recv_single_fd(sock_fd: RawFd) -> Result<RawFd, String> {
+    Ok(recv_fds_raw(sock_fd, 1)?[0])
+}
+
+fn recv_2_fds(sock_fd: RawFd) -> Result<(RawFd, RawFd), String> {
+    let v = recv_fds_raw(sock_fd, 2)?;
+    Ok((v[0], v[1]))
+}
+
+fn recv_3_fds(sock_fd: RawFd) -> Result<[RawFd; 3], String> {
+    let v = recv_fds_raw(sock_fd, 3)?;
+    Ok([v[0], v[1], v[2]])
+}
+
+fn write_all_fd(fd: RawFd, data: &[u8]) -> Result<(), String> {
+    let mut off = 0;
+    while off < data.len() {
+        let n = unsafe {
+            libc::write(
+                fd,
+                data[off..].as_ptr() as *const libc::c_void,
+                data.len() - off,
+            )
+        };
+        if n <= 0 {
+            return Err("write_all_fd failed".into());
+        }
+        off += n as usize;
+    }
+    Ok(())
+}
+
+fn read_line_fd(fd: RawFd) -> Result<String, String> {
+    let mut out = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        let n = unsafe { libc::read(fd, b.as_mut_ptr() as *mut libc::c_void, 1) };
+        if n <= 0 {
+            return Err("read_line_fd EOF".into());
+        }
+        out.push(b[0]);
+        if b[0] == b'\n' || out.len() > 65536 {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}

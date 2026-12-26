@@ -1,0 +1,158 @@
+//! aegis-sudo: Non-SUID sudo proxy for AegisBox Lane A -> Lane B elevation.
+//! Connects to /run/aegis/sudo.sock, passes stdin/stdout/stderr FDs over SCM_RIGHTS,
+//! and delegates execution to aegisd (which authenticates SO_PEERCRED == 60000+inst_id
+//! and spawns a hardened Lane B UID 0 process with Landlock / 4-branch SECCOMP USER_NOTIF).
+
+#[cfg(unix)]
+mod unix_impl {
+    use aegis_proto::{SudoProxyRequest, SudoProxyResponse};
+    use std::env;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    const SUDO_SOCK_PATH: &str = "/run/aegis/sudo.sock";
+
+    fn send_fds(sock_fd: i32, fds: &[i32; 3], payload: &[u8]) -> Result<(), String> {
+        let mut iov = libc::iovec {
+            iov_base: payload.as_ptr() as *mut libc::c_void,
+            iov_len: payload.len(),
+        };
+
+        let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<[i32; 3]>() as u32) } as usize;
+        let mut cmsg_buf = vec![0u8; cmsg_space];
+
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = cmsg_space as _;
+
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null() {
+                return Err("CMSG_FIRSTHDR returned null".into());
+            }
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<[i32; 3]>() as u32) as _;
+            std::ptr::copy_nonoverlapping(
+                fds.as_ptr() as *const u8,
+                libc::CMSG_DATA(cmsg),
+                std::mem::size_of::<[i32; 3]>(),
+            );
+
+            let sent = libc::sendmsg(sock_fd, &msg, 0);
+            if sent < 0 {
+                return Err(format!("sendmsg failed: {}", std::io::Error::last_os_error()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run() -> i32 {
+        let mut args: Vec<String> = env::args().skip(1).collect();
+        // Strip common sudo flags (-E, -H, -i, -s, --) cleanly for MVP UX
+        let mut interactive_shell = false;
+        while let Some(first) = args.first() {
+            match first.as_str() {
+                "-i" | "-s" => {
+                    interactive_shell = true;
+                    args.remove(0);
+                }
+                "-E" | "-H" | "-n" => {
+                    args.remove(0);
+                }
+                "--" => {
+                    args.remove(0);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if args.is_empty() {
+            if interactive_shell {
+                args.push("/bin/sh".into());
+            } else {
+                eprintln!("Usage: sudo <command> [args...]");
+                return 2;
+            }
+        }
+
+        let cwd = env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "/".into());
+
+        let safe_env: Vec<String> = env::vars()
+            .filter(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "TERM" | "LANG" | "LC_ALL" | "PATH" | "HTTP_PROXY" | "HTTPS_PROXY" | "http_proxy" | "https_proxy" | "NO_PROXY" | "no_proxy" | "DEBIAN_FRONTEND"
+                )
+            })
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+
+        let req = SudoProxyRequest {
+            argv: args,
+            cwd,
+            env: safe_env,
+        };
+        let mut line = match serde_json::to_string(&req) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("aegis-sudo: encode error: {e}");
+                return 1;
+            }
+        };
+        line.push('\n');
+
+        let mut stream = match UnixStream::connect(SUDO_SOCK_PATH) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("aegis-sudo: cannot connect to {SUDO_SOCK_PATH}: {e}");
+                return 1;
+            }
+        };
+
+        // Pass stdin/stdout/stderr over SCM_RIGHTS alongside 1-byte header, then send JSON line
+        if let Err(e) = send_fds(stream.as_raw_fd(), &[0, 1, 2], b"S") {
+            eprintln!("aegis-sudo: fd handoff failed: {e}");
+            return 1;
+        }
+        if let Err(e) = stream.write_all(line.as_bytes()) {
+            eprintln!("aegis-sudo: write request failed: {e}");
+            return 1;
+        }
+
+        let mut reader = BufReader::new(stream);
+        let mut resp_line = String::new();
+        if let Err(e) = reader.read_line(&mut resp_line) {
+            eprintln!("aegis-sudo: read response failed: {e}");
+            return 1;
+        }
+
+        match serde_json::from_str::<SudoProxyResponse>(resp_line.trim()) {
+            Ok(resp) => {
+                if let Some(err) = resp.error {
+                    eprintln!("aegis-sudo: {err}");
+                }
+                resp.exit_code
+            }
+            Err(e) => {
+                eprintln!("aegis-sudo: invalid response: {e}");
+                1
+            }
+        }
+    }
+}
+
+fn main() {
+    #[cfg(unix)]
+    std::process::exit(unix_impl::run());
+    #[cfg(not(unix))]
+    {
+        eprintln!("aegis-sudo is Linux-only");
+        std::process::exit(1);
+    }
+}

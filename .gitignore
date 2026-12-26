@@ -1,8 +1,9 @@
 # Build artifacts
-/target/
-/app/build/
-/build/
-/.gradle/
+target/
+build/
+.gradle/
+.cxx/
+android/app/src/main/jniLibs/
 local.properties
 *.apk
 *.aab

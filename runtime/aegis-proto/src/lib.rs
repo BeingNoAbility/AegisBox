@@ -1,0 +1,238 @@
+use serde::{Deserialize, Serialize};
+
+/// Base UID for Lane A container users (AOSP unallocated 60000..89999).
+pub const CONTAINER_UID_BASE: u32 = 60000;
+/// Explicit unused GID for procfs hidepid=2 so UID 0 / GID 0 cannot silently bypass it.
+pub const PROCFS_HIDEPID_GID: u32 = 65533;
+/// Loopback address bound by aegisd for glibc port-53 DNS forwarding (avoids 127.0.0.1:53 Clash/AdGuard conflict).
+pub const DNS_FORWARD_BIND_ADDR: &str = "127.0.53.1:53";
+/// Minimum reserved space on host /data: max(8 GiB, 10%).
+pub const HOST_DATA_MIN_RESERVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const HOST_DATA_MIN_RESERVE_PCT: u64 = 10;
+
+/// Compute the deterministic Lane A UID/GID for an instance slot.
+pub fn instance_uid(inst_id: u32) -> u32 {
+    CONTAINER_UID_BASE.saturating_add(inst_id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SecurityTier {
+    /// GKI 5.15 (Android 13 or GRF Android 15 on 5.15): no Landlock, no PID_NS.
+    L1Stock515,
+    /// GKI 6.1-6.6 (Landlock ABI 1..5): Landlock FS + 4-branch SECCOMP_RET_USER_NOTIF.
+    L2LandlockFs,
+    /// GKI 6.12+ (Landlock ABI >= 6): Landlock FS + SCOPE_SIGNAL + SCOPE_ABSTRACT_UNIX_SOCKET.
+    L3LandlockV6,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CgroupProbe {
+    pub v2_root: String,
+    pub v2_has_kill: bool,
+    pub v2_has_freeze: bool,
+    pub v2_has_memory: bool,
+    pub v2_has_cpuset: bool,
+    pub v2_has_cpu: bool,
+    pub v1_memcg_root: Option<String>,
+    pub v1_cpuset_root: Option<String>,
+    pub v1_cpuset_noprefix: bool,
+    pub v1_cpuctl_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeReport {
+    pub kernel_release: String,
+    pub arch: String,
+    pub page_size: u64,
+    pub selinux_enforcing: bool,
+    pub selinux_label: String,
+    pub landlock_abi: i32,
+    pub security_tier: SecurityTier,
+    pub has_uts_ns: bool,
+    pub has_pid_ns: bool,
+    pub has_ipc_ns: bool,
+    pub has_net_ns: bool,
+    pub has_user_ns: bool,
+    pub has_sysvipc: bool,
+    pub has_seccomp_unotify: bool,
+    pub has_binfmt_misc: bool,
+    pub has_kgsl: bool,
+    pub has_mali: bool,
+    pub has_dma_heap_system: bool,
+    pub has_dma_heap_qcom: bool,
+    pub data_total_bytes: u64,
+    pub data_avail_bytes: u64,
+    pub cgroup: CgroupProbe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InstanceState {
+    Stopped,
+    Running,
+    Frozen,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstanceSummary {
+    pub id: u32,
+    pub name: String,
+    pub state: InstanceState,
+    pub lane_a_uid: u32,
+    pub security_tier: SecurityTier,
+    pub leader_pid: Option<i32>,
+    pub task_count: usize,
+    pub memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartInstanceParams {
+    pub id: u32,
+    pub name: String,
+    pub image_path: String,
+    /// Single empty instance socket directory created by App under /data/user/0/<pkg>/cache/run/ct_<id>/
+    pub host_socket_dir: String,
+    /// Optional memory cap in MiB (defaults to 65% of RAM if None)
+    pub memory_limit_mb: Option<u64>,
+    /// Enable optional GPU nodes (/dev/kgsl-3d0 + dma_heap) when present
+    pub enable_gpu_passthrough: bool,
+    /// Optional App-side DNS backend port (127.0.0.1:<port>)
+    pub app_dns_port: Option<u16>,
+    /// Optional read-only path containing aegis-init & aegis-sudo binaries (nativeLibraryDir)
+    pub helper_bin_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ControlRequest {
+    Auth {
+        token: String,
+    },
+    Ping,
+    Probe,
+    ListInstances,
+    UpdateDnsPort {
+        port: u16,
+    },
+    FormatExt4 {
+        image_path: String,
+        label: String,
+    },
+    ExtractRootfs {
+        image_path: String,
+        tar_path: String,
+        inst_id: u32,
+        username: String,
+    },
+    StartInstance(StartInstanceParams),
+    StopInstance {
+        id: u32,
+    },
+    FreezeInstance {
+        id: u32,
+    },
+    ThawInstance {
+        id: u32,
+    },
+    TrimInstance {
+        id: u32,
+    },
+    /// Run a one-shot command inside Lane A (UID 60000+id) or Lane B (UID 0) and capture stdout/stderr
+    ExecCommand {
+        id: u32,
+        lane_b: bool,
+        argv: Vec<String>,
+        cwd: Option<String>,
+    },
+    /// Attach an interactive PTY session; daemon connects back to App's PTY socket path
+    OpenPty {
+        id: u32,
+        pty_socket_path: String,
+        cols: u16,
+        rows: u16,
+        shell: Option<String>,
+    },
+    ShutdownDaemon,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ControlResponse {
+    Ok {
+        #[serde(default)]
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        probe: Option<ProbeReport>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instances: Option<Vec<InstanceSummary>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exec: Option<ExecResult>,
+    },
+    Err {
+        code: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Request sent from container-internal non-SUID `aegis-sudo` to `aegisd` over `/run/aegis/sudo.sock`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SudoProxyRequest {
+    pub argv: Vec<String>,
+    pub cwd: String,
+    pub env: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SudoProxyResponse {
+    pub ok: bool,
+    pub exit_code: i32,
+    pub error: Option<String>,
+}
+
+/// Binary framing for interactive PTY socket (App <-> aegisd):
+///   0x01 + u32_be(len) + raw terminal bytes (bidirectional)
+///   0x02 + u16_be(cols) + u16_be(rows)      (App -> aegisd resize)
+///   0x03 + i32_be(exit_code)                (aegisd -> App exited)
+pub const PTY_MSG_DATA: u8 = 0x01;
+pub const PTY_MSG_RESIZE: u8 = 0x02;
+pub const PTY_MSG_EXIT: u8 = 0x03;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uid_and_security_constants_never_collide_with_android() {
+        assert_eq!(instance_uid(1), 60001);
+        assert_ne!(instance_uid(1), 1000); // Never AID_SYSTEM!
+        assert_eq!(PROCFS_HIDEPID_GID, 65533); // Non-zero unused gid
+        assert_eq!(DNS_FORWARD_BIND_ADDR, "127.0.53.1:53");
+    }
+
+    #[test]
+    fn control_rpc_roundtrip_json() {
+        let req = ControlRequest::ExecCommand {
+            id: 1,
+            lane_b: true,
+            argv: vec!["/bin/sh".into(), "-c".into(), "id".into()],
+            cwd: Some("/".into()),
+        };
+        let raw = serde_json::to_string(&req).unwrap();
+        assert!(raw.contains("\"op\":\"exec_command\""));
+        let decoded: ControlRequest = serde_json::from_str(&raw).unwrap();
+        match decoded {
+            ControlRequest::ExecCommand { id, lane_b, argv, .. } => {
+                assert_eq!(id, 1);
+                assert!(lane_b);
+                assert_eq!(argv.len(), 3);
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+}

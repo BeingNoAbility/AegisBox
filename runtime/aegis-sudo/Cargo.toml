@@ -1,0 +1,9 @@
+[package]
+name = "aegis-sudo"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true
+aegis-proto.workspace = true

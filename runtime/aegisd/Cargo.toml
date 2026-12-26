@@ -1,0 +1,14 @@
+[package]
+name = "aegisd"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "aegisd"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+aegis-proto.workspace = true

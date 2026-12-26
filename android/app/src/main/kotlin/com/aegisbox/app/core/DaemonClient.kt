@@ -1,0 +1,435 @@
+package com.aegisbox.app.core
+
+import android.content.Context
+import android.os.Process
+import com.aegisbox.app.BuildConfig
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.File
+import java.io.IOException
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.nio.ByteBuffer
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+data class DaemonExecResult(
+    val exitCode: Int,
+    val stdout: String,
+    val stderr: String,
+)
+
+data class LiveInstanceStatus(
+    val id: Int,
+    val name: String,
+    val state: String,
+    val laneAUid: Int,
+    val securityTier: String,
+    val leaderPid: Int?,
+    val taskCount: Int,
+    val memoryBytes: Long,
+)
+
+class PtySession(
+    private val socket: UnixClientSocket,
+    private val server: UnixServerSocket,
+    private val sockFile: File,
+) {
+    private val closed = AtomicBoolean(false)
+
+    fun sendInput(data: ByteArray) {
+        if (closed.get()) return
+        val frame = ByteBuffer.allocate(5 + data.size)
+            .put(0x01.toByte())
+            .putInt(data.size)
+            .put(data)
+            .array()
+        synchronized(socket) {
+            runCatching { socket.outputStream.write(frame) }
+        }
+    }
+
+    fun resize(cols: Int, rows: Int) {
+        if (closed.get()) return
+        val frame = ByteBuffer.allocate(5)
+            .put(0x02.toByte())
+            .putShort(cols.coerceIn(10, 500).toShort())
+            .putShort(rows.coerceIn(4, 200).toShort())
+            .array()
+        synchronized(socket) {
+            runCatching { socket.outputStream.write(frame) }
+        }
+    }
+
+    fun close() {
+        if (closed.compareAndSet(false, true)) {
+            runCatching { socket.close() }
+            runCatching { server.close() }
+            runCatching { sockFile.delete() }
+        }
+    }
+}
+
+/**
+ * SELinux-Enforcing Zero-AVC Reverse-Connect Control Server.
+ * The unprivileged App listens on `/data/user/0/<pkg>/cache/run/ctrl.sock` (filesystem-path AF_UNIX)
+ * and launches `nativeLibraryDir/libaegisd.so` on-demand via standard `su`.
+ * `aegisd` connects inward, both sides verify SO_PEERCRED & 256-bit Keystore token.
+ */
+class DaemonClient(
+    private val context: Context,
+    private val vault: VaultManager,
+    private val tokenManager: KeystoreTokenManager,
+) {
+    private val executor = Executors.newCachedThreadPool()
+    private val ptySeq = AtomicInteger(1)
+    private val rpcLock = Any()
+
+    @Volatile
+    private var serverSocket: UnixServerSocket? = null
+
+    @Volatile
+    private var activeClient: UnixClientSocket? = null
+
+    @Volatile
+    private var activeReader: BufferedReader? = null
+
+    @Volatile
+    private var activeWriter: OutputStreamWriter? = null
+
+    @Volatile
+    var isConnected: Boolean = false
+        private set
+
+    fun startServerAndConnect(dnsPort: Int, onStatusChanged: (Boolean, String) -> Unit) {
+        executor.execute {
+            try {
+                val token = tokenManager.getOrCreateToken()
+                val sockPath = vault.controlSocketPath()
+                val srv = serverSocket ?: UnixServerSocket(sockPath, 0b110_000_000 /* 0600 */).also {
+                    serverSocket = it
+                }
+
+                // Launch aegisd via standard `su` (cross-branch compatible: KernelSU, KernelSU-Next, SukiSU)
+                val suError = launchDaemonViaSu(sockPath, token, dnsPort)
+                val debugTokenFile = File(vault.runRoot, ".avd_session_token")
+                if (suError != null) {
+                    if (BuildConfig.DEBUG) {
+                        // AOSP userdebug AVDs restrict /system/xbin/su to root:shell (04750).
+                        // Keep ctrl.sock open so ADB-simulated KernelSU launch can connect inward
+                        // and exercise the exact same SELinux Enforcing untrusted_app <-> su IPC!
+                        debugTokenFile.writeText("$token\n")
+                        debugTokenFile.setReadable(false, false)
+                        debugTokenFile.setWritable(false, false)
+                        debugTokenFile.setReadable(true, true)
+                        debugTokenFile.setWritable(true, true)
+                    }
+                    onStatusChanged(false, "Listening on ctrl.sock (waiting for root daemon: $suError)")
+                } else {
+                    runCatching { debugTokenFile.delete() }
+                }
+
+                // Accept loop (also cleanly re-accepts if aegisd reconnects after App restart!)
+                while (serverSocket != null) {
+                    val client = try {
+                        srv.accept(expectedPeerUid = 0)
+                    } catch (e: IOException) {
+                        if (serverSocket == null) break
+                        Thread.sleep(300)
+                        continue
+                    }
+
+                    val reader = BufferedReader(InputStreamReader(client.inputStream, Charsets.UTF_8))
+                    val writer = OutputStreamWriter(client.outputStream, Charsets.UTF_8)
+
+                    // Verify daemon's Auth token first
+                    val firstLine = reader.readLine()
+                    val firstJson = firstLine?.let { runCatching { JSONObject(it) }.getOrNull() }
+                    if (firstJson?.optString("op") != "auth" || firstJson.optString("token") != token) {
+                        runCatching { client.close() }
+                        continue
+                    }
+
+                    // Send App's mutual Auth confirmation
+                    val authCmd = JSONObject().put("op", "auth").put("token", token).toString()
+                    writer.write("$authCmd\n")
+                    writer.flush()
+                    val ackLine = reader.readLine()
+                    val ackJson = ackLine?.let { runCatching { JSONObject(it) }.getOrNull() }
+                    if (ackJson?.optString("status") != "ok") {
+                        runCatching { client.close() }
+                        continue
+                    }
+
+                    runCatching { debugTokenFile.delete() }
+
+                    synchronized(rpcLock) {
+                        runCatching { activeClient?.close() }
+                        activeClient = client
+                        activeReader = reader
+                        activeWriter = writer
+                        isConnected = true
+                    }
+                    onStatusChanged(true, "Connected to aegisd (mutual auth + SO_PEERCRED verified)")
+
+                    // Update DNS port immediately on reconnect
+                    if (dnsPort > 0) {
+                        runCatching { sendRpc(JSONObject().put("op", "update_dns_port").put("port", dnsPort)) }
+                    }
+                    // Wait until this connection drops before accepting next reconnect
+                    while (isConnected && serverSocket != null) {
+                        Thread.sleep(500)
+                    }
+                }
+            } catch (e: Exception) {
+                isConnected = false
+                onStatusChanged(false, "Daemon launch/connect failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun launchDaemonViaSu(ctrlSockPath: String, token: String, dnsPort: Int): String? {
+        val nativeDir = context.applicationInfo.nativeLibraryDir
+        val daemonBin = File(nativeDir, "libaegisd.so")
+        if (!daemonBin.exists()) {
+            return "libaegisd.so missing in $nativeDir"
+        }
+        val uid = Process.myUid()
+        val pkg = context.packageName
+        val cmd = "${daemonBin.absolutePath} --app-uid $uid --pkg $pkg --ctrl-sock $ctrlSockPath --dns-port $dnsPort --token-stdin --daemonize"
+
+        // Try standard KernelSU/Android `su` paths in order (never hardcode private ioctls)
+        val suBin = listOf("/system/bin/su", "/system/xbin/su", "/vendor/bin/su", "su")
+            .firstOrNull { it == "su" || File(it).exists() } ?: "su"
+
+        return try {
+            val pb = ProcessBuilder(suBin, "-c", cmd).redirectErrorStream(true)
+            val proc = pb.start()
+            proc.outputStream.use { os ->
+                os.write("$token\n".toByteArray(Charsets.UTF_8))
+                os.flush()
+            }
+            val exited = proc.waitFor(5, TimeUnit.SECONDS)
+            if (!exited) {
+                proc.destroy()
+                return null
+            }
+            val code = proc.exitValue()
+            if (code == 0) null else "su exited with code $code"
+        } catch (e: Exception) {
+            e.message ?: "su invocation denied"
+        }
+    }
+
+    @Throws(IOException::class)
+    fun sendRpc(request: JSONObject): JSONObject {
+        synchronized(rpcLock) {
+            val w = activeWriter ?: throw IOException("aegisd not connected")
+            val r = activeReader ?: throw IOException("aegisd not connected")
+            try {
+                w.write("${request}\n")
+                w.flush()
+                val respLine = r.readLine() ?: throw IOException("aegisd closed connection")
+                return JSONObject(respLine)
+            } catch (e: Exception) {
+                isConnected = false
+                runCatching { activeClient?.close() }
+                activeClient = null
+                activeReader = null
+                activeWriter = null
+                throw IOException("RPC error: ${e.message}", e)
+            }
+        }
+    }
+
+    fun probe(): JSONObject {
+        val resp = sendRpc(JSONObject().put("op", "probe"))
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "probe failed"))
+        }
+        return resp.getJSONObject("probe")
+    }
+
+    fun listInstances(): List<LiveInstanceStatus> {
+        val resp = sendRpc(JSONObject().put("op", "list_instances"))
+        if (resp.optString("status") != "ok") return emptyList()
+        val arr = resp.optJSONArray("instances") ?: JSONArray()
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            LiveInstanceStatus(
+                id = o.getInt("id"),
+                name = o.getString("name"),
+                state = o.getString("state"),
+                laneAUid = o.getInt("lane_a_uid"),
+                securityTier = o.getString("security_tier"),
+                leaderPid = if (o.isNull("leader_pid")) null else o.getInt("leader_pid"),
+                taskCount = o.getInt("task_count"),
+                memoryBytes = o.getLong("memory_bytes"),
+            )
+        }
+    }
+
+    fun formatExt4(imagePath: String, label: String) {
+        val resp = sendRpc(
+            JSONObject()
+                .put("op", "format_ext4")
+                .put("image_path", imagePath)
+                .put("label", label)
+        )
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "format_ext4 failed"))
+        }
+    }
+
+    fun extractRootfs(imagePath: String, tarPath: String, instId: Int, username: String = "aegis") {
+        val resp = sendRpc(
+            JSONObject()
+                .put("op", "extract_rootfs")
+                .put("image_path", imagePath)
+                .put("tar_path", tarPath)
+                .put("inst_id", instId)
+                .put("username", username)
+        )
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "extract_rootfs failed"))
+        }
+    }
+
+    fun startInstance(cfg: InstanceConfig, dnsPort: Int, enableGpu: Boolean = false) {
+        val req = JSONObject()
+            .put("op", "start_instance")
+            .put("id", cfg.id)
+            .put("name", cfg.name)
+            .put("image_path", cfg.imagePath)
+            .put("host_socket_dir", cfg.hostSocketDir)
+            .put("enable_gpu_passthrough", enableGpu)
+            .put("app_dns_port", dnsPort)
+            .put("helper_bin_dir", context.applicationInfo.nativeLibraryDir)
+        val resp = sendRpc(req)
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "start_instance failed"))
+        }
+    }
+
+    fun stopInstance(id: Int) {
+        val resp = sendRpc(JSONObject().put("op", "stop_instance").put("id", id))
+        if (resp.optString("status") != "ok") throw IOException(resp.optString("message"))
+    }
+
+    fun freezeInstance(id: Int) {
+        val resp = sendRpc(JSONObject().put("op", "freeze_instance").put("id", id))
+        if (resp.optString("status") != "ok") throw IOException(resp.optString("message"))
+    }
+
+    fun thawInstance(id: Int) {
+        val resp = sendRpc(JSONObject().put("op", "thaw_instance").put("id", id))
+        if (resp.optString("status") != "ok") throw IOException(resp.optString("message"))
+    }
+
+    fun trimInstance(id: Int): String {
+        val resp = sendRpc(JSONObject().put("op", "trim_instance").put("id", id))
+        if (resp.optString("status") != "ok") throw IOException(resp.optString("message"))
+        return resp.optString("message", "trimmed")
+    }
+
+    fun execCommand(id: Int, laneB: Boolean, argv: List<String>, cwd: String = "/"): DaemonExecResult {
+        val req = JSONObject()
+            .put("op", "exec_command")
+            .put("id", id)
+            .put("lane_b", laneB)
+            .put("argv", JSONArray(argv))
+            .put("cwd", cwd)
+        val resp = sendRpc(req)
+        if (resp.optString("status") != "ok") throw IOException(resp.optString("message"))
+        val ex = resp.getJSONObject("exec")
+        return DaemonExecResult(
+            exitCode = ex.getInt("exit_code"),
+            stdout = ex.getString("stdout"),
+            stderr = ex.getString("stderr"),
+        )
+    }
+
+    fun openPty(
+        id: Int,
+        cols: Int,
+        rows: Int,
+        onOutput: (String) -> Unit,
+        onExit: (Int) -> Unit,
+    ): PtySession {
+        val sockPath = vault.newPtySocketPath(ptySeq.getAndIncrement())
+        val srv = UnixServerSocket(sockPath, 0b110_000_000 /* 0600 */)
+
+        val acceptFuture = executor.submit<UnixClientSocket> {
+            srv.accept(expectedPeerUid = 0)
+        }
+
+        val req = JSONObject()
+            .put("op", "open_pty")
+            .put("id", id)
+            .put("pty_socket_path", sockPath)
+            .put("cols", cols)
+            .put("rows", rows)
+            .put("shell", "/bin/sh")
+        val resp = sendRpc(req)
+        if (resp.optString("status") != "ok") {
+            runCatching { srv.close() }
+            runCatching { File(sockPath).delete() }
+            throw IOException(resp.optString("message", "open_pty failed"))
+        }
+
+        val client = acceptFuture.get(5, TimeUnit.SECONDS)
+        val session = PtySession(client, srv, File(sockPath))
+
+        executor.execute {
+            val hdr = ByteArray(1)
+            val four = ByteArray(4)
+            try {
+                while (true) {
+                    client.readExact(hdr)
+                    when (hdr[0].toInt() and 0xFF) {
+                        0x01 -> {
+                            client.readExact(four)
+                            val len = ByteBuffer.wrap(four).int
+                            if (len <= 0 || len > 1024 * 1024) break
+                            val data = ByteArray(len)
+                            client.readExact(data)
+                            onOutput(String(data, Charsets.UTF_8))
+                        }
+                        0x03 -> {
+                            client.readExact(four)
+                            val code = ByteBuffer.wrap(four).int
+                            onExit(code)
+                            break
+                        }
+                        else -> break
+                    }
+                }
+            } catch (_: Exception) {
+                onExit(-1)
+            } finally {
+                session.close()
+            }
+        }
+        return session
+    }
+
+    fun shutdownDaemon() {
+        runCatching { sendRpc(JSONObject().put("op", "shutdown_daemon")) }
+        closeLocalServer()
+    }
+
+    fun closeLocalServer() {
+        isConnected = false
+        synchronized(rpcLock) {
+            runCatching { activeClient?.close() }
+            activeClient = null
+            activeReader = null
+            activeWriter = null
+        }
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+    }
+}

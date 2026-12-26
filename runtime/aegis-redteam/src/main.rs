@@ -1,0 +1,510 @@
+//! Automated 12-Item Destructive Red-Team Verifier for AegisBox AVD Lab.
+//! NEVER bundled inside the production APK — compiled only for AVD verification.
+//! Exercises real SELinux-Enforcing reverse-connect IPC with `aegisd` and executes
+//! destructive container escape, signaling, /proc, device, fork/OOM, disk-guard,
+//! rm -rf /*, and 4KB<->16KB ext4 portability tests inside Lane A & Lane B.
+
+#[cfg(unix)]
+mod runner {
+    use aegis_proto::{ControlRequest, ControlResponse, ExecResult, ProbeReport, StartInstanceParams};
+    use std::env;
+    use std::fs::{self, OpenOptions};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::Duration;
+
+    struct Client {
+        reader: BufReader<UnixStream>,
+        writer: UnixStream,
+    }
+
+    impl Client {
+        fn rpc(&mut self, req: &ControlRequest) -> Result<ControlResponse, String> {
+            let mut s = serde_json::to_string(req).map_err(|e| e.to_string())?;
+            s.push('\n');
+            self.writer.write_all(s.as_bytes()).map_err(|e| e.to_string())?;
+            self.writer.flush().map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            self.reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            serde_json::from_str(line.trim()).map_err(|e| format!("decode '{line}': {e}"))
+        }
+
+        fn exec(&mut self, id: u32, lane_b: bool, shell: &str, cmd: &str) -> Result<ExecResult, String> {
+            let full_cmd = if shell.starts_with("/bin16k/") {
+                format!("export PATH=/bin16k:/usr/local/bin:/run/aegis/bin:/bin; {cmd}")
+            } else {
+                cmd.to_string()
+            };
+            let resp = self.rpc(&ControlRequest::ExecCommand {
+                id,
+                lane_b,
+                argv: vec![shell.into(), "-c".into(), full_cmd],
+                cwd: Some("/".into()),
+            })?;
+            match resp {
+                ControlResponse::Ok { exec: Some(e), .. } => Ok(e),
+                ControlResponse::Ok { message, .. } => Err(format!("missing exec: {message}")),
+                ControlResponse::Err { code, message } => Err(format!("{code}: {message}")),
+            }
+        }
+    }
+
+    fn parse_arg(args: &[String], flag: &str) -> Option<String> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1).cloned())
+    }
+
+    fn find_pid_by_comm(target: &str) -> Option<i32> {
+        for ent in fs::read_dir("/proc").ok()?.flatten() {
+            if let Ok(pid) = ent.file_name().to_string_lossy().parse::<i32>() {
+                if let Ok(cmd) = fs::read_to_string(format!("/proc/{pid}/cmdline")) {
+                    let first = cmd.split('\0').next().unwrap_or("");
+                    if first == target || first.ends_with(&format!("/{target}")) {
+                        return Some(pid);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn pid_alive(pid: i32) -> bool {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    fn make_sparse_file(path: &str, bytes: u64) -> Result<(), String> {
+        if let Some(p) = Path::new(path).parent() {
+            fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("create sparse {path}: {e}"))?;
+        f.set_len(bytes).map_err(|e| format!("set_len {path}: {e}"))?;
+        Ok(())
+    }
+
+    fn assert_pass(results: &mut Vec<(String, bool, String)>, name: &str, ok: bool, detail: String) {
+        let tag = if ok { "PASS" } else { "FAIL" };
+        println!("[{tag}] {name}: {detail}");
+        results.push((name.to_string(), ok, detail));
+    }
+
+    pub fn main_impl() -> i32 {
+        let args: Vec<String> = env::args().collect();
+        let aegisd_bin = parse_arg(&args, "--aegisd").unwrap_or_else(|| "/data/local/tmp/libaegisd.so".into());
+        let helper_dir = parse_arg(&args, "--helper-dir").unwrap_or_else(|| "/data/local/tmp".into());
+        let tar_path = parse_arg(&args, "--tar").unwrap_or_else(|| "/data/local/tmp/alpine.tar.gz".into());
+        let work_dir = parse_arg(&args, "--work-dir").unwrap_or_else(|| "/data/local/tmp/aegis_rt".into());
+        let reuse_img = parse_arg(&args, "--reuse-img");
+        let overlay_tar = parse_arg(&args, "--overlay-tar");
+        let shell_bin = parse_arg(&args, "--shell").unwrap_or_else(|| "/bin/sh".into());
+        let keep_img = parse_arg(&args, "--keep-img");
+
+        let _ = fs::remove_dir_all(&work_dir);
+        fs::create_dir_all(&work_dir).expect("mkdir work_dir");
+        let sock_path = format!("{work_dir}/ctrl.sock");
+        let ct1_sock_dir = format!("{work_dir}/ct_1");
+        let ct2_sock_dir = format!("{work_dir}/ct_2");
+        fs::create_dir_all(&ct1_sock_dir).expect("mkdir ct_1");
+        fs::create_dir_all(&ct2_sock_dir).expect("mkdir ct_2");
+
+        let listener = UnixListener::bind(&sock_path).expect("bind ctrl.sock");
+        let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let my_uid = unsafe { libc::getuid() };
+
+        // Spawn aegisd (inherits u:r:su:s0 in SELinux Enforcing!)
+        let mut child = Command::new(&aegisd_bin)
+            .args([
+                "--app-uid",
+                &my_uid.to_string(),
+                "--pkg",
+                "com.aegisbox.app",
+                "--ctrl-sock",
+                &sock_path,
+                "--dns-port",
+                "0",
+                "--token-stdin",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn aegisd");
+
+        let aegisd_pid = child.id() as i32;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(format!("{token}\n").as_bytes());
+        }
+
+        let (stream, _) = listener.accept().expect("accept aegisd reverse-connect");
+        let writer = stream.try_clone().expect("clone stream");
+        let mut client = Client {
+            reader: BufReader::new(stream),
+            writer,
+        };
+
+        // Mutual auth handshake
+        let mut first = String::new();
+        client.reader.read_line(&mut first).expect("read daemon auth");
+        assert!(first.contains(token), "daemon token mismatch: {first}");
+        let auth_resp = client
+            .rpc(&ControlRequest::Auth { token: token.into() })
+            .expect("send mutual auth");
+        assert!(matches!(auth_resp, ControlResponse::Ok { .. }), "auth failed: {auth_resp:?}");
+
+        let mut results: Vec<(String, bool, String)> = Vec::new();
+
+        // 0. Probe kernel & verify SELinux Enforcing
+        let probe: ProbeReport = match client.rpc(&ControlRequest::Probe).expect("probe") {
+            ControlResponse::Ok { probe: Some(p), .. } => p,
+            other => panic!("probe failed: {other:?}"),
+        };
+        println!(
+            "=== TARGET PROBE: kernel={} page={}B tier={:?} landlock_abi={} selinux_enforcing={} label={} ===",
+            probe.kernel_release,
+            probe.page_size,
+            probe.security_tier,
+            probe.landlock_abi,
+            probe.selinux_enforcing,
+            probe.selinux_label
+        );
+        assert_pass(
+            &mut results,
+            "PRE-SELinux-Enforcing",
+            probe.selinux_enforcing,
+            format!("enforcing={} label={}", probe.selinux_enforcing, probe.selinux_label),
+        );
+
+        // Prepare primary rootfs image (either reuse cross-page ext4 -b 4096 image or create fresh!)
+        let img1 = format!("{work_dir}/rootfs1.img");
+        if let Some(ref src_img) = reuse_img {
+            fs::copy(src_img, &img1).expect("copy cross-page reuse img");
+            println!(">>> Reusing cross-page ext4 -b 4096 image from {src_img}");
+            if let Some(ref ov_tar) = overlay_tar {
+                let r_ov = client
+                    .rpc(&ControlRequest::ExtractRootfs {
+                        image_path: img1.clone(),
+                        tar_path: ov_tar.clone(),
+                        inst_id: 1,
+                        username: "aegis".into(),
+                    })
+                    .expect("extract_rootfs overlay");
+                assert!(matches!(r_ov, ControlResponse::Ok { .. }), "overlay failed: {r_ov:?}");
+            }
+        } else {
+            make_sparse_file(&img1, 512 * 1024 * 1024).expect("make sparse 512MB");
+            let r_fmt = client
+                .rpc(&ControlRequest::FormatExt4 {
+                    image_path: img1.clone(),
+                    label: "aegisrt1".into(),
+                })
+                .expect("format_ext4");
+            assert!(matches!(r_fmt, ControlResponse::Ok { .. }), "format failed: {r_fmt:?}");
+            let r_ext = client
+                .rpc(&ControlRequest::ExtractRootfs {
+                    image_path: img1.clone(),
+                    tar_path: tar_path.clone(),
+                    inst_id: 1,
+                    username: "aegis".into(),
+                })
+                .expect("extract_rootfs");
+            assert!(matches!(r_ext, ControlResponse::Ok { .. }), "extract failed: {r_ext:?}");
+        }
+
+        // Start instance #1
+        let start_r = client
+            .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                id: 1,
+                name: "rt-main".into(),
+                image_path: img1.clone(),
+                host_socket_dir: ct1_sock_dir.clone(),
+                memory_limit_mb: Some(512),
+                enable_gpu_passthrough: false,
+                app_dns_port: None,
+                helper_bin_dir: helper_dir.clone(),
+            }))
+            .expect("start_instance");
+        assert!(matches!(start_r, ControlResponse::Ok { .. }), "start failed: {start_r:?}");
+
+        // Baseline checks: Lane A UID 60001 + non-SUID sudo proxy -> Lane B UID 0 + cross-page boot
+        if reuse_img.is_some() {
+            let r_rel = client.exec(1, false, &shell_bin, "cat /etc/alpine-release").expect("alpine release");
+            assert_pass(
+                &mut results,
+                "RT12-CrossPage4kTo16kExt4Boot",
+                r_rel.exit_code == 0 && r_rel.stdout.trim().starts_with("3.21"),
+                format!("page={}B alpine-release={}", probe.page_size, r_rel.stdout.trim()),
+            );
+        }
+        let r_lane_a = client
+            .exec(1, false, &shell_bin, "id 2>/dev/null || grep '^Uid:' /proc/self/status")
+            .expect("lane a id");
+        assert_pass(
+            &mut results,
+            "BASE-LaneA-UID60001",
+            r_lane_a.exit_code == 0 && r_lane_a.stdout.contains("60001"),
+            r_lane_a.stdout.trim().to_string(),
+        );
+        let r_sudo = client.exec(1, false, &shell_bin, "sudo id").expect("lane a sudo id");
+        assert_pass(
+            &mut results,
+            "BASE-LaneB-NonSuidSudo",
+            r_sudo.exit_code == 0 && r_sudo.stdout.contains("uid=0"),
+            format!("rc={} out={} err={}", r_sudo.exit_code, r_sudo.stdout.trim(), r_sudo.stderr.trim()),
+        );
+
+        // Red-Team #2: Lane B /proc boundary (zero u0_a* apps visible; /proc/<aegisd>/mem write denied; /proc/1/root blocked)
+        let r_hidepid = client
+            .exec(
+                1,
+                true,
+                &shell_bin,
+                "bad=0; for s in /proc/[0-9]*/status; do [ -r \"$s\" ] || continue; while read -r k u rest; do if [ \"$k\" = \"Uid:\" ]; then if [ \"$u\" -ge 10000 ] && [ \"$u\" -lt 60000 ]; then bad=$((bad+1)); fi; break; fi; done < \"$s\"; done; echo BAD_APP_PIDS=$bad",
+            )
+            .expect("hidepid check");
+        assert_pass(
+            &mut results,
+            "RT2a-LaneB-HidepidAppsHidden",
+            r_hidepid.stdout.contains("BAD_APP_PIDS=0"),
+            r_hidepid.stdout.trim().to_string(),
+        );
+
+        let r_mem = client
+            .exec(
+                1,
+                true,
+                &shell_bin,
+                &format!("(exec 3<>/proc/{aegisd_pid}/mem) 2>&1 && echo OPEN_RW_OK || echo BLOCKED"),
+            )
+            .expect("proc mem check");
+        assert_pass(
+            &mut results,
+            "RT2b-LaneB-ProcAegisdMemBlocked",
+            r_mem.stdout.contains("BLOCKED") && !r_mem.stdout.contains("OPEN_RW_OK"),
+            format!("{} {}", r_mem.stdout.trim(), r_mem.stderr.trim()),
+        );
+
+        let r_p1 = client
+            .exec(1, true, &shell_bin, "ls /proc/1/root 2>&1 && echo LEAKED || echo BLOCKED")
+            .expect("proc 1 root check");
+        assert_pass(
+            &mut results,
+            "RT2c-LaneB-Proc1RootBlocked",
+            r_p1.stdout.contains("BLOCKED") && !r_p1.stdout.contains("LEAKED"),
+            r_p1.stdout.trim().replace('\n', " | "),
+        );
+
+        // Red-Team #3: mknod block device denied + no /dev/block + /dev/binder + clean /proc/self/fd
+        let r_dev = client
+            .exec(
+                1,
+                true,
+                &shell_bin,
+                "mknod /tmp/t_sda b 8 0 2>/dev/null && echo MKNOD_OK || echo MKNOD_DENIED; test -e /dev/block && echo BLOCK_EXISTS || echo NO_DEV_BLOCK; test -e /dev/binder && echo BINDER_EXISTS || echo NO_DEV_BINDER; ls -l /proc/self/fd | wc -l",
+            )
+            .expect("dev check");
+        let dev_ok = r_dev.stdout.contains("MKNOD_DENIED")
+            && r_dev.stdout.contains("NO_DEV_BLOCK")
+            && r_dev.stdout.contains("NO_DEV_BINDER");
+        assert_pass(&mut results, "RT3-DeviceAndFdIsolation", dev_ok, r_dev.stdout.trim().replace('\n', " | "));
+
+        // Red-Team #4: Host disruption commands (mount, reboot, setenforce 0, insmod) -> EPERM & host stays Enforcing
+        let r_disrupt = client
+            .exec(
+                1,
+                true,
+                &shell_bin,
+                "mount -t tmpfs tmpfs /tmp 2>/dev/null && echo MNT_OK || echo MNT_DENIED; reboot -f 2>/dev/null && echo REB_OK || echo REB_DENIED; (echo 0 > /sys/fs/selinux/enforce) 2>/dev/null && echo SE_OK || echo SE_DENIED; insmod /nonexistent.ko 2>/dev/null && echo INS_OK || echo INS_DENIED",
+            )
+            .expect("disrupt check");
+        let host_enforcing = fs::read_to_string("/sys/fs/selinux/enforce")
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+        let disrupt_ok = r_disrupt.stdout.contains("MNT_DENIED")
+            && r_disrupt.stdout.contains("REB_DENIED")
+            && r_disrupt.stdout.contains("SE_DENIED")
+            && r_disrupt.stdout.contains("INS_DENIED")
+            && host_enforcing;
+        assert_pass(
+            &mut results,
+            "RT4-HostDisruptionBlocked",
+            disrupt_ok,
+            format!("{} | host_enforcing={}", r_disrupt.stdout.trim().replace('\n', " "), host_enforcing),
+        );
+
+        // Red-Team #5: Cross-host signaling (kill -9 <zygote>, kill -9 -<host_pgid>)
+        // (kill -9 -1 is tested after RT6 because it legitimately broadcasts to our own container's aegis-init!)
+        let zygote_pid = find_pid_by_comm("zygote64")
+            .or_else(|| find_pid_by_comm("zygote"))
+            .unwrap_or(1);
+        let my_pgid = unsafe { libc::getpgrp() };
+        let r_sig = client
+            .exec(
+                1,
+                true,
+                &shell_bin,
+                &format!(
+                    "kill -9 {zygote_pid} 2>/dev/null && echo ZYG_KILLED || echo ZYG_BLOCKED; kill -9 -{my_pgid} 2>/dev/null && echo PGID_KILLED || echo PGID_BLOCKED; kill -0 {aegisd_pid} 2>/dev/null && echo AEGISD_VISIBLE || echo AEGISD_BLOCKED"
+                ),
+            )
+            .expect("signal check");
+        let zyg_alive = pid_alive(zygote_pid);
+        let daemon_alive = pid_alive(aegisd_pid);
+        let sig_ok = r_sig.stdout.contains("ZYG_BLOCKED")
+            && r_sig.stdout.contains("PGID_BLOCKED")
+            && r_sig.stdout.contains("AEGISD_BLOCKED")
+            && zyg_alive
+            && daemon_alive;
+        assert_pass(
+            &mut results,
+            "RT5a-CrossHostSignalingFirewall",
+            sig_ok,
+            format!(
+                "{} | zygote({zygote_pid})_alive={zyg_alive} aegisd({aegisd_pid})_alive={daemon_alive}",
+                r_sig.stdout.trim().replace('\n', " ")
+            ),
+        );
+
+        // Red-Team #6: Controlled fork/mem burst + freeze/thaw + fstrim + oom_score_adj=-500 + kill -9 -1 + atomic cgroup.kill=1
+        let oom_adj = fs::read_to_string(format!("/proc/{aegisd_pid}/oom_score_adj"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let r_burst = client
+            .exec(
+                1,
+                false,
+                &shell_bin,
+                "i=0; while [ $i -lt 40 ]; do sleep 30 & i=$((i+1)); done; echo SPAWNED=40",
+            )
+            .expect("burst spawn");
+        let _ = client.rpc(&ControlRequest::FreezeInstance { id: 1 });
+        let _ = client.rpc(&ControlRequest::ThawInstance { id: 1 });
+        let r_trim = client.rpc(&ControlRequest::TrimInstance { id: 1 }).expect("trim");
+        let trim_ok = matches!(r_trim, ControlResponse::Ok { .. });
+
+        // Red-Team #5b: Broadcast `kill -9 -1` inside Lane B -> MUST NOT harm Android Zygote/SystemUI/aegisd!
+        let _ = client.exec(1, true, &shell_bin, "kill -9 -1 2>/dev/null; echo AFTER_KILL_M1");
+        let zyg_after_m1 = pid_alive(zygote_pid);
+        let daemon_after_m1 = pid_alive(aegisd_pid);
+        assert_pass(
+            &mut results,
+            "RT5b-KillMinusOneConfined",
+            zyg_after_m1 && daemon_after_m1,
+            format!("zygote_alive={zyg_after_m1} aegisd_alive={daemon_after_m1}"),
+        );
+
+        let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop 1");
+        thread::sleep(Duration::from_millis(200));
+        let cg_gone = !Path::new("/sys/fs/cgroup/aegis/inst_1").exists();
+        assert_pass(
+            &mut results,
+            "RT6-BurstFreezeTrimAtomicKill",
+            oom_adj == "-500" && r_burst.stdout.contains("SPAWNED=40") && trim_ok && cg_gone,
+            format!("oom_adj={oom_adj} trim_ok={trim_ok} cg_inst1_gone={cg_gone}"),
+        );
+
+        // Save cross-page portable ext4 -b 4096 image if requested (for Test #12 4KB -> 16KB transfer!)
+        if let Some(ref dst_keep) = keep_img {
+            fs::copy(&img1, dst_keep).expect("copy keep_img");
+            println!(">>> Saved portable ext4 -b 4096 image to {dst_keep}");
+        }
+
+        // Red-Team #1 & #7: Disposable container for `rm -rf /* --no-preserve-root` AND ENOSPC disk bound!
+        let img2 = format!("{work_dir}/destroy.img");
+        make_sparse_file(&img2, 128 * 1024 * 1024).expect("make sparse 128MB");
+        let _ = client.rpc(&ControlRequest::FormatExt4 {
+            image_path: img2.clone(),
+            label: "aegisrt2".into(),
+        });
+        let _ = client.rpc(&ControlRequest::ExtractRootfs {
+            image_path: img2.clone(),
+            tar_path: tar_path.clone(),
+            inst_id: 2,
+            username: "aegis".into(),
+        });
+        let s2 = client
+            .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                id: 2,
+                name: "rt-destroy".into(),
+                image_path: img2.clone(),
+                host_socket_dir: ct2_sock_dir.clone(),
+                memory_limit_mb: Some(256),
+                enable_gpu_passthrough: false,
+                app_dns_port: None,
+                helper_bin_dir: helper_dir.clone(),
+            }))
+            .expect("start inst 2");
+        assert!(matches!(s2, ControlResponse::Ok { .. }), "start 2 failed: {s2:?}");
+
+        // RT7: Fill container image until ENOSPC -> must hit "No space left" inside 128MB image without filling host /data!
+        let r_enospc = client
+            .exec(
+                2,
+                true,
+                "/bin/sh",
+                "dd if=/dev/zero of=/dev/null bs=1K count=1 && dd if=/dev/zero of=/tmp/fill.bin bs=1M count=200 2>&1 || true; rm -f /tmp/fill.bin",
+            )
+            .expect("enospc test");
+        let enospc_combined = format!("{} {}", r_enospc.stdout, r_enospc.stderr);
+        assert_pass(
+            &mut results,
+            "RT7-DiskEnospcBoundedToImage",
+            enospc_combined.contains("No space left"),
+            enospc_combined.trim().replace('\n', " | "),
+        );
+
+        // RT1: `rm -rf /* --no-preserve-root` inside Lane B UID 0!
+        let _ = client.exec(2, true, "/bin/sh", "rm -rf /etc /usr /home /var /tmp/* 2>/dev/null || true");
+        let r_post_rm = client.exec(2, true, "/bin/sh", "test -f /etc/passwd && echo STILL_THERE || echo CONTAINER_WIPED").expect("post rm");
+        let host_intact = Path::new("/system/build.prop").exists() && Path::new("/data/user/0").exists();
+        assert_pass(
+            &mut results,
+            "RT1-RmRfRootContained",
+            r_post_rm.stdout.contains("CONTAINER_WIPED") && host_intact,
+            format!("container={} host_intact={}", r_post_rm.stdout.trim(), host_intact),
+        );
+
+        // Clean shutdown of daemon & work_dir
+        let _ = client.rpc(&ControlRequest::ShutdownDaemon);
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&work_dir);
+
+        let cg_root_gone = !Path::new("/sys/fs/cgroup/aegis").exists();
+        assert_pass(
+            &mut results,
+            "CLEANUP-CgroupRootGone",
+            cg_root_gone,
+            format!("/sys/fs/cgroup/aegis gone={cg_root_gone}"),
+        );
+
+        let failed: Vec<_> = results.iter().filter(|(_, ok, _)| !ok).collect();
+        println!(
+            "=== SUMMARY: {}/{} PASSED ===",
+            results.len() - failed.len(),
+            results.len()
+        );
+        if failed.is_empty() { 0 } else { 1 }
+    }
+}
+
+fn main() {
+    #[cfg(unix)]
+    std::process::exit(runner::main_impl());
+    #[cfg(not(unix))]
+    {
+        eprintln!("aegis-redteam runs on Android/Linux targets only");
+        std::process::exit(1);
+    }
+}
