@@ -6,7 +6,7 @@
 ## 1. Product Identity & Platform Baseline
 
 - **Project**: **AegisBox** — Zero-kernel-invasion, hardened native Linux host platform for KernelSU-rooted Android.
-- **Target baseline**: Stock OEM Android GKI **5.15 to 6.12+** (**Android 13 / API 33** such as RedMagic 8S Pro Snapdragon 8 Gen 2 through **Android 16/17+ / API 36+**), brand-agnostic, ARM64 production + x86_64 AVD development/testing.
+- **Target baseline**: Stock OEM Android GKI **5.15 to 6.12+** (**Android 13 / API 33** through **Android 16/17+ / API 36+**; note GRF devices like RedMagic 8S Pro `NX729J` run **Android 15 / SDK 35 on GKI `5.15.167-android13-8`** — ALWAYS probe kernel features dynamically at runtime, NEVER infer kernel capabilities like Landlock from `Build.VERSION.SDK_INT`), brand-agnostic, ARM64 production + x86_64 AVD development/testing.
 - **Development safety rule**: The user's RedMagic 8S Pro is a **daily-driver phone**. Never run unverified mutating experiments on a physical device. All development, integration tests, and destructive red-team tests MUST run first on our rootable Android Emulator (AVD) lab (`aegis_a13_api33`, `aegis_a15_api35`, `aegis_a16_ps16k`). Physical devices only receive audited read-only probes (`scripts/probe_device.sh`) until a milestone passes all 12 red-team tests on AVDs.
 
 ## 2. Three Non-Negotiable Product Red Lines
@@ -34,8 +34,8 @@
    - Package `aegisd` and `aegis-presenter` inside APK `jniLibs/<abi>/lib*.so` (`useLegacyPackaging = true`) so they execute from read-only `nativeLibraryDir` and vanish on uninstall.
    - `aegisd` and `aegis-presenter` MUST call **`prctl(PR_SET_DUMPABLE, 0)`** on startup; `aegisd` keeps protected `oom_score_adj = -500`.
 2. **SELinux `Enforcing` zero-AVC IPC & zero-copy presentation**:
-   - Reverse connect: unprivileged App (`untrusted_app`) ALWAYS creates and listens on filesystem-path Unix sockets inside `/data/user/0/<pkg>/cache/run/ct_<id>/` (never abstract `@...` sockets). Privileged `u:r:su:s0` processes (`aegisd`, `aegis-presenter`, container) connect inward; `aegisd` authenticates with `SO_PEERCRED` + 256-bit Keystore token.
-   - Never pass `u:r:su:s0`-owned `DMA-BUF`, `memfd`, or `sync_file` FDs to `untrusted_app` over `SCM_RIGHTS` (causes `avc: denied { use } tclass=fd`). App allocates triple-buffered `AHardwareBuffer` swapchain and sends handles via `AHardwareBuffer_sendHandleToUnixSocket()` to `aegis-presenter`; `aegis-presenter` waits `vkWaitForFences`/`sync_wait` inside `u:r:su:s0` and sends only 8-byte `FrameReady{buffer_idx, seq}` so App calls `ASurfaceTransaction_setBuffer(..., acquireFenceFd = -1)`.
+   - Reverse connect: unprivileged App (`untrusted_app`) ALWAYS creates and listens on filesystem-path Unix sockets inside `/data/user/0/<pkg>/cache/run/ct_<id>/` (never abstract `@...` sockets). Privileged root-domain processes (`u:r:ksu:s0` on KernelSU, `u:r:su:s0` on AOSP `userdebug` AVD — never hardcode a single SELinux label string!) connect inward; `aegisd` authenticates with `SO_PEERCRED` + 256-bit Keystore token.
+   - Never pass root-domain-owned (`u:r:ksu:s0` / `u:r:su:s0`) `DMA-BUF`, `memfd`, or `sync_file` FDs to `untrusted_app` over `SCM_RIGHTS` (causes `avc: denied { use } tclass=fd`). App allocates triple-buffered `AHardwareBuffer` swapchain and sends handles via `AHardwareBuffer_sendHandleToUnixSocket()` to `aegis-presenter`; `aegis-presenter` waits `vkWaitForFences`/`sync_wait` inside the privileged domain and sends only 8-byte `FrameReady{buffer_idx, seq}` so App calls `ASurfaceTransaction_setBuffer(..., acquireFenceFd = -1)`.
 3. **Dual execution lanes & `/proc` hardening**:
    - **Lane A** (`UID 60000+inst_id`, default desktop/CLI): `setsid()`, permanent CapDrop (including `CAP_KILL`, `CAP_SYS_PTRACE`, `CAP_SYS_ADMIN`, `CAP_DAC_OVERRIDE`), `PR_SET_NO_NEW_PRIVS`, static BPF only (zero `USER_NOTIF` overhead; DO NOT static-block `sched_setaffinity`/`prlimit64` `pid != 0` so multi-threaded apps like Chromium/JVM/FFmpeg work).
    - **Lane B** (`UID 0`, spawned on-demand via non-SUID `aegis-sudo` socket proxy): `setsid()`, `close_range(3, ~0U, 0)`, permanent CapDrop of host-dangerous caps, `PR_SET_NO_NEW_PRIVS`.
@@ -54,7 +54,7 @@
    - Sparse `ext4` images formatted uniformly with **`-b 4096`** (cross-4KB/16KB portability). **NEVER enable `LO_FLAGS_DIRECT_IO` on sparse `fscrypt` images**; use buffered I/O + `data=ordered,barrier=1` + `e2fsck -p` + `fstrim` hole-punching + `max(8GB, 10%)` host `/data` reserve.
    - DNS: `aegisd` binds **`127.0.53.1:53`** (satisfies glibc port 53 without colliding with Clash/AdGuard on `127.0.0.1:53`) and forwards to App's `DnsResolver`.
 6. **Graphics Scope Discipline (v1.0)**:
-   - Track 1 (Adreno): Turnip KGSL + Zink; `aegis-presenter` blits `DMA-BUF -> App AHB` via Turnip (with `XShmAttachFd` fallback).
+   - Track 1 (Adreno): Turnip KGSL + Zink (whitelist `/dev/kgsl-3d0`, `/dev/dma_heap/system`, and `/dev/dma_heap/qcom,system` when present); `aegis-presenter` blits `DMA-BUF -> App AHB` via Turnip (with `XShmAttachFd` fallback).
    - Track 2 (Brand-agnostic): single upstream **`virglrenderer`** stack (Venus AHB direct-to-App-AHB + VirGL/ANGLE fallback). Do NOT maintain parallel custom Vulkan proxies or in-tree `PanVK-kbase`.
    - Out of scope for v1.0 (reserved interfaces only): custom Wayland compositor, `AvfBackend`, `AMediaCodec` bridge, `Box64`/`FEX`.
 
