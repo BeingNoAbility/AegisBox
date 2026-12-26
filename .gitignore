@@ -1,0 +1,25 @@
+# Build artifacts
+/target/
+/app/build/
+/build/
+/.gradle/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.log
+
+# IDE & OS
+.idea/
+.DS_Store
+Thumbs.db
+*.iml
+
+# Runtime images & test dumps
+*.img
+*.abox
+*.zst
+*.mp4
+*.png
