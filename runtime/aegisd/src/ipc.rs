@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crate::backup::{export_abox_backup, import_abox_backup};
+use crate::backup::{export_abox_backup, import_abox_backup, validate_confined_vault_image_path};
 use crate::container::{verify_peer_uid, ContainerRuntime};
 use crate::dns_fwd::DnsForwarder;
 use crate::storage::{
@@ -174,7 +174,22 @@ pub fn handle_request(
             ok_msg(format!("dns port updated to {port}"))
         }
         ControlRequest::FormatExt4 { image_path, label } => {
-            match format_ext4_image(&image_path, &label) {
+            let canon = match validate_confined_vault_image_path(&runtime.app_data_dir, &image_path) {
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(e) => {
+                    return ControlResponse::Err {
+                        code: "FORMAT_ERR".into(),
+                        message: e,
+                    };
+                }
+            };
+            if runtime.is_image_in_use(&canon) {
+                return ControlResponse::Err {
+                    code: "FORMAT_ERR".into(),
+                    message: "cannot format an image currently mounted by a running instance".into(),
+                };
+            }
+            match format_ext4_image(&canon, &label) {
                 Ok(()) => ok_msg("formatted ext4 -b 4096"),
                 Err(e) => ControlResponse::Err {
                     code: "FORMAT_ERR".into(),
@@ -187,13 +202,30 @@ pub fn handle_request(
             tar_path,
             inst_id,
             username,
-        } => match extract_rootfs_into_image(&image_path, &tar_path, inst_id, &username) {
-            Ok(()) => ok_msg("extracted rootfs"),
-            Err(e) => ControlResponse::Err {
-                code: "EXTRACT_ERR".into(),
-                message: e,
-            },
-        },
+        } => {
+            let canon = match validate_confined_vault_image_path(&runtime.app_data_dir, &image_path) {
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(e) => {
+                    return ControlResponse::Err {
+                        code: "EXTRACT_ERR".into(),
+                        message: e,
+                    };
+                }
+            };
+            if runtime.is_image_in_use(&canon) {
+                return ControlResponse::Err {
+                    code: "EXTRACT_ERR".into(),
+                    message: "cannot extract into an image currently mounted by a running instance".into(),
+                };
+            }
+            match extract_rootfs_into_image(&canon, &tar_path, inst_id, &username) {
+                Ok(()) => ok_msg("extracted rootfs"),
+                Err(e) => ControlResponse::Err {
+                    code: "EXTRACT_ERR".into(),
+                    message: e,
+                },
+            }
+        }
         ControlRequest::StartInstance(mut params) => {
             if let Some(port) = params.app_dns_port {
                 if let Some(d) = dns {
@@ -285,7 +317,22 @@ pub fn handle_request(
             },
         },
         ControlRequest::CreateCheckpoint { delta_path, label } => {
-            match prepare_overlay_delta(&delta_path, &label) {
+            let canon = match validate_confined_vault_image_path(&runtime.app_data_dir, &delta_path) {
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(e) => {
+                    return ControlResponse::Err {
+                        code: "CHECKPOINT_ERR".into(),
+                        message: e,
+                    };
+                }
+            };
+            if runtime.is_image_in_use(&canon) {
+                return ControlResponse::Err {
+                    code: "CHECKPOINT_ERR".into(),
+                    message: "cannot initialize checkpoint over an actively mounted delta image".into(),
+                };
+            }
+            match prepare_overlay_delta(&canon, &label) {
                 Ok(()) => ok_msg("checkpoint delta.img initialized"),
                 Err(e) => ControlResponse::Err {
                     code: "CHECKPOINT_ERR".into(),
@@ -298,10 +345,34 @@ pub fn handle_request(
             image_path,
             delta_path,
         } => {
+            let canon_img = match validate_confined_vault_image_path(&runtime.app_data_dir, &image_path) {
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(e) => {
+                    return ControlResponse::Err {
+                        code: "COMMIT_ERR".into(),
+                        message: e,
+                    };
+                }
+            };
+            let canon_delta = match validate_confined_vault_image_path(&runtime.app_data_dir, &delta_path) {
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(e) => {
+                    return ControlResponse::Err {
+                        code: "COMMIT_ERR".into(),
+                        message: e,
+                    };
+                }
+            };
             if runtime.is_running(id) {
                 let _ = runtime.stop_instance(id, 2500);
             }
-            match commit_overlay_delta(&image_path, &delta_path) {
+            if runtime.is_image_in_use(&canon_img) || runtime.is_image_in_use(&canon_delta) {
+                return ControlResponse::Err {
+                    code: "COMMIT_ERR".into(),
+                    message: "cannot commit checkpoint while base or delta image is still mounted".into(),
+                };
+            }
+            match commit_overlay_delta(&canon_img, &canon_delta) {
                 Ok(()) => ok_msg("checkpoint committed cleanly to base.img"),
                 Err(e) => ControlResponse::Err {
                     code: "COMMIT_ERR".into(),

@@ -24,9 +24,8 @@ class BootCompletedReceiver : BroadcastReceiver() {
         val autoStartTargets = vault.listConfigs().filter { it.autoStart }
         if (autoStartTargets.isEmpty()) return
 
-        // 2-strike circuit breaker check before touching su/aegisd!
-        val attempt = vault.recordBootAttempt()
-        if (attempt >= 2) {
+        // True 2-strike circuit breaker check before touching su/aegisd!
+        if (!vault.recordBootAttempt()) {
             return
         }
         runCatching { AegisForegroundService.startForBootAutoStart(appCtx) }

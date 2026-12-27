@@ -205,21 +205,25 @@ class VaultManager(private val context: Context) {
     }
 
     /**
-     * Records a boot auto-start attempt. If 2 consecutive attempts occur without `markBootHealthy()`,
-     * the 2-strike circuit breaker trips and disables boot auto-start automatically to prevent crash loops.
+     * Records a boot auto-start attempt with a true 2-strike circuit breaker:
+     * - Attempt 1 (prev=0 -> 1): allowed (`true`).
+     * - Attempt 2 (prev=1 -> 2): allowed (`true`).
+     * - Attempt 3 (prev>=2 without `markBootHealthy()`): trips breaker, disables global auto-start, returns `false`!
      */
     @Synchronized
-    fun recordBootAttempt(): Int {
+    fun recordBootAttempt(): Boolean {
         val obj = loadBootGuardJson()
-        val attempts = obj.optInt("consecutiveUnconfirmed", 0) + 1
-        obj.put("consecutiveUnconfirmed", attempts)
-        obj.put("lastAttemptMs", System.currentTimeMillis())
-        if (attempts >= 2) {
+        val prev = obj.optInt("consecutiveUnconfirmed", 0)
+        if (obj.optBoolean("tripped", false) || prev >= 2) {
             obj.put("tripped", true)
             setBootAutoStartGlobalEnabled(false)
+            atomicWriteText(bootGuardFile, obj.toString(2))
+            return false
         }
+        obj.put("consecutiveUnconfirmed", prev + 1)
+        obj.put("lastAttemptMs", System.currentTimeMillis())
         atomicWriteText(bootGuardFile, obj.toString(2))
-        return attempts
+        return true
     }
 
     @Synchronized
@@ -506,19 +510,26 @@ class VaultManager(private val context: Context) {
         val imgFile = File(instancesRoot, "inst_$id/rootfs.img")
         val logicalGb = ((manifest.optLong("rootfs_logical_bytes", 4L * 1024L * 1024L * 1024L) +
             (1024L * 1024L * 1024L - 1)) / (1024L * 1024L * 1024L)).toInt().coerceAtLeast(1)
-        val rawName = manifest.optString("name", "restored-$id").ifBlank { "restored-$id" }
+        fun sanitizeLabel(raw: String, fallback: String): String =
+            raw.filter { it >= ' ' && it != '\u007F' }.trim().take(64).ifBlank { fallback }
+        val rawName = sanitizeLabel(manifest.optString("name", "restored-$id"), "restored-$id")
+        val rawDistro = sanitizeLabel(manifest.optString("distro", "Restored Linux"), "Restored Linux")
         val uniqueName = if (existing.any { it.name == rawName }) "${rawName}-restored-$id" else rawName
+        val allowedGpu = setOf("auto", "track1_adreno_turnip", "track2_virgl_venus", "track3_software")
+        val allowedSudo = setOf("passwordless", "require_token", "disabled")
+        val safeGpu = manifest.optString("gpu_mode", "auto").takeIf { it in allowedGpu } ?: "auto"
+        val safeSudo = manifest.optString("sudo_policy", "passwordless").takeIf { it in allowedSudo } ?: "passwordless"
         val cfg = InstanceConfig(
             id = id,
             name = uniqueName,
-            distro = manifest.optString("distro", "Restored Linux"),
-            sizeGb = manifest.optInt("size_gb", logicalGb).coerceAtLeast(1),
+            distro = rawDistro,
+            sizeGb = manifest.optInt("size_gb", logicalGb).coerceIn(1, 128),
             imagePath = imgFile.absolutePath,
             deltaImagePath = deltaImageFile(id).absolutePath,
             hasCheckpoint = false,
             hostSocketDir = instanceSocketDir(id).absolutePath,
-            gpuMode = manifest.optString("gpu_mode", "auto"),
-            sudoPolicy = manifest.optString("sudo_policy", "passwordless"),
+            gpuMode = safeGpu,
+            sudoPolicy = safeSudo,
         )
         saveConfigs(existing + cfg)
         return cfg
@@ -592,6 +603,10 @@ class VaultManager(private val context: Context) {
             outFile.delete()
         }
 
+        if (cacheRoot.usableSpace < 512L * 1024L * 1024L) {
+            throw IllegalStateException("Insufficient free space on /data to cache $label (< 512 MiB)")
+        }
+
         val tmpFile = File(cacheRoot, "$fileName.part")
         onProgress("Downloading $label...")
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
@@ -655,6 +670,9 @@ class VaultManager(private val context: Context) {
             }
             onProgress("Verified SHA-256 for $label (${outFile.length() / (1024 * 1024)} MB)")
             return outFile
+        } catch (t: Throwable) {
+            runCatching { tmpFile.delete() }
+            throw t
         } finally {
             conn.disconnect()
         }
@@ -694,9 +712,22 @@ class VaultManager(private val context: Context) {
         val rootfsItem = items.optJSONObject("root.tar.xz")
             ?: throw IllegalStateException("root.tar.xz missing for $productKey/$latestVer")
         val relPath = rootfsItem.getString("path")
+        if (!relPath.startsWith("images/") || relPath.contains("..") || relPath.contains("://")) {
+            throw SecurityException("Suspicious SimpleStreams path rejected: $relPath")
+        }
         val sha256 = rootfsItem.getString("sha256")
+        if (!Regex("^[0-9a-fA-F]{64}$").matches(sha256)) {
+            throw SecurityException("Invalid SHA-256 digest in SimpleStreams index")
+        }
         val url = "https://images.linuxcontainers.org/$relPath"
-        val safeName = "${productKey.replace(':', '_')}_${latestVer.replace(':', '_')}_rootfs.tar.xz"
+        val prefix = "${productKey.replace(':', '_')}_"
+        val safeName = "${prefix}${latestVer.replace(':', '_')}_rootfs.tar.xz"
+        // Prune stale older cached tarballs for the same distro product so vault/cache never grows unboundedly
+        cacheRoot.listFiles()?.forEach { f ->
+            if (f.name.startsWith(prefix) && f.name != safeName && f.name.endsWith("_rootfs.tar.xz")) {
+                runCatching { f.delete() }
+            }
+        }
         return Triple(url, safeName, sha256)
     }
 

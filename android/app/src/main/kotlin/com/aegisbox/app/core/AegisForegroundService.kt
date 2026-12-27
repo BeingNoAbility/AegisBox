@@ -16,14 +16,16 @@ import androidx.core.content.ContextCompat
 import com.aegisbox.app.MainActivity
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Holds AegisBox's local DnsResolver bridge, manages Screen-Off `cgroup.freeze` auto-power-save for
- * Balanced instances, handles safe opt-in boot auto-start, and exposes Notification quick actions.
- * Never mutates Android global settings or device_config.
+ * Holds AegisBox's local DnsResolver bridge, manages race-free Screen-Off `cgroup.freeze` auto-power-save
+ * for Balanced instances (+ helpers_<id> Xlorie slice), handles safe opt-in boot auto-start with true
+ * 2-strike health verification, and exposes Notification quick actions synchronized with ViewModel.
  */
 class AegisForegroundService : Service() {
     companion object {
@@ -61,6 +63,7 @@ class AegisForegroundService : Service() {
         Thread(r, "aegis-fgs-worker").apply { isDaemon = true }
     }
     private val autoFrozenIds = ConcurrentHashMap.newKeySet<Int>()
+    private val isScreenOff = AtomicBoolean(false)
 
     @Volatile
     private var pendingScreenOffTask: ScheduledFuture<*>? = null
@@ -86,8 +89,14 @@ class AegisForegroundService : Service() {
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_SCREEN_OFF -> scheduleScreenOffFreeze()
-                Intent.ACTION_SCREEN_ON -> cancelAndThawAutoFrozen()
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenOff.set(true)
+                    scheduleScreenOffFreeze()
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    isScreenOff.set(false)
+                    cancelAndThawAutoFrozen()
+                }
             }
         }
     }
@@ -154,22 +163,29 @@ class AegisForegroundService : Service() {
         if (delaySec <= 0 || !AegisRuntimeHolder.daemon.isConnected) return
         pendingScreenOffTask = worker.schedule({
             runCatching {
-                if (!AegisRuntimeHolder.daemon.isConnected) return@runCatching
+                if (!isScreenOff.get() || !AegisRuntimeHolder.daemon.isConnected) return@runCatching
                 val configsById = AegisRuntimeHolder.vault.listConfigs().associateBy { it.id }
                 val live = AegisRuntimeHolder.daemon.listInstances()
                 var frozenCount = 0
                 for (inst in live) {
+                    if (!isScreenOff.get()) break
                     val profile = configsById[inst.id]?.powerProfile ?: inst.powerProfile
                     if (inst.state == "Running" && profile == "balanced") {
                         runCatching {
                             AegisRuntimeHolder.daemon.freezeInstance(inst.id)
-                            autoFrozenIds.add(inst.id)
-                            frozenCount++
+                            // Re-check immediately after RPC: if screen turned ON mid-RPC, thaw right back!
+                            if (!isScreenOff.get()) {
+                                runCatching { AegisRuntimeHolder.daemon.thawInstance(inst.id) }
+                            } else {
+                                autoFrozenIds.add(inst.id)
+                                frozenCount++
+                            }
                         }
                     }
                 }
-                if (frozenCount > 0) {
+                if (frozenCount > 0 && isScreenOff.get()) {
                     updateNotification("Power Save: auto-froze $frozenCount Balanced container(s)")
+                    AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
                 }
             }
         }, delaySec.toLong(), TimeUnit.SECONDS)
@@ -178,9 +194,10 @@ class AegisForegroundService : Service() {
     private fun cancelAndThawAutoFrozen() {
         pendingScreenOffTask?.cancel(false)
         pendingScreenOffTask = null
-        if (autoFrozenIds.isEmpty()) return
+        // ALWAYS enqueue thaw onto the single-threaded `worker` (never short-circuit on Main thread!),
+        // guaranteeing strict serialization AFTER any in-flight screen-off freeze RPC!
         worker.execute {
-            if (!AegisRuntimeHolder.daemon.isConnected) return@execute
+            if (autoFrozenIds.isEmpty() || !AegisRuntimeHolder.daemon.isConnected) return@execute
             val toThaw = autoFrozenIds.toList()
             autoFrozenIds.clear()
             var thawed = 0
@@ -192,6 +209,7 @@ class AegisForegroundService : Service() {
             }
             if (thawed > 0) {
                 updateNotification("Woke $thawed Balanced container(s) on screen-on")
+                AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
             }
         }
     }
@@ -209,6 +227,7 @@ class AegisForegroundService : Service() {
                 }
             }
             updateNotification("Froze $count running container(s)")
+            AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
         }
     }
 
@@ -226,6 +245,7 @@ class AegisForegroundService : Service() {
                 }
             }
             updateNotification("Thawed $count frozen container(s)")
+            AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
         }
     }
 
@@ -233,6 +253,8 @@ class AegisForegroundService : Service() {
         if (!AegisRuntimeHolder.daemon.isConnected) return
         runCatching {
             autoFrozenIds.clear()
+            // Notify ViewModel FIRST to detach local PTY/Desktop/Audio handles cleanly
+            AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = true)
             var count = 0
             for (inst in AegisRuntimeHolder.daemon.listInstances()) {
                 runCatching {
@@ -241,7 +263,16 @@ class AegisForegroundService : Service() {
                 }
             }
             updateNotification("Stopped $count container(s) cleanly (0 tasks)")
+            AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
         }
+    }
+
+    private fun deriveDeterministicToken(scope: String, instId: Int, trimLen: Int = 64): String {
+        val base = AegisRuntimeHolder.tokenManager.getOrCreateToken()
+        val hex = MessageDigest.getInstance("SHA-256")
+            .digest("$base:$scope:$instId".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return if (trimLen < hex.length) hex.take(trimLen) else hex
     }
 
     private fun runBootAutoStart() {
@@ -264,7 +295,7 @@ class AegisForegroundService : Service() {
             waited++
         }
         if (!AegisRuntimeHolder.daemon.isConnected) {
-            updateNotification("Boot auto-start skipped: aegisd unavailable")
+            updateNotification("Boot auto-start failed: aegisd unavailable")
             return
         }
         val proxyUrl = if (proxy.isAndroidVpnActive()) proxy.httpProxyUrl().takeIf { it.isNotBlank() } else null
@@ -272,12 +303,9 @@ class AegisForegroundService : Service() {
         for (cfg in targets) {
             runCatching {
                 val drvDir = vault.driverProfileDir(cfg.driverProfile)?.absolutePath
+                val audioTok = deriveDeterministicToken("audio", cfg.id, 64)
                 val sudoTok = if (cfg.sudoPolicy == "require_token") {
-                    val base = AegisRuntimeHolder.tokenManager.getOrCreateToken()
-                    MessageDigest.getInstance("SHA-256")
-                        .digest("$base:sudo:${cfg.id}".toByteArray(Charsets.UTF_8))
-                        .joinToString("") { "%02x".format(it) }
-                        .take(32)
+                    deriveDeterministicToken("sudo", cfg.id, 32)
                 } else {
                     null
                 }
@@ -285,7 +313,7 @@ class AegisForegroundService : Service() {
                     cfg = cfg,
                     dnsPort = dnsPort,
                     enableGpu = cfg.gpuMode != "track3_software",
-                    audioToken = null,
+                    audioToken = audioTok,
                     driverOverlayDir = drvDir,
                     sudoToken = sudoTok,
                     proxyUrl = proxyUrl,
@@ -294,10 +322,20 @@ class AegisForegroundService : Service() {
             }
         }
         updateNotification("Boot auto-start: $started/${targets.size} container(s) online")
-        // Confirm boot health after 15 seconds of stable operation to reset 2-strike circuit breaker
-        worker.schedule({
-            runCatching { AegisRuntimeHolder.vault.markBootHealthy() }
-        }, 15L, TimeUnit.SECONDS)
+        AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
+        // ONLY confirm boot health after 15s if at least one target actually started AND remains alive!
+        if (started > 0) {
+            worker.schedule({
+                runCatching {
+                    if (AegisRuntimeHolder.daemon.isConnected) {
+                        val live = AegisRuntimeHolder.daemon.listInstances()
+                        if (live.any { it.state == "Running" || it.state == "Frozen" }) {
+                            AegisRuntimeHolder.vault.markBootHealthy()
+                        }
+                    }
+                }
+            }, 15L, TimeUnit.SECONDS)
+        }
     }
 
     private fun updateNotification(text: String) {
@@ -319,7 +357,7 @@ class AegisForegroundService : Service() {
     }
 
     private fun serviceActionPi(action: String, reqCode: Int): PendingIntent =
-        PendingIntent.getService(
+        PendingIntent.getForegroundService(
             this,
             reqCode,
             Intent(this, AegisForegroundService::class.java).apply { this.action = action },
@@ -347,11 +385,14 @@ class AegisForegroundService : Service() {
 }
 
 /**
- * Process-wide singleton holding VaultManager, AegisDnsServer, and DaemonClient across configuration changes.
+ * Process-wide singleton holding VaultManager, AegisDnsServer, DaemonClient, and runtime sync listeners
+ * across configuration changes and background ForegroundService actions.
  */
 object AegisRuntimeHolder {
     @Volatile
     private var initialized = false
+
+    private val runtimeListeners = CopyOnWriteArrayList<(Boolean) -> Unit>()
 
     lateinit var vault: VaultManager
         private set
@@ -374,6 +415,20 @@ object AegisRuntimeHolder {
         vpnProxy = AegisVpnProxy(appCtx)
         daemon = DaemonClient(appCtx, vault, tokenManager)
         initialized = true
+    }
+
+    fun addRuntimeListener(listener: (stoppedAll: Boolean) -> Unit) {
+        runtimeListeners.add(listener)
+    }
+
+    fun removeRuntimeListener(listener: (stoppedAll: Boolean) -> Unit) {
+        runtimeListeners.remove(listener)
+    }
+
+    fun notifyRuntimeEvent(stoppedAll: Boolean) {
+        for (l in runtimeListeners) {
+            runCatching { l(stoppedAll) }
+        }
     }
 
     fun onDeviceShutdown() {

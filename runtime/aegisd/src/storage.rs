@@ -4,7 +4,7 @@
 //! - Preserves App-owned inode UID/GID and app_data_file MCS SELinux label on vault/*.img.
 
 use aegis_proto::{instance_uid, HOST_DATA_MIN_RESERVE_BYTES, HOST_DATA_MIN_RESERVE_PCT};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -60,6 +60,38 @@ pub fn check_host_data_reserve() -> Result<(), String> {
         HOST_DATA_MIN_RESERVE_BYTES
     } else {
         1024 * 1024 * 1024 // 1 GiB reserve on small AVD virtual disks
+    };
+    let required = pct_reserve.max(min_fixed);
+    if avail < required {
+        return Err(format!(
+            "host /data low space guard triggered: avail={} MiB < reserve={} MiB",
+            avail / (1024 * 1024),
+            required / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
+/// Check host /data reserve using an already-open directory FD (safe even after `pivot_root`!).
+pub fn check_host_data_reserve_fd(data_fd: RawFd) -> Result<(), String> {
+    if data_fd < 0 {
+        return Ok(());
+    }
+    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatvfs(data_fd, &mut sv) } != 0 {
+        return Ok(());
+    }
+    let frsize = if sv.f_frsize > 0 { sv.f_frsize as u64 } else { sv.f_bsize as u64 };
+    let total = (sv.f_blocks as u64).saturating_mul(frsize);
+    let avail = (sv.f_bavail as u64).saturating_mul(frsize);
+    if total == 0 {
+        return Ok(());
+    }
+    let pct_reserve = (total / 100).saturating_mul(HOST_DATA_MIN_RESERVE_PCT);
+    let min_fixed = if total >= 32 * 1024 * 1024 * 1024 {
+        HOST_DATA_MIN_RESERVE_BYTES
+    } else {
+        1024 * 1024 * 1024
     };
     let required = pct_reserve.max(min_fixed);
     if avail < required {
@@ -405,7 +437,6 @@ pub fn prepare_overlay_delta(delta_path: &str, label: &str) -> Result<(), String
     if pid == 0 {
         unsafe { libc::close(pipe_fds[0]); }
         let res = (|| -> Result<(), String> {
-            let _restore_guard = SelinuxRestoreGuard(delta_path.to_string());
             isolate_private_staging_mnt()?;
             let mnt = "/mnt/ov_init";
             fs::create_dir_all(mnt).map_err(|e| format!("mkdir ov_init: {e}"))?;
@@ -429,6 +460,8 @@ pub fn prepare_overlay_delta(delta_path: &str, label: &str) -> Result<(), String
             libc::_exit(if msg == "OK" { 0 } else { 1 });
         }
     }
+    // Parent owns SelinuxRestoreGuard around waitpid so child OOM/SIGKILL still restores app_data_file MCS!
+    let _restore_guard = SelinuxRestoreGuard(delta_path.to_string());
     read_child_pipe_result(pid, pipe_fds[0], pipe_fds[1])
 }
 
@@ -489,9 +522,6 @@ pub fn commit_overlay_delta(base_image_path: &str, delta_path: &str) -> Result<(
     if pid == 0 {
         unsafe { libc::close(pipe_fds[0]); }
         let res = (|| -> Result<(), String> {
-            let _guard_base = SelinuxRestoreGuard(base_image_path.to_string());
-            let _guard_delta = SelinuxRestoreGuard(delta_path.to_string());
-
             isolate_private_staging_mnt()?;
             let base_mnt = "/mnt/ov_base";
             let delta_mnt = "/mnt/ov_delta";
@@ -545,6 +575,9 @@ pub fn commit_overlay_delta(base_image_path: &str, delta_path: &str) -> Result<(
             libc::_exit(if msg == "OK" { 0 } else { 1 });
         }
     }
+    // Parent owns SelinuxRestoreGuards around waitpid so child OOM/SIGKILL still restores MCS contexts!
+    let _guard_base = SelinuxRestoreGuard(base_image_path.to_string());
+    let _guard_delta = SelinuxRestoreGuard(delta_path.to_string());
     read_child_pipe_result(pid, pipe_fds[0], pipe_fds[1])
 }
 
@@ -886,7 +919,6 @@ pub fn offline_trim_ext4_image(image_path: &str) -> Result<u64, String> {
     if pid == 0 {
         unsafe { libc::close(pipe_fds[0]); }
         let res = (|| -> Result<u64, String> {
-            let _restore_guard = SelinuxRestoreGuard(image_path.to_string());
             isolate_private_staging_mnt()?;
             let mnt = "/mnt/trim_mnt";
             fs::create_dir_all(mnt).map_err(|e| format!("mkdir trim_mnt: {e}"))?;
@@ -909,15 +941,33 @@ pub fn offline_trim_ext4_image(image_path: &str) -> Result<u64, String> {
             libc::_exit(0);
         }
     }
+    // Parent owns SelinuxRestoreGuard around waitpid & loops read() until EOF retrying EINTR!
+    let _restore_guard = SelinuxRestoreGuard(image_path.to_string());
     unsafe { libc::close(pipe_fds[1]); }
-    let mut buf = [0u8; 256];
-    let n = unsafe { libc::read(pipe_fds[0], buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 256];
+    loop {
+        let n = unsafe { libc::read(pipe_fds[0], tmp.as_mut_ptr() as *mut libc::c_void, tmp.len()) };
+        if n > 0 {
+            out.extend_from_slice(&tmp[..n as usize]);
+        } else if n == 0 {
+            break;
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
     unsafe {
         libc::close(pipe_fds[0]);
         let mut st: libc::c_int = 0;
-        let _ = libc::waitpid(pid, &mut st, 0);
+        while libc::waitpid(pid, &mut st, 0) < 0 {
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
     }
-    let s = String::from_utf8_lossy(&buf[..n.max(0) as usize]);
+    let s = String::from_utf8_lossy(&out);
     if let Some(v) = s.strip_prefix("OK:") {
         Ok(v.parse::<u64>().unwrap_or(0))
     } else {
@@ -959,69 +1009,98 @@ fn sanitize_tar_rel_path(raw: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
-/// Resolve a relative entry path safely inside `dest_root`, ensuring intermediate symlinks
-/// (such as Debian/Ubuntu/Arch merged-usr `/bin -> usr/bin`) remain strictly confined inside `dest_root`.
+/// Resolve a relative entry path safely inside `dest_root` using a bounded multi-hop work queue
+/// (`SYMLOOP_MAX = 40`), ensuring multi-hop symlinks (`a -> b -> /outside`) NEVER escape `dest_root`
+/// while still supporting legitimate merged-usr symlinks (`/bin -> usr/bin`, `/lib64 -> usr/lib`).
 fn resolve_confined_dest(dest_root: &Path, rel: &Path) -> Result<PathBuf, String> {
+    const MAX_SYMLINK_DEPTH: usize = 40;
+    let mut queue: VecDeque<std::ffi::OsString> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .collect();
+
     let mut cur = dest_root.to_path_buf();
-    let comps: Vec<_> = rel.components().collect();
-    for (idx, comp) in comps.iter().enumerate() {
-        let seg = match comp {
-            Component::Normal(s) => s,
-            _ => continue,
-        };
-        let is_last = idx + 1 == comps.len();
-        cur.push(seg);
+    let mut hops: usize = 0;
+
+    while let Some(seg) = queue.pop_front() {
+        if seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if cur == dest_root {
+                return Err("symlink escape rejected: '..' above dest_root".into());
+            }
+            cur.pop();
+            continue;
+        }
+
+        let is_last = queue.is_empty();
+        cur.push(&seg);
+        if !cur.starts_with(dest_root) {
+            return Err(format!("tar entry escaped dest_root: {}", cur.display()));
+        }
+
         if !is_last {
-            // If an intermediate directory is a symlink (e.g. merged-usr /bin -> usr/bin),
-            // resolve it strictly within dest_root so nothing can ever escape!
             if let Ok(meta) = fs::symlink_metadata(&cur) {
                 if meta.file_type().is_symlink() {
-                    let target = fs::read_link(&cur)
-                        .map_err(|e| format!("read_link {}: {e}", cur.display()))?;
-                    let resolved = if target.is_absolute() {
-                        let sub = target.strip_prefix("/").unwrap_or(&target);
-                        dest_root.join(sub)
-                    } else {
-                        cur.parent().unwrap_or(dest_root).join(&target)
-                    };
-                    // Normalize and verify strict containment inside dest_root
-                    let mut norm = PathBuf::new();
-                    for c in resolved.components() {
-                        match c {
-                            Component::ParentDir => {
-                                norm.pop();
-                            }
-                            Component::CurDir => {}
-                            other => norm.push(other),
-                        }
-                    }
-                    if !norm.starts_with(dest_root) {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_DEPTH {
                         return Err(format!(
-                            "symlink escape rejected during tar extract: {} -> {}",
-                            cur.display(),
-                            target.display()
+                            "symlink loop/depth > {MAX_SYMLINK_DEPTH} rejected at {}",
+                            cur.display()
                         ));
                     }
-                    cur = norm;
+                    let target = fs::read_link(&cur)
+                        .map_err(|e| format!("read_link {}: {e}", cur.display()))?;
+                    if target.is_absolute() {
+                        cur = dest_root.to_path_buf();
+                    } else {
+                        cur.pop();
+                    }
+                    let target_segs: Vec<std::ffi::OsString> = target
+                        .components()
+                        .filter_map(|c| match c {
+                            Component::Normal(s) => Some(s.to_os_string()),
+                            Component::ParentDir => Some(std::ffi::OsString::from("..")),
+                            Component::CurDir | Component::RootDir | Component::Prefix(_) => None,
+                        })
+                        .collect();
+                    for ts in target_segs.into_iter().rev() {
+                        queue.push_front(ts);
+                    }
                 }
             }
         }
     }
+
     if !cur.starts_with(dest_root) {
         return Err(format!("tar entry escaped dest_root: {}", cur.display()));
     }
     Ok(cur)
 }
 
-/// Extract a streaming `tar::Archive` into `dest_root` with strict security guards:
-/// - Rejects tar-slip (`..`) and symlink escapes outside `dest_root`
+/// Extract a streaming `tar::Archive` into `dest_root` (already `pivot_root`'d to `/`!) with defense-in-depth:
+/// - Rejects tar-slip (`..`), multi-hop symlink escapes, and hardlinks to symlinks
 /// - Skips `Block` & `Char` device nodes (Red Line #1 defense-in-depth)
-/// - Preserves ownership (`lchown`), permissions (`chmod` after `lchown`), symlinks, hardlinks, FIFOs, and mtimes!
-fn unpack_tar_stream<R: Read>(reader: R, dest_root: &Path) -> Result<(), String> {
+/// - Enforces max entries, max unpacked bytes, and periodic `fstatvfs(host_data_fd)` `/data` reserve guard
+/// - Preserves ownership (`lchown`), permissions (`chmod` strictly on non-symlinks), symlinks, hardlinks, FIFOs, and mtimes!
+fn unpack_tar_stream<R: Read>(
+    reader: R,
+    dest_root: &Path,
+    host_data_fd: RawFd,
+) -> Result<(), String> {
     let mut archive = tar::Archive::new(reader);
     let mut entry_count: usize = 0;
     const MAX_ENTRIES: usize = 500_000;
+    const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024; // 64 GiB unpacked cap
+    const RESERVE_CHECK_STEP: u64 = 64 * 1024 * 1024; // check host /data every 64 MiB
+    let mut total_bytes: u64 = 0;
+    let mut bytes_since_check: u64 = 0;
     let mut deferred_dir_modes: Vec<(PathBuf, u32, u32, u32, i64)> = Vec::new();
+    let mut copy_buf = vec![0u8; 64 * 1024];
 
     for entry_res in archive.entries().map_err(|e| format!("read tar entries failed: {e}"))? {
         entry_count += 1;
@@ -1066,12 +1145,15 @@ fn unpack_tar_stream<R: Read>(reader: R, dest_root: &Path) -> Result<(), String>
 
         match etype {
             tar::EntryType::Directory => {
+                // If an existing entry at `dst` is NOT a real directory (including a symlink!),
+                // remove it so we NEVER follow a symlink into an unexpected target or chmod it!
                 if let Ok(m) = fs::symlink_metadata(&dst) {
-                    if !m.is_dir() && !m.file_type().is_symlink() {
-                        let _ = fs::remove_file(&dst);
+                    if !m.is_dir() {
+                        fs::remove_file(&dst)
+                            .map_err(|e| format!("remove non-dir at {}: {e}", dst.display()))?;
                     }
                 }
-                if !dst.exists() {
+                if fs::symlink_metadata(&dst).is_err() {
                     fs::create_dir_all(&dst)
                         .map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
                 }
@@ -1082,8 +1164,26 @@ fn unpack_tar_stream<R: Read>(reader: R, dest_root: &Path) -> Result<(), String>
                 remove_existing_target(&dst)?;
                 let mut out = File::create(&dst)
                     .map_err(|e| format!("create file {}: {e}", dst.display()))?;
-                std::io::copy(&mut entry, &mut out)
-                    .map_err(|e| format!("extract file {}: {e}", dst.display()))?;
+                loop {
+                    let n = entry
+                        .read(&mut copy_buf)
+                        .map_err(|e| format!("read file {}: {e}", dst.display()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    use std::io::Write;
+                    out.write_all(&copy_buf[..n])
+                        .map_err(|e| format!("write file {}: {e}", dst.display()))?;
+                    total_bytes = total_bytes.saturating_add(n as u64);
+                    bytes_since_check = bytes_since_check.saturating_add(n as u64);
+                    if total_bytes > MAX_TOTAL_BYTES {
+                        return Err("archive exceeded 64 GiB unpacked safety limit".into());
+                    }
+                    if bytes_since_check >= RESERVE_CHECK_STEP {
+                        check_host_data_reserve_fd(host_data_fd)?;
+                        bytes_since_check = 0;
+                    }
+                }
                 drop(out);
                 let _ = apply_owner_mode(&dst, uid, gid, mode, false);
                 if mtime > 0 {
@@ -1113,7 +1213,15 @@ fn unpack_tar_stream<R: Read>(reader: R, dest_root: &Path) -> Result<(), String>
                 if let Some(link_rel) = sanitize_tar_rel_path(&raw_link)? {
                     let link_dst = resolve_confined_dest(dest_root, &link_rel)?;
                     remove_existing_target(&dst)?;
-                    if link_dst.exists() {
+                    // Use symlink_metadata (never follow symlinks!) and reject hardlinking to symlinks
+                    if let Ok(lm) = fs::symlink_metadata(&link_dst) {
+                        if lm.file_type().is_symlink() {
+                            return Err(format!(
+                                "hardlink to symlink rejected: {} -> {}",
+                                dst.display(),
+                                link_dst.display()
+                            ));
+                        }
                         fs::hard_link(&link_dst, &dst).map_err(|e| {
                             format!("hard_link {} -> {}: {e}", link_dst.display(), dst.display())
                         })?;
@@ -1131,20 +1239,28 @@ fn unpack_tar_stream<R: Read>(reader: R, dest_root: &Path) -> Result<(), String>
         }
     }
 
-    // Apply deferred directory owners, permissions & timestamps deepest-first!
+    // Apply deferred directory owners, permissions & timestamps deepest-first,
+    // verifying each target is STILL a real directory (NEVER a symlink)!
     for (dir, uid, gid, mode, mtime) in deferred_dir_modes.into_iter().rev() {
-        let _ = apply_owner_mode(&dir, uid, gid, mode, false);
-        if mtime > 0 {
-            apply_timestamps(&dir, mtime, 0, mtime, 0);
+        if let Ok(m) = fs::symlink_metadata(&dir) {
+            if m.is_dir() {
+                let _ = apply_owner_mode(&dir, uid, gid, mode, false);
+                if mtime > 0 {
+                    apply_timestamps(&dir, mtime, 0, mtime, 0);
+                }
+            }
         }
     }
     Ok(())
 }
 
 /// Auto-detect archive compression by magic bytes (`.tar.gz`, `.tar.xz`, `.tar.zst`, plain `.tar`)
-/// and extract in-process using hardened pure-Rust decoders (zero `toybox tar` dependency!).
-pub fn extract_archive_hardened(tar_path: &str, dest_root: &Path) -> Result<(), String> {
-    let mut f = File::open(tar_path).map_err(|e| format!("open archive {tar_path}: {e}"))?;
+/// from an already-open `File` (so it executes cleanly AFTER `pivot_root`!) using hardened pure-Rust decoders.
+pub fn extract_archive_hardened_file(
+    mut f: File,
+    dest_root: &Path,
+    host_data_fd: RawFd,
+) -> Result<(), String> {
     let mut magic = [0u8; 6];
     let n = f.read(&mut magic).map_err(|e| format!("read archive magic: {e}"))?;
     f.seek(SeekFrom::Start(0))
@@ -1153,21 +1269,48 @@ pub fn extract_archive_hardened(tar_path: &str, dest_root: &Path) -> Result<(), 
 
     if n >= 2 && magic[0] == 0x1F && magic[1] == 0x8B {
         let gz = flate2::read::GzDecoder::new(buf);
-        unpack_tar_stream(gz, dest_root)
+        unpack_tar_stream(gz, dest_root, host_data_fd)
     } else if n >= 6 && magic == [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00] {
         let xz = lzma_rust2::XzReader::new(buf, true);
-        unpack_tar_stream(xz, dest_root)
+        unpack_tar_stream(xz, dest_root, host_data_fd)
     } else if n >= 4 && magic[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-        let zst = zstd::stream::read::Decoder::new(buf)
+        let mut zst = zstd::stream::read::Decoder::new(buf)
             .map_err(|e| format!("zstd archive decoder init failed: {e}"))?;
-        unpack_tar_stream(zst, dest_root)
+        // Cap decompression window to 32 MiB (2^25) to block zstd window-size OOM bombs
+        let _ = zst.window_log_max(25);
+        unpack_tar_stream(zst, dest_root, host_data_fd)
     } else {
-        unpack_tar_stream(buf, dest_root)
+        unpack_tar_stream(buf, dest_root, host_data_fd)
     }
 }
 
+/// Safely ensure a directory inside the `pivot_root`'d rootfs is a real directory (replacing any symlink).
+fn ensure_real_dir(path: &Path) -> Result<(), String> {
+    if let Ok(m) = fs::symlink_metadata(path) {
+        if m.is_dir() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(path);
+    }
+    fs::create_dir_all(path).map_err(|e| format!("mkdir {}: {e}", path.display()))
+}
+
+/// Safely write a regular file inside the `pivot_root`'d rootfs, replacing any symlink at target first.
+fn write_file_no_symlink(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        ensure_real_dir(parent)?;
+    }
+    if let Ok(m) = fs::symlink_metadata(path) {
+        if m.file_type().is_symlink() || !m.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
 /// Extract a rootfs tarball into an ext4 image inside an isolated child Mount NS
-/// (zero host mount pollution) and provision Lane A user `UID 60000+inst_id` + DNS + non-SUID sudo.
+/// (`pivot_root` + detached old root -> host filesystem is 100% unreachable during extraction!)
+/// and provision Lane A user `UID 60000+inst_id` + DNS + non-SUID sudo.
 pub fn extract_rootfs_into_image(
     image_path: &str,
     tar_path: &str,
@@ -1229,23 +1372,41 @@ pub fn extract_rootfs_into_image(
         }
     }
 
+    // Parent owns SelinuxRestoreGuard around waitpid so child OOM/SIGKILL still restores app_data_file MCS!
+    let _restore_guard = SelinuxRestoreGuard(image_path.to_string());
     unsafe { libc::close(pipe_fds[1]); }
     let mut buf = Vec::new();
     let mut tmp = [0u8; 512];
     loop {
         let n = unsafe { libc::read(pipe_fds[0], tmp.as_mut_ptr() as *mut libc::c_void, tmp.len()) };
-        if n <= 0 {
+        if n > 0 {
+            buf.extend_from_slice(&tmp[..n as usize]);
+        } else if n == 0 {
+            break;
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        } else {
             break;
         }
-        buf.extend_from_slice(&tmp[..n as usize]);
     }
     unsafe { libc::close(pipe_fds[0]); }
 
     let mut status: libc::c_int = 0;
-    let _ = unsafe { libc::waitpid(pid, &mut status, 0) };
+    unsafe {
+        while libc::waitpid(pid, &mut status, 0) < 0 {
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+    }
     let msg = String::from_utf8_lossy(&buf).to_string();
     if msg == "OK" {
         Ok(())
+    } else if msg.is_empty() && libc::WIFSIGNALED(status) {
+        Err(format!(
+            "extractor child terminated by signal {} (possible decompression OOM bomb)",
+            libc::WTERMSIG(status)
+        ))
     } else {
         Err(msg.strip_prefix("ERR:").unwrap_or(&msg).to_string())
     }
@@ -1257,9 +1418,24 @@ fn extract_child_in_private_ns(
     uid: u32,
     user: &str,
 ) -> Result<(), String> {
-    let _restore_guard = SelinuxRestoreGuard(image_path.to_string());
+    // Protect aegisd (-500) by marking extractor child OOM-expendable (+500) before decompressing untrusted archives
+    let _ = fs::write("/proc/self/oom_score_adj", "500");
+
+    // Open archive & read-only /data statvfs FD BEFORE pivot_root detaches Android host root!
+    let tar_file = File::open(tar_path).map_err(|e| format!("open archive {tar_path}: {e}"))?;
+    let data_c = CString::new("/data").unwrap();
+    let host_data_fd = unsafe {
+        libc::open(
+            data_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+
     // Isolate mount namespace completely
     if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+        if host_data_fd >= 0 {
+            unsafe { libc::close(host_data_fd); }
+        }
         return Err(format!("unshare(CLONE_NEWNS) failed: {}", std::io::Error::last_os_error()));
     }
     let root_c = CString::new("/").unwrap();
@@ -1273,13 +1449,15 @@ fn extract_child_in_private_ns(
         )
     } != 0
     {
+        if host_data_fd >= 0 {
+            unsafe { libc::close(host_data_fd); }
+        }
         return Err("mount MS_PRIVATE failed".into());
     }
 
     // Mount private RAM tmpfs over /mnt (in private NS only!) as staging point
     let tmpfs_c = CString::new("tmpfs").unwrap();
-    let stage_root = "/mnt";
-    let stage_c = CString::new(stage_root).unwrap();
+    let stage_c = CString::new("/mnt").unwrap();
     if unsafe {
         libc::mount(
             tmpfs_c.as_ptr(),
@@ -1290,6 +1468,9 @@ fn extract_child_in_private_ns(
         )
     } != 0
     {
+        if host_data_fd >= 0 {
+            unsafe { libc::close(host_data_fd); }
+        }
         return Err(format!("mount staging tmpfs failed: {}", std::io::Error::last_os_error()));
     }
 
@@ -1298,61 +1479,90 @@ fn extract_child_in_private_ns(
 
     let (loop_fd, dev_path) = attach_loop_autoclear(image_path)?;
     mount_ext4_loop(&dev_path, mnt)?;
-    // Close loop_fd immediately: kernel holds ref via mount and AUTOCLEAR cleans up on exit
+    // Close loop_fd immediately: kernel holds ref via mount and AUTOCLEAR cleans up when child NS exits
     unsafe { libc::close(loop_fd); }
 
-    // Extract tarball in-process using hardened pure-Rust multi-format decoder (.tar.gz / .tar.xz / .tar.zst / .tar)
-    extract_archive_hardened(tar_path, Path::new(mnt))?;
+    let host_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
 
-    // Provision essential container directories & files
+    // HARD KERNEL BOUNDARY: pivot_root into ext4 image & detach host root BEFORE unpacking a single byte!
+    // Android /data, /system, /data/adb, and /data/media/0 no longer exist in this mount namespace!
+    let put_old = format!("{mnt}/.put_old");
+    fs::create_dir_all(&put_old).map_err(|e| format!("mkdir extract .put_old: {e}"))?;
+    let mnt_c = CString::new(mnt).unwrap();
+    let po_c = CString::new(put_old.as_str()).unwrap();
+    if unsafe { libc::syscall(libc::SYS_pivot_root, mnt_c.as_ptr(), po_c.as_ptr()) } != 0 {
+        if host_data_fd >= 0 {
+            unsafe { libc::close(host_data_fd); }
+        }
+        return Err(format!("extract pivot_root failed: {}", std::io::Error::last_os_error()));
+    }
+    if unsafe { libc::chdir(root_c.as_ptr()) } != 0 {
+        if host_data_fd >= 0 {
+            unsafe { libc::close(host_data_fd); }
+        }
+        return Err("chdir(/) after extract pivot_root failed".into());
+    }
+    let old_in_new_c = CString::new("/.put_old").unwrap();
+    if unsafe { libc::umount2(old_in_new_c.as_ptr(), libc::MNT_DETACH) } != 0 {
+        if host_data_fd >= 0 {
+            unsafe { libc::close(host_data_fd); }
+        }
+        return Err(format!("umount2(/.put_old) failed: {}", std::io::Error::last_os_error()));
+    }
+    let _ = fs::remove_dir("/.put_old");
+
+    // Extract tarball in-process into "/" using hardened pure-Rust multi-format decoder
+    let unpack_res = extract_archive_hardened_file(tar_file, Path::new("/"), host_data_fd);
+    if host_data_fd >= 0 {
+        unsafe { libc::close(host_data_fd); }
+    }
+    unpack_res?;
+
+    // Provision essential container directories & files strictly inside pivot_root'd "/"
     for rel in [
-        "dev",
-        "proc",
-        "sys",
-        "tmp",
-        "run/aegis/bin",
-        "run/aegis/host",
-        "etc",
-        "etc/profile.d",
-        "usr/local/bin",
-        &format!("home/{user}"),
-        &format!("home/{user}/Exchange"),
+        "/dev",
+        "/proc",
+        "/sys",
+        "/tmp",
+        "/run/aegis/bin",
+        "/run/aegis/host",
+        "/etc",
+        "/etc/profile.d",
+        "/usr/local/bin",
+        &format!("/home/{user}"),
+        &format!("/home/{user}/Exchange"),
     ] {
-        let _ = fs::create_dir_all(format!("{mnt}/{rel}"));
+        let _ = ensure_real_dir(Path::new(rel));
     }
 
-    // Set 1777 on /tmp
-    let tmp_c = CString::new(format!("{mnt}/tmp")).unwrap();
+    // Set 1777 on /tmp (guaranteed real dir after ensure_real_dir)
+    let tmp_c = CString::new("/tmp").unwrap();
     unsafe {
         let _ = libc::chmod(tmp_c.as_ptr(), 0o1777);
     }
 
     // Own /home/<user> and /home/<user>/Exchange by UID/GID 60000+inst_id
-    for p in [format!("{mnt}/home/{user}"), format!("{mnt}/home/{user}/Exchange")] {
+    for p in [format!("/home/{user}"), format!("/home/{user}/Exchange")] {
         let c = CString::new(p).unwrap();
         unsafe {
-            let _ = libc::chown(c.as_ptr(), uid, uid);
+            let _ = libc::lchown(c.as_ptr(), uid, uid);
         }
     }
 
     // Write /etc/resolv.conf pointing to aegisd's 127.0.53.1 (avoids Clash/AdGuard 127.0.0.1:53!)
-    let _ = fs::remove_file(format!("{mnt}/etc/resolv.conf"));
-    fs::write(format!("{mnt}/etc/resolv.conf"), "nameserver 127.0.53.1\n")
-        .map_err(|e| format!("write resolv.conf failed: {e}"))?;
+    write_file_no_symlink(Path::new("/etc/resolv.conf"), b"nameserver 127.0.53.1\n")?;
 
     // Write /etc/hosts
-    let _ = fs::write(
-        format!("{mnt}/etc/hosts"),
-        "127.0.0.1 localhost aegisbox\n::1 localhost ip6-localhost ip6-loopback\n",
+    let _ = write_file_no_symlink(
+        Path::new("/etc/hosts"),
+        b"127.0.0.1 localhost aegisbox\n::1 localhost ip6-localhost ip6-loopback\n",
     );
 
     // Ensure Lane A user (UID 60000+id) and aid_inet (3003) exist in /etc/passwd, /etc/group, /etc/shadow
-    let passwd_path = format!("{mnt}/etc/passwd");
-    let passwd = fs::read_to_string(&passwd_path).unwrap_or_default();
+    let passwd_path = Path::new("/etc/passwd");
+    let passwd = fs::read_to_string(passwd_path).unwrap_or_default();
     if !passwd.lines().any(|l| l.starts_with(&format!("{user}:"))) {
-        let shell = if Path::new(&format!("{mnt}/bin/bash")).exists()
-            || Path::new(&format!("{mnt}/usr/bin/bash")).exists()
-        {
+        let shell = if Path::new("/bin/bash").exists() || Path::new("/usr/bin/bash").exists() {
             "/bin/bash"
         } else {
             "/bin/sh"
@@ -1362,24 +1572,24 @@ fn extract_child_in_private_ns(
             updated.push('\n');
         }
         updated.push_str(&format!("{user}:x:{uid}:{uid}:AegisBox User:/home/{user}:{shell}\n"));
-        let _ = fs::write(&passwd_path, updated);
+        let _ = write_file_no_symlink(passwd_path, updated.as_bytes());
     }
 
-    let shadow_path = format!("{mnt}/etc/shadow");
-    if Path::new(&shadow_path).exists() {
-        let shadow = fs::read_to_string(&shadow_path).unwrap_or_default();
+    let shadow_path = Path::new("/etc/shadow");
+    if fs::symlink_metadata(shadow_path).map(|m| m.is_file()).unwrap_or(false) {
+        let shadow = fs::read_to_string(shadow_path).unwrap_or_default();
         if !shadow.lines().any(|l| l.starts_with(&format!("{user}:"))) {
             let mut s_upd = shadow;
             if !s_upd.ends_with('\n') && !s_upd.is_empty() {
                 s_upd.push('\n');
             }
             s_upd.push_str(&format!("{user}:*:19900:0:99999:7:::\n"));
-            let _ = fs::write(&shadow_path, s_upd);
+            let _ = write_file_no_symlink(shadow_path, s_upd.as_bytes());
         }
     }
 
-    let group_path = format!("{mnt}/etc/group");
-    let group = fs::read_to_string(&group_path).unwrap_or_default();
+    let group_path = Path::new("/etc/group");
+    let group = fs::read_to_string(group_path).unwrap_or_default();
     let mut g_updated = group.clone();
     if !g_updated.ends_with('\n') && !g_updated.is_empty() {
         g_updated.push('\n');
@@ -1390,41 +1600,43 @@ fn extract_child_in_private_ns(
     if !group.lines().any(|l| l.contains(":3003:")) {
         g_updated.push_str(&format!("aid_inet:x:3003:root,{user}\n"));
     }
-    let _ = fs::write(&group_path, g_updated);
+    let _ = write_file_no_symlink(group_path, g_updated.as_bytes());
 
-    // Multi-distro provisioning: Debian / Ubuntu apt sandbox fix inside Lane B (UID 0, NO_NEW_PRIVS, hidepid=2)
-    let apt_conf_dir = format!("{mnt}/etc/apt/apt.conf.d");
-    if Path::new(&format!("{mnt}/etc/apt")).is_dir() {
-        let _ = fs::create_dir_all(&apt_conf_dir);
-        let _ = fs::write(
-            format!("{apt_conf_dir}/99aegisbox"),
-            "APT::Sandbox::User \"root\";\nAcquire::Check-Valid-Until \"false\";\n",
+    // Multi-distro provisioning: Debian / Ubuntu apt sandbox fix inside Lane B (keeps Release replay check intact!)
+    if fs::symlink_metadata("/etc/apt").map(|m| m.is_dir()).unwrap_or(false) {
+        let _ = write_file_no_symlink(
+            Path::new("/etc/apt/apt.conf.d/99aegisbox"),
+            b"APT::Sandbox::User \"root\";\n",
         );
     }
 
     // Multi-distro provisioning: Arch Linux pacman 7.0+ DisableSandbox (avoids nested alpm Landlock/Seccomp clash)
-    let pacman_conf = format!("{mnt}/etc/pacman.conf");
-    if Path::new(&pacman_conf).is_file() {
-        if let Ok(conf) = fs::read_to_string(&pacman_conf) {
+    let pacman_conf = Path::new("/etc/pacman.conf");
+    if fs::symlink_metadata(pacman_conf).map(|m| m.is_file()).unwrap_or(false) {
+        if let Ok(conf) = fs::read_to_string(pacman_conf) {
             if !conf.lines().any(|l| l.trim() == "DisableSandbox") {
                 let patched = if conf.contains("#DisableSandbox") {
                     conf.replacen("#DisableSandbox", "DisableSandbox", 1)
                 } else {
                     conf.replacen("[options]", "[options]\nDisableSandbox", 1)
                 };
-                let _ = fs::write(&pacman_conf, patched);
+                let _ = write_file_no_symlink(pacman_conf, patched.as_bytes());
             }
         }
-        let locale_gen = format!("{mnt}/etc/locale.gen");
-        if let Ok(lg) = fs::read_to_string(&locale_gen) {
-            if lg.contains("#en_US.UTF-8 UTF-8") {
-                let _ = fs::write(&locale_gen, lg.replacen("#en_US.UTF-8 UTF-8", "en_US.UTF-8 UTF-8", 1));
+        let locale_gen = Path::new("/etc/locale.gen");
+        if fs::symlink_metadata(locale_gen).map(|m| m.is_file()).unwrap_or(false) {
+            if let Ok(lg) = fs::read_to_string(locale_gen) {
+                if lg.contains("#en_US.UTF-8 UTF-8") {
+                    let _ = write_file_no_symlink(
+                        locale_gen,
+                        lg.replacen("#en_US.UTF-8 UTF-8", "en_US.UTF-8 UTF-8", 1).as_bytes(),
+                    );
+                }
             }
         }
     }
 
     // 16KB page-size & OpenCL (Rusticl over Zink) guest profile script
-    let host_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
     let profile_16k = format!(
         "# AegisBox host environment profile (page_size={host_page_size})\n\
          export AEGIS_PAGE_SIZE={host_page_size}\n\
@@ -1432,18 +1644,81 @@ fn extract_child_in_private_ns(
          #   export RUSTICL_ENABLE=zink\n\
          # (Gallium freedreno does not support Android KGSL; Zink routes OpenCL cleanly over Turnip Vulkan.)\n"
     );
-    let _ = fs::write(format!("{mnt}/etc/profile.d/aegis-host.sh"), profile_16k);
+    let _ = write_file_no_symlink(Path::new("/etc/profile.d/aegis-host.sh"), profile_16k.as_bytes());
 
     // Install non-SUID sudo symlink pointing to /run/aegis/bin/aegis-sudo
-    let sudo_link = format!("{mnt}/usr/local/bin/sudo");
-    let _ = fs::remove_file(&sudo_link);
-    let _ = std::os::unix::fs::symlink("/run/aegis/bin/aegis-sudo", &sudo_link);
+    let sudo_link = Path::new("/usr/local/bin/sudo");
+    let _ = fs::remove_file(sudo_link);
+    let _ = std::os::unix::fs::symlink("/run/aegis/bin/aegis-sudo", sudo_link);
 
-    // Sync & cleanly unmount (_restore_guard restores native app_data_file MCS label on drop)
+    // Sync writes; kernel automatically tears down private Mount NS and releases AUTOCLEAR loop on child exit!
     unsafe { libc::sync(); }
-    let mnt_c = CString::new(mnt).unwrap();
-    let _ = unsafe { libc::umount2(mnt_c.as_ptr(), 0) };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tar_multi_hop_symlink_and_dir_escape_blocked() {
+        let dir = std::env::temp_dir().join(format!("aegis_tar_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("rootfs");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // Build malicious tar: b -> ../../outside, a -> b, a/pwn.sh, plus symlink-then-dir chmod attack
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(tar::EntryType::Symlink);
+            h1.set_size(0);
+            h1.set_mode(0o777);
+            b.append_link(&mut h1, "b", "../../outside").unwrap();
+
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(tar::EntryType::Symlink);
+            h2.set_size(0);
+            h2.set_mode(0o777);
+            b.append_link(&mut h2, "a", "b").unwrap();
+
+            let mut h3 = tar::Header::new_gnu();
+            h3.set_entry_type(tar::EntryType::Regular);
+            h3.set_size(3);
+            h3.set_mode(0o755);
+            b.append_data(&mut h3, "a/pwn.sh", &b"pwn"[..]).unwrap();
+            b.finish().unwrap();
+        }
+        // Must reject multi-hop symlink escape AND leave `outside` completely untouched!
+        assert!(unpack_tar_stream(tar_bytes.as_slice(), &root, -1).is_err());
+        assert!(!outside.join("pwn.sh").exists());
+
+        // Symlink followed by Directory at same path must replace symlink, NEVER chmod outside!
+        let mut tar_dir = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_dir);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(tar::EntryType::Symlink);
+            h1.set_size(0);
+            h1.set_mode(0o777);
+            b.append_link(&mut h1, "evil", outside.to_str().unwrap()).unwrap();
+
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(tar::EntryType::Directory);
+            h2.set_size(0);
+            h2.set_mode(0o700);
+            b.append_data(&mut h2, "evil", &[][..]).unwrap();
+            b.finish().unwrap();
+        }
+        assert!(unpack_tar_stream(tar_dir.as_slice(), &root, -1).is_ok());
+        assert!(fs::symlink_metadata(root.join("evil")).unwrap().is_dir());
+        assert!(!fs::symlink_metadata(root.join("evil")).unwrap().file_type().is_symlink());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 /// Keep a file descriptor raw (helper used by loop consumers).

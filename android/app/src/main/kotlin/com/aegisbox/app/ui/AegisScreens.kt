@@ -335,7 +335,7 @@ private fun DeployDistroDialog(
                                     fontSize = 13.sp,
                                 )
                                 Text(
-                                    if (spec.page16kReady) "~${spec.approxSizeMb}MB · 16KB" else "~${spec.approxSizeMb}MB",
+                                    if (spec.page16kReady) "~${spec.approxSizeMb}MB · 16KB (ARM64)" else "~${spec.approxSizeMb}MB",
                                     color = if (spec.page16kReady) CyanAccent else TextSecondary,
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 11.sp,
@@ -639,8 +639,14 @@ private fun InstanceCard(
                     ) {
                         Text("Start", fontWeight = FontWeight.Bold)
                     }
-                    OutlinedButton(onClick = onExportAbox, enabled = daemonConnected && !busy) {
-                        Text("Export .abox", color = CyanAccent)
+                    OutlinedButton(
+                        onClick = onExportAbox,
+                        enabled = daemonConnected && !busy && !cfg.hasCheckpoint
+                    ) {
+                        Text(
+                            if (cfg.hasCheckpoint) "Commit to Export" else "Export .abox",
+                            color = if (cfg.hasCheckpoint) TextSecondary else CyanAccent
+                        )
                     }
                     OutlinedButton(onClick = onDelete, enabled = !busy) {
                         Text("Delete", color = Crimson)

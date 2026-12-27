@@ -19,6 +19,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 data class DaemonExecResult(
     val exitCode: Int,
@@ -475,31 +476,38 @@ class DaemonClient(
         val token = vault.newSessionToken64()
         val tokenBytes = token.toByteArray(Charsets.UTF_8)
         val srv = UnixServerSocket(sockPath, 0b110_000_000 /* 0600 */)
+        val activeClientRef = AtomicReference<UnixClientSocket?>(null)
         val pumpFuture = executor.submit<Long> {
-            srv.accept(expectedPeerUid = 0).use { client ->
-                val peerTok = ByteArray(64)
-                client.readExact(peerTok)
-                if (!MessageDigest.isEqual(peerTok, tokenBytes)) {
-                    throw IOException("backup export mutual token mismatch")
-                }
-                client.outputStream.write(tokenBytes)
-                val buf = ByteArray(65536)
-                var total = 0L
-                var lastReport = 0L
-                while (true) {
-                    val n = client.inputStream.read(buf)
-                    if (n <= 0) break
-                    output.write(buf, 0, n)
-                    total += n
-                    val now = System.currentTimeMillis()
-                    if (now - lastReport >= 350L) {
-                        lastReport = now
-                        onBytes(total)
+            val client = srv.accept(expectedPeerUid = 0)
+            activeClientRef.set(client)
+            try {
+                client.use { c ->
+                    val peerTok = ByteArray(64)
+                    c.readExact(peerTok)
+                    if (!MessageDigest.isEqual(peerTok, tokenBytes)) {
+                        throw IOException("backup export mutual token mismatch")
                     }
+                    c.outputStream.write(tokenBytes)
+                    val buf = ByteArray(65536)
+                    var total = 0L
+                    var lastReport = 0L
+                    while (true) {
+                        val n = c.inputStream.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        total += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastReport >= 350L) {
+                            lastReport = now
+                            onBytes(total)
+                        }
+                    }
+                    output.flush()
+                    onBytes(total)
+                    total
                 }
-                output.flush()
-                onBytes(total)
-                total
+            } finally {
+                activeClientRef.set(null)
             }
         }
         try {
@@ -517,11 +525,13 @@ class DaemonClient(
             val resp = sendRpc(req)
             if (resp.optString("status") != "ok") {
                 pumpFuture.cancel(true)
+                runCatching { activeClientRef.getAndSet(null)?.close() }
                 throw IOException(resp.optString("message", "export_backup failed"))
             }
             pumpFuture.get(30, TimeUnit.SECONDS)
             return resp.getJSONObject("backup_manifest")
         } finally {
+            runCatching { activeClientRef.getAndSet(null)?.close() }
             runCatching { srv.close() }
             runCatching { File(sockPath).delete() }
         }
@@ -540,30 +550,37 @@ class DaemonClient(
         val token = vault.newSessionToken64()
         val tokenBytes = token.toByteArray(Charsets.UTF_8)
         val srv = UnixServerSocket(sockPath, 0b110_000_000 /* 0600 */)
+        val activeClientRef = AtomicReference<UnixClientSocket?>(null)
         val pumpFuture = executor.submit<Long> {
-            srv.accept(expectedPeerUid = 0).use { client ->
-                val peerTok = ByteArray(64)
-                client.readExact(peerTok)
-                if (!MessageDigest.isEqual(peerTok, tokenBytes)) {
-                    throw IOException("backup import mutual token mismatch")
-                }
-                client.outputStream.write(tokenBytes)
-                val buf = ByteArray(65536)
-                var total = 0L
-                var lastReport = 0L
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    client.outputStream.write(buf, 0, n)
-                    total += n
-                    val now = System.currentTimeMillis()
-                    if (now - lastReport >= 350L) {
-                        lastReport = now
-                        onBytes(total)
+            val client = srv.accept(expectedPeerUid = 0)
+            activeClientRef.set(client)
+            try {
+                client.use { c ->
+                    val peerTok = ByteArray(64)
+                    c.readExact(peerTok)
+                    if (!MessageDigest.isEqual(peerTok, tokenBytes)) {
+                        throw IOException("backup import mutual token mismatch")
                     }
+                    c.outputStream.write(tokenBytes)
+                    val buf = ByteArray(65536)
+                    var total = 0L
+                    var lastReport = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        c.outputStream.write(buf, 0, n)
+                        total += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastReport >= 350L) {
+                            lastReport = now
+                            onBytes(total)
+                        }
+                    }
+                    onBytes(total)
+                    total
                 }
-                onBytes(total)
-                total
+            } finally {
+                activeClientRef.set(null)
             }
         }
         try {
@@ -575,11 +592,14 @@ class DaemonClient(
             val resp = sendRpc(req)
             if (resp.optString("status") != "ok") {
                 pumpFuture.cancel(true)
+                runCatching { activeClientRef.getAndSet(null)?.close() }
                 throw IOException(resp.optString("message", "import_backup failed"))
             }
-            runCatching { pumpFuture.get(30, TimeUnit.SECONDS) }
+            // Do NOT swallow pumpFuture exceptions: aegisd drains zstd to EOF cleanly so any error here is real!
+            pumpFuture.get(30, TimeUnit.SECONDS)
             return resp.getJSONObject("backup_manifest")
         } finally {
+            runCatching { activeClientRef.getAndSet(null)?.close() }
             runCatching { srv.close() }
             runCatching { File(sockPath).delete() }
         }

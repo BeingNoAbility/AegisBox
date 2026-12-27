@@ -94,17 +94,25 @@ fn handled_fs_for_abi(abi: i32) -> u64 {
     fs
 }
 
-pub(crate) fn compute_ruleset_layout(abi: i32, enable_v6_scopes: bool) -> (u64, u64, usize) {
+pub(crate) fn compute_ruleset_layout(
+    abi: i32,
+    scope_signal: bool,
+    scope_abstract_unix: bool,
+) -> (u64, u64, usize) {
     if abi < 1 {
         return (0, 0, 0);
     }
     let handled_fs = handled_fs_for_abi(abi);
-    let scoped = if abi >= 6 && enable_v6_scopes {
-        LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
-    } else {
-        0
-    };
-    let attr_size = if abi >= 6 && enable_v6_scopes {
+    let mut scoped = 0u64;
+    if abi >= 6 {
+        if scope_signal {
+            scoped |= LANDLOCK_SCOPE_SIGNAL;
+        }
+        if scope_abstract_unix {
+            scoped |= LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
+        }
+    }
+    let attr_size = if abi >= 6 && scoped != 0 {
         std::mem::size_of::<LandlockRulesetAttr>()
     } else if abi >= 4 {
         16 // handled_access_fs + handled_access_net
@@ -149,13 +157,20 @@ fn add_path_rule(ruleset_fd: i32, path: &str, allowed: u64) -> Result<(), String
 
 /// Apply AegisBox Landlock policy AFTER pivot_root("/") + chdir("/").
 /// Requires PR_SET_NO_NEW_PRIVS to have already been set.
-pub fn apply_container_landlock(abi: i32, enable_v6_scopes: bool) -> Result<(), String> {
+/// - `scope_signal`: enable `LANDLOCK_SCOPE_SIGNAL` (shared L3 anchor domain; false for independent Tier 2 PID_NS children)
+/// - `scope_abstract_unix`: enable `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` (isolates Android `@jdwp`/`@adbd` on ABI >= 6!)
+pub fn apply_container_landlock(
+    abi: i32,
+    scope_signal: bool,
+    scope_abstract_unix: bool,
+) -> Result<(), String> {
     if abi < 1 {
         return Ok(());
     }
 
     // Match attr struct size to kernel ABI so older kernels (ABI 1-3) accept it cleanly.
-    let (handled_fs, scoped, attr_size) = compute_ruleset_layout(abi, enable_v6_scopes);
+    let (handled_fs, scoped, attr_size) =
+        compute_ruleset_layout(abi, scope_signal, scope_abstract_unix);
     let attr = LandlockRulesetAttr {
         handled_access_fs: handled_fs,
         handled_access_net: 0,
@@ -254,15 +269,15 @@ mod tests {
     #[test]
     fn landlock_abi_tiers_compute_exact_struct_sizes_and_masks() {
         // L1 (ABI 0): disabled
-        assert_eq!(compute_ruleset_layout(0, false), (0, 0, 0));
+        assert_eq!(compute_ruleset_layout(0, false, false), (0, 0, 0));
 
         // L2 (ABI 1..3): 8-byte attr, no net/scope
-        let (fs1, sc1, sz1) = compute_ruleset_layout(1, false);
+        let (fs1, sc1, sz1) = compute_ruleset_layout(1, false, false);
         assert_eq!(sz1, 8);
         assert_eq!(sc1, 0);
         assert_eq!(fs1 & LANDLOCK_ACCESS_FS_REFER, 0);
 
-        let (fs3, sc3, sz3) = compute_ruleset_layout(3, false);
+        let (fs3, sc3, sz3) = compute_ruleset_layout(3, false, false);
         assert_eq!(sz3, 8);
         assert_eq!(sc3, 0);
         assert_ne!(fs3 & LANDLOCK_ACCESS_FS_REFER, 0);
@@ -270,18 +285,24 @@ mod tests {
         assert_eq!(fs3 & LANDLOCK_ACCESS_FS_IOCTL_DEV, 0);
 
         // L2 (ABI 4..5): 16-byte attr
-        let (fs5, sc5, sz5) = compute_ruleset_layout(5, false);
+        let (fs5, sc5, sz5) = compute_ruleset_layout(5, false, false);
         assert_eq!(sz5, 16);
         assert_eq!(sc5, 0);
         assert_ne!(fs5 & LANDLOCK_ACCESS_FS_IOCTL_DEV, 0);
 
-        // L3 (ABI 6+): 24-byte attr with SCOPE_SIGNAL | SCOPE_ABSTRACT_UNIX_SOCKET
-        let (fs6, sc6, sz6) = compute_ruleset_layout(6, true);
+        // L3 shared anchor (ABI 6+): 24-byte attr with SCOPE_SIGNAL | SCOPE_ABSTRACT_UNIX_SOCKET
+        let (fs6, sc6, sz6) = compute_ruleset_layout(6, true, true);
         assert_eq!(sz6, 24);
         assert_eq!(
             sc6,
             LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
         );
+
+        // L3 Tier 2 PID_NS child (ABI 6+): 24-byte attr with SCOPE_ABSTRACT_UNIX_SOCKET only
+        let (_fs6p, sc6p, sz6p) = compute_ruleset_layout(6, false, true);
+        assert_eq!(sz6p, 24);
+        assert_eq!(sc6p, LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET);
+
         // Verify /proc ro_rights strictly has 0 write/truncate permission and rw_rights blocks device creation
         let ro_rights = (LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_READ_FILE) & fs6;
         assert_eq!(ro_rights & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);

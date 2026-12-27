@@ -207,8 +207,28 @@ mod runner {
             format!("enforcing={} label={}", probe.selinux_enforcing, probe.selinux_label),
         );
 
-        // Prepare primary rootfs image (either reuse cross-page ext4 -b 4096 image or create fresh!)
-        let img1 = format!("{work_dir}/rootfs1.img");
+        // Prepare primary rootfs image strictly inside App vault instances dir (enforced by aegisd confinement!)
+        let vault_img_dir = "/data/user/0/com.aegisbox.app/files/vault/instances/rt_work";
+        let _ = fs::remove_dir_all(vault_img_dir);
+        fs::create_dir_all(vault_img_dir).expect("mkdir vault_img_dir");
+        // Negative vault-confinement check on FormatExt4: path outside vault MUST be rejected!
+        let outside_img = format!("{work_dir}/outside_forbidden.img");
+        make_sparse_file(&outside_img, 16 * 1024 * 1024).expect("make outside img");
+        let r_fmt_out = client
+            .rpc(&ControlRequest::FormatExt4 {
+                image_path: outside_img.clone(),
+                label: "evil".into(),
+            })
+            .expect("format outside rpc");
+        let _ = fs::remove_file(&outside_img);
+        assert_pass(
+            &mut results,
+            "M3-VaultConfinementRejectsOutsideFormat",
+            matches!(r_fmt_out, ControlResponse::Err { .. }),
+            format!("outside_format_resp={r_fmt_out:?}"),
+        );
+
+        let img1 = format!("{vault_img_dir}/rootfs1.img");
         if let Some(ref src_img) = reuse_img {
             fs::copy(src_img, &img1).expect("copy cross-page reuse img");
             println!(">>> Reusing cross-page ext4 -b 4096 image from {src_img}");
@@ -641,7 +661,7 @@ mod runner {
         let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop ov prep");
 
         // M2a: Single-layer OverlayFS Checkpoint -> 1s Rollback -> Cold Commit (pure ext4 lower + ext4 upper!)
-        let delta1 = format!("{work_dir}/delta1.img");
+        let delta1 = format!("{vault_img_dir}/delta1.img");
         make_sparse_file(&delta1, 128 * 1024 * 1024).expect("make delta1");
         let r_ck1 = client
             .rpc(&ControlRequest::CreateCheckpoint {
@@ -727,7 +747,7 @@ mod runner {
             ),
         );
 
-        let delta2 = format!("{work_dir}/delta2.img");
+        let delta2 = format!("{vault_img_dir}/delta2.img");
         make_sparse_file(&delta2, 128 * 1024 * 1024).expect("make delta2");
         let _ = client
             .rpc(&ControlRequest::CreateCheckpoint {
@@ -872,11 +892,13 @@ mod runner {
             make_sparse_file(&bak_restored_img, 512 * 1024 * 1024).expect("prealloc restored.img");
             make_sparse_file(&bak_tampered_img, 512 * 1024 * 1024).expect("prealloc tampered.img");
 
-            // 1) Vault confinement check: outside path MUST be rejected fail-closed
+            // 1) Vault confinement check: outside path MUST be rejected fail-closed!
+            let outside_bak = format!("{work_dir}/outside_bak.img");
+            make_sparse_file(&outside_bak, 4096).expect("make outside bak");
             let r_bak_outside = client
                 .rpc(&ControlRequest::ExportBackup {
                     id: 1,
-                    image_path: img1.clone(), // outside /data/user/0/com.aegisbox.app/files/vault/instances!
+                    image_path: outside_bak.clone(), // outside /data/user/0/com.aegisbox.app/files/vault/instances!
                     backup_sock_path: format!("{work_dir}/unused.sock"),
                     token: token.into(),
                     name: "evil".into(),
@@ -886,6 +908,25 @@ mod runner {
                     sudo_policy: SudoPolicy::Passwordless,
                 })
                 .expect("outside export rpc");
+            let _ = fs::remove_file(&outside_bak);
+
+            // 1b) Active OverlayFS checkpoint guard (M3-A3-P1-1): ExportBackup MUST refuse when delta.img exists!
+            let bak_delta_guard = format!("{vault_bak_dir}/delta.img");
+            make_sparse_file(&bak_delta_guard, 4096).expect("make fake delta.img");
+            let r_bak_delta = client
+                .rpc(&ControlRequest::ExportBackup {
+                    id: 1,
+                    image_path: bak_src_img.clone(),
+                    backup_sock_path: format!("{work_dir}/unused2.sock"),
+                    token: token.into(),
+                    name: "delta-guard".into(),
+                    distro: "Alpine".into(),
+                    size_gb: 1,
+                    gpu_mode: GpuMode::Auto,
+                    sudo_policy: SudoPolicy::Passwordless,
+                })
+                .expect("delta guard export rpc");
+            let _ = fs::remove_file(&bak_delta_guard);
 
             // 2) Streaming Export over reverse-connected 0600 backup_exp.sock
             let exp_sock = format!("{work_dir}/backup_exp.sock");
@@ -1046,6 +1087,7 @@ mod runner {
                 &mut results,
                 "M3-AboxBackupExportImportAndTamperReject",
                 matches!(r_bak_outside, ControlResponse::Err { .. })
+                    && matches!(r_bak_delta, ControlResponse::Err { .. })
                     && exp_manifest_ok
                     && zstd_magic_ok
                     && exp_bytes > 0
@@ -1055,8 +1097,9 @@ mod runner {
                     && matches!(r_tam, ControlResponse::Err { .. })
                     && tam_zeroed,
                 format!(
-                    "outside_err={} exp_ok={} zstd={} size={}B imp_ok={} boot={} tam_err={} zeroed={}",
+                    "outside_err={} delta_err={} exp_ok={} zstd={} size={}B imp_ok={} boot={} tam_err={} zeroed={}",
                     matches!(r_bak_outside, ControlResponse::Err { .. }),
+                    matches!(r_bak_delta, ControlResponse::Err { .. }),
                     exp_manifest_ok,
                     zstd_magic_ok,
                     exp_bytes,
@@ -1201,6 +1244,21 @@ mod runner {
                 "test -S /run/aegis/host/virgl.sock && echo VIRGL_SOCK_OK; echo DRV=$GALLIUM_DRIVER ICD=$VK_ICD_FILENAMES VDF=$VK_DRIVER_FILES; (touch /run/aegis/drivers/should_fail 2>/dev/null && echo DRV_RW_BUG || echo DRV_RO_OK); grep -q libvulkan_turnip_mock.so /run/aegis/drivers_icd.json && echo ICD_GEN_OK",
             )
             .expect("check m2b gpu env");
+        // M3-A3-P1-2: Verify cgroup.freeze ALSO freezes helpers_1 (Xlorie/virgl) and thaw wakes it!
+        let _ = client.rpc(&ControlRequest::FreezeInstance { id: 1 });
+        let helper_frozen = fs::read_to_string("/sys/fs/cgroup/aegis/helpers_1/cgroup.freeze")
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+        let _ = client.rpc(&ControlRequest::ThawInstance { id: 1 });
+        let helper_thawed = fs::read_to_string("/sys/fs/cgroup/aegis/helpers_1/cgroup.freeze")
+            .map(|s| s.trim() == "0")
+            .unwrap_or(false);
+        assert_pass(
+            &mut results,
+            "M3-FreezeAlsoFreezesHelpersCgroup",
+            helper_frozen && helper_thawed,
+            format!("helpers_1 frozen={helper_frozen} thawed={helper_thawed}"),
+        );
         let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop m2b virgl");
         thread::sleep(Duration::from_millis(200));
         let virgl_reaped = virgl_pid.map(|p| !pid_alive(p)).unwrap_or(false);
@@ -1225,7 +1283,7 @@ mod runner {
         );
 
         // Red-Team #1 & #7: Disposable container for `rm -rf /* --no-preserve-root` AND ENOSPC disk bound!
-        let img2 = format!("{work_dir}/destroy.img");
+        let img2 = format!("{vault_img_dir}/destroy.img");
         make_sparse_file(&img2, 128 * 1024 * 1024).expect("make sparse 128MB");
         let _ = client.rpc(&ControlRequest::FormatExt4 {
             image_path: img2.clone(),
@@ -1361,6 +1419,7 @@ mod runner {
         let _ = client.rpc(&ControlRequest::ShutdownDaemon);
         let _ = child.wait();
         let _ = fs::remove_dir_all(&work_dir);
+        let _ = fs::remove_dir_all(vault_img_dir);
 
         let cg_root_gone = !Path::new("/sys/fs/cgroup/aegis").exists();
         assert_pass(

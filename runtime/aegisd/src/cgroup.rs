@@ -33,6 +33,18 @@ impl HybridCgroupManager {
         fs::write(sup_dir.join("cgroup.procs"), &my_pid)
             .map_err(|e| format!("attach supervisor to cgroup v2 failed: {e}"))?;
 
+        // Enable available controllers strictly on our OWN `/sys/fs/cgroup/aegis/cgroup.subtree_control`
+        // (NEVER mutating host root `/sys/fs/cgroup/cgroup.subtree_control`!) so pure v2 Android 15/16+
+        // exposes `memory.max`, `cpu.weight`, and `cpuset.cpus` inside `aegis/inst_<id>/`!
+        if let Ok(avail) = fs::read_to_string(aegis_root.join("cgroup.controllers")) {
+            let sub_ctrl = aegis_root.join("cgroup.subtree_control");
+            for ctrl in ["memory", "cpu", "cpuset"] {
+                if avail.split_whitespace().any(|c| c == ctrl) {
+                    let _ = fs::write(&sub_ctrl, format!("+{ctrl}"));
+                }
+            }
+        }
+
         // Keep aegisd protected against lmkd even under extreme guest memory pressure
         let _ = fs::write("/proc/self/oom_score_adj", "-500");
 
@@ -325,10 +337,20 @@ impl HybridCgroupManager {
 
     pub fn freeze(&self, inst_id: u32) -> Result<(), String> {
         let p = self.v2_instance_dir(inst_id).join("cgroup.freeze");
-        fs::write(&p, "1").map_err(|e| format!("freeze failed: {e}"))
+        fs::write(&p, "1").map_err(|e| format!("freeze failed: {e}"))?;
+        // Also freeze privileged helper slice (Xlorie 60/120Hz VSync + virgl) so screen-off achieves 0 CPU wakeups!
+        let hp = self.v2_helpers_dir(inst_id).join("cgroup.freeze");
+        if hp.exists() {
+            let _ = fs::write(&hp, "1");
+        }
+        Ok(())
     }
 
     pub fn thaw(&self, inst_id: u32) -> Result<(), String> {
+        let hp = self.v2_helpers_dir(inst_id).join("cgroup.freeze");
+        if hp.exists() {
+            let _ = fs::write(&hp, "0");
+        }
         let p = self.v2_instance_dir(inst_id).join("cgroup.freeze");
         fs::write(&p, "0").map_err(|e| format!("thaw failed: {e}"))
     }
@@ -519,6 +541,13 @@ fn default_memory_limit_bytes() -> u64 {
 fn detect_efficiency_cpus() -> Option<String> {
     let mut freqs: Vec<(u32, u64)> = Vec::new();
     for cpu in 0..64u32 {
+        // Skip hotplugged-offline CPUs (writing an offline CPU into v1 cpuset returns -EINVAL!)
+        let online_p = format!("/sys/devices/system/cpu/cpu{cpu}/online");
+        if let Ok(on) = fs::read_to_string(&online_p) {
+            if on.trim() == "0" {
+                continue;
+            }
+        }
         let p = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
         if let Ok(s) = fs::read_to_string(&p) {
             if let Ok(khz) = s.trim().parse::<u64>() {

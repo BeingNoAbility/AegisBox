@@ -8,6 +8,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.view.Display
 import android.view.Surface
@@ -122,12 +123,38 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var presenterReconnectAttempts: Int = 0
 
+    private val runtimeEventListener: (Boolean) -> Unit = { stoppedAll ->
+        if (stoppedAll) {
+            cleanupExecutor.execute {
+                runCatching { closePty() }
+                runCatching { detachDesktopSurfaceSync() }
+                audioHandles.keys.toList().forEach { runCatching { stopAudioBridgeForInstance(it) } }
+            }
+        } else if (AegisRuntimeHolder.daemon.isConnected) {
+            refreshDaemonState()
+        }
+    }
+
     init {
         AegisRuntimeHolder.init(application)
         refreshConfigs()
         _state.update { it.copy(displayRefreshHz = detectDeviceRefreshHz()) }
         externalDisplayMgr.startWatching()
         registerVpnNetworkCallback()
+        AegisRuntimeHolder.addRuntimeListener(runtimeEventListener)
+        // Auto-sync live state if aegisd is already connected (e.g., Boot Auto-Start or START_STICKY recovery!)
+        if (AegisRuntimeHolder.daemon.isConnected) {
+            _state.update {
+                it.copy(
+                    daemonConnected = true,
+                    dnsPort = AegisRuntimeHolder.dnsServer.boundPort,
+                    vpnProxyPort = AegisRuntimeHolder.vpnProxy.boundPort,
+                    vpnActive = AegisRuntimeHolder.vpnProxy.isAndroidVpnActive(),
+                    statusBanner = "Connected to aegisd (recovered live background session)",
+                )
+            }
+            refreshDaemonState()
+        }
         viewModelScope.launch {
             externalDisplayMgr.monitors.collect { mons ->
                 _state.update { it.copy(externalMonitors = mons) }
@@ -361,18 +388,24 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(busy = true, statusBanner = "Importing rootfs tarball via Android SAF...") }
+            var tarFile: File? = null
+            var createdId: Int? = null
             try {
                 val inp = getApplication<Application>().contentResolver.openInputStream(uri)
                     ?: throw IllegalStateException("Cannot open selected SAF URI")
-                val tarFile = AegisRuntimeHolder.vault.copySafTarballToCache(inp, "saf_${System.currentTimeMillis()}.tar.gz")
+                tarFile = AegisRuntimeHolder.vault.copySafTarballToCache(inp, "saf_${System.currentTimeMillis()}.tar.gz")
                 val cfg = AegisRuntimeHolder.vault.allocateSparseInstance(name, "SAF Custom Rootfs", sizeGb)
+                createdId = cfg.id
                 AegisRuntimeHolder.daemon.formatExt4(cfg.imagePath, cfg.name)
                 AegisRuntimeHolder.daemon.extractRootfs(cfg.imagePath, tarFile.absolutePath, cfg.id, "aegis")
-                tarFile.delete()
                 _state.update { it.copy(statusBanner = "Imported '${cfg.name}' via SAF!") }
                 refreshDaemonState()
             } catch (e: Exception) {
+                createdId?.let { runCatching { AegisRuntimeHolder.vault.deleteInstanceFiles(it) } }
+                refreshConfigs()
                 _state.update { it.copy(busy = false, statusBanner = "SAF import failed: ${e.message}") }
+            } finally {
+                runCatching { tarFile?.delete() }
             }
         }
     }
@@ -503,8 +536,18 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(statusBanner = "Connect to aegisd first.") }
             return
         }
+        if (cfg.hasCheckpoint) {
+            runCatching { DocumentsContract.deleteDocument(getApplication<Application>().contentResolver, safUri) }
+            _state.update {
+                it.copy(
+                    statusBanner = "Commit or Rollback active OverlayFS snapshot on '${cfg.name}' before exporting .abox!"
+                )
+            }
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(busy = true, statusBanner = "Preparing '${cfg.name}' for .abox streaming backup...") }
+            val cr = getApplication<Application>().contentResolver
             try {
                 if (_state.value.liveStatuses.containsKey(cfg.id)) {
                     if (_state.value.activePtyInstanceId == cfg.id) closePty()
@@ -512,7 +555,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     stopAudioBridgeForInstance(cfg.id)
                     AegisRuntimeHolder.daemon.stopInstance(cfg.id)
                 }
-                val os = getApplication<Application>().contentResolver.openOutputStream(safUri, "w")
+                val os = cr.openOutputStream(safUri, "w")
                     ?: throw IllegalStateException("Cannot open SAF output stream")
                 val manifest = os.use { out ->
                     AegisRuntimeHolder.daemon.exportBackupToStream(cfg, out) { bytes ->
@@ -538,6 +581,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 refreshDaemonState()
             } catch (e: Exception) {
+                runCatching { DocumentsContract.deleteDocument(cr, safUri) }
                 _state.update { it.copy(busy = false, statusBanner = "Backup export failed: ${e.message}") }
             }
         }
@@ -659,7 +703,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                         export DEBIAN_FRONTEND=noninteractive
                         apt-get update && apt-get install -y --no-install-recommends mesa-utils libgl1-mesa-dri libglx-mesa0 libgles2
                       elif command -v pacman >/dev/null 2>&1; then
-                        pacman -Sy --noconfirm mesa-utils mesa
+                        [ -d /etc/pacman.d/gnupg ] || (pacman-key --init && pacman-key --populate)
+                        pacman -Sy --noconfirm mesa-utils mesa psmisc
                       fi
                     fi
                 """.trimIndent()
@@ -681,7 +726,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     if [ -f /run/aegis/bin/libaegis-sysvshm.so ]; then
                       export LD_PRELOAD=/run/aegis/bin/libaegis-sysvshm.so
                     fi
-                    killall glxgears 2>/dev/null || true
+                    killall glxgears 2>/dev/null || pkill -x glxgears 2>/dev/null || true
                     nohup glxgears -info -geometry 360x300+36+340 </dev/null >/tmp/glxgears.log 2>&1 &
                     sleep 0.6
                     GLINFO=${'$'}(grep -E 'GL_RENDERER|GL_VERSION' /tmp/glxgears.log 2>/dev/null | head -n 2 | tr '\n' ' ')
@@ -1177,9 +1222,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                         apk update && apk add --no-cache openbox xterm xclock xsetroot font-misc-misc xkeyboard-config xvfb mesa-dri-gallium mesa-gl mesa-gles
                       elif command -v apt-get >/dev/null 2>&1; then
                         export DEBIAN_FRONTEND=noninteractive
-                        apt-get update && apt-get install -y --no-install-recommends openbox xterm x11-apps x11-xserver-utils xkb-data xvfb libgl1-mesa-dri libglx-mesa0
+                        apt-get update && apt-get install -y --no-install-recommends openbox xterm x11-apps x11-xserver-utils xkb-data xfonts-base psmisc xvfb libgl1-mesa-dri libglx-mesa0
                       elif command -v pacman >/dev/null 2>&1; then
-                        pacman -Sy --noconfirm openbox xterm xorg-xclock xorg-xsetroot xkeyboard-config xorg-server-xvfb mesa
+                        [ -d /etc/pacman.d/gnupg ] || (pacman-key --init && pacman-key --populate)
+                        pacman -Sy --noconfirm openbox xterm xorg-xclock xorg-xsetroot xkeyboard-config xorg-server-xvfb psmisc mesa
                       fi
                     fi
                 """.trimIndent()
@@ -1197,7 +1243,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 // Launch openbox + xclock + xterm in Lane A (UID 60000+id); preserve live Xlorie :0!
                 val startScript = """
                     export PATH=/usr/local/bin:/usr/bin:/bin
-                    killall openbox xclock xterm 2>/dev/null || true
+                    killall openbox xclock xterm 2>/dev/null || pkill -x openbox 2>/dev/null || true
+                    pkill -x xclock 2>/dev/null || true; pkill -x xterm 2>/dev/null || true
                     export DISPLAY=:0
                     export HOME=/home/aegis
                     if [ -f /run/aegis/bin/libaegis-sysvshm.so ]; then
@@ -1206,7 +1253,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     X_BACKEND="Xlorie"
                     if ! xsetroot -solid '#101d2e' 2>/dev/null; then
                       X_BACKEND="Xvfb"
-                      killall Xvfb 2>/dev/null || true
+                      killall Xvfb 2>/dev/null || pkill -x Xvfb 2>/dev/null || true
                       rm -f /tmp/.X11-unix/X0 /run/aegis/host/fb/Xvfb_screen0
                       nohup Xvfb :0 -screen 0 ${w}x${h}x24 +extension GLX +render -noreset -fbdir /run/aegis/host/fb -ac -nolisten tcp </dev/null >/tmp/xvfb.log 2>&1 &
                       i=0; while [ ! -S /tmp/.X11-unix/X0 ] && [ ${'$'}i -lt 40 ]; do sleep 0.2; i=${'$'}((i+1)); done
@@ -1219,7 +1266,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     nohup openbox </dev/null >/tmp/openbox.log 2>&1 &
                     sleep 0.5
                     nohup xclock -geometry 260x260+36+48 -bg '#0f172a' -fg '#38bdf8' -hd '#10b981' -hl '#10b981' </dev/null >/dev/null 2>&1 &
-                    nohup xterm -geometry 74x22+330+48 -bg '#06090d' -fg '#d1fae5' -fn 10x20 -title "AegisBox ${'$'}X_BACKEND Native Terminal" -e /bin/sh -c 'echo "=== AegisBox M2.5 Real Linux X11 Desktop ==="; id; uname -a; exec /bin/sh' </dev/null >/dev/null 2>&1 &
+                    nohup xterm -geometry 74x22+330+48 -bg '#06090d' -fg '#d1fae5' -fn 10x20 -title "AegisBox ${'$'}X_BACKEND Native Terminal" -e /bin/sh -c 'echo "=== AegisBox v1.0 GA Real Linux X11 Desktop ==="; id; uname -a; exec /bin/sh' </dev/null >/dev/null 2>&1 &
                     echo "X11_BACKEND=${'$'}X_BACKEND"
                     echo X11_DESKTOP_LAUNCHED
                 """.trimIndent()
@@ -1470,6 +1517,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         // then offload blocking RPC/JNI teardown (rpcLock + pthread_join) to dedicated background executor!
         AegisRuntimeHolder.daemon.clearStatusListener(daemonStatusCallback)
         daemonStatusCallback = null
+        AegisRuntimeHolder.removeRuntimeListener(runtimeEventListener)
         unregisterVpnNetworkCallback()
         externalDisplayMgr.stopWatching()
         val ptyToClose = activePty

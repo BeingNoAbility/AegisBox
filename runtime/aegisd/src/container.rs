@@ -2032,7 +2032,7 @@ fn run_container_leader_child(
         close_fds_from(4);
         // Apply container-shared Landlock ABI v6 domain (FS + SCOPE_SIGNAL + SCOPE_ABSTRACT_UNIX_SOCKET)
         set_no_new_privs()?;
-        apply_container_landlock(probe.landlock_abi, true)?;
+        apply_container_landlock(probe.landlock_abi, true, true)?;
         // Permanently drop host-dangerous caps on the anchor while keeping ONLY CAP_SETPCAP so
         // forked Lane A & Lane B children can PR_CAPBSET_DROP their own bounding sets cleanly!
         drop_to_l3_anchor()?;
@@ -2055,7 +2055,7 @@ fn run_container_leader_child(
         return Ok(());
     }
 
-    // 9B. Tier 2 (PID_NS active + opt-in systemd): boot native /sbin/init (systemd) as PID 1 when installed!
+    // 9B. Tier 2 (PID_NS active + opt-in systemd): boot native /sbin/init (systemd) as PID 1 Fail-Closed!
     if use_pid_ns && params.enable_systemd {
         let systemd_bin = if Path::new("/lib/systemd/systemd").exists() {
             Some("/lib/systemd/systemd")
@@ -2068,12 +2068,16 @@ fn run_container_leader_child(
             close_fds_from(3);
             drop_to_lane_b()?;
             if probe.landlock_abi >= 1 {
-                let _ = apply_container_landlock(probe.landlock_abi, probe.landlock_abi >= 6);
+                apply_container_landlock(probe.landlock_abi, false, probe.landlock_abi >= 6)?;
             }
-            let _ = install_seccomp(SeccompProfile::LaneBL3Static);
+            install_seccomp(SeccompProfile::LaneBL3Static)?;
             let prog = CString::new(sb).unwrap();
             let argv = [prog.as_ptr(), std::ptr::null()];
             unsafe { libc::execv(prog.as_ptr(), argv.as_ptr()); }
+            return Err(format!(
+                "exec Tier 2 PID 1 {sb} failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
     }
 
@@ -2299,14 +2303,58 @@ fn exec_child_in_container(
         }
         if pid_ns_active {
             enter_ns(leader_pid, "pid", libc::CLONE_NEWPID)?;
-            // Per pid_namespaces(7), setns(CLONE_NEWPID) applies to children -> fork once & forward exit code!
+            // Per pid_namespaces(7), setns(CLONE_NEWPID) applies to children -> fork once, close stdio
+            // & drop caps in the outer wrapper, set PR_SET_PDEATHSIG in the grandchild, and wait with EINTR retry!
+            let wrapper_pid = unsafe { libc::getpid() };
             let gp = unsafe { libc::fork() };
             if gp < 0 {
                 return Err("Tier 2 PID_NS inner fork failed".into());
             }
-            if gp > 0 {
+            if gp == 0 {
+                unsafe {
+                    let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+                    if libc::getppid() != wrapper_pid {
+                        libc::_exit(137);
+                    }
+                }
+            } else {
+                // Close all stdio/notif FDs immediately so pipes & PTY slave EOF cleanly when grandchild exits!
+                for fd in stdio_fds {
+                    if fd >= 0 {
+                        unsafe { libc::close(fd); }
+                    }
+                }
+                if let Some(nfd) = notif_send_fd {
+                    unsafe { libc::close(nfd); }
+                }
+                close_fds_from(0);
+                set_non_dumpable();
+                // Drop elevated caps & install SIGTERM/SIGHUP forwarder to grandchild
+                static PIDNS_GP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+                PIDNS_GP.store(gp, Ordering::SeqCst);
+                extern "C" fn forward_sig(sig: libc::c_int) {
+                    let target = PIDNS_GP.load(Ordering::SeqCst);
+                    if target > 0 {
+                        unsafe { let _ = libc::kill(target, sig); }
+                    }
+                }
+                unsafe {
+                    libc::signal(libc::SIGTERM, forward_sig as *const () as usize);
+                    libc::signal(libc::SIGHUP, forward_sig as *const () as usize);
+                    libc::signal(libc::SIGINT, forward_sig as *const () as usize);
+                }
+                let _ = drop_to_lane_b();
                 let mut st: libc::c_int = 0;
-                let _ = unsafe { libc::waitpid(gp, &mut st, 0) };
+                loop {
+                    let wr = unsafe { libc::waitpid(gp, &mut st, 0) };
+                    if wr < 0 {
+                        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        unsafe { libc::_exit(1); }
+                    }
+                    break;
+                }
                 let code = if libc::WIFEXITED(st) {
                     libc::WEXITSTATUS(st)
                 } else if libc::WIFSIGNALED(st) {
@@ -2397,11 +2445,13 @@ fn exec_child_in_container(
         };
         unsafe { let _ = libc::setrlimit(libc::RLIMIT_NPROC, &lim); }
 
-        // 5. Drop capabilities, apply Landlock (L2), install Seccomp (+ send USER_NOTIF fd)
+        // 5. Drop capabilities, apply Landlock (ALL L2 & L3 ABI >= 1, incl. Tier 2 PID_NS!), install Seccomp
         if lane_b {
             drop_to_lane_b()?;
-            if probe.security_tier == SecurityTier::L2LandlockFs {
-                apply_container_landlock(probe.landlock_abi, false)?;
+            if probe.landlock_abi >= 1 {
+                // Independent exec children keep scope_signal=false (PID_NS or USER_NOTIF isolates signals)
+                // and enable scope_abstract_unix=true on ABI >= 6 to isolate host @jdwp/@adbd sockets!
+                apply_container_landlock(probe.landlock_abi, false, probe.landlock_abi >= 6)?;
             }
             if notif_send_fd.is_some() {
                 if let Some(listener_fd) = install_seccomp(SeccompProfile::LaneBUserNotif)? {

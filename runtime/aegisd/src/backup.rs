@@ -18,13 +18,13 @@
 use aegis_proto::{BackupManifest, GpuMode, SudoPolicy};
 use sha2::{Digest, Sha256};
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::storage::{check_host_data_reserve, offline_trim_ext4_image, run_e2fsck};
 
@@ -32,8 +32,10 @@ const AGSP_MAGIC: &[u8; 4] = b"AGSP";
 const AGSP_VERSION: u32 = 1;
 const AGSP_EOF_SENTINEL: u64 = u64::MAX;
 const AGSP_MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB per extent record
+const AGSP_MAX_EXTENTS: u64 = 2_000_000;
 const MAX_RESTORE_LOGICAL_BYTES: u64 = 128 * 1024 * 1024 * 1024; // 128 GiB hard cap
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const BACKUP_IO_TIMEOUT_SECS: u64 = 60;
 
 // Linux lseek whence constants for sparse hole/data scanning
 const SEEK_DATA: libc::c_int = 3;
@@ -74,8 +76,9 @@ fn verify_peer_uid(fd: libc::c_int, expected_uid: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate `image_path` is a non-symlink regular file strictly inside `<app_data_dir>/files/vault/instances/`.
-fn open_confined_vault_image(app_data_dir: &str, image_path: &str, writable: bool) -> Result<File, String> {
+/// Validate `image_path` is a non-symlink regular file strictly inside `<app_data_dir>/files/vault/instances/`
+/// and return its canonical `PathBuf`. Used across ALL image-mutating RPCs (`ipc.rs` + `backup.rs`).
+pub fn validate_confined_vault_image_path(app_data_dir: &str, image_path: &str) -> Result<PathBuf, String> {
     let instances_root = PathBuf::from(app_data_dir).join("files/vault/instances");
     let root_canon = fs::canonicalize(&instances_root)
         .map_err(|e| format!("vault instances dir unavailable ({}): {e}", instances_root.display()))?;
@@ -83,6 +86,9 @@ fn open_confined_vault_image(app_data_dir: &str, image_path: &str, writable: boo
         .map_err(|e| format!("stat image {image_path}: {e}"))?;
     if lmeta.file_type().is_symlink() {
         return Err("image_path must not be a symlink".into());
+    }
+    if !lmeta.file_type().is_file() {
+        return Err("image_path must be a regular file".into());
     }
     let img_canon = fs::canonicalize(image_path)
         .map_err(|e| format!("canonicalize image {image_path}: {e}"))?;
@@ -93,6 +99,17 @@ fn open_confined_vault_image(app_data_dir: &str, image_path: &str, writable: boo
             root_canon.display()
         ));
     }
+    Ok(img_canon)
+}
+
+/// Validate and open `image_path` with `O_NOFOLLOW` strictly inside `<app_data_dir>/files/vault/instances/`,
+/// returning both the open `File` and canonical `PathBuf` (eliminates TOCTOU re-open on raw paths!).
+fn open_confined_vault_image(
+    app_data_dir: &str,
+    image_path: &str,
+    writable: bool,
+) -> Result<(File, PathBuf), String> {
+    let img_canon = validate_confined_vault_image_path(app_data_dir, image_path)?;
     let cpath = CString::new(img_canon.as_os_str().as_bytes())
         .map_err(|_| "NUL in image_path".to_string())?;
     let flags = if writable {
@@ -109,10 +126,11 @@ fn open_confined_vault_image(app_data_dir: &str, image_path: &str, writable: boo
     if !fmeta.is_file() {
         return Err("image_path must be a regular file".into());
     }
-    Ok(file)
+    Ok((file, img_canon))
 }
 
 /// Connect inward to App's `backup_sock_path`, enforce `SO_PEERCRED == expected_app_uid`,
+/// configure 60s read/write deadlines (prevents stalled SAF providers from deadlocking single-threaded IPC!),
 /// and perform mutual 256-bit token authentication.
 fn connect_and_auth_backup_socket(
     sock_path: &str,
@@ -124,6 +142,9 @@ fn connect_and_auth_backup_socket(
     }
     let mut stream = UnixStream::connect(sock_path)
         .map_err(|e| format!("connect backup socket {sock_path} failed: {e}"))?;
+    let timeout = Some(Duration::from_secs(BACKUP_IO_TIMEOUT_SECS));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
     verify_peer_uid(stream.as_raw_fd(), expected_app_uid)?;
 
     stream
@@ -318,6 +339,8 @@ impl<'a> Read for AgspStreamReader<'a> {
 
 /// Export a stopped instance's sparse ext4 `rootfs.img` as a streaming `.abox` (`tar.zst`) archive
 /// over App's reverse-connected `backup_sock_path`.
+/// Concurrency invariant: `ipc.rs` serializes RPCs on a single thread so `is_image_in_use` + export
+/// cannot race with `StartInstance`; if future milestones parallelize backup, add a per-image busy lock.
 #[allow(clippy::too_many_arguments)]
 pub fn export_abox_backup(
     app_data_dir: &str,
@@ -333,15 +356,27 @@ pub fn export_abox_backup(
     gpu_mode: GpuMode,
     sudo_policy: SudoPolicy,
 ) -> Result<BackupManifest, String> {
-    // 1. Validate path confinement first
-    let _check = open_confined_vault_image(app_data_dir, image_path, false)?;
+    // 1. Validate strict path confinement and keep canonical path (no raw-path TOCTOU)
+    let (_check, canon_path) = open_confined_vault_image(app_data_dir, image_path, false)?;
     drop(_check);
+    let canon_str = canon_path.to_string_lossy().into_owned();
+
+    // Refuse silent data-loss export while an uncommitted OverlayFS delta.img snapshot exists!
+    if let Some(parent) = canon_path.parent() {
+        let delta = parent.join("delta.img");
+        if fs::symlink_metadata(&delta).map(|m| m.len() > 0).unwrap_or(false) {
+            return Err(
+                "active OverlayFS checkpoint (delta.img) detected: Commit or Rollback snapshot before exporting .abox"
+                    .into(),
+            );
+        }
+    }
 
     // 2. Journal recovery + offline FITRIM hole-punch so empty blocks take 0 bytes in .abox!
-    run_e2fsck(image_path)?;
-    let _ = offline_trim_ext4_image(image_path);
+    run_e2fsck(&canon_str)?;
+    let _ = offline_trim_ext4_image(&canon_str);
 
-    let mut img_file = open_confined_vault_image(app_data_dir, image_path, false)?;
+    let (mut img_file, _) = open_confined_vault_image(app_data_dir, &canon_str, false)?;
     let logical_bytes = img_file
         .metadata()
         .map_err(|e| format!("stat image size: {e}"))?
@@ -469,6 +504,9 @@ fn decode_agsp_into_file<R: Read>(
 
     let mut copy_buf = vec![0u8; 128 * 1024];
     let mut written_since_reserve_check: u64 = 0;
+    let mut prev_end: u64 = 0;
+    let mut total_written: u64 = 0;
+    let mut record_count: u64 = 0;
 
     loop {
         let mut rec = [0u8; 16];
@@ -479,6 +517,16 @@ fn decode_agsp_into_file<R: Read>(
         if offset == AGSP_EOF_SENTINEL && len == 0 {
             break;
         }
+        record_count += 1;
+        if record_count > AGSP_MAX_EXTENTS {
+            return Err("AGSP extent count exceeded safety cap".into());
+        }
+        // Strictly enforce monotonic non-overlapping extents to block infinite-overwrite flash bombs!
+        if offset < prev_end {
+            return Err(format!(
+                "non-monotonic/overlapping AGSP extent rejected: offset={offset} < prev_end={prev_end}"
+            ));
+        }
         let end = offset
             .checked_add(len)
             .ok_or_else(|| "AGSP extent offset overflow".to_string())?;
@@ -487,6 +535,13 @@ fn decode_agsp_into_file<R: Read>(
                 "AGSP extent out of bounds: offset={offset} len={len} logical={logical_size}"
             ));
         }
+        total_written = total_written
+            .checked_add(len)
+            .ok_or_else(|| "AGSP total_written overflow".to_string())?;
+        if total_written > logical_size {
+            return Err("AGSP total written bytes exceeded logical_size".into());
+        }
+        prev_end = end;
 
         dst_file
             .seek(SeekFrom::Start(offset))
@@ -508,6 +563,15 @@ fn decode_agsp_into_file<R: Read>(
         }
     }
 
+    // Fail-closed: reject ANY unhashed trailing bytes after AGSP_EOF_SENTINEL!
+    let mut trailing = [0u8; 1];
+    let extra = hr
+        .read(&mut trailing)
+        .map_err(|e| format!("verify AGSP EOF failed: {e}"))?;
+    if extra != 0 {
+        return Err("unexpected trailing bytes after AGSP EOF sentinel".into());
+    }
+
     dst_file
         .sync_all()
         .map_err(|e| format!("fsync restored image failed: {e}"))?;
@@ -516,6 +580,7 @@ fn decode_agsp_into_file<R: Read>(
 
 /// Stream-restore a `.abox` archive from App's reverse-connected `backup_sock_path` into an
 /// App-preallocated sparse `rootfs.img` (preserving native App UID + `app_data_file` MCS label).
+/// Concurrency invariant: serialized by single-threaded `ipc.rs`.
 pub fn import_abox_backup(
     app_data_dir: &str,
     expected_app_uid: u32,
@@ -525,12 +590,15 @@ pub fn import_abox_backup(
     token: &str,
 ) -> Result<BackupManifest, String> {
     check_host_data_reserve()?;
-    let mut dst_file = open_confined_vault_image(app_data_dir, image_path, true)?;
+    let (mut dst_file, canon_path) = open_confined_vault_image(app_data_dir, image_path, true)?;
+    let canon_str = canon_path.to_string_lossy().into_owned();
     let stream = connect_and_auth_backup_socket(backup_sock_path, expected_app_uid, token)?;
 
     let res = (|| -> Result<BackupManifest, String> {
-        let zstd_dec = zstd::stream::read::Decoder::new(stream)
+        let mut zstd_dec = zstd::stream::read::Decoder::new(stream)
             .map_err(|e| format!("zstd decoder init failed: {e}"))?;
+        // Cap decompression window to 32 MiB (2^25) to block zstd memory-exhaustion bombs
+        let _ = zstd_dec.window_log_max(25);
         let mut archive = tar::Archive::new(zstd_dec);
 
         let mut got_simg: Option<(u64, String)> = None;
@@ -539,7 +607,7 @@ pub fn import_abox_backup(
 
         for entry_res in archive.entries().map_err(|e| format!("read .abox tar entries: {e}"))? {
             entry_count += 1;
-            if entry_count > 16 {
+            if entry_count > 4 {
                 return Err("unexpected entry count in .abox archive".into());
             }
             let entry = entry_res.map_err(|e| format!("read .abox tar entry: {e}"))?;
@@ -557,17 +625,43 @@ pub fn import_abox_backup(
                 let (logical, sha) = decode_agsp_into_file(entry, &mut dst_file, true)?;
                 got_simg = Some((logical, sha));
             } else if path == "manifest.json" {
+                if got_manifest.is_some() {
+                    return Err("duplicate manifest.json in .abox archive".into());
+                }
                 if entry.size() > MAX_MANIFEST_BYTES {
                     return Err("manifest.json exceeds 64 KiB cap".into());
                 }
                 let mut raw = Vec::new();
                 entry
-                    .take(MAX_MANIFEST_BYTES)
+                    .take(MAX_MANIFEST_BYTES + 1)
                     .read_to_end(&mut raw)
                     .map_err(|e| format!("read manifest.json: {e}"))?;
+                if raw.len() as u64 > MAX_MANIFEST_BYTES {
+                    return Err("manifest.json exceeded 64 KiB cap".into());
+                }
                 let m: BackupManifest = serde_json::from_slice(&raw)
                     .map_err(|e| format!("parse manifest.json failed: {e}"))?;
                 got_manifest = Some(m);
+            } else {
+                // Fail-Closed immediately on unknown tar entries (blocks hidden 100 GiB CPU-burn junk entries!)
+                return Err(format!("unexpected tar entry '{path}' in .abox archive"));
+            }
+        }
+
+        // Drain remaining tar zero-padding & verify zstd frame checksum cleanly to EOF (prevents App EPIPE!)
+        let mut zstd_dec = archive.into_inner();
+        let mut drain_buf = [0u8; 4096];
+        let mut drained = 0usize;
+        loop {
+            let n = zstd_dec
+                .read(&mut drain_buf)
+                .map_err(|e| format!("zstd frame checksum/EOF verification failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            drained += n;
+            if drained > 64 * 1024 {
+                return Err("excessive trailing data after tar EOF in .abox archive".into());
             }
         }
 
@@ -597,7 +691,6 @@ pub fn import_abox_backup(
                 manifest.rootfs_sha256
             ));
         }
-        // Warn only if restoring x86_64 <-> aarch64 mismatch? Better: reject arch mismatch cleanly!
         if !manifest.arch.is_empty() && manifest.arch != host_arch {
             return Err(format!(
                 "architecture mismatch: backup is '{}', device kernel is '{host_arch}'",
@@ -607,12 +700,11 @@ pub fn import_abox_backup(
         Ok(manifest)
     })();
 
-    drop(dst_file);
-
     match res {
         Ok(manifest) => {
-            if let Err(e) = run_e2fsck(image_path) {
-                if let Ok(f) = OpenOptions::new().write(true).open(image_path) {
+            drop(dst_file);
+            if let Err(e) = run_e2fsck(&canon_str) {
+                if let Ok((f, _)) = open_confined_vault_image(app_data_dir, &canon_str, true) {
                     let _ = f.set_len(0);
                 }
                 return Err(format!("restored ext4 failed e2fsck: {e}"));
@@ -620,10 +712,10 @@ pub fn import_abox_backup(
             Ok(manifest)
         }
         Err(e) => {
-            // Fail-closed: truncate corrupt partial image so it can never be booted
-            if let Ok(f) = OpenOptions::new().write(true).open(image_path) {
-                let _ = f.set_len(0);
-            }
+            // Fail-closed: truncate via already-open O_NOFOLLOW FD (zero TOCTOU reopen!)
+            let _ = dst_file.set_len(0);
+            let _ = dst_file.sync_all();
+            drop(dst_file);
             Err(e)
         }
     }
@@ -632,6 +724,7 @@ pub fn import_abox_backup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
 
     #[test]
     fn agsp_sparse_roundtrip_and_sha256_verify() {
@@ -719,6 +812,31 @@ mod tests {
         oob.extend_from_slice(&4096u64.to_le_bytes()); // offset == logical_size
         oob.extend_from_slice(&16u64.to_le_bytes());
         assert!(decode_agsp_into_file(oob.as_slice(), &mut dst, false).is_err());
+
+        // Overlapping / non-monotonic overwrite bomb MUST be rejected!
+        let mut overlap = Vec::new();
+        overlap.extend_from_slice(b"AGSP");
+        overlap.extend_from_slice(&1u32.to_le_bytes());
+        overlap.extend_from_slice(&8192u64.to_le_bytes());
+        overlap.extend_from_slice(&0u64.to_le_bytes());
+        overlap.extend_from_slice(&4u64.to_le_bytes());
+        overlap.extend_from_slice(b"AAAA");
+        overlap.extend_from_slice(&0u64.to_le_bytes()); // overlaps prev_end=4!
+        overlap.extend_from_slice(&4u64.to_le_bytes());
+        overlap.extend_from_slice(b"BBBB");
+        overlap.extend_from_slice(&AGSP_EOF_SENTINEL.to_le_bytes());
+        overlap.extend_from_slice(&0u64.to_le_bytes());
+        assert!(decode_agsp_into_file(overlap.as_slice(), &mut dst, false).is_err());
+
+        // Unhashed trailing bytes after AGSP EOF sentinel MUST be rejected!
+        let mut trailing = Vec::new();
+        trailing.extend_from_slice(b"AGSP");
+        trailing.extend_from_slice(&1u32.to_le_bytes());
+        trailing.extend_from_slice(&4096u64.to_le_bytes());
+        trailing.extend_from_slice(&AGSP_EOF_SENTINEL.to_le_bytes());
+        trailing.extend_from_slice(&0u64.to_le_bytes());
+        trailing.extend_from_slice(b"TRAILING_JUNK");
+        assert!(decode_agsp_into_file(trailing.as_slice(), &mut dst, false).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
