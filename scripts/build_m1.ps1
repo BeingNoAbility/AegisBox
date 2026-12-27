@@ -43,6 +43,33 @@ Copy-Item "$root\runtime\target\x86_64-linux-android\release\aegis-init" "$x64Di
 Copy-Item "$root\runtime\target\aarch64-linux-android\release\aegis-sudo" "$armDir\libaegis_sudo.so" -Force
 Copy-Item "$root\runtime\target\x86_64-linux-android\release\aegis-sudo" "$x64Dir\libaegis_sudo.so" -Force
 
+# 3. Compile 16KB-aligned C/C++20 native components (aegis-presenter + zero-libc libaegis-sysvshm.so)
+Write-Host ">>> Building 16KB-aligned aegis-presenter (Vulkan AHB + X11) and zero-libc libaegis_sysvshm.so..." -ForegroundColor Cyan
+$ndkBin = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin"
+$cppDir = Join-Path $root 'android\app\src\main\cpp'
+
+# Zero-libc DT_NEEDED-free SysV SHM shim (runs inside musl/glibc Linux containers on CONFIG_SYSVIPC=n GKI!)
+& "$ndkBin\aarch64-linux-android33-clang.cmd" -O2 -shared -fPIC -nostdlib -fno-stack-protector `
+    "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384" "-Wl,--soname,libaegis-sysvshm.so" `
+    "$cppDir\aegis_sysvshm.c" -o "$armDir\libaegis_sysvshm.so"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+& "$ndkBin\x86_64-linux-android33-clang.cmd" -O2 -shared -fPIC -nostdlib -fno-stack-protector `
+    "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384" "-Wl,--soname,libaegis-sysvshm.so" `
+    "$cppDir\aegis_sysvshm.c" -o "$x64Dir\libaegis_sysvshm.so"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# Independent privileged Vulkan AHB + X11 XTEST presenter executable (packaged as jniLibs/<abi>/libaegis_presenter.so)
+& "$ndkBin\aarch64-linux-android33-clang++.cmd" -O2 -std=c++20 -fPIE -pie `
+    "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384" -static-libstdc++ `
+    "$cppDir\aegis_presenter_main.cpp" -landroid -lvulkan -llog -o "$armDir\libaegis_presenter.so"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+& "$ndkBin\x86_64-linux-android33-clang++.cmd" -O2 -std=c++20 -fPIE -pie `
+    "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384" -static-libstdc++ `
+    "$cppDir\aegis_presenter_main.cpp" -landroid -lvulkan -llog -o "$x64Dir\libaegis_presenter.so"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 Write-Host ">>> Building Android Debug APK..." -ForegroundColor Cyan
 if (-not $env:JAVA_HOME) {
     $jdk = Get-ChildItem 'C:\Program Files\Eclipse Adoptium' -Directory | Sort-Object Name -Descending | Select-Object -First 1
@@ -67,6 +94,16 @@ if ($Verify16KB) {
         $bad = $loads | Where-Object { $_ -notmatch '0x4000\s*$' }
         Write-Host ("  ELF 16KB: {0}/{1} -> LOADs={2}, non-16KB={3}" -f $_.Directory.Name, $_.Name, $loads.Count, $bad.Count)
         if ($bad.Count -gt 0) { throw "16KB alignment check failed on $($_.FullName)" }
+        if ($_.Name -eq 'libaegis_sysvshm.so') {
+            $needed = & $readelf -d $_.FullName | Select-String 'NEEDED'
+            Write-Host ("    Zero-libc check: {0}/{1} -> DT_NEEDED={2}" -f $_.Directory.Name, $_.Name, $needed.Count)
+            if ($needed.Count -gt 0) { throw "libaegis_sysvshm.so MUST have zero DT_NEEDED entries!" }
+        }
+        if ($_.Name -eq 'libaegis_presenter.so') {
+            $interp = & $readelf -l $_.FullName | Select-String 'INTERP'
+            Write-Host ("    PIE executable check: {0}/{1} -> INTERP={2}" -f $_.Directory.Name, $_.Name, $interp.Count)
+            if ($interp.Count -eq 0) { throw "libaegis_presenter.so MUST be an executable PIE with PT_INTERP!" }
+        }
     }
     Remove-Item -Recurse -Force $tmpUnzip
 }

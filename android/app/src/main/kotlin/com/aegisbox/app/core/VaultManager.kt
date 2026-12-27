@@ -9,6 +9,7 @@ import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.SecureRandom
 
 data class InstanceConfig(
     val id: Int,
@@ -16,6 +17,8 @@ data class InstanceConfig(
     val distro: String,
     val sizeGb: Int,
     val imagePath: String,
+    val deltaImagePath: String,
+    val hasCheckpoint: Boolean,
     val hostSocketDir: String,
 )
 
@@ -37,6 +40,18 @@ class VaultManager(private val context: Context) {
 
     fun newPtySocketPath(seq: Int): String = File(runRoot, "pty_$seq.sock").absolutePath
 
+    fun displaySocketPath(id: Int): String = File(instanceSocketDir(id), "display.sock").absolutePath
+
+    fun audioSocketPath(id: Int): String = File(instanceSocketDir(id), "pulse.sock").absolutePath
+
+    fun deltaImageFile(id: Int): File = File(instancesRoot, "inst_$id/delta.img")
+
+    fun newSessionToken64(): String {
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
     fun deviceArch(): String {
         val abis = Build.SUPPORTED_64_BIT_ABIS
         return when {
@@ -53,12 +68,15 @@ class VaultManager(private val context: Context) {
             (0 until arr.length()).map { idx ->
                 val o = arr.getJSONObject(idx)
                 val id = o.getInt("id")
+                val deltaFile = deltaImageFile(id)
                 InstanceConfig(
                     id = id,
                     name = o.getString("name"),
                     distro = o.optString("distro", "Alpine Linux"),
                     sizeGb = o.optInt("sizeGb", 4),
                     imagePath = File(instancesRoot, "inst_$id/rootfs.img").absolutePath,
+                    deltaImagePath = deltaFile.absolutePath,
+                    hasCheckpoint = deltaFile.exists() && deltaFile.length() > 0L,
                     hostSocketDir = instanceSocketDir(id).absolutePath,
                 )
             }
@@ -102,10 +120,27 @@ class VaultManager(private val context: Context) {
             distro = distro,
             sizeGb = sizeGb,
             imagePath = imgFile.absolutePath,
+            deltaImagePath = deltaImageFile(nextId).absolutePath,
+            hasCheckpoint = false,
             hostSocketDir = instanceSocketDir(nextId).absolutePath,
         )
         saveConfigs(existing + cfg)
         return cfg
+    }
+
+    /** Allocate App-owned sparse OverlayFS delta.img (native App UID + app_data_file MCS label). */
+    fun allocateCheckpointDelta(id: Int, sizeGb: Int = 2): File {
+        val instDir = File(instancesRoot, "inst_$id").apply { mkdirs() }
+        val delta = File(instDir, "delta.img")
+        RandomAccessFile(delta, "rw").use { raf ->
+            raf.setLength(sizeGb.toLong() * 1024L * 1024L * 1024L)
+        }
+        return delta
+    }
+
+    fun deleteCheckpointDelta(id: Int): Boolean {
+        val f = deltaImageFile(id)
+        return !f.exists() || f.delete()
     }
 
     fun deleteInstanceFiles(id: Int) {

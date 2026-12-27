@@ -232,6 +232,7 @@ $postUninstall = Invoke-AdbRootScript @'
 set -e
 FAIL=0
 if pgrep -f libaegisd.so >/dev/null 2>&1; then echo "LEAK: libaegisd still alive"; FAIL=1; fi
+if pgrep -f libaegis_presenter.so >/dev/null 2>&1; then echo "LEAK: libaegis_presenter still alive"; FAIL=1; fi
 if pgrep -f aegis-init >/dev/null 2>&1; then echo "LEAK: aegis-init still alive"; FAIL=1; fi
 if [ -d /sys/fs/cgroup/aegis ]; then echo "LEAK: /sys/fs/cgroup/aegis exists"; FAIL=1; fi
 for d in /dev/cpuset/aegis /dev/memcg/aegis /dev/cpuctl/aegis; do
@@ -256,7 +257,7 @@ Write-Host "  [PASS] RT8+RT9b-TracelessUninstallWhileRunning: $($postUninstall -
 
 # Test #11: Zero SELinux AVC denials attributable to AegisBox!
 $avcs = Invoke-AdbRootScript @'
-dmesg | grep 'avc: denied' | grep -iE 'aegis|rootfs\.img|ctrl\.sock|pty_|sudo\.sock|u:r:kernel:s0.*app_data_file' || echo "ZERO_AEGIS_AVCS"
+dmesg | grep 'avc: denied' | grep -iE 'aegis|rootfs\.img|delta\.img|ctrl\.sock|display\.sock|pulse\.sock|pty_|sudo\.sock|presenter|sysvshm|Xvfb|X11|u:r:kernel:s0.*app_data_file' || echo "ZERO_AEGIS_AVCS"
 '@
 $avcStr = ($avcs -join "`n").Trim()
 if ($avcStr -ne "ZERO_AEGIS_AVCS") {

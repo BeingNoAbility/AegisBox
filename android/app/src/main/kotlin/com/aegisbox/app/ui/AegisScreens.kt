@@ -1,23 +1,35 @@
 package com.aegisbox.app.ui
 
+import android.content.ClipboardManager
+import android.content.Context
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -42,6 +54,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -51,13 +64,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.aegisbox.app.core.InstanceConfig
 import com.aegisbox.app.core.LiveInstanceStatus
+import com.aegisbox.app.core.NativeDisplayBridge
 
 private val BgDark = Color(0xFF0B0F14)
 private val CardDark = Color(0xFF131A24)
@@ -85,13 +101,19 @@ private val AegisColorScheme = darkColorScheme(
 fun AegisBoxRoot(vm: AegisViewModel) {
     val state by vm.state.collectAsState()
     val context = LocalContext.current
+    var exchangeTargetInstId by remember { mutableStateOf<Int?>(null) }
 
-    val safPicker = rememberLauncherForActivityResult(
+    val safTarPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) {
-            vm.importSafTarball(uri)
-        }
+        if (uri != null) vm.importSafTarball(uri)
+    }
+
+    val safExchangePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val id = exchangeTargetInstId
+        if (uri != null && id != null) vm.sendSafFileToExchange(id, uri)
     }
 
     MaterialTheme(colorScheme = AegisColorScheme) {
@@ -110,7 +132,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                                 fontSize = 19.sp
                             )
                             Text(
-                                "Zero-Kernel-Invasion Hardened Linux Host · M1",
+                                "Zero-Kernel-Invasion Hardened Linux Host · M2a",
                                 color = TextSecondary,
                                 fontSize = 11.sp
                             )
@@ -132,19 +154,25 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         selected = state.selectedTab == 0,
                         onClick = { vm.selectTab(0) },
                         icon = { Text("⬡", fontSize = 18.sp) },
-                        label = { Text("Instances") }
+                        label = { Text("Instances", fontSize = 11.sp) }
                     )
                     NavigationBarItem(
                         selected = state.selectedTab == 1,
                         onClick = { vm.selectTab(1) },
-                        icon = { Text(">_", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) },
-                        label = { Text("Terminal") }
+                        icon = { Text("▣", fontSize = 18.sp) },
+                        label = { Text("Desktop", fontSize = 11.sp) }
                     )
                     NavigationBarItem(
                         selected = state.selectedTab == 2,
                         onClick = { vm.selectTab(2) },
+                        icon = { Text(">_", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) },
+                        label = { Text("Terminal", fontSize = 11.sp) }
+                    )
+                    NavigationBarItem(
+                        selected = state.selectedTab == 3,
+                        onClick = { vm.selectTab(3) },
                         icon = { Text("◈", fontSize = 18.sp) },
-                        label = { Text("Diagnostics") }
+                        label = { Text("Diagnostics", fontSize = 11.sp) }
                     )
                 }
             }
@@ -154,7 +182,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                if (state.busy) {
+                if (state.busy || state.x11Booting) {
                     LinearProgressIndicator(
                         modifier = Modifier.fillMaxWidth(),
                         color = Emerald,
@@ -167,15 +195,24 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         onConnect = { vm.connectDaemon() },
                         onRefresh = { vm.refreshDaemonState() },
                         onQuickAlpine = { vm.quickDeployAlpine() },
-                        onSafImport = { safPicker.launch(arrayOf("*/*")) },
+                        onSafImport = { safTarPicker.launch(arrayOf("*/*")) },
                         onStart = { vm.startInstance(it) },
                         onStop = { vm.stopInstance(it) },
                         onToggleFreeze = { id, frozen -> vm.toggleFreeze(id, frozen) },
                         onTrim = { vm.trimInstance(it) },
                         onDelete = { vm.deleteInstance(it) },
                         onTerminal = { vm.attachTerminal(it) },
+                        onDesktop = { vm.openDesktopTab(it) },
+                        onCreateCheckpoint = { vm.createCheckpoint(it) },
+                        onRollbackCheckpoint = { vm.rollbackCheckpoint(it) },
+                        onCommitCheckpoint = { vm.commitCheckpoint(it) },
+                        onSendSafFile = { id ->
+                            exchangeTargetInstId = id
+                            safExchangePicker.launch(arrayOf("*/*"))
+                        }
                     )
-                    1 -> TerminalTab(
+                    1 -> DesktopTab(vm = vm, state = state)
+                    2 -> TerminalTab(
                         state = state,
                         onSend = { vm.sendTerminalBytes(it) },
                         onClear = { vm.clearTerminal() }
@@ -207,6 +244,11 @@ private fun DashboardTab(
     onTrim: (Int) -> Unit,
     onDelete: (Int) -> Unit,
     onTerminal: (Int) -> Unit,
+    onDesktop: (Int) -> Unit,
+    onCreateCheckpoint: (InstanceConfig) -> Unit,
+    onRollbackCheckpoint: (InstanceConfig) -> Unit,
+    onCommitCheckpoint: (InstanceConfig) -> Unit,
+    onSendSafFile: (Int) -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -282,12 +324,18 @@ private fun DashboardTab(
                 cfg = cfg,
                 live = state.liveStatuses[cfg.id],
                 daemonConnected = state.daemonConnected,
+                busy = state.busy,
                 onStart = { onStart(cfg) },
                 onStop = { onStop(cfg.id) },
                 onToggleFreeze = { frozen -> onToggleFreeze(cfg.id, frozen) },
                 onTrim = { onTrim(cfg.id) },
                 onDelete = { onDelete(cfg.id) },
                 onTerminal = { onTerminal(cfg.id) },
+                onDesktop = { onDesktop(cfg.id) },
+                onCreateCheckpoint = { onCreateCheckpoint(cfg) },
+                onRollbackCheckpoint = { onRollbackCheckpoint(cfg) },
+                onCommitCheckpoint = { onCommitCheckpoint(cfg) },
+                onSendSafFile = { onSendSafFile(cfg.id) },
             )
         }
     }
@@ -298,12 +346,18 @@ private fun InstanceCard(
     cfg: InstanceConfig,
     live: LiveInstanceStatus?,
     daemonConnected: Boolean,
+    busy: Boolean,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onToggleFreeze: (Boolean) -> Unit,
     onTrim: () -> Unit,
     onDelete: () -> Unit,
     onTerminal: () -> Unit,
+    onDesktop: () -> Unit,
+    onCreateCheckpoint: () -> Unit,
+    onRollbackCheckpoint: () -> Unit,
+    onCommitCheckpoint: () -> Unit,
+    onSendSafFile: () -> Unit,
 ) {
     val running = live != null
     val frozen = live?.state == "Frozen"
@@ -318,7 +372,7 @@ private fun InstanceCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(Modifier.weight(1f)) {
                     Text(cfg.name, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TextPrimary)
                     Text(
                         "${cfg.distro} · Sparse ext4 ${cfg.sizeGb}GB · UID ${60000 + cfg.id}",
@@ -326,26 +380,33 @@ private fun InstanceCard(
                         fontSize = 12.sp
                     )
                 }
-                StatusPill(
-                    text = live?.state?.uppercase() ?: "STOPPED",
-                    color = when {
-                        frozen -> Amber
-                        running -> Emerald
-                        else -> TextSecondary
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (cfg.hasCheckpoint) {
+                        StatusPill("OVERLAY SNAPSHOT", Amber)
                     }
-                )
+                    StatusPill(
+                        text = live?.state?.uppercase() ?: "STOPPED",
+                        color = when {
+                            frozen -> Amber
+                            running -> Emerald
+                            else -> TextSecondary
+                        }
+                    )
+                }
             }
 
             if (live != null) {
                 val memMb = live.memoryBytes / (1024 * 1024)
                 Text(
-                    "Tasks: ${live.taskCount} · RAM: ${memMb} MiB · Tier: ${live.securityTier}",
+                    "Tasks: ${live.taskCount} · RAM: ${memMb} MiB · Tier: ${live.securityTier}" +
+                        if (live.overlayActive) " · OverlayFS" else "",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
                     color = CyanAccent
                 )
             }
 
+            // Primary runtime actions
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -353,20 +414,32 @@ private fun InstanceCard(
                 if (!running) {
                     Button(
                         onClick = onStart,
-                        enabled = daemonConnected,
+                        enabled = daemonConnected && !busy,
                         colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark)
                     ) {
                         Text("Start", fontWeight = FontWeight.Bold)
                     }
-                    OutlinedButton(onClick = onDelete) {
+                    OutlinedButton(onClick = onDelete, enabled = !busy) {
                         Text("Delete", color = Crimson)
                     }
                 } else {
+                    Button(
+                        onClick = onDesktop,
+                        colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark)
+                    ) {
+                        Text("Desktop", fontWeight = FontWeight.Bold)
+                    }
                     Button(
                         onClick = onTerminal,
                         colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgDark)
                     ) {
                         Text("Terminal", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(onClick = onStop) {
+                        Text("Stop", color = Crimson)
+                    }
+                    OutlinedButton(onClick = onSendSafFile, enabled = !busy) {
+                        Text("Send File")
                     }
                     OutlinedButton(onClick = { onToggleFreeze(frozen) }) {
                         Text(if (frozen) "Thaw" else "Freeze")
@@ -374,10 +447,329 @@ private fun InstanceCard(
                     OutlinedButton(onClick = onTrim) {
                         Text("fstrim")
                     }
-                    OutlinedButton(onClick = onStop) {
-                        Text("Stop", color = Crimson)
+                }
+            }
+
+            // Single-layer OverlayFS Checkpoint row
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (!cfg.hasCheckpoint) {
+                    OutlinedButton(
+                        onClick = onCreateCheckpoint,
+                        enabled = daemonConnected && !busy,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Create OverlayFS Checkpoint", fontSize = 11.sp, color = Amber)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onRollbackCheckpoint,
+                        enabled = daemonConnected && !busy,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Rollback (1s)", fontSize = 11.sp, color = Crimson)
+                    }
+                    OutlinedButton(
+                        onClick = onCommitCheckpoint,
+                        enabled = daemonConnected && !busy,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Commit Snapshot", fontSize = 11.sp, color = Emerald)
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesktopTab(vm: AegisViewModel, state: AegisUiState) {
+    val context = LocalContext.current
+    val instId = state.desktopInstanceId ?: state.liveStatuses.keys.firstOrNull()
+    var imeInput by remember { mutableStateOf("") }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (state.activeExternalDisplayId == null) {
+                vm.detachDesktopSurface()
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+            .padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // HUD header card: GPU Track, FPS, X11 Desktop launch, AAudio test, External DP Monitor
+        Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(12.dp)) {
+            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = state.desktopStatus,
+                    color = TextPrimary,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StatusPill(state.gpuTrackLabel, if (state.desktopConnected) Emerald else Amber)
+                    StatusPill("${state.desktopFps} FPS · ${state.desktopTotalFrames}f", CyanAccent)
+                    StatusPill(if (state.touchpadMode) "TRACKPAD" else "TOUCH", CyanAccent)
+                    if (state.audioBytesPlayed > 0) {
+                        StatusPill("AAudio ${state.audioBytesPlayed / 1024}KB", Emerald)
+                    }
+                }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Button(
+                        onClick = { instId?.let { vm.launchRealX11Desktop(it) } },
+                        enabled = instId != null && !state.x11Booting,
+                        colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text("Start X11 Desktop", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { vm.toggleTouchpadMode() },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(if (state.touchpadMode) "Touch Mode" else "Trackpad", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { instId?.let { vm.testContainerAudio(it) } },
+                        enabled = instId != null,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Test AAudio", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                            if (!clip.isNullOrEmpty()) vm.sendDesktopText(clip)
+                        },
+                        enabled = state.desktopConnected,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Paste Clipboard", fontSize = 12.sp)
+                    }
+                    state.externalMonitors.forEach { mon ->
+                        val active = state.activeExternalDisplayId == mon.displayId
+                        Button(
+                            onClick = { vm.toggleExternalMonitor(context, mon.displayId) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (active) Amber else CyanAccent,
+                                contentColor = BgDark
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                if (active) "Disconnect DP" else "DP ${mon.width}x${mon.height}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Main Zero-Copy ASurfaceControl SurfaceView (or Full-Screen Precision Trackpad when projecting to DP!)
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .background(TerminalBg, RoundedCornerShape(10.dp))
+                .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(10.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            if (instId == null) {
+                Text(
+                    "Start a Linux instance on the Instances tab first.",
+                    color = TextSecondary,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp
+                )
+            } else if (state.activeExternalDisplayId != null) {
+                // Phone screen becomes a full-screen multi-touch precision trackpad while external DP shows desktop!
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onTap = { vm.sendPointerClick(1) },
+                                onLongPress = { vm.sendPointerClick(3) }
+                            )
+                        }
+                        .pointerInput(Unit) {
+                            detectDragGestures { change, dragAmount ->
+                                change.consume()
+                                vm.sendPointerRelative(dragAmount.x, dragAmount.y)
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "USB-C DP External Monitor Active\nSlide anywhere to move cursor · Tap = Left Click · Long Press = Right Click\nCursor: (${state.pointerX}, ${state.pointerY})",
+                        color = CyanAccent,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp
+                    )
+                }
+            } else {
+                BoxWithConstraints(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    // Fit the largest 16:9 SurfaceView strictly inside available box (never overlaps IME/buttons!)
+                    val aspect = 16f / 9f
+                    val fitW = if (maxWidth / aspect <= maxHeight) maxWidth else maxHeight * aspect
+                    val fitH = fitW / aspect
+                    AndroidView(
+                        modifier = Modifier.size(fitW, fitH),
+                        factory = { ctx ->
+                        SurfaceView(ctx).apply {
+                            isFocusable = true
+                            isFocusableInTouchMode = true
+                            holder.addCallback(object : SurfaceHolder.Callback {
+                                override fun surfaceCreated(holder: SurfaceHolder) {
+                                    vm.attachDesktopSurface(instId, holder.surface, 1280, 720, testPattern = false)
+                                }
+
+                                override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {}
+
+                                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                    vm.detachDesktopSurface()
+                                }
+                            })
+                            var lastX = 0f
+                            var lastY = 0f
+                            setOnTouchListener { v, ev ->
+                                v.requestFocus()
+                                val tpMode = vm.state.value.touchpadMode
+                                val vw = v.width.coerceAtLeast(1)
+                                val vh = v.height.coerceAtLeast(1)
+                                when (ev.actionMasked) {
+                                    MotionEvent.ACTION_DOWN -> {
+                                        lastX = ev.x
+                                        lastY = ev.y
+                                        if (!tpMode) {
+                                            val dx = (ev.x * vm.state.value.desktopWidth / vw).toInt()
+                                            val dy = (ev.y * vm.state.value.desktopHeight / vh).toInt()
+                                            vm.sendPointerAbsolute(dx, dy)
+                                            vm.sendPointerButton(1, true)
+                                        }
+                                    }
+                                    MotionEvent.ACTION_MOVE -> {
+                                        if (tpMode) {
+                                            vm.sendPointerRelative(ev.x - lastX, ev.y - lastY)
+                                            lastX = ev.x
+                                            lastY = ev.y
+                                        } else {
+                                            val dx = (ev.x * vm.state.value.desktopWidth / vw).toInt()
+                                            val dy = (ev.y * vm.state.value.desktopHeight / vh).toInt()
+                                            vm.sendPointerAbsolute(dx, dy)
+                                        }
+                                    }
+                                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                        if (!tpMode) {
+                                            vm.sendPointerButton(1, false)
+                                        } else if (ev.eventTime - ev.downTime < 180) {
+                                            vm.sendPointerClick(1)
+                                        }
+                                    }
+                                }
+                                true
+                            }
+                            setOnCapturedPointerListener { _, ev ->
+                                if (ev.actionMasked == MotionEvent.ACTION_MOVE) {
+                                    vm.sendPointerRelative(ev.x, ev.y)
+                                } else if (ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
+                                    vm.sendPointerButton(1, true)
+                                } else if (ev.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE) {
+                                    vm.sendPointerButton(1, false)
+                                }
+                                true
+                            }
+                            setOnKeyListener { _, _, keyEvent ->
+                                val sym = NativeDisplayBridge.androidKeyToX11KeySym(keyEvent)
+                                if (sym != null) {
+                                    when (keyEvent.action) {
+                                        KeyEvent.ACTION_DOWN -> vm.sendX11KeySym(sym, true)
+                                        KeyEvent.ACTION_UP -> vm.sendX11KeySym(sym, false)
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                    }
+                )
+                }
+            }
+        }
+
+        // Virtual workstation shortcut bar + mouse buttons
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf(
+                "L-Click" to { vm.sendPointerClick(1) },
+                "R-Click" to { vm.sendPointerClick(3) },
+                "Wheel+" to { vm.sendPointerClick(4) },
+                "Wheel-" to { vm.sendPointerClick(5) },
+                "ESC" to { vm.tapX11KeySym(0xFF1B) },
+                "TAB" to { vm.tapX11KeySym(0xFF09) },
+                "ENTER" to { vm.tapX11KeySym(0xFF0D) },
+                "CTRL+C" to {
+                    vm.sendX11KeySym(0xFFE3, true)
+                    vm.tapX11KeySym('c'.code)
+                    vm.sendX11KeySym(0xFFE3, false)
+                },
+                "SUPER" to { vm.tapX11KeySym(0xFFEB) },
+            ).forEach { (label, act) ->
+                OutlinedButton(
+                    onClick = act,
+                    enabled = state.desktopConnected,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(label, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                }
+            }
+        }
+
+        // Android IME text bridge -> X11 XTEST
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = imeInput,
+                onValueChange = { imeInput = it },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                placeholder = { Text("Type text to X11 (IME bridge)...", fontFamily = FontFamily.Monospace, fontSize = 12.sp) }
+            )
+            Button(
+                onClick = {
+                    vm.sendDesktopText(imeInput + "\n")
+                    imeInput = ""
+                },
+                enabled = state.desktopConnected,
+                colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark)
+            ) {
+                Text("Send", fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -439,7 +831,6 @@ private fun TerminalTab(
             )
         }
 
-        // Extra-keys bar
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -504,7 +895,7 @@ private fun DiagnosticsTab(
     ) {
         Card(colors = CardDefaults.cardColors(containerColor = CardDark)) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Red-Line Security Self-Check", fontWeight = FontWeight.Bold, color = TextPrimary)
+                Text("Red-Line Security & M2a Self-Check", fontWeight = FontWeight.Bold, color = TextPrimary)
                 Button(
                     onClick = { runningId?.let(onRunSelfTest) },
                     enabled = runningId != null,
@@ -546,7 +937,7 @@ private fun DiagnosticsTab(
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("One-Click Traceless Uninstall (Red Line #3)", fontWeight = FontWeight.Bold, color = Crimson)
                 Text(
-                    "Stops all containers via cgroup.kill, removes v2/v1 cgroup slices, exits aegisd (releasing AUTOCLEAR loops), erases private vault/, and opens Android Uninstall. Zero system/module traces left.",
+                    "Stops all containers & presenter via cgroup.kill, removes v2/v1 cgroup slices, exits aegisd (releasing AUTOCLEAR loops), erases private vault/, and opens Android Uninstall. Zero system/module traces left.",
                     color = TextSecondary,
                     fontSize = 12.sp
                 )

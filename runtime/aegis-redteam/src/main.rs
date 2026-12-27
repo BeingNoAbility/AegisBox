@@ -228,11 +228,13 @@ mod runner {
                 id: 1,
                 name: "rt-main".into(),
                 image_path: img1.clone(),
+                overlay_delta_path: None,
                 host_socket_dir: ct1_sock_dir.clone(),
                 memory_limit_mb: Some(512),
                 enable_gpu_passthrough: false,
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
+                audio_token: None,
             }))
             .expect("start_instance");
         assert!(matches!(start_r, ControlResponse::Ok { .. }), "start failed: {start_r:?}");
@@ -262,6 +264,43 @@ mod runner {
             "BASE-LaneB-NonSuidSudo",
             r_sudo.exit_code == 0 && r_sudo.stdout.contains("uid=0"),
             format!("rc={} out={} err={}", r_sudo.exit_code, r_sudo.stdout.trim(), r_sudo.stderr.trim()),
+        );
+
+        // M2a: Zero-libc DT_NEEDED-free libaegis-sysvshm.so preload check inside container
+        let r_shm = client
+            .exec(
+                1,
+                false,
+                &shell_bin,
+                "test -f /run/aegis/bin/libaegis-sysvshm.so && LD_PRELOAD=/run/aegis/bin/libaegis-sysvshm.so true && echo SHM_SHIM_OK",
+            )
+            .expect("sysvshm check");
+        assert_pass(
+            &mut results,
+            "M2A-ZeroLibcSysvShmPreload",
+            r_shm.exit_code == 0 && r_shm.stdout.contains("SHM_SHIM_OK"),
+            format!("rc={} out={} err={}", r_shm.exit_code, r_shm.stdout.trim(), r_shm.stderr.trim()),
+        );
+
+        // M2a: SAF Exchange copy into /home/aegis/Exchange (UID 60001 owned, zero /sdcard!)
+        let host_xchg = format!("{work_dir}/host_sample.txt");
+        fs::write(&host_xchg, b"AEGIS_SAF_EXCHANGE_M2A_OK\n").expect("write host_sample");
+        let r_xchg_rpc = client
+            .rpc(&ControlRequest::CopyExchangeFile {
+                id: 1,
+                host_src_path: host_xchg.clone(),
+                guest_filename: "sample_m2a.txt".into(),
+            })
+            .expect("copy_exchange_file rpc");
+        let r_xchg_read = client
+            .exec(1, false, &shell_bin, "cat /home/aegis/Exchange/sample_m2a.txt 2>&1")
+            .expect("read exchange");
+        assert_pass(
+            &mut results,
+            "M2A-SafExchangeToHomeDir",
+            matches!(r_xchg_rpc, ControlResponse::Ok { .. })
+                && r_xchg_read.stdout.contains("AEGIS_SAF_EXCHANGE_M2A_OK"),
+            format!("rpc_ok={} content={}", matches!(r_xchg_rpc, ControlResponse::Ok { .. }), r_xchg_read.stdout.trim()),
         );
 
         // Red-Team #2: Lane B /proc boundary (zero u0_a* apps visible; /proc/<aegisd>/mem write denied; /proc/1/root blocked)
@@ -421,6 +460,118 @@ mod runner {
             println!(">>> Saved portable ext4 -b 4096 image to {dst_keep}");
         }
 
+        // M2a: Single-layer OverlayFS Checkpoint -> 1s Rollback -> Cold Commit (pure ext4 lower + ext4 upper!)
+        let delta1 = format!("{work_dir}/delta1.img");
+        make_sparse_file(&delta1, 128 * 1024 * 1024).expect("make delta1");
+        let r_ck1 = client
+            .rpc(&ControlRequest::CreateCheckpoint {
+                delta_path: delta1.clone(),
+                label: "aegisd1".into(),
+            })
+            .expect("create_checkpoint 1");
+        let s_ov1 = client
+            .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                id: 1,
+                name: "rt-ov-rollback".into(),
+                image_path: img1.clone(),
+                overlay_delta_path: Some(delta1.clone()),
+                host_socket_dir: ct1_sock_dir.clone(),
+                memory_limit_mb: Some(512),
+                enable_gpu_passthrough: false,
+                app_dns_port: None,
+                helper_bin_dir: helper_dir.clone(),
+                audio_token: None,
+            }))
+            .expect("start overlay 1");
+        let ov1_active = matches!(
+            &s_ov1,
+            ControlResponse::Ok { instances: Some(v), .. } if v.first().map(|i| i.overlay_active).unwrap_or(false)
+        );
+        let _ = client.exec(1, true, &shell_bin, "echo EPHEMERAL_DATA > /etc/aegis_ov_rollback_test");
+        let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop ov 1");
+        let _ = fs::remove_file(&delta1); // Instant 1-second rollback!
+        let _ = client
+            .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                id: 1,
+                name: "rt-post-rollback".into(),
+                image_path: img1.clone(),
+                overlay_delta_path: None,
+                host_socket_dir: ct1_sock_dir.clone(),
+                memory_limit_mb: Some(512),
+                enable_gpu_passthrough: false,
+                app_dns_port: None,
+                helper_bin_dir: helper_dir.clone(),
+                audio_token: None,
+            }))
+            .expect("start post rollback");
+        let r_rb = client
+            .exec(1, false, &shell_bin, "test -f /etc/aegis_ov_rollback_test && echo LEAKED || echo ROLLBACK_CLEAN")
+            .expect("verify rollback");
+        let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop post rollback");
+        assert_pass(
+            &mut results,
+            "M2A-OverlayFsInstantRollback",
+            matches!(r_ck1, ControlResponse::Ok { .. }) && ov1_active && r_rb.stdout.contains("ROLLBACK_CLEAN"),
+            format!("overlay_active={ov1_active} check={}", r_rb.stdout.trim()),
+        );
+
+        let delta2 = format!("{work_dir}/delta2.img");
+        make_sparse_file(&delta2, 128 * 1024 * 1024).expect("make delta2");
+        let _ = client
+            .rpc(&ControlRequest::CreateCheckpoint {
+                delta_path: delta2.clone(),
+                label: "aegisd2".into(),
+            })
+            .expect("create_checkpoint 2");
+        let _ = client
+            .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                id: 1,
+                name: "rt-ov-commit".into(),
+                image_path: img1.clone(),
+                overlay_delta_path: Some(delta2.clone()),
+                host_socket_dir: ct1_sock_dir.clone(),
+                memory_limit_mb: Some(512),
+                enable_gpu_passthrough: false,
+                app_dns_port: None,
+                helper_bin_dir: helper_dir.clone(),
+                audio_token: None,
+            }))
+            .expect("start ov commit");
+        let _ = client.exec(1, true, &shell_bin, "echo COMMITTED_OK > /etc/aegis_ov_committed_test");
+        let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop ov commit");
+        let r_cm = client
+            .rpc(&ControlRequest::CommitCheckpoint {
+                id: 1,
+                image_path: img1.clone(),
+                delta_path: delta2.clone(),
+            })
+            .expect("commit_checkpoint");
+        let _ = fs::remove_file(&delta2);
+        let _ = client
+            .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                id: 1,
+                name: "rt-post-commit".into(),
+                image_path: img1.clone(),
+                overlay_delta_path: None,
+                host_socket_dir: ct1_sock_dir.clone(),
+                memory_limit_mb: Some(512),
+                enable_gpu_passthrough: false,
+                app_dns_port: None,
+                helper_bin_dir: helper_dir.clone(),
+                audio_token: None,
+            }))
+            .expect("start post commit");
+        let r_cm_chk = client
+            .exec(1, false, &shell_bin, "cat /etc/aegis_ov_committed_test 2>&1")
+            .expect("verify commit");
+        let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop post commit");
+        assert_pass(
+            &mut results,
+            "M2A-OverlayFsColdCommit",
+            matches!(r_cm, ControlResponse::Ok { .. }) && r_cm_chk.stdout.contains("COMMITTED_OK"),
+            format!("commit_ok={} content={}", matches!(r_cm, ControlResponse::Ok { .. }), r_cm_chk.stdout.trim()),
+        );
+
         // Red-Team #1 & #7: Disposable container for `rm -rf /* --no-preserve-root` AND ENOSPC disk bound!
         let img2 = format!("{work_dir}/destroy.img");
         make_sparse_file(&img2, 128 * 1024 * 1024).expect("make sparse 128MB");
@@ -439,11 +590,13 @@ mod runner {
                 id: 2,
                 name: "rt-destroy".into(),
                 image_path: img2.clone(),
+                overlay_delta_path: None,
                 host_socket_dir: ct2_sock_dir.clone(),
                 memory_limit_mb: Some(256),
                 enable_gpu_passthrough: false,
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
+                audio_token: None,
             }))
             .expect("start inst 2");
         assert!(matches!(s2, ControlResponse::Ok { .. }), "start 2 failed: {s2:?}");

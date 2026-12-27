@@ -335,6 +335,310 @@ pub fn mount_ext4_loop(dev_path: &str, target_dir: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Mount ext4 image read-only (used for single-layer OverlayFS `base.img` lowerdir).
+pub fn mount_ext4_loop_ro(dev_path: &str, target_dir: &str) -> Result<(), String> {
+    let src = CString::new(dev_path).unwrap();
+    let dst = CString::new(target_dir).unwrap();
+    let fstype = CString::new("ext4").unwrap();
+    let data = CString::new("noload").unwrap();
+
+    let rc = unsafe {
+        libc::mount(
+            src.as_ptr(),
+            dst.as_ptr(),
+            fstype.as_ptr(),
+            libc::MS_RDONLY | libc::MS_NOATIME,
+            data.as_ptr() as *const libc::c_void,
+        )
+    };
+    if rc != 0 {
+        let rc2 = unsafe {
+            libc::mount(
+                src.as_ptr(),
+                dst.as_ptr(),
+                fstype.as_ptr(),
+                libc::MS_RDONLY | libc::MS_NOATIME,
+                std::ptr::null(),
+            )
+        };
+        if rc2 != 0 {
+            return Err(format!(
+                "mount ext4 RO {dev_path} -> {target_dir} failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Format an App-created sparse `delta.img` (`ext4 -b 4096`) and initialize `upper/` + `work/`
+/// inside a private Mount NS so zero mounts leak to Android host.
+pub fn prepare_overlay_delta(delta_path: &str, label: &str) -> Result<(), String> {
+    format_ext4_image(delta_path, label)?;
+
+    let mut pipe_fds = [0i32; 2];
+    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err("pipe2 failed".into());
+    }
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        unsafe {
+            libc::close(pipe_fds[0]);
+            libc::close(pipe_fds[1]);
+        }
+        return Err("fork prepare_overlay_delta failed".into());
+    }
+    if pid == 0 {
+        unsafe { libc::close(pipe_fds[0]); }
+        let res = (|| -> Result<(), String> {
+            isolate_private_staging_mnt()?;
+            let mnt = "/mnt/ov_init";
+            fs::create_dir_all(mnt).map_err(|e| format!("mkdir ov_init: {e}"))?;
+            let (loop_fd, dev_path) = attach_loop_autoclear(delta_path)?;
+            mount_ext4_loop(&dev_path, mnt)?;
+            unsafe { libc::close(loop_fd); }
+            fs::create_dir_all(format!("{mnt}/upper")).map_err(|e| format!("mkdir upper: {e}"))?;
+            fs::create_dir_all(format!("{mnt}/work")).map_err(|e| format!("mkdir work: {e}"))?;
+            unsafe { libc::sync(); }
+            let mnt_c = CString::new(mnt).unwrap();
+            let _ = unsafe { libc::umount2(mnt_c.as_ptr(), 0) };
+            restore_parent_selinux_context(delta_path);
+            Ok(())
+        })();
+        let msg = match res {
+            Ok(()) => "OK".to_string(),
+            Err(e) => format!("ERR:{e}"),
+        };
+        unsafe {
+            let _ = libc::write(pipe_fds[1], msg.as_ptr() as *const libc::c_void, msg.len());
+            libc::close(pipe_fds[1]);
+            libc::_exit(if msg == "OK" { 0 } else { 1 });
+        }
+    }
+    read_child_pipe_result(pid, pipe_fds[0], pipe_fds[1])
+}
+
+/// Cold-merge a single-layer OverlayFS `delta.img` (`upper/`) into `base.img` inside a private Mount NS,
+/// honoring Linux OverlayFS whiteouts (0/0 char devices) and opaque directory xattrs (`trusted.overlay.opaque`).
+pub fn commit_overlay_delta(base_image_path: &str, delta_path: &str) -> Result<(), String> {
+    check_host_data_reserve()?;
+    if !Path::new(base_image_path).exists() {
+        return Err(format!("base image not found: {base_image_path}"));
+    }
+    if !Path::new(delta_path).exists() {
+        return Err(format!("delta image not found: {delta_path}"));
+    }
+
+    let mut pipe_fds = [0i32; 2];
+    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err("pipe2 failed".into());
+    }
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        unsafe {
+            libc::close(pipe_fds[0]);
+            libc::close(pipe_fds[1]);
+        }
+        return Err("fork commit_overlay_delta failed".into());
+    }
+    if pid == 0 {
+        unsafe { libc::close(pipe_fds[0]); }
+        let res = (|| -> Result<(), String> {
+            isolate_private_staging_mnt()?;
+            let base_mnt = "/mnt/ov_base";
+            let delta_mnt = "/mnt/ov_delta";
+            fs::create_dir_all(base_mnt).map_err(|e| format!("mkdir ov_base: {e}"))?;
+            fs::create_dir_all(delta_mnt).map_err(|e| format!("mkdir ov_delta: {e}"))?;
+
+            let (b_fd, b_dev) = attach_loop_autoclear(base_image_path)?;
+            mount_ext4_loop(&b_dev, base_mnt)?;
+            unsafe { libc::close(b_fd); }
+
+            let (d_fd, d_dev) = attach_loop_autoclear(delta_path)?;
+            mount_ext4_loop_ro(&d_dev, delta_mnt)?;
+            unsafe { libc::close(d_fd); }
+
+            let upper_root = Path::new(delta_mnt).join("upper");
+            if upper_root.is_dir() {
+                merge_overlay_dir(&upper_root, Path::new(base_mnt))?;
+            }
+
+            unsafe { libc::sync(); }
+            let dm_c = CString::new(delta_mnt).unwrap();
+            let bm_c = CString::new(base_mnt).unwrap();
+            let _ = unsafe { libc::umount2(dm_c.as_ptr(), 0) };
+            let _ = unsafe { libc::umount2(bm_c.as_ptr(), 0) };
+            restore_parent_selinux_context(base_image_path);
+            restore_parent_selinux_context(delta_path);
+            Ok(())
+        })();
+        let msg = match res {
+            Ok(()) => "OK".to_string(),
+            Err(e) => format!("ERR:{e}"),
+        };
+        unsafe {
+            let _ = libc::write(pipe_fds[1], msg.as_ptr() as *const libc::c_void, msg.len());
+            libc::close(pipe_fds[1]);
+            libc::_exit(if msg == "OK" { 0 } else { 1 });
+        }
+    }
+    read_child_pipe_result(pid, pipe_fds[0], pipe_fds[1])
+}
+
+fn isolate_private_staging_mnt() -> Result<(), String> {
+    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+        return Err(format!("unshare(CLONE_NEWNS) failed: {}", std::io::Error::last_os_error()));
+    }
+    let root_c = CString::new("/").unwrap();
+    if unsafe {
+        libc::mount(
+            std::ptr::null(),
+            root_c.as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err("mount MS_PRIVATE failed".into());
+    }
+    let tmpfs_c = CString::new("tmpfs").unwrap();
+    let stage_c = CString::new("/mnt").unwrap();
+    if unsafe {
+        libc::mount(
+            tmpfs_c.as_ptr(),
+            stage_c.as_ptr(),
+            tmpfs_c.as_ptr(),
+            0,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(format!("mount staging tmpfs failed: {}", std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn read_child_pipe_result(pid: i32, rd: RawFd, wr: RawFd) -> Result<(), String> {
+    unsafe { libc::close(wr); }
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 512];
+    loop {
+        let n = unsafe { libc::read(rd, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len()) };
+        if n <= 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n as usize]);
+    }
+    unsafe { libc::close(rd); }
+    let mut status: libc::c_int = 0;
+    let _ = unsafe { libc::waitpid(pid, &mut status, 0) };
+    let msg = String::from_utf8_lossy(&buf).to_string();
+    if msg == "OK" {
+        Ok(())
+    } else {
+        Err(msg.strip_prefix("ERR:").unwrap_or(&msg).to_string())
+    }
+}
+
+fn is_opaque_overlay_dir(path: &Path) -> bool {
+    let p = match path.to_str().and_then(|s| CString::new(s).ok()) {
+        Some(c) => c,
+        None => return false,
+    };
+    let mut buf = [0u8; 8];
+    for attr in ["trusted.overlay.opaque", "user.overlay.opaque"] {
+        let a = CString::new(attr).unwrap();
+        let n = unsafe {
+            libc::lgetxattr(
+                p.as_ptr(),
+                a.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        if n == 1 && buf[0] == b'y' {
+            return true;
+        }
+    }
+    false
+}
+
+fn merge_overlay_dir(upper: &Path, base: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let entries = fs::read_dir(upper).map_err(|e| format!("read_dir {}: {e}", upper.display()))?;
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let src = ent.path();
+        let dst = base.join(&name);
+        let meta = match fs::symlink_metadata(&src) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let ft = meta.file_type();
+
+        // Linux OverlayFS whiteout: character device with major=0, minor=0 -> delete target in base!
+        if ft.is_char_device() && meta.rdev() == 0 {
+            if let Ok(dm) = fs::symlink_metadata(&dst) {
+                if dm.is_dir() {
+                    let _ = fs::remove_dir_all(&dst);
+                } else {
+                    let _ = fs::remove_file(&dst);
+                }
+            }
+            continue;
+        }
+
+        if ft.is_dir() {
+            if is_opaque_overlay_dir(&src) && dst.exists() {
+                let _ = fs::remove_dir_all(&dst);
+            }
+            if let Ok(dm) = fs::symlink_metadata(&dst) {
+                if !dm.is_dir() {
+                    let _ = fs::remove_file(&dst);
+                }
+            }
+            fs::create_dir_all(&dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+            apply_owner_mode(&dst, meta.uid(), meta.gid(), meta.mode(), false);
+            merge_overlay_dir(&src, &dst)?;
+        } else if ft.is_symlink() {
+            if let Ok(dm) = fs::symlink_metadata(&dst) {
+                if dm.is_dir() {
+                    let _ = fs::remove_dir_all(&dst);
+                } else {
+                    let _ = fs::remove_file(&dst);
+                }
+            }
+            if let Ok(target) = fs::read_link(&src) {
+                let _ = std::os::unix::fs::symlink(&target, &dst);
+                apply_owner_mode(&dst, meta.uid(), meta.gid(), meta.mode(), true);
+            }
+        } else if ft.is_file() {
+            if let Ok(dm) = fs::symlink_metadata(&dst) {
+                if dm.is_dir() {
+                    let _ = fs::remove_dir_all(&dst);
+                } else {
+                    let _ = fs::remove_file(&dst);
+                }
+            }
+            fs::copy(&src, &dst).map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+            apply_owner_mode(&dst, meta.uid(), meta.gid(), meta.mode(), false);
+        }
+    }
+    Ok(())
+}
+
+fn apply_owner_mode(path: &Path, uid: u32, gid: u32, mode: u32, is_symlink: bool) {
+    if let Some(c) = path.to_str().and_then(|s| CString::new(s).ok()) {
+        unsafe {
+            let _ = libc::lchown(c.as_ptr(), uid, gid);
+            if !is_symlink {
+                let _ = libc::chmod(c.as_ptr(), (mode & 0o7777) as _);
+            }
+        }
+    }
+}
+
 /// Issue FITRIM ioctl on a mounted ext4 filesystem to punch holes back to host F2FS.
 pub fn fstrim_path(mount_path: &str) -> Result<u64, String> {
     let f = OpenOptions::new()
@@ -515,6 +819,7 @@ fn extract_child_in_private_ns(
         "etc",
         "usr/local/bin",
         &format!("home/{user}"),
+        &format!("home/{user}/Exchange"),
     ] {
         let _ = fs::create_dir_all(format!("{mnt}/{rel}"));
     }
@@ -525,10 +830,12 @@ fn extract_child_in_private_ns(
         let _ = libc::chmod(tmp_c.as_ptr(), 0o1777);
     }
 
-    // Own /home/<user> by UID/GID 60000+inst_id
-    let home_c = CString::new(format!("{mnt}/home/{user}")).unwrap();
-    unsafe {
-        let _ = libc::chown(home_c.as_ptr(), uid, uid);
+    // Own /home/<user> and /home/<user>/Exchange by UID/GID 60000+inst_id
+    for p in [format!("{mnt}/home/{user}"), format!("{mnt}/home/{user}/Exchange")] {
+        let c = CString::new(p).unwrap();
+        unsafe {
+            let _ = libc::chown(c.as_ptr(), uid, uid);
+        }
     }
 
     // Write /etc/resolv.conf pointing to aegisd's 127.0.53.1 (avoids Clash/AdGuard 127.0.0.1:53!)

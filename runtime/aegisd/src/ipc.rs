@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use crate::container::{verify_peer_uid, ContainerRuntime};
 use crate::dns_fwd::DnsForwarder;
-use crate::storage::{extract_rootfs_into_image, format_ext4_image};
+use crate::storage::{
+    commit_overlay_delta, extract_rootfs_into_image, format_ext4_image, prepare_overlay_delta,
+};
 
 pub fn run_reverse_connect_loop(
     ctrl_sock_path: &str,
@@ -311,6 +313,97 @@ pub fn handle_request(
             },
             Err(e) => ControlResponse::Err {
                 code: "PTY_ERR".into(),
+                message: e,
+            },
+        },
+        ControlRequest::CreateCheckpoint { delta_path, label } => {
+            match prepare_overlay_delta(&delta_path, &label) {
+                Ok(()) => ControlResponse::Ok {
+                    message: "checkpoint delta.img initialized".into(),
+                    probe: None,
+                    instances: None,
+                    exec: None,
+                },
+                Err(e) => ControlResponse::Err {
+                    code: "CHECKPOINT_ERR".into(),
+                    message: e,
+                },
+            }
+        }
+        ControlRequest::CommitCheckpoint {
+            id,
+            image_path,
+            delta_path,
+        } => {
+            if runtime.is_running(id) {
+                let _ = runtime.stop_instance(id, 2500);
+            }
+            match commit_overlay_delta(&image_path, &delta_path) {
+                Ok(()) => ControlResponse::Ok {
+                    message: "checkpoint committed cleanly to base.img".into(),
+                    probe: None,
+                    instances: None,
+                    exec: None,
+                },
+                Err(e) => ControlResponse::Err {
+                    code: "COMMIT_ERR".into(),
+                    message: e,
+                },
+            }
+        }
+        ControlRequest::CopyExchangeFile {
+            id,
+            host_src_path,
+            guest_filename,
+        } => match runtime.copy_exchange_file(id, &host_src_path, &guest_filename) {
+            Ok(guest_path) => ControlResponse::Ok {
+                message: format!("copied to {guest_path}"),
+                probe: None,
+                instances: None,
+                exec: None,
+            },
+            Err(e) => ControlResponse::Err {
+                code: "EXCHANGE_ERR".into(),
+                message: e,
+            },
+        },
+        ControlRequest::LaunchPresenter {
+            id,
+            display_sock_path,
+            presenter_bin,
+            width,
+            height,
+            token,
+            test_pattern,
+        } => match runtime.launch_presenter(
+            id,
+            &display_sock_path,
+            &presenter_bin,
+            width,
+            height,
+            &token,
+            test_pattern,
+        ) {
+            Ok(pid) => ControlResponse::Ok {
+                message: format!("presenter started (pid={pid})"),
+                probe: None,
+                instances: None,
+                exec: None,
+            },
+            Err(e) => ControlResponse::Err {
+                code: "PRESENTER_ERR".into(),
+                message: e,
+            },
+        },
+        ControlRequest::StopPresenter { id } => match runtime.stop_presenter(id) {
+            Ok(()) => ControlResponse::Ok {
+                message: "presenter stopped".into(),
+                probe: None,
+                instances: None,
+                exec: None,
+            },
+            Err(e) => ControlResponse::Err {
+                code: "PRESENTER_ERR".into(),
                 message: e,
             },
         },

@@ -31,6 +31,8 @@ data class LiveInstanceStatus(
     val leaderPid: Int?,
     val taskCount: Int,
     val memoryBytes: Long,
+    val overlayActive: Boolean = false,
+    val presenterPid: Int? = null,
 )
 
 class PtySession(
@@ -268,6 +270,8 @@ class DaemonClient(
                 leaderPid = if (o.isNull("leader_pid")) null else o.getInt("leader_pid"),
                 taskCount = o.getInt("task_count"),
                 memoryBytes = o.getLong("memory_bytes"),
+                overlayActive = o.optBoolean("overlay_active", false),
+                presenterPid = if (o.isNull("presenter_pid")) null else o.optInt("presenter_pid"),
             )
         }
     }
@@ -298,7 +302,12 @@ class DaemonClient(
         }
     }
 
-    fun startInstance(cfg: InstanceConfig, dnsPort: Int, enableGpu: Boolean = false) {
+    fun startInstance(
+        cfg: InstanceConfig,
+        dnsPort: Int,
+        enableGpu: Boolean = false,
+        audioToken: String? = null,
+    ) {
         val req = JSONObject()
             .put("op", "start_instance")
             .put("id", cfg.id)
@@ -308,10 +317,85 @@ class DaemonClient(
             .put("enable_gpu_passthrough", enableGpu)
             .put("app_dns_port", dnsPort)
             .put("helper_bin_dir", context.applicationInfo.nativeLibraryDir)
+        if (cfg.hasCheckpoint) {
+            req.put("overlay_delta_path", cfg.deltaImagePath)
+        }
+        if (!audioToken.isNullOrBlank()) {
+            req.put("audio_token", audioToken)
+        }
         val resp = sendRpc(req)
         if (resp.optString("status") != "ok") {
             throw IOException(resp.optString("message", "start_instance failed"))
         }
+    }
+
+    fun createCheckpoint(deltaPath: String, label: String) {
+        val resp = sendRpc(
+            JSONObject()
+                .put("op", "create_checkpoint")
+                .put("delta_path", deltaPath)
+                .put("label", label)
+        )
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "create_checkpoint failed"))
+        }
+    }
+
+    fun commitCheckpoint(id: Int, imagePath: String, deltaPath: String) {
+        val resp = sendRpc(
+            JSONObject()
+                .put("op", "commit_checkpoint")
+                .put("id", id)
+                .put("image_path", imagePath)
+                .put("delta_path", deltaPath)
+        )
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "commit_checkpoint failed"))
+        }
+    }
+
+    fun copyExchangeFile(id: Int, hostSrcPath: String, guestFilename: String): String {
+        val resp = sendRpc(
+            JSONObject()
+                .put("op", "copy_exchange_file")
+                .put("id", id)
+                .put("host_src_path", hostSrcPath)
+                .put("guest_filename", guestFilename)
+        )
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "copy_exchange_file failed"))
+        }
+        return resp.optString("message", "copied")
+    }
+
+    fun launchPresenter(
+        id: Int,
+        displaySockPath: String,
+        width: Int,
+        height: Int,
+        token: String,
+        testPattern: Boolean = false,
+    ): String {
+        val presenterBin = File(context.applicationInfo.nativeLibraryDir, "libaegis_presenter.so").absolutePath
+        val resp = sendRpc(
+            JSONObject()
+                .put("op", "launch_presenter")
+                .put("id", id)
+                .put("display_sock_path", displaySockPath)
+                .put("presenter_bin", presenterBin)
+                .put("width", width)
+                .put("height", height)
+                .put("token", token)
+                .put("test_pattern", testPattern)
+        )
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "launch_presenter failed"))
+        }
+        return resp.optString("message", "presenter started")
+    }
+
+    fun stopPresenter(id: Int) {
+        runCatching { sendRpc(JSONObject().put("op", "stop_presenter").put("id", id)) }
     }
 
     fun stopInstance(id: Int) {

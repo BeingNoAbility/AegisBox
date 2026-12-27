@@ -24,29 +24,31 @@ Engineering invariants: [`GEMINI.md`](GEMINI.md)
 ## Repository Layout
 
 - `runtime/` — Cross-compiled Rust workspace (16KB ELF-aligned):
-  - `aegis-proto` — Shared JSON-RPC control protocol, PTY framing, and `aegis-sudo` wire types.
-  - `aegisd` — Privileged on-demand daemon (`aarch64-linux-android` & `x86_64-linux-android`, packaged as `jniLibs/<abi>/libaegisd.so`): runtime capability probe, Hybrid Cgroup v1/v2 manager, Mount NS + `pivot_root` + synthetic `/dev` + `hidepid=2,gid=65533` `/proc`, Lane A/B CapDrop + Seccomp-BPF + 4-branch `SECCOMP_RET_USER_NOTIF` + dynamic Landlock (ABI v1–v6), sparse `ext4 -b 4096` loop engine, `127.0.53.1:53` DNS forwarder, Bionic `sys.shutdown.requested` + dual-AND uninstall watchdogs.
-  - `aegis-init` — Static musl Lane A subreaper/supervisor (`jniLibs/<abi>/libaegis_init.so`).
-  - `aegis-sudo` — Static musl non-SUID Lane A → Lane B `SCM_RIGHTS` proxy (`jniLibs/<abi>/libaegis_sudo.so`).
+  - `aegis-proto` — Shared JSON-RPC control protocol (including OverlayFS checkpoints, SAF file exchange, and presenter lifecycle), PTY framing, and `aegis-sudo` wire types.
+  - `aegisd` — Privileged on-demand daemon (`aarch64-linux-android` & `x86_64-linux-android`, packaged as `jniLibs/<abi>/libaegisd.so`): runtime capability probe, Hybrid Cgroup v1/v2 manager, Mount NS + `pivot_root` + single-layer OverlayFS (`base.img` RO + `delta.img` RW) + synthetic `/dev` + `hidepid=2,gid=65533` `/proc` + `/tmp/.X11-unix` bind-mount, Lane A/B CapDrop + Seccomp-BPF + 4-branch `SECCOMP_RET_USER_NOTIF` + dynamic Landlock (ABI v1–v6), sparse `ext4 -b 4096` loop engine, `127.0.53.1:53` DNS forwarder, Bionic `sys.shutdown.requested` + dual-AND uninstall watchdogs.
+  - `aegis-init` — Static 16KB-aligned Bionic Lane A subreaper/supervisor (`jniLibs/<abi>/libaegis_init.so`).
+  - `aegis-sudo` — Static 16KB-aligned Bionic non-SUID Lane A → Lane B `SCM_RIGHTS` proxy (`jniLibs/<abi>/libaegis_sudo.so`).
   - `aegis-redteam` — Host/AVD destructive Red-Team verification binary (never bundled into the APK).
+- `android/app/src/main/cpp/` — 16KB-aligned C/C++20 native layer:
+  - `aegis_sysvshm.c` → `libaegis_sysvshm.so` — Zero-`libc` (`DT_NEEDED: none`, raw syscalls) SysV SHM preload shim for stock `CONFIG_SYSVIPC=n` GKI kernels.
+  - `aegis_presenter_main.cpp` → `libaegis_presenter.so` — Crash-isolated privileged C++20 PIE (`PR_SET_DUMPABLE=0`): reverse-connects to App `display.sock`, imports App's triple-buffered `AHardwareBuffer` swapchain into Vulkan (`VK_ANDROID_external_memory_android_hardware_buffer`, 200ms GPU canary, in-domain `vkWaitForFences` with CPU AHB fallback, zero `su:fd` ever sent to App), zero-copy mmaps live X11 `Xvfb_screen0`, and injects wire-level X11 `XTEST` mouse/keyboard events.
+  - `aegis_ipc_jni.c`, `aegis_display_jni.c`, `aegis_audio_jni.c` → `libaegis_ipc.so` — Filesystem-path `AF_UNIX` + `SO_PEERCRED` sockets, `ASurfaceControl` + triple-buffered `AHardwareBuffer` swapchain presenter client, and low-latency `AAudio` MMAP audio bridge (`pulse.sock` + 256-bit Keystore-derived token).
 - `android/` — Jetpack Compose + Material 3 Android App (`minSdk 33`, `targetSdk 35`, `compileSdk 36`):
-  - 16KB-aligned JNI `libaegis_ipc.so` implementing filesystem-path `AF_UNIX` + `SO_PEERCRED` reverse-connect sockets.
-  - Android Keystore 256-bit mutual auth (`KeystoreTokenManager`).
-  - Unprivileged `DnsResolver.rawQuery()` local DNS backend (`AegisDnsServer`).
-  - Dashboard, live interactive PTY Terminal, Diagnostics Self-Check, and One-Click Traceless Uninstall.
+  - Android Keystore 256-bit mutual auth (`KeystoreTokenManager`) and unprivileged `DnsResolver.rawQuery()` local DNS backend (`AegisDnsServer`).
+  - 4-tab workstation UI (`Instances`, `Desktop`, `Terminal`, `Diagnostics`): single-layer OverlayFS Checkpoint / 1s Rollback / Cold Commit, SAF File Exchange (`~/Exchange`), live zero-copy X11 Desktop (`SurfaceView`, Touch & Trackpad modes, Pointer Capture, IME bridge, one-click Alpine `Xvfb + openbox + xclock + xterm`), `AAudio` bridge, and USB-C DP Alt Mode `Presentation` external monitor switcher.
 - `scripts/probe_device.sh` — 100% read-only kernel/cgroup/SELinux/GPU probe safe for physical daily-driver devices.
-- `tests/redteam_avd.ps1` — Automated 12-item destructive Red-Team suite for the 3-tier AVD lab (`aegis_a13_api33`, `aegis_a15_api35`, `aegis_a16_ps16k`).
+- `tests/redteam_avd.ps1` — Automated destructive Red-Team suite for the 3-tier AVD lab (`aegis_a13_api33`, `aegis_a15_api35`, `aegis_a16_ps16k`).
 
-## Building (M1)
+## Building (M1 + M2a)
 
 ```powershell
-# Reproducible one-command build (Rust 16KB arm64-v8a + x86_64 + static Bionic helpers + Android APK + 16KB ELF check)
+# Reproducible one-command build (Rust 16KB arm64-v8a + x86_64 + static Bionic helpers + C++20 presenter + zero-libc SysV SHM + Android APK + 16KB ELF / DT_NEEDED checks)
 .\scripts\build_m1.ps1 -Verify16KB
 ```
 
-## Running the 12-Item Destructive Red-Team Suite (AVD Lab Only)
+## Running the Destructive Red-Team Suite (AVD Lab Only)
 
 ```powershell
 # Never run on a daily-driver physical phone; run against the 3-tier rootable AVD matrix:
-.\tests\redteam_avd.ps1 -Serial emulator-5554 -TierLabel "L1-Android13-GKI5.15" -IncludeRebootTest
+.\tests\redteam_avd.ps1 -Serial emulator-5554 -TierLabel "M2a-L1-Android13-GKI5.15" -IncludeRebootTest
 ```

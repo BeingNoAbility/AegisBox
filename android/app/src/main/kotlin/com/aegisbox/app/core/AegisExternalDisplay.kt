@@ -1,0 +1,136 @@
+package com.aegisbox.app.core
+
+import android.app.Presentation
+import android.content.Context
+import android.graphics.Color
+import android.hardware.display.DisplayManager
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Display
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.widget.FrameLayout
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+data class ExternalMonitorInfo(
+    val displayId: Int,
+    val name: String,
+    val width: Int,
+    val height: Int,
+    val refreshHz: Float,
+)
+
+/**
+ * Full-screen Android Presentation for USB-C DisplayPort Alt Mode external monitors
+ * (e.g. RedMagic 8S Pro 2K/4K DP Alt Mode). Hosts the zero-copy ASurfaceControl SurfaceView
+ * directly on the external display while the phone screen acts as a precision trackpad.
+ */
+class AegisExternalPresentation(
+    context: Context,
+    display: Display,
+    private val onSurfaceReady: (Surface, Int, Int) -> Unit,
+    private val onSurfaceDestroyed: () -> Unit,
+) : Presentation(context, display) {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val container = FrameLayout(context).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        val sv = SurfaceView(context)
+        sv.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                val mode = display.mode
+                val w = mode?.physicalWidth ?: 1920
+                val h = mode?.physicalHeight ?: 1080
+                onSurfaceReady(holder.surface, w, h)
+            }
+
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                if (width > 0 && height > 0) {
+                    onSurfaceReady(holder.surface, width, height)
+                }
+            }
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                onSurfaceDestroyed()
+            }
+        })
+        container.addView(
+            sv,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        )
+        setContentView(container)
+    }
+}
+
+class ExternalDisplayManager(private val context: Context) {
+    private val dm = context.getSystemService(DisplayManager::class.java)
+    private val _monitors = MutableStateFlow<List<ExternalMonitorInfo>>(emptyList())
+    val monitors: StateFlow<List<ExternalMonitorInfo>> = _monitors.asStateFlow()
+
+    private var activePresentation: AegisExternalPresentation? = null
+
+    private val listener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = refresh()
+        override fun onDisplayRemoved(displayId: Int) {
+            if (activePresentation?.display?.displayId == displayId) {
+                dismiss()
+            }
+            refresh()
+        }
+
+        override fun onDisplayChanged(displayId: Int) = refresh()
+    }
+
+    fun startWatching() {
+        refresh()
+        dm?.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+    }
+
+    fun stopWatching() {
+        runCatching { dm?.unregisterDisplayListener(listener) }
+        dismiss()
+    }
+
+    fun refresh() {
+        val list = dm?.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
+            ?.map { d ->
+                val mode = d.mode
+                ExternalMonitorInfo(
+                    displayId = d.displayId,
+                    name = d.name ?: "External Display #${d.displayId}",
+                    width = mode?.physicalWidth ?: 1920,
+                    height = mode?.physicalHeight ?: 1080,
+                    refreshHz = mode?.refreshRate ?: 60f,
+                )
+            } ?: emptyList()
+        _monitors.value = list
+    }
+
+    fun showOnDisplay(
+        activityContext: Context,
+        displayId: Int,
+        onSurfaceReady: (Surface, Int, Int) -> Unit,
+        onSurfaceDestroyed: () -> Unit,
+    ): Boolean {
+        dismiss()
+        val display = dm?.getDisplay(displayId) ?: return false
+        val pres = AegisExternalPresentation(activityContext, display, onSurfaceReady, onSurfaceDestroyed)
+        pres.show()
+        activePresentation = pres
+        return true
+    }
+
+    fun dismiss() {
+        runCatching { activePresentation?.dismiss() }
+        activePresentation = null
+    }
+}

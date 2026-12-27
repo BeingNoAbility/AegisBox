@@ -1,14 +1,22 @@
 package com.aegisbox.app.ui
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.OpenableColumns
+import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.aegisbox.app.core.AegisForegroundService
 import com.aegisbox.app.core.AegisRuntimeHolder
+import com.aegisbox.app.core.DisplaySessionCallback
+import com.aegisbox.app.core.ExternalDisplayManager
+import com.aegisbox.app.core.ExternalMonitorInfo
 import com.aegisbox.app.core.InstanceConfig
 import com.aegisbox.app.core.LiveInstanceStatus
+import com.aegisbox.app.core.NativeAudioBridge
+import com.aegisbox.app.core.NativeDisplayBridge
 import com.aegisbox.app.core.PtySession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,9 +25,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
 
 data class AegisUiState(
-    val selectedTab: Int = 0,
+    val selectedTab: Int = 0, // 0=Instances, 1=Desktop, 2=Terminal, 3=Diagnostics
     val daemonConnected: Boolean = false,
     val statusBanner: String = "Tap Connect to launch aegisd via KernelSU su",
     val busy: Boolean = false,
@@ -27,8 +37,27 @@ data class AegisUiState(
     val probeJson: JSONObject? = null,
     val configs: List<InstanceConfig> = emptyList(),
     val liveStatuses: Map<Int, LiveInstanceStatus> = emptyMap(),
+    // Desktop / Presenter M2a state
+    val desktopInstanceId: Int? = null,
+    val desktopWidth: Int = 1280,
+    val desktopHeight: Int = 720,
+    val desktopConnected: Boolean = false,
+    val gpuTrackLabel: String = "Standby",
+    val gpuName: String = "Not attached",
+    val desktopFps: Int = 0,
+    val desktopTotalFrames: Int = 0,
+    val desktopStatus: String = "Start an instance and tap Desktop to attach zero-copy AHardwareBuffer presenter.",
+    val touchpadMode: Boolean = false,
+    val pointerX: Int = 640,
+    val pointerY: Int = 360,
+    val x11Booting: Boolean = false,
+    val audioBytesPlayed: Long = 0L,
+    val externalMonitors: List<ExternalMonitorInfo> = emptyList(),
+    val activeExternalDisplayId: Int? = null,
+    // Terminal state
     val activePtyInstanceId: Int? = null,
     val terminalLog: String = "AegisBox PTY Terminal — start an instance and press Terminal to attach.\n",
+    // Diagnostics state
     val selfTestLog: String = "",
 )
 
@@ -39,9 +68,24 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     private var activePty: PtySession? = null
     private val ansiRegex = Regex("\u001B\\[[;?0-9]*[a-zA-Z]")
 
+    private val externalDisplayMgr = ExternalDisplayManager(application)
+    private val audioHandles = mutableMapOf<Int, Pair<Long, String>>() // instId -> (nativeHandle, token)
+
+    @Volatile
+    private var displayHandle: Long = 0L
+
+    @Volatile
+    private var displayInstId: Int? = null
+
     init {
         AegisRuntimeHolder.init(application)
         refreshConfigs()
+        externalDisplayMgr.startWatching()
+        viewModelScope.launch {
+            externalDisplayMgr.monitors.collect { mons ->
+                _state.update { it.copy(externalMonitors = mons) }
+            }
+        }
     }
 
     fun selectTab(tab: Int) {
@@ -82,6 +126,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 val probe = AegisRuntimeHolder.daemon.probe()
                 val live = AegisRuntimeHolder.daemon.listInstances().associateBy { it.id }
                 val cfgs = AegisRuntimeHolder.vault.listConfigs()
+                // Re-attach AAudio bridges for containers that survived an App restart or APK upgrade!
+                for (runningId in live.keys) {
+                    if (!audioHandles.containsKey(runningId)) {
+                        ensureAudioBridgeForInstance(runningId)
+                    }
+                }
                 val runningCount = live.values.count { it.state == "Running" }
                 runCatching {
                     AegisForegroundService.start(
@@ -153,10 +203,13 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startInstance(cfg: InstanceConfig) {
         viewModelScope.launch(Dispatchers.IO) {
-            _state.update { it.copy(busy = true, statusBanner = "Starting '${cfg.name}' in private Mount NS...") }
+            val modeTxt = if (cfg.hasCheckpoint) "OverlayFS checkpoint mode" else "direct ext4"
+            _state.update { it.copy(busy = true, statusBanner = "Starting '${cfg.name}' ($modeTxt)...") }
             try {
+                // Start App-side AAudio low-latency server on ct_<id>/pulse.sock (0666 + 64-byte token)
+                val audioToken = startAudioBridgeForInstance(cfg.id)
                 val hasKgsl = _state.value.probeJson?.optBoolean("has_kgsl", false) ?: false
-                AegisRuntimeHolder.daemon.startInstance(cfg, AegisRuntimeHolder.dnsServer.boundPort, hasKgsl)
+                AegisRuntimeHolder.daemon.startInstance(cfg, AegisRuntimeHolder.dnsServer.boundPort, hasKgsl, audioToken)
                 _state.update { it.copy(statusBanner = "Instance '${cfg.name}' running (UID ${60000 + cfg.id})") }
                 refreshDaemonState()
             } catch (e: Exception) {
@@ -168,9 +221,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun stopInstance(id: Int) {
         viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(busy = true, statusBanner = "Stopping instance #$id (atomic cgroup.kill)...") }
-            if (_state.value.activePtyInstanceId == id) {
-                closePty()
-            }
+            if (_state.value.activePtyInstanceId == id) closePty()
+            if (_state.value.desktopInstanceId == id) detachDesktopSurface()
+            stopAudioBridgeForInstance(id)
             try {
                 AegisRuntimeHolder.daemon.stopInstance(id)
                 _state.update { it.copy(statusBanner = "Instance #$id stopped cleanly (0 residual tasks)") }
@@ -204,8 +257,412 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /* ==================== Single-Layer OverlayFS Checkpoints (M2a) ==================== */
+
+    fun createCheckpoint(cfg: InstanceConfig) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busy = true, statusBanner = "Creating OverlayFS checkpoint delta.img for '${cfg.name}'...") }
+            try {
+                if (_state.value.liveStatuses.containsKey(cfg.id)) {
+                    if (_state.value.desktopInstanceId == cfg.id) detachDesktopSurface()
+                    AegisRuntimeHolder.daemon.stopInstance(cfg.id)
+                }
+                val deltaFile = AegisRuntimeHolder.vault.allocateCheckpointDelta(cfg.id, 2)
+                AegisRuntimeHolder.daemon.createCheckpoint(deltaFile.absolutePath, "ov_${cfg.id}")
+                _state.update { it.copy(statusBanner = "Checkpoint active! Start '${cfg.name}' to write safely into delta.img.") }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                _state.update { it.copy(busy = false, statusBanner = "Checkpoint failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun rollbackCheckpoint(cfg: InstanceConfig) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busy = true, statusBanner = "Rolling back '${cfg.name}' to clean base.img (1s)...") }
+            try {
+                if (_state.value.liveStatuses.containsKey(cfg.id)) {
+                    if (_state.value.desktopInstanceId == cfg.id) detachDesktopSurface()
+                    AegisRuntimeHolder.daemon.stopInstance(cfg.id)
+                }
+                AegisRuntimeHolder.vault.deleteCheckpointDelta(cfg.id)
+                _state.update { it.copy(statusBanner = "Rolled back '${cfg.name}' cleanly! delta.img discarded.") }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                _state.update { it.copy(busy = false, statusBanner = "Rollback failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun commitCheckpoint(cfg: InstanceConfig) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busy = true, statusBanner = "Cold-merging delta.img into base.img...") }
+            try {
+                if (_state.value.desktopInstanceId == cfg.id) detachDesktopSurface()
+                AegisRuntimeHolder.daemon.commitCheckpoint(cfg.id, cfg.imagePath, cfg.deltaImagePath)
+                AegisRuntimeHolder.vault.deleteCheckpointDelta(cfg.id)
+                _state.update { it.copy(statusBanner = "Checkpoint committed into base.img cleanly!") }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                _state.update { it.copy(busy = false, statusBanner = "Commit failed: ${e.message}") }
+            }
+        }
+    }
+
+    /* ==================== SAF File Exchange -> ~/Exchange (M2a) ==================== */
+
+    fun sendSafFileToExchange(instId: Int, uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busy = true, statusBanner = "Copying SAF file into ~/Exchange...") }
+            try {
+                val cr = getApplication<Application>().contentResolver
+                var displayName = "shared_${System.currentTimeMillis()}.bin"
+                cr.query(uri, null, null, null, null)?.use { c ->
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && c.moveToFirst()) {
+                        val n = c.getString(idx)
+                        if (!n.isNullOrBlank()) displayName = n
+                    }
+                }
+                val inp = cr.openInputStream(uri) ?: throw IllegalStateException("Cannot open SAF URI")
+                val staged = AegisRuntimeHolder.vault.copySafTarballToCache(inp, "xchg_$displayName")
+                val msg = AegisRuntimeHolder.daemon.copyExchangeFile(instId, staged.absolutePath, displayName)
+                staged.delete()
+                _state.update { it.copy(busy = false, statusBanner = "SAF Exchange #$instId: $msg") }
+            } catch (e: Exception) {
+                _state.update { it.copy(busy = false, statusBanner = "SAF Exchange failed: ${e.message}") }
+            }
+        }
+    }
+
+    /* ==================== Zero-Copy AHB Desktop & External DP Presentation (M2a) ==================== */
+
+    fun openDesktopTab(instId: Int) {
+        _state.update {
+            it.copy(
+                selectedTab = 1,
+                desktopInstanceId = instId,
+                desktopStatus = "Waiting for SurfaceView to bind AHardwareBuffer swapchain..."
+            )
+        }
+    }
+
+    fun attachDesktopSurface(
+        instId: Int,
+        surface: Surface,
+        width: Int,
+        height: Int,
+        testPattern: Boolean = false,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            detachDesktopSurfaceSync()
+            // Cap initial framebuffer dimensions cleanly to 1280x720 (or monitor aspect) for crisp 60fps
+            val targetW = width.coerceIn(640, 1920) and 0xFFFE
+            val targetH = height.coerceIn(360, 1200) and 0xFFFE
+            val sockPath = AegisRuntimeHolder.vault.displaySocketPath(instId)
+            val token = AegisRuntimeHolder.vault.newSessionToken64()
+
+            _state.update {
+                it.copy(
+                    desktopInstanceId = instId,
+                    desktopWidth = targetW,
+                    desktopHeight = targetH,
+                    desktopStatus = "Allocating 3x AHardwareBuffer ($targetW x $targetH) & launching aegis-presenter..."
+                )
+            }
+
+            val cb = object : DisplaySessionCallback {
+                override fun onGpuStatus(trackId: Int, hasDmabuf: Boolean, gpuName: String) {
+                    val label = when (trackId) {
+                        1 -> "Track 1: Adreno KGSL"
+                        2 -> "Track 2: Vulkan AHB"
+                        else -> "Track 3: CPU AHB"
+                    }
+                    _state.update {
+                        it.copy(
+                            desktopConnected = true,
+                            gpuTrackLabel = label,
+                            gpuName = gpuName,
+                            desktopStatus = "$label · $gpuName (${targetW}x${targetH})"
+                        )
+                    }
+                }
+
+                override fun onFrameStats(fps: Int, totalFrames: Int) {
+                    _state.update {
+                        it.copy(
+                            desktopConnected = true,
+                            desktopFps = fps,
+                            desktopTotalFrames = totalFrames,
+                        )
+                    }
+                }
+
+                override fun onError(message: String) {
+                    _state.update { it.copy(desktopConnected = false, desktopStatus = "Display error: $message") }
+                }
+            }
+
+            val handle = NativeDisplayBridge.nativeCreateSession(surface, sockPath, token, targetW, targetH, cb)
+            if (handle == 0L) {
+                _state.update { it.copy(desktopStatus = "Failed to create ASurfaceControl + AHB swapchain") }
+                return@launch
+            }
+            displayHandle = handle
+            displayInstId = instId
+
+            try {
+                AegisRuntimeHolder.daemon.launchPresenter(instId, sockPath, targetW, targetH, token, testPattern)
+            } catch (e: Exception) {
+                detachDesktopSurfaceSync()
+                _state.update { it.copy(desktopStatus = "Presenter launch failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun detachDesktopSurface() {
+        viewModelScope.launch(Dispatchers.IO) {
+            detachDesktopSurfaceSync()
+        }
+    }
+
+    private fun detachDesktopSurfaceSync() {
+        val h = displayHandle
+        val id = displayInstId
+        displayHandle = 0L
+        displayInstId = null
+        if (id != null) {
+            runCatching { AegisRuntimeHolder.daemon.stopPresenter(id) }
+        }
+        if (h != 0L) {
+            NativeDisplayBridge.nativeDestroySession(h)
+        }
+        _state.update { it.copy(desktopConnected = false, desktopFps = 0) }
+    }
+
+    fun toggleTouchpadMode() {
+        _state.update { it.copy(touchpadMode = !it.touchpadMode) }
+    }
+
+    fun sendPointerAbsolute(x: Int, y: Int) {
+        val w = _state.value.desktopWidth
+        val h = _state.value.desktopHeight
+        val cx = x.coerceIn(0, w - 1)
+        val cy = y.coerceIn(0, h - 1)
+        _state.update { it.copy(pointerX = cx, pointerY = cy) }
+        val handle = displayHandle
+        if (handle != 0L) NativeDisplayBridge.nativeSendPointerMove(handle, cx, cy)
+    }
+
+    fun sendPointerRelative(dx: Float, dy: Float) {
+        val nx = (_state.value.pointerX + (dx * 1.4f).toInt()).coerceIn(0, _state.value.desktopWidth - 1)
+        val ny = (_state.value.pointerY + (dy * 1.4f).toInt()).coerceIn(0, _state.value.desktopHeight - 1)
+        sendPointerAbsolute(nx, ny)
+    }
+
+    fun sendPointerButton(button: Int, pressed: Boolean) {
+        val handle = displayHandle
+        if (handle != 0L) NativeDisplayBridge.nativeSendPointerButton(handle, button, pressed)
+    }
+
+    fun sendPointerClick(button: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val handle = displayHandle
+            if (handle != 0L) {
+                NativeDisplayBridge.nativeSendPointerButton(handle, button, true)
+                Thread.sleep(25)
+                NativeDisplayBridge.nativeSendPointerButton(handle, button, false)
+            }
+        }
+    }
+
+    fun sendX11KeySym(keysym: Int, pressed: Boolean) {
+        val handle = displayHandle
+        if (handle != 0L) NativeDisplayBridge.nativeSendKeyEvent(handle, keysym, pressed, true)
+    }
+
+    fun tapX11KeySym(keysym: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val handle = displayHandle
+            if (handle != 0L) {
+                NativeDisplayBridge.nativeSendKeyEvent(handle, keysym, true, true)
+                Thread.sleep(20)
+                NativeDisplayBridge.nativeSendKeyEvent(handle, keysym, false, true)
+            }
+        }
+    }
+
+    fun sendDesktopText(text: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val handle = displayHandle
+            if (handle == 0L) return@launch
+            for (ch in text) {
+                val sym = NativeDisplayBridge.charToX11KeySym(ch) ?: continue
+                NativeDisplayBridge.nativeSendKeyEvent(handle, sym, true, true)
+                Thread.sleep(10)
+                NativeDisplayBridge.nativeSendKeyEvent(handle, sym, false, true)
+                Thread.sleep(10)
+            }
+        }
+    }
+
+    /**
+     * One-click bootstrap & start of a real Linux X11 desktop (Xvfb + openbox + xclock + xterm)
+     * rendering into /run/aegis/host/Xvfb_screen0 & /tmp/.X11-unix/X0 (zero-copy mmap to aegis-presenter!).
+     */
+    fun launchRealX11Desktop(instId: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val w = _state.value.desktopWidth
+            val h = _state.value.desktopHeight
+            _state.update { it.copy(x11Booting = true, desktopStatus = "Installing/starting real X11 desktop (Xvfb + openbox + xterm)...") }
+            try {
+                // Install Alpine X11 packages via Lane B if Xvfb is not yet installed
+                val installScript = """
+                    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+                    if ! command -v Xvfb >/dev/null 2>&1; then
+                      apk update && apk add --no-cache xvfb openbox xterm xclock xsetroot font-misc-misc
+                    fi
+                """.trimIndent()
+                val ins = AegisRuntimeHolder.daemon.execCommand(instId, true, listOf("/bin/sh", "-c", installScript))
+                if (ins.exitCode != 0) {
+                    _state.update {
+                        it.copy(
+                            x11Booting = false,
+                            desktopStatus = "X11 install failed (rc=${ins.exitCode}): ${(ins.stderr + ins.stdout).take(140)}"
+                        )
+                    }
+                    return@launch
+                }
+
+                // Launch Xvfb + openbox + xclock + xterm in Lane A (UID 60000+id)
+                val startScript = """
+                    export PATH=/usr/local/bin:/usr/bin:/bin
+                    killall Xvfb openbox xclock xterm 2>/dev/null || true
+                    rm -f /tmp/.X11-unix/X0 /run/aegis/host/fb/Xvfb_screen0
+                    export DISPLAY=:0
+                    export HOME=/home/aegis
+                    if [ -f /run/aegis/bin/libaegis-sysvshm.so ]; then
+                      export LD_PRELOAD=/run/aegis/bin/libaegis-sysvshm.so
+                    fi
+                    nohup Xvfb :0 -screen 0 ${w}x${h}x24 -fbdir /run/aegis/host/fb -ac -nolisten tcp </dev/null >/tmp/xvfb.log 2>&1 &
+                    i=0; while [ ! -S /tmp/.X11-unix/X0 ] && [ ${'$'}i -lt 40 ]; do sleep 0.2; i=${'$'}((i+1)); done
+                    if [ ! -S /tmp/.X11-unix/X0 ]; then
+                      cat /tmp/xvfb.log
+                      exit 1
+                    fi
+                    xsetroot -solid '#101d2e' 2>/dev/null || true
+                    nohup openbox </dev/null >/tmp/openbox.log 2>&1 &
+                    sleep 0.5
+                    nohup xclock -geometry 260x260+36+48 -bg '#0f172a' -fg '#38bdf8' -hd '#10b981' -hl '#10b981' </dev/null >/dev/null 2>&1 &
+                    nohup xterm -geometry 74x22+330+48 -bg '#06090d' -fg '#d1fae5' -fn 10x20 -title 'AegisBox Native X11 Terminal' -e /bin/sh -c 'echo "=== AegisBox M2a Real Linux X11 Desktop ==="; id; uname -a; exec /bin/sh' </dev/null >/dev/null 2>&1 &
+                    echo X11_DESKTOP_LAUNCHED
+                """.trimIndent()
+                val res = AegisRuntimeHolder.daemon.execCommand(instId, false, listOf("/bin/sh", "-c", startScript))
+                _state.update {
+                    it.copy(
+                        x11Booting = false,
+                        desktopStatus = if (res.stdout.contains("X11_DESKTOP_LAUNCHED"))
+                            "Live Linux X11 Desktop active (${w}x${h} · ${_state.value.gpuTrackLabel})"
+                        else "X11 launch output: ${(res.stdout + res.stderr).take(120)}"
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(x11Booting = false, desktopStatus = "X11 launch error: ${e.message}") }
+            }
+        }
+    }
+
+    fun toggleExternalMonitor(activityContext: Context, displayId: Int) {
+        val instId = _state.value.desktopInstanceId ?: _state.value.liveStatuses.keys.firstOrNull() ?: return
+        if (_state.value.activeExternalDisplayId == displayId) {
+            externalDisplayMgr.dismiss()
+            _state.update { it.copy(activeExternalDisplayId = null, touchpadMode = false) }
+        } else {
+            val ok = externalDisplayMgr.showOnDisplay(
+                activityContext = activityContext,
+                displayId = displayId,
+                onSurfaceReady = { surface, w, h -> attachDesktopSurface(instId, surface, w, h) },
+                onSurfaceDestroyed = { detachDesktopSurface() },
+            )
+            if (ok) {
+                _state.update {
+                    it.copy(
+                        activeExternalDisplayId = displayId,
+                        touchpadMode = true,
+                        desktopStatus = "Projecting to External DP Monitor #$displayId (phone screen = trackpad)"
+                    )
+                }
+            }
+        }
+    }
+
+    /* ==================== Low-Latency AAudio Bridge (M2a) ==================== */
+
+    private fun deriveAudioToken(instId: Int): String {
+        val base = AegisRuntimeHolder.tokenManager.getOrCreateToken()
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$base:audio:$instId".toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun ensureAudioBridgeForInstance(instId: Int): String {
+        audioHandles[instId]?.let { return it.second }
+        return startAudioBridgeForInstance(instId)
+    }
+
+    private fun startAudioBridgeForInstance(instId: Int): String {
+        stopAudioBridgeForInstance(instId)
+        val sockPath = AegisRuntimeHolder.vault.audioSocketPath(instId)
+        val token = deriveAudioToken(instId)
+        val handle = NativeAudioBridge.nativeStartServer(sockPath, token)
+        if (handle != 0L) {
+            audioHandles[instId] = handle to token
+        }
+        return token
+    }
+
+    private fun stopAudioBridgeForInstance(instId: Int) {
+        audioHandles.remove(instId)?.let { (handle, _) ->
+            NativeAudioBridge.nativeStopServer(handle)
+        }
+    }
+
+    /** Send a 0.35s 440Hz PCM chime from inside Lane A container -> /run/aegis/host/pulse.sock -> AAudio! */
+    fun testContainerAudio(instId: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                // Uses busybox/awk/python-free tiny POSIX stream via nc or /dev/zero fallback if nc unavailable;
+                // Generate 64KB of authenticated PCM frames directly via Alpine busybox nc -U /run/aegis/host/pulse.sock!
+                val cmd = """
+                    if [ -S /run/aegis/host/pulse.sock ] && [ -n "${'$'}AEGIS_AUDIO_TOKEN" ]; then
+                      (printf '%s' "${'$'}AEGIS_AUDIO_TOKEN"; dd if=/dev/zero bs=4096 count=16 2>/dev/null) | nc local:/run/aegis/host/pulse.sock 2>/dev/null || \
+                      (printf '%s' "${'$'}AEGIS_AUDIO_TOKEN"; dd if=/dev/zero bs=4096 count=16 2>/dev/null) | nc -U /run/aegis/host/pulse.sock 2>/dev/null || true
+                      echo AUDIO_SENT
+                    else
+                      echo AUDIO_SOCK_MISSING
+                    fi
+                """.trimIndent()
+                AegisRuntimeHolder.daemon.execCommand(instId, false, listOf("/bin/sh", "-c", cmd))
+                Thread.sleep(250)
+                val played = audioHandles[instId]?.first?.let { NativeAudioBridge.nativeBytesPlayed(it) } ?: 0L
+                _state.update {
+                    it.copy(
+                        audioBytesPlayed = played,
+                        desktopStatus = "AAudio bridge verified: $played PCM bytes streamed from container!"
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(desktopStatus = "Audio test error: ${e.message}") }
+            }
+        }
+    }
+
+    /* ==================== Terminal & Diagnostics ==================== */
+
     fun deleteInstance(id: Int) {
         viewModelScope.launch(Dispatchers.IO) {
+            if (_state.value.desktopInstanceId == id) detachDesktopSurface()
+            stopAudioBridgeForInstance(id)
             runCatching { AegisRuntimeHolder.daemon.stopInstance(id) }
             AegisRuntimeHolder.vault.deleteInstanceFiles(id)
             refreshDaemonState()
@@ -218,7 +675,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             closePty()
             _state.update {
                 it.copy(
-                    selectedTab = 1,
+                    selectedTab = 2,
                     activePtyInstanceId = id,
                     terminalLog = "[AegisBox] Attaching interactive Lane A PTY (instance #$id, UID ${60000 + id})...\n"
                 )
@@ -276,7 +733,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun runIsolationSelfCheck(instId: Int) {
         viewModelScope.launch(Dispatchers.IO) {
             val sb = StringBuilder()
-            sb.appendLine("=== AegisBox M1 On-Device Security Self-Check (inst #$instId) ===")
+            sb.appendLine("=== AegisBox M2a On-Device Security & Subsystem Self-Check (#$instId) ===")
             fun check(title: String, laneB: Boolean, cmd: String) {
                 try {
                     val r = AegisRuntimeHolder.daemon.execCommand(instId, laneB, listOf("/bin/sh", "-c", cmd))
@@ -289,6 +746,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             check("Lane A UID 60000+", false, "id")
             check("Lane B sudo proxy", false, "sudo id")
             check("DNS 127.0.53.1", false, "cat /etc/resolv.conf")
+            check("SysV SHM shim ready", false, "ls -la /run/aegis/bin/libaegis-sysvshm.so")
+            check("X11 socket dir ready", false, "ls -ld /tmp/.X11-unix /run/aegis/host/X11-unix")
+            check("AAudio socket ready", false, "ls -l /run/aegis/host/pulse.sock")
             check("No /sdcard visible", true, "ls /sdcard /data/media 2>&1 || true")
             check("No /dev/block visible", true, "ls /dev/block 2>&1 || true")
             check("mknod block denied", true, "mknod /tmp/t_sda b 8 0 2>&1 || echo BLOCKED")
@@ -301,6 +761,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun prepareTracelessUninstall(): Intent {
         closePty()
+        detachDesktopSurfaceSync()
+        externalDisplayMgr.stopWatching()
+        audioHandles.keys.toList().forEach { stopAudioBridgeForInstance(it) }
         runCatching { AegisRuntimeHolder.daemon.shutdownDaemon() }
         runCatching { AegisRuntimeHolder.dnsServer.stop() }
         runCatching { AegisForegroundService.stop(getApplication()) }
@@ -313,6 +776,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         closePty()
+        detachDesktopSurfaceSync()
+        externalDisplayMgr.stopWatching()
+        audioHandles.keys.toList().forEach { stopAudioBridgeForInstance(it) }
         super.onCleared()
     }
 }

@@ -82,6 +82,10 @@ pub struct InstanceSummary {
     pub leader_pid: Option<i32>,
     pub task_count: usize,
     pub memory_bytes: u64,
+    #[serde(default)]
+    pub overlay_active: bool,
+    #[serde(default)]
+    pub presenter_pid: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +93,9 @@ pub struct StartInstanceParams {
     pub id: u32,
     pub name: String,
     pub image_path: String,
+    /// Optional single-layer OverlayFS RW delta image (`base.img` RO + `delta.img` RW).
+    #[serde(default)]
+    pub overlay_delta_path: Option<String>,
     /// Single empty instance socket directory created by App under /data/user/0/<pkg>/cache/run/ct_<id>/
     pub host_socket_dir: String,
     /// Optional memory cap in MiB (defaults to 65% of RAM if None)
@@ -97,8 +104,11 @@ pub struct StartInstanceParams {
     pub enable_gpu_passthrough: bool,
     /// Optional App-side DNS backend port (127.0.0.1:<port>)
     pub app_dns_port: Option<u16>,
-    /// Optional read-only path containing aegis-init & aegis-sudo binaries (nativeLibraryDir)
+    /// Optional read-only path containing aegis-init, aegis-sudo, libaegis-sysvshm binaries (nativeLibraryDir)
     pub helper_bin_dir: String,
+    /// Optional session token for container -> App AAudio bridge (/run/aegis/host/pulse.sock)
+    #[serde(default)]
+    pub audio_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +160,38 @@ pub enum ControlRequest {
         cols: u16,
         rows: u16,
         shell: Option<String>,
+    },
+    /// Format & initialize an App-created sparse delta.img for single-layer OverlayFS checkpoint mode
+    CreateCheckpoint {
+        delta_path: String,
+        label: String,
+    },
+    /// Cold-merge single-layer OverlayFS delta.img changes back into base.img (container must be stopped)
+    CommitCheckpoint {
+        id: u32,
+        image_path: String,
+        delta_path: String,
+    },
+    /// Safely copy a single SAF-staged file into running container's /home/aegis/Exchange/
+    CopyExchangeFile {
+        id: u32,
+        host_src_path: String,
+        guest_filename: String,
+    },
+    /// Launch crash-isolated `aegis-presenter` (libaegis_presenter.so) reverse-connecting to App display.sock
+    LaunchPresenter {
+        id: u32,
+        display_sock_path: String,
+        presenter_bin: String,
+        width: u32,
+        height: u32,
+        token: String,
+        #[serde(default)]
+        test_pattern: bool,
+    },
+    /// Stop attached `aegis-presenter` for instance `id`
+    StopPresenter {
+        id: u32,
     },
     ShutdownDaemon,
 }
