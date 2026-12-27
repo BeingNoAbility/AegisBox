@@ -6,7 +6,9 @@
 
 #[cfg(unix)]
 mod runner {
-    use aegis_proto::{ControlRequest, ControlResponse, ExecResult, ProbeReport, StartInstanceParams};
+    use aegis_proto::{
+        ControlRequest, ControlResponse, ExecResult, GpuMode, ProbeReport, StartInstanceParams,
+    };
     use std::env;
     use std::fs::{self, OpenOptions};
     use std::io::{BufRead, BufReader, Write};
@@ -232,6 +234,8 @@ mod runner {
                 host_socket_dir: ct1_sock_dir.clone(),
                 memory_limit_mb: Some(512),
                 enable_gpu_passthrough: false,
+                gpu_mode: GpuMode::Track3Software,
+                driver_overlay_dir: None,
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
                 audio_token: None,
@@ -478,6 +482,8 @@ mod runner {
                 host_socket_dir: ct1_sock_dir.clone(),
                 memory_limit_mb: Some(512),
                 enable_gpu_passthrough: false,
+                gpu_mode: GpuMode::Track3Software,
+                driver_overlay_dir: None,
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
                 audio_token: None,
@@ -499,6 +505,8 @@ mod runner {
                 host_socket_dir: ct1_sock_dir.clone(),
                 memory_limit_mb: Some(512),
                 enable_gpu_passthrough: false,
+                gpu_mode: GpuMode::Track3Software,
+                driver_overlay_dir: None,
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
                 audio_token: None,
@@ -532,6 +540,8 @@ mod runner {
                 host_socket_dir: ct1_sock_dir.clone(),
                 memory_limit_mb: Some(512),
                 enable_gpu_passthrough: false,
+                gpu_mode: GpuMode::Track3Software,
+                driver_overlay_dir: None,
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
                 audio_token: None,
@@ -556,6 +566,8 @@ mod runner {
                 host_socket_dir: ct1_sock_dir.clone(),
                 memory_limit_mb: Some(512),
                 enable_gpu_passthrough: false,
+                gpu_mode: GpuMode::Track3Software,
+                driver_overlay_dir: None,
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
                 audio_token: None,
@@ -570,6 +582,66 @@ mod runner {
             "M2A-OverlayFsColdCommit",
             matches!(r_cm, ControlResponse::Ok { .. }) && r_cm_chk.stdout.contains("COMMITTED_OK"),
             format!("commit_ok={} content={}", matches!(r_cm, ControlResponse::Ok { .. }), r_cm_chk.stdout.trim()),
+        );
+
+        // M2b: Track 2 upstream virglrenderer (libaegis_virgl.so) + Read-Only External Driver Overlay Slot + Atomic PGID Teardown
+        let mock_drv = format!("{work_dir}/mock_drv");
+        fs::create_dir_all(&mock_drv).expect("mkdir mock_drv");
+        fs::write(format!("{mock_drv}/libvulkan_turnip_mock.so"), b"ELF_MOCK").expect("write mock drv");
+        let s_gpu = client
+            .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                id: 1,
+                name: "rt-m2b-virgl".into(),
+                image_path: img1.clone(),
+                overlay_delta_path: None,
+                host_socket_dir: ct1_sock_dir.clone(),
+                memory_limit_mb: Some(512),
+                enable_gpu_passthrough: true,
+                gpu_mode: GpuMode::Track2VirglVenus,
+                driver_overlay_dir: Some(mock_drv.clone()),
+                app_dns_port: None,
+                helper_bin_dir: helper_dir.clone(),
+                audio_token: None,
+            }))
+            .expect("start m2b virgl");
+        let (gpu_active_ok, virgl_pid) = match &s_gpu {
+            ControlResponse::Ok { instances: Some(v), .. } => {
+                if let Some(inst) = v.first() {
+                    (inst.gpu_mode_active == GpuMode::Track2VirglVenus, inst.virgl_pid)
+                } else {
+                    (false, None)
+                }
+            }
+            _ => (false, None),
+        };
+        let r_gpu_env = client
+            .exec(
+                1,
+                false,
+                &shell_bin,
+                "test -S /run/aegis/host/virgl.sock && echo VIRGL_SOCK_OK; echo DRV=$GALLIUM_DRIVER ICD=$VK_ICD_FILENAMES; (touch /run/aegis/drivers/should_fail 2>/dev/null && echo DRV_RW_BUG || echo DRV_RO_OK); grep -q libvulkan_turnip_mock.so /run/aegis/drivers_icd.json && echo ICD_GEN_OK",
+            )
+            .expect("check m2b gpu env");
+        let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop m2b virgl");
+        thread::sleep(Duration::from_millis(200));
+        let virgl_reaped = virgl_pid.map(|p| !pid_alive(p)).unwrap_or(false);
+        let virgl_sock_gone = !Path::new(&format!("{ct1_sock_dir}/virgl.sock")).exists();
+        let m2b_ok = gpu_active_ok
+            && virgl_pid.is_some()
+            && r_gpu_env.stdout.contains("VIRGL_SOCK_OK")
+            && r_gpu_env.stdout.contains("DRV=virpipe")
+            && r_gpu_env.stdout.contains("DRV_RO_OK")
+            && r_gpu_env.stdout.contains("ICD_GEN_OK")
+            && virgl_reaped
+            && virgl_sock_gone;
+        assert_pass(
+            &mut results,
+            "M2B-VirglServerAndReadOnlyDriverSlot",
+            m2b_ok,
+            format!(
+                "virgl_pid={virgl_pid:?} reaped={virgl_reaped} sock_gone={virgl_sock_gone} | {}",
+                r_gpu_env.stdout.trim().replace('\n', " ")
+            ),
         );
 
         // Red-Team #1 & #7: Disposable container for `rm -rf /* --no-preserve-root` AND ENOSPC disk bound!
@@ -594,6 +666,8 @@ mod runner {
                 host_socket_dir: ct2_sock_dir.clone(),
                 memory_limit_mb: Some(256),
                 enable_gpu_passthrough: false,
+                gpu_mode: GpuMode::Track3Software,
+                driver_overlay_dir: None,
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
                 audio_token: None,

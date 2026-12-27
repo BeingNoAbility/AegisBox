@@ -36,6 +36,7 @@ data class AegisUiState(
     val dnsPort: Int = 0,
     val probeJson: JSONObject? = null,
     val configs: List<InstanceConfig> = emptyList(),
+    val driverProfiles: List<String> = emptyList(),
     val liveStatuses: Map<Int, LiveInstanceStatus> = emptyMap(),
     // Desktop / Presenter M2a state
     val desktopInstanceId: Int? = null,
@@ -94,7 +95,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshConfigs() {
         val cfgs = AegisRuntimeHolder.vault.listConfigs()
-        _state.update { it.copy(configs = cfgs) }
+        val drvs = AegisRuntimeHolder.vault.listDriverProfiles()
+        _state.update { it.copy(configs = cfgs, driverProfiles = drvs) }
     }
 
     fun connectDaemon() {
@@ -126,6 +128,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 val probe = AegisRuntimeHolder.daemon.probe()
                 val live = AegisRuntimeHolder.daemon.listInstances().associateBy { it.id }
                 val cfgs = AegisRuntimeHolder.vault.listConfigs()
+                val drvs = AegisRuntimeHolder.vault.listDriverProfiles()
                 // Re-attach AAudio bridges for containers that survived an App restart or APK upgrade!
                 for (runningId in live.keys) {
                     if (!audioHandles.containsKey(runningId)) {
@@ -144,6 +147,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                         daemonConnected = true,
                         probeJson = probe,
                         configs = cfgs,
+                        driverProfiles = drvs,
                         liveStatuses = live,
                         busy = false
                     )
@@ -203,17 +207,130 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startInstance(cfg: InstanceConfig) {
         viewModelScope.launch(Dispatchers.IO) {
-            val modeTxt = if (cfg.hasCheckpoint) "OverlayFS checkpoint mode" else "direct ext4"
-            _state.update { it.copy(busy = true, statusBanner = "Starting '${cfg.name}' ($modeTxt)...") }
+            val modeTxt = if (cfg.hasCheckpoint) "OverlayFS" else "ext4"
+            _state.update { it.copy(busy = true, statusBanner = "Starting '${cfg.name}' ($modeTxt · GPU:${cfg.gpuMode})...") }
             try {
-                // Start App-side AAudio low-latency server on ct_<id>/pulse.sock (0666 + 64-byte token)
+                // Start App-side AAudio low-latency server on ct_<id>/pulse.sock (0666 + Keystore-derived token)
                 val audioToken = startAudioBridgeForInstance(cfg.id)
-                val hasKgsl = _state.value.probeJson?.optBoolean("has_kgsl", false) ?: false
-                AegisRuntimeHolder.daemon.startInstance(cfg, AegisRuntimeHolder.dnsServer.boundPort, hasKgsl, audioToken)
+                val enableGpu = cfg.gpuMode != "track3_software"
+                val drvDir = AegisRuntimeHolder.vault.driverProfileDir(cfg.driverProfile)?.absolutePath
+                AegisRuntimeHolder.daemon.startInstance(
+                    cfg = cfg,
+                    dnsPort = AegisRuntimeHolder.dnsServer.boundPort,
+                    enableGpu = enableGpu,
+                    audioToken = audioToken,
+                    driverOverlayDir = drvDir,
+                )
                 _state.update { it.copy(statusBanner = "Instance '${cfg.name}' running (UID ${60000 + cfg.id})") }
                 refreshDaemonState()
             } catch (e: Exception) {
                 _state.update { it.copy(busy = false, statusBanner = "Start failed: ${e.message}") }
+            }
+        }
+    }
+
+    /* ==================== M2b GPU Track & External Driver Overlay Slot ==================== */
+
+    fun cycleInstanceGpuMode(cfg: InstanceConfig) {
+        val order = listOf("auto", "track2_virgl_venus", "track1_adreno_turnip", "track3_software")
+        val next = order[(order.indexOf(cfg.gpuMode) + 1) % order.size]
+        AegisRuntimeHolder.vault.updateInstanceGpu(cfg.id, next, cfg.driverProfile)
+        refreshConfigs()
+        _state.update { it.copy(statusBanner = "GPU mode for '${cfg.name}' -> $next (takes effect on next Start)") }
+    }
+
+    fun cycleInstanceDriverProfile(cfg: InstanceConfig) {
+        val options = listOf("") + AegisRuntimeHolder.vault.listDriverProfiles()
+        val next = options[(options.indexOf(cfg.driverProfile) + 1) % options.size]
+        AegisRuntimeHolder.vault.updateInstanceGpu(cfg.id, cfg.gpuMode, next)
+        refreshConfigs()
+        val label = next.ifBlank { "System Mesa (No Overlay)" }
+        _state.update { it.copy(statusBanner = "Driver overlay for '${cfg.name}' -> $label") }
+    }
+
+    fun importDriverOverlayViaSaf(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busy = true, statusBanner = "Importing external GPU driver into read-only vault slot...") }
+            try {
+                val cr = getApplication<Application>().contentResolver
+                var displayName = "turnip_driver_${System.currentTimeMillis()}.so"
+                cr.query(uri, null, null, null, null)?.use { c ->
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && c.moveToFirst()) {
+                        val n = c.getString(idx)
+                        if (!n.isNullOrBlank()) displayName = n
+                    }
+                }
+                val inp = cr.openInputStream(uri) ?: throw IllegalStateException("Cannot open driver SAF URI")
+                val profile = AegisRuntimeHolder.vault.importDriverProfile(displayName, inp)
+                refreshConfigs()
+                _state.update { it.copy(busy = false, statusBanner = "Driver profile '$profile' ready in /run/aegis/drivers!") }
+            } catch (e: Exception) {
+                _state.update { it.copy(busy = false, statusBanner = "Driver import failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun deleteDriverProfile(profile: String) {
+        AegisRuntimeHolder.vault.deleteDriverProfile(profile)
+        refreshConfigs()
+        _state.update { it.copy(statusBanner = "Removed external driver overlay '$profile'") }
+    }
+
+    /**
+     * One-click 3D Hardware GPU Verification: installs mesa-demos + mesa-dri-gallium, queries live
+     * OpenGL renderer via `glxinfo -B` (Track 1 Turnip+Zink or Track 2 VirGL/Venus), and launches
+     * spinning hardware-accelerated `glxgears` on the live X11 desktop!
+     */
+    fun launch3dGpuDemo(instId: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(x11Booting = true, desktopStatus = "Bootstrapping Mesa 3D GPU drivers & glxgears...") }
+            try {
+                val installScript = """
+                    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+                    if ! command -v glxgears >/dev/null 2>&1 || [ ! -f /usr/lib/xorg/modules/dri/swrast_dri.so ]; then
+                      apk update && apk add --no-cache mesa-demos mesa-dri-gallium mesa-gl mesa-gles
+                    fi
+                """.trimIndent()
+                val ins = AegisRuntimeHolder.daemon.execCommand(instId, true, listOf("/bin/sh", "-c", installScript))
+                if (ins.exitCode != 0) {
+                    _state.update {
+                        it.copy(
+                            x11Booting = false,
+                            desktopStatus = "Mesa 3D install failed (rc=${ins.exitCode}): ${(ins.stderr + ins.stdout).take(120)}"
+                        )
+                    }
+                    return@launch
+                }
+
+                val runScript = """
+                    export PATH=/usr/local/bin:/usr/bin:/bin
+                    export DISPLAY=:0
+                    export HOME=/home/aegis
+                    if [ -f /run/aegis/bin/libaegis-sysvshm.so ]; then
+                      export LD_PRELOAD=/run/aegis/bin/libaegis-sysvshm.so
+                    fi
+                    killall glxgears 2>/dev/null || true
+                    nohup glxgears -info -geometry 360x300+36+340 </dev/null >/tmp/glxgears.log 2>&1 &
+                    sleep 0.6
+                    GLINFO=${'$'}(grep -E 'GL_RENDERER|GL_VERSION' /tmp/glxgears.log 2>/dev/null | head -n 2 | tr '\n' ' ')
+                    echo "GLINFO=${'$'}GLINFO"
+                    echo GLXGEARS_LAUNCHED
+                """.trimIndent()
+                val res = AegisRuntimeHolder.daemon.execCommand(instId, false, listOf("/bin/sh", "-c", runScript))
+                val glLine = res.stdout.lines().firstOrNull { it.startsWith("GLINFO=") }
+                    ?.removePrefix("GLINFO=")
+                    ?.trim()
+                    ?.take(140)
+                    ?: (res.stdout + res.stderr).take(120)
+                _state.update {
+                    it.copy(
+                        x11Booting = false,
+                        desktopStatus = "3D GPU: $glLine"
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(x11Booting = false, desktopStatus = "3D GPU error: ${e.message}") }
             }
         }
     }
@@ -519,8 +636,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 // Install Alpine X11 packages via Lane B if Xvfb is not yet installed
                 val installScript = """
                     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-                    if ! command -v Xvfb >/dev/null 2>&1; then
-                      apk update && apk add --no-cache xvfb openbox xterm xclock xsetroot font-misc-misc
+                    if ! command -v Xvfb >/dev/null 2>&1 || [ ! -f /usr/lib/xorg/modules/dri/swrast_dri.so ]; then
+                      apk update && apk add --no-cache xvfb openbox xterm xclock xsetroot font-misc-misc mesa-dri-gallium mesa-gl mesa-gles
                     fi
                 """.trimIndent()
                 val ins = AegisRuntimeHolder.daemon.execCommand(instId, true, listOf("/bin/sh", "-c", installScript))
@@ -544,7 +661,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     if [ -f /run/aegis/bin/libaegis-sysvshm.so ]; then
                       export LD_PRELOAD=/run/aegis/bin/libaegis-sysvshm.so
                     fi
-                    nohup Xvfb :0 -screen 0 ${w}x${h}x24 -fbdir /run/aegis/host/fb -ac -nolisten tcp </dev/null >/tmp/xvfb.log 2>&1 &
+                    nohup Xvfb :0 -screen 0 ${w}x${h}x24 +extension GLX +render -noreset -fbdir /run/aegis/host/fb -ac -nolisten tcp </dev/null >/tmp/xvfb.log 2>&1 &
                     i=0; while [ ! -S /tmp/.X11-unix/X0 ] && [ ${'$'}i -lt 40 ]; do sleep 0.2; i=${'$'}((i+1)); done
                     if [ ! -S /tmp/.X11-unix/X0 ]; then
                       cat /tmp/xvfb.log

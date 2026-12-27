@@ -35,7 +35,14 @@ Write-Host "================================================================" -F
 # 1. Preconditions: SELinux Enforcing + baseline snapshots
 $pre = Invoke-AdbRootScript @'
 set -e
-pkill -9 libaegisd.so 2>/dev/null || true
+pkill -9 -f libaegis_presenter.so 2>/dev/null || true
+pkill -9 -f libaegis_virgl.so 2>/dev/null || true
+pkill -9 -f libaegisd.so 2>/dev/null || true
+for d in /sys/fs/cgroup/aegis/inst_* /sys/fs/cgroup/aegis/supervisor; do
+  [ -f "$d/cgroup.kill" ] && echo 1 > "$d/cgroup.kill" 2>/dev/null || true
+done
+sleep 1
+rmdir /sys/fs/cgroup/aegis/inst_* /sys/fs/cgroup/aegis/supervisor /sys/fs/cgroup/aegis 2>/dev/null || true
 echo "KERNEL=$(uname -r)"
 echo "ARCH=$(uname -m)"
 echo "PAGESIZE=$(getconf PAGESIZE)"
@@ -233,6 +240,7 @@ set -e
 FAIL=0
 if pgrep -f libaegisd.so >/dev/null 2>&1; then echo "LEAK: libaegisd still alive"; FAIL=1; fi
 if pgrep -f libaegis_presenter.so >/dev/null 2>&1; then echo "LEAK: libaegis_presenter still alive"; FAIL=1; fi
+if pgrep -f libaegis_virgl.so >/dev/null 2>&1; then echo "LEAK: libaegis_virgl still alive"; FAIL=1; fi
 if pgrep -f aegis-init >/dev/null 2>&1; then echo "LEAK: aegis-init still alive"; FAIL=1; fi
 if [ -d /sys/fs/cgroup/aegis ]; then echo "LEAK: /sys/fs/cgroup/aegis exists"; FAIL=1; fi
 for d in /dev/cpuset/aegis /dev/memcg/aegis /dev/cpuctl/aegis; do
@@ -257,7 +265,7 @@ Write-Host "  [PASS] RT8+RT9b-TracelessUninstallWhileRunning: $($postUninstall -
 
 # Test #11: Zero SELinux AVC denials attributable to AegisBox!
 $avcs = Invoke-AdbRootScript @'
-dmesg | grep 'avc: denied' | grep -iE 'aegis|rootfs\.img|delta\.img|ctrl\.sock|display\.sock|pulse\.sock|pty_|sudo\.sock|presenter|sysvshm|Xvfb|X11|u:r:kernel:s0.*app_data_file' || echo "ZERO_AEGIS_AVCS"
+dmesg | grep 'avc: denied' | grep -iE 'aegis|rootfs\.img|delta\.img|ctrl\.sock|display\.sock|pulse\.sock|virgl\.sock|dmabuf\.sock|pty_|sudo\.sock|presenter|virgl|sysvshm|Xvfb|X11|u:r:kernel:s0.*app_data_file' || echo "ZERO_AEGIS_AVCS"
 '@
 $avcStr = ($avcs -join "`n").Trim()
 if ($avcStr -ne "ZERO_AEGIS_AVCS") {

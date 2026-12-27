@@ -10,6 +10,7 @@ import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.SecureRandom
+import java.util.zip.ZipInputStream
 
 data class InstanceConfig(
     val id: Int,
@@ -20,6 +21,8 @@ data class InstanceConfig(
     val deltaImagePath: String,
     val hasCheckpoint: Boolean,
     val hostSocketDir: String,
+    val gpuMode: String = "auto",
+    val driverProfile: String = "",
 )
 
 /**
@@ -30,6 +33,7 @@ data class InstanceConfig(
 class VaultManager(private val context: Context) {
     val vaultRoot: File = File(context.filesDir, "vault").apply { mkdirs() }
     val instancesRoot: File = File(vaultRoot, "instances").apply { mkdirs() }
+    val driversRoot: File = File(vaultRoot, "drivers").apply { mkdirs() }
     val cacheRoot: File = File(vaultRoot, "cache").apply { mkdirs() }
     val runRoot: File = File(context.cacheDir, "run").apply { mkdirs() }
     private val manifestFile: File = File(vaultRoot, "instances.json")
@@ -78,6 +82,8 @@ class VaultManager(private val context: Context) {
                     deltaImagePath = deltaFile.absolutePath,
                     hasCheckpoint = deltaFile.exists() && deltaFile.length() > 0L,
                     hostSocketDir = instanceSocketDir(id).absolutePath,
+                    gpuMode = o.optString("gpuMode", "auto"),
+                    driverProfile = o.optString("driverProfile", ""),
                 )
             }
         } catch (_: Exception) {
@@ -94,10 +100,80 @@ class VaultManager(private val context: Context) {
                     put("name", c.name)
                     put("distro", c.distro)
                     put("sizeGb", c.sizeGb)
+                    put("gpuMode", c.gpuMode)
+                    put("driverProfile", c.driverProfile)
                 }
             )
         }
         manifestFile.writeText(arr.toString(2))
+    }
+
+    fun updateInstanceGpu(id: Int, gpuMode: String, driverProfile: String) {
+        val updated = listConfigs().map { cfg ->
+            if (cfg.id == id) cfg.copy(gpuMode = gpuMode, driverProfile = driverProfile) else cfg
+        }
+        saveConfigs(updated)
+    }
+
+    fun listDriverProfiles(): List<String> =
+        driversRoot.listFiles()
+            ?.filter { it.isDirectory }
+            ?.map { it.name }
+            ?.sorted()
+            ?: emptyList()
+
+    fun driverProfileDir(profile: String): File? {
+        if (profile.isBlank()) return null
+        val d = File(driversRoot, profile)
+        return if (d.isDirectory) d else null
+    }
+
+    /**
+     * Import a Turnip/Vulkan external driver (.so, .json, or AdrenoTools .zip) via Android SAF
+     * strictly inside private vault/drivers/<profile>/ (mounted read-only at /run/aegis/drivers/).
+     */
+    fun importDriverProfile(fileName: String, input: InputStream): String {
+        val base = fileName.substringBeforeLast('.').replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .ifBlank { "driver_${System.currentTimeMillis()}" }
+        val targetDir = File(driversRoot, base).apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        if (fileName.endsWith(".zip", ignoreCase = true)) {
+            ZipInputStream(input).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory) {
+                        val leaf = File(entry.name).name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                        if (leaf.endsWith(".so") || leaf.endsWith(".json")) {
+                            val outFile = File(targetDir, leaf)
+                            outFile.outputStream().use { zis.copyTo(it) }
+                            outFile.setReadable(true, false)
+                            if (leaf.endsWith(".so")) outFile.setExecutable(true, false)
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+        } else {
+            val safeLeaf = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "libvulkan_turnip.so" }
+            val outFile = File(targetDir, safeLeaf)
+            input.use { inp -> outFile.outputStream().use { inp.copyTo(it) } }
+            outFile.setReadable(true, false)
+            if (safeLeaf.endsWith(".so")) outFile.setExecutable(true, false)
+        }
+        targetDir.setReadable(true, false)
+        targetDir.setExecutable(true, false)
+        return base
+    }
+
+    fun deleteDriverProfile(profile: String) {
+        File(driversRoot, profile).deleteRecursively()
+        val updated = listConfigs().map { cfg ->
+            if (cfg.driverProfile == profile) cfg.copy(driverProfile = "") else cfg
+        }
+        saveConfigs(updated)
     }
 
     /**
@@ -155,6 +231,7 @@ class VaultManager(private val context: Context) {
         runRoot.deleteRecursively()
         vaultRoot.mkdirs()
         instancesRoot.mkdirs()
+        driversRoot.mkdirs()
         cacheRoot.mkdirs()
         runRoot.mkdirs()
     }

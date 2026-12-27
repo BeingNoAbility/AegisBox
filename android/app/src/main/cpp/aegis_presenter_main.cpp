@@ -385,13 +385,151 @@ public:
         return upload_via_cpu_ahb(idx, rgba_pixels);
     }
 
+    /* Zero-copy DMA-BUF -> App AHB Vulkan GPU blit (vkCmdBlitImage + vkWaitForFences strictly inside u:r:su:s0!) */
+    bool present_dmabuf_fd(uint32_t idx, int dmabuf_fd, uint32_t src_w, uint32_t src_h,
+                           uint32_t src_stride, uint32_t src_format, uint32_t src_offset) {
+        if (idx >= slots_.size() || !vulkan_active_ || !has_dmabuf_import_ || !pfnGetMemFdProps_ || dmabuf_fd < 0) {
+            return false;
+        }
+        int dup_fd = dup(dmabuf_fd);
+        if (dup_fd < 0) return false;
+
+        VkMemoryFdPropertiesKHR fd_props{};
+        fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+        if (pfnGetMemFdProps_(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dup_fd, &fd_props) != VK_SUCCESS) {
+            close(dup_fd);
+            return false;
+        }
+
+        VkSubresourceLayout plane_layout{};
+        plane_layout.offset = src_offset;
+        plane_layout.rowPitch = src_stride ? src_stride : (src_w * 4u);
+        plane_layout.size = static_cast<VkDeviceSize>(plane_layout.rowPitch) * src_h;
+
+        VkExternalMemoryImageCreateInfo emi{};
+        emi.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+        VkImageCreateInfo imci{};
+        imci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        imci.pNext = &emi;
+        imci.imageType = VK_IMAGE_TYPE_2D;
+        imci.format = (src_format == 1u) ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+        imci.extent = {src_w, src_h, 1};
+        imci.mipLevels = 1;
+        imci.arrayLayers = 1;
+        imci.samples = VK_SAMPLE_COUNT_1_BIT;
+        imci.tiling = VK_IMAGE_TILING_LINEAR;
+        imci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        imci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        imci.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+        VkImage src_img = VK_NULL_HANDLE;
+        if (vkCreateImage(device_, &imci, nullptr, &src_img) != VK_SUCCESS) {
+            close(dup_fd);
+            return false;
+        }
+
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(device_, src_img, &req);
+        uint32_t mtype = find_mem_type(req.memoryTypeBits & fd_props.memoryTypeBits, 0);
+        if (mtype == UINT32_MAX) {
+            vkDestroyImage(device_, src_img, nullptr);
+            close(dup_fd);
+            return false;
+        }
+
+        VkImportMemoryFdInfoKHR imp{};
+        imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+        imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        imp.fd = dup_fd;
+
+        VkMemoryDedicatedAllocateInfo ded{};
+        ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        ded.pNext = &imp;
+        ded.image = src_img;
+
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.pNext = &ded;
+        mai.allocationSize = (req.size > plane_layout.size) ? req.size : plane_layout.size;
+        mai.memoryTypeIndex = mtype;
+
+        VkDeviceMemory src_mem = VK_NULL_HANDLE;
+        if (vkAllocateMemory(device_, &mai, nullptr, &src_mem) != VK_SUCCESS) {
+            vkDestroyImage(device_, src_img, nullptr);
+            close(dup_fd);
+            return false;
+        }
+        // Vulkan owns dup_fd after successful vkAllocateMemory!
+        if (vkBindImageMemory(device_, src_img, src_mem, 0) != VK_SUCCESS) {
+            vkFreeMemory(device_, src_mem, nullptr);
+            vkDestroyImage(device_, src_img, nullptr);
+            return false;
+        }
+
+        bool ok = blit_image_to_slot(src_img, src_w, src_h, idx, 500'000'000ULL);
+        vkFreeMemory(device_, src_mem, nullptr);
+        vkDestroyImage(device_, src_img, nullptr);
+        return ok;
+    }
+
+    /* Zero-copy memfd / SHM FD -> mmap -> Vulkan staging -> App AHB (universal fallback when driver lacks DMA-BUF ext) */
+    bool present_memfd_fd(uint32_t idx, int mem_fd, uint32_t src_w, uint32_t src_h,
+                          uint32_t src_stride, uint32_t src_format, uint32_t src_offset,
+                          std::vector<uint8_t> &scratch) {
+        if (idx >= slots_.size() || mem_fd < 0 || src_w == 0 || src_h == 0) return false;
+        uint32_t row_bytes = src_stride ? src_stride : (src_w * 4u);
+        size_t need = static_cast<size_t>(src_offset) + static_cast<size_t>(row_bytes) * src_h;
+        struct stat st{};
+        if (fstat(mem_fd, &st) != 0 || static_cast<size_t>(st.st_size) < need) return false;
+
+        void *p = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, mem_fd, 0);
+        if (p == MAP_FAILED) return false;
+
+        uint8_t *dst = vulkan_active_ && staging_mapped_ ? staging_mapped_ : nullptr;
+        if (!dst) {
+            scratch.resize(static_cast<size_t>(width_) * height_ * 4u);
+            dst = scratch.data();
+        }
+        const uint8_t *src = static_cast<const uint8_t *>(p) + src_offset;
+        for (uint32_t y = 0; y < height_; y++) {
+            uint32_t sy = (src_h == height_) ? y : static_cast<uint32_t>((static_cast<uint64_t>(y) * src_h) / height_);
+            const uint8_t *srow = src + static_cast<size_t>(sy) * row_bytes;
+            uint8_t *drow = dst + static_cast<size_t>(y) * width_ * 4u;
+            if (src_w == width_ && src_format == 0u) {
+                memcpy(drow, srow, static_cast<size_t>(width_) * 4u);
+            } else {
+                for (uint32_t x = 0; x < width_; x++) {
+                    uint32_t sx = (src_w == width_) ? x : static_cast<uint32_t>((static_cast<uint64_t>(x) * src_w) / width_);
+                    if (src_format == 1u) { // BGRA -> RGBA
+                        drow[x * 4 + 0] = srow[sx * 4 + 2];
+                        drow[x * 4 + 1] = srow[sx * 4 + 1];
+                        drow[x * 4 + 2] = srow[sx * 4 + 0];
+                        drow[x * 4 + 3] = 0xFF;
+                    } else {
+                        drow[x * 4 + 0] = srow[sx * 4 + 0];
+                        drow[x * 4 + 1] = srow[sx * 4 + 1];
+                        drow[x * 4 + 2] = srow[sx * 4 + 2];
+                        drow[x * 4 + 3] = 0xFF;
+                    }
+                }
+            }
+        }
+        munmap(p, static_cast<size_t>(st.st_size));
+        return present_rgba(idx, dst);
+    }
+
     uint8_t *staging_ptr() { return staging_mapped_; }
     bool is_vulkan_active() const { return vulkan_active_; }
+    bool has_dmabuf_import() const { return has_dmabuf_import_; }
 
 private:
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     bool vulkan_active_ = false;
+    bool has_dmabuf_import_ = false;
+    PFN_vkGetMemoryFdPropertiesKHR pfnGetMemFdProps_ = nullptr;
     std::vector<VulkanSlot> slots_;
 
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -453,17 +591,19 @@ private:
 
         bool has_ahb = false;
         bool has_dmabuf = false;
+        bool has_ext_mem_fd = false;
         bool has_dedicated = false;
         bool has_ext_mem = false;
         bool has_queue_foreign = false;
         for (const auto &e : exts) {
             if (strcmp(e.extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0) has_ahb = true;
             if (strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0) has_dmabuf = true;
+            if (strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0) has_ext_mem_fd = true;
             if (strcmp(e.extensionName, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME) == 0) has_dedicated = true;
             if (strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) == 0) has_ext_mem = true;
             if (strcmp(e.extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0) has_queue_foreign = true;
         }
-        status.has_dmabuf_ext = has_dmabuf ? 1u : 0u;
+        status.has_dmabuf_ext = (has_dmabuf && has_ext_mem_fd) ? 1u : 0u;
         if (!has_ahb) {
             LOGE("GPU %s lacks VK_ANDROID_external_memory_android_hardware_buffer", props.deviceName);
             return false;
@@ -502,6 +642,8 @@ private:
             VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
         };
         if (has_ext_mem) dev_exts.push_back(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+        if (has_ext_mem_fd) dev_exts.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+        if (has_dmabuf && has_ext_mem_fd) dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
         if (has_dedicated) dev_exts.push_back(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
         if (has_queue_foreign) dev_exts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
 
@@ -515,6 +657,12 @@ private:
             return false;
         }
         vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+
+        if (has_dmabuf && has_ext_mem_fd) {
+            pfnGetMemFdProps_ = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
+                vkGetDeviceProcAddr(device_, "vkGetMemoryFdPropertiesKHR"));
+            has_dmabuf_import_ = (pfnGetMemFdProps_ != nullptr);
+        }
 
         auto pfnGetAhbProps = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
             vkGetDeviceProcAddr(device_, "vkGetAndroidHardwareBufferPropertiesANDROID"));
@@ -695,6 +843,76 @@ private:
         return true;
     }
 
+    bool blit_image_to_slot(VkImage src_img, uint32_t src_w, uint32_t src_h, uint32_t idx, uint64_t timeout_ns) {
+        vkResetFences(device_, 1, &fence_);
+        vkResetCommandBuffer(cmd_buf_, 0);
+
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vkBeginCommandBuffer(cmd_buf_, &bi) != VK_SUCCESS) return false;
+
+        VkImageMemoryBarrier barriers[2]{};
+        barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barriers[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        barriers[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barriers[0].image = src_img;
+        barriers[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        barriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barriers[1].srcAccessMask = 0;
+        barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barriers[1].oldLayout = slots_[idx].initialized_layout ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barriers[1].image = slots_[idx].image;
+        barriers[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 2, barriers);
+
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[0] = {0, 0, 0};
+        blit.srcOffsets[1] = {static_cast<int32_t>(src_w), static_cast<int32_t>(src_h), 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.dstOffsets[0] = {0, 0, 0};
+        blit.dstOffsets[1] = {static_cast<int32_t>(width_), static_cast<int32_t>(height_), 1};
+        vkCmdBlitImage(cmd_buf_, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       slots_[idx].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &blit, VK_FILTER_LINEAR);
+
+        VkImageMemoryBarrier to_gen{};
+        to_gen.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_gen.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_gen.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        to_gen.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        to_gen.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        to_gen.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_gen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_gen.image = slots_[idx].image;
+        to_gen.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &to_gen);
+
+        if (vkEndCommandBuffer(cmd_buf_) != VK_SUCCESS) return false;
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd_buf_;
+        if (vkQueueSubmit(queue_, 1, &si, fence_) != VK_SUCCESS) return false;
+
+        if (vkWaitForFences(device_, 1, &fence_, VK_TRUE, timeout_ns) != VK_SUCCESS) return false;
+        slots_[idx].initialized_layout = true;
+        return true;
+    }
+
     bool upload_via_cpu_ahb(uint32_t idx, const uint8_t *rgba_pixels) {
         AHardwareBuffer *ahb = slots_[idx].ahb;
         AHardwareBuffer_Desc desc{};
@@ -804,35 +1022,38 @@ public:
         return true;
     }
 
-    bool copy_to_rgba(uint8_t *dst_rgba, uint32_t dst_w, uint32_t dst_h, uint64_t &out_hash) {
-        if (!mapped_) return false;
+    uint64_t sample_dirty_hash() const {
+        if (!mapped_) return 0;
         const uint8_t *src = mapped_ + pixel_off_;
-
-        // Fast sampled dirty hash so idle desktop uses ~0% GPU/CPU
         uint64_t h = 1469598103934665603ULL;
         const size_t total = static_cast<size_t>(bpl_) * fb_h_;
-        const size_t step = (total > 65536) ? (total / 4096) & ~7u : 8u;
+        const size_t step = (total > 65536) ? ((total / 4096) & ~7u) : 8u;
         for (size_t off = 0; off + 8 <= total; off += (step ? step : 8)) {
             uint64_t v = 0;
             memcpy(&v, src + off, 8);
             h ^= v;
             h *= 1099511628211ULL;
         }
-        out_hash = h;
+        return h;
+    }
 
-        // Convert X11 BGRX/XRGB (little-endian: B, G, R, X) -> Android RGBA8888 (R, G, B, 255)
+    bool copy_to_rgba(uint8_t *dst_rgba, uint32_t dst_w, uint32_t dst_h) {
+        if (!mapped_) return false;
+        const uint8_t *src = mapped_ + pixel_off_;
+
+        // Fast 32-bit word BGRX -> Android RGBA8888 swizzle (4-8x faster than byte loops)
         for (uint32_t y = 0; y < dst_h; y++) {
             uint32_t sy = (fb_h_ == dst_h) ? y : static_cast<uint32_t>((static_cast<uint64_t>(y) * fb_h_) / dst_h);
             const uint8_t *srow = src + static_cast<size_t>(sy) * bpl_;
-            uint8_t *drow = dst_rgba + static_cast<size_t>(y) * dst_w * 4u;
+            uint32_t *drow32 = reinterpret_cast<uint32_t *>(dst_rgba + static_cast<size_t>(y) * dst_w * 4u);
             if (fb_w_ == dst_w && bpp_ == 32) {
+                const uint32_t *srow32 = reinterpret_cast<const uint32_t *>(srow);
                 for (uint32_t x = 0; x < dst_w; x++) {
-                    drow[x * 4 + 0] = srow[x * 4 + 2]; // R
-                    drow[x * 4 + 1] = srow[x * 4 + 1]; // G
-                    drow[x * 4 + 2] = srow[x * 4 + 0]; // B
-                    drow[x * 4 + 3] = 0xFF;            // A
+                    uint32_t px = srow32[x]; // 0xXXRRGGBB (little-endian B,G,R,X)
+                    drow32[x] = 0xFF000000u | ((px & 0x000000FFu) << 16) | (px & 0x0000FF00u) | ((px & 0x00FF0000u) >> 16);
                 }
             } else {
+                uint8_t *drow = reinterpret_cast<uint8_t *>(drow32);
                 uint32_t spx = bpp_ / 8u;
                 for (uint32_t x = 0; x < dst_w; x++) {
                     uint32_t sx = static_cast<uint32_t>((static_cast<uint64_t>(x) * fb_w_) / dst_w);
@@ -912,8 +1133,9 @@ static void render_standby_pattern(uint8_t *rgba, uint32_t w, uint32_t h, uint32
 }
 
 int main(int argc, char **argv) {
-    /* HARD INVARIANT: prevent ptrace / /proc/pid/mem inspection from any non-privileged process */
+    /* HARD INVARIANT: prevent ptrace / /proc/pid/mem inspection & auto-exit if parent aegisd dies */
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
@@ -1088,53 +1310,146 @@ int main(int argc, char **argv) {
         }
     });
 
-    /* 6. Main 60Hz render / presentation loop */
+    /* 6. Main 60Hz render / presentation loop + zero-copy DMA-BUF/memfd receiver thread */
+    std::mutex present_mtx;
+    std::atomic<uint32_t> next_slot{0};
+    std::atomic<uint32_t> seq{1};
+    std::atomic<int64_t> last_dmabuf_ms{0};
+
+    std::string dmabuf_sock_path = host_dir.empty() ? "" : (host_dir + "/dmabuf.sock");
+    std::thread dmabuf_thread([&]() {
+        if (dmabuf_sock_path.empty()) return;
+        unlink(dmabuf_sock_path.c_str());
+        int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (srv < 0) return;
+        struct sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, dmabuf_sock_path.c_str(), sizeof(addr.sun_path) - 1);
+        if (bind(srv, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+            close(srv);
+            return;
+        }
+        chmod(dmabuf_sock_path.c_str(), 0666);
+        listen(srv, 8);
+        LOGI("Listening for zero-copy DMA-BUF/memfd frames on %s (vk_dmabuf=%d)",
+             dmabuf_sock_path.c_str(), presenter.has_dmabuf_import() ? 1 : 0);
+
+        std::vector<uint8_t> dmabuf_scratch;
+        while (!g_stop.load(std::memory_order_relaxed)) {
+            struct pollfd pfd{srv, POLLIN, 0};
+            if (poll(&pfd, 1, 200) <= 0) continue;
+            int cfd = accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
+            if (cfd < 0) continue;
+            struct timeval tv{2, 0};
+            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+            while (!g_stop.load(std::memory_order_relaxed)) {
+                AegisDmabufFrameMsg fmsg{};
+                struct iovec iov{&fmsg, sizeof(fmsg)};
+                alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))];
+                struct msghdr msg{};
+                msg.msg_iov = &iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = cbuf;
+                msg.msg_controllen = sizeof(cbuf);
+
+                ssize_t n = recvmsg(cfd, &msg, 0);
+                if (n != static_cast<ssize_t>(sizeof(fmsg))) break;
+                int recv_fd = -1;
+                for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+                    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                        memcpy(&recv_fd, CMSG_DATA(cm), sizeof(int));
+                        break;
+                    }
+                }
+                if (recv_fd < 0 || fmsg.magic != AEGIS_DMABUF_MAGIC) {
+                    if (recv_fd >= 0) close(recv_fd);
+                    break;
+                }
+
+                bool presented = false;
+                uint32_t out_seq = 0;
+                {
+                    std::lock_guard<std::mutex> plk(present_mtx);
+                    uint32_t slot = next_slot.fetch_add(1) % sw_cnt;
+                    if (fmsg.kind == AEGIS_DMABUF_KIND_DMABUF && presenter.has_dmabuf_import()) {
+                        presented = presenter.present_dmabuf_fd(
+                            slot, recv_fd, fmsg.width, fmsg.height, fmsg.stride, fmsg.format, fmsg.offset);
+                    }
+                    if (!presented) {
+                        presented = presenter.present_memfd_fd(
+                            slot, recv_fd, fmsg.width, fmsg.height, fmsg.stride, fmsg.format, fmsg.offset, dmabuf_scratch);
+                    }
+                    if (presented) {
+                        out_seq = seq.fetch_add(1);
+                        AegisFrameToken tok{slot, out_seq};
+                        if (!send_packet(sock, sock_write_mtx, AEGIS_DMSG_FRAME_READY, &tok, sizeof(tok))) {
+                            g_stop.store(true, std::memory_order_relaxed);
+                        }
+                        auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                        last_dmabuf_ms.store(now_ms, std::memory_order_relaxed);
+                    }
+                }
+                close(recv_fd);
+                uint32_t ack = presented ? out_seq : 0u;
+                (void)write_exact(cfd, &ack, sizeof(ack));
+            }
+            close(cfd);
+        }
+        close(srv);
+        unlink(dmabuf_sock_path.c_str());
+    });
+
     std::vector<uint8_t> cpu_scratch;
     if (!presenter.is_vulkan_active()) {
         cpu_scratch.resize(static_cast<size_t>(sw_w) * sw_h * 4u);
     }
 
-    uint32_t next_slot = 0;
-    uint32_t seq = 1;
     uint64_t last_fb_hash = 0;
     uint32_t idle_ticks = 0;
 
     while (!g_stop.load(std::memory_order_relaxed)) {
         auto frame_start = std::chrono::steady_clock::now();
+        auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            frame_start.time_since_epoch()).count();
+        bool dmabuf_active = (now_ms - last_dmabuf_ms.load(std::memory_order_relaxed)) < 2000;
 
-        bool has_xvfb = !test_pattern && xvfb.refresh_mapping();
-        uint8_t *dst_buf = presenter.is_vulkan_active() ? presenter.staging_ptr() : cpu_scratch.data();
-        if (!dst_buf) {
-            cpu_scratch.resize(static_cast<size_t>(sw_w) * sw_h * 4u);
-            dst_buf = cpu_scratch.data();
-        }
+        if (!dmabuf_active) {
+            std::lock_guard<std::mutex> plk(present_mtx);
+            bool has_xvfb = !test_pattern && xvfb.refresh_mapping();
+            uint8_t *dst_buf = presenter.is_vulkan_active() ? presenter.staging_ptr() : cpu_scratch.data();
+            if (!dst_buf) {
+                cpu_scratch.resize(static_cast<size_t>(sw_w) * sw_h * 4u);
+                dst_buf = cpu_scratch.data();
+            }
 
-        bool should_present = false;
-        if (has_xvfb) {
-            x11.ensure_connected();
-            uint64_t hash = 0;
-            if (xvfb.copy_to_rgba(dst_buf, sw_w, sw_h, hash)) {
-                if (hash != last_fb_hash || idle_ticks >= 30 || seq <= 3) {
-                    last_fb_hash = hash;
-                    idle_ticks = 0;
-                    should_present = true;
+            bool should_present = false;
+            if (has_xvfb) {
+                x11.ensure_connected();
+                uint64_t hash = xvfb.sample_dirty_hash();
+                if (hash != last_fb_hash || idle_ticks >= 30 || seq.load() <= 3) {
+                    if (xvfb.copy_to_rgba(dst_buf, sw_w, sw_h)) {
+                        last_fb_hash = hash;
+                        idle_ticks = 0;
+                        should_present = true;
+                    }
                 } else {
                     idle_ticks++;
                 }
+            } else {
+                render_standby_pattern(dst_buf, sw_w, sw_h, seq.load(), presenter.is_vulkan_active());
+                should_present = true;
             }
-        } else {
-            render_standby_pattern(dst_buf, sw_w, sw_h, seq, presenter.is_vulkan_active());
-            should_present = true;
-        }
 
-        if (should_present) {
-            uint32_t slot = next_slot % sw_cnt;
-            next_slot++;
-            if (presenter.present_rgba(slot, dst_buf)) {
-                AegisFrameToken tok{slot, seq++};
-                if (!send_packet(sock, sock_write_mtx, AEGIS_DMSG_FRAME_READY, &tok, sizeof(tok))) {
-                    g_stop.store(true, std::memory_order_relaxed);
-                    break;
+            if (should_present) {
+                uint32_t slot = next_slot.fetch_add(1) % sw_cnt;
+                if (presenter.present_rgba(slot, dst_buf)) {
+                    AegisFrameToken tok{slot, seq.fetch_add(1)};
+                    if (!send_packet(sock, sock_write_mtx, AEGIS_DMSG_FRAME_READY, &tok, sizeof(tok))) {
+                        g_stop.store(true, std::memory_order_relaxed);
+                        break;
+                    }
                 }
             }
         }
@@ -1148,7 +1463,8 @@ int main(int argc, char **argv) {
 
     shutdown(sock, SHUT_RDWR);
     if (input_thread.joinable()) input_thread.join();
+    if (dmabuf_thread.joinable()) dmabuf_thread.join();
     close(sock);
-    LOGI("aegis-presenter exited cleanly (frames presented=%u)", seq - 1);
+    LOGI("aegis-presenter exited cleanly (frames presented=%u)", seq.load() - 1);
     return 0;
 }

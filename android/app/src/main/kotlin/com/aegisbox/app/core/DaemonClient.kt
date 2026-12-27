@@ -33,6 +33,8 @@ data class LiveInstanceStatus(
     val memoryBytes: Long,
     val overlayActive: Boolean = false,
     val presenterPid: Int? = null,
+    val gpuModeActive: String = "auto",
+    val virglPid: Int? = null,
 )
 
 class PtySession(
@@ -272,6 +274,8 @@ class DaemonClient(
                 memoryBytes = o.getLong("memory_bytes"),
                 overlayActive = o.optBoolean("overlay_active", false),
                 presenterPid = if (o.isNull("presenter_pid")) null else o.optInt("presenter_pid"),
+                gpuModeActive = o.optString("gpu_mode_active", "auto"),
+                virglPid = if (o.isNull("virgl_pid")) null else o.optInt("virgl_pid"),
             )
         }
     }
@@ -305,8 +309,9 @@ class DaemonClient(
     fun startInstance(
         cfg: InstanceConfig,
         dnsPort: Int,
-        enableGpu: Boolean = false,
+        enableGpu: Boolean = true,
         audioToken: String? = null,
+        driverOverlayDir: String? = null,
     ) {
         val req = JSONObject()
             .put("op", "start_instance")
@@ -315,10 +320,14 @@ class DaemonClient(
             .put("image_path", cfg.imagePath)
             .put("host_socket_dir", cfg.hostSocketDir)
             .put("enable_gpu_passthrough", enableGpu)
+            .put("gpu_mode", cfg.gpuMode)
             .put("app_dns_port", dnsPort)
             .put("helper_bin_dir", context.applicationInfo.nativeLibraryDir)
         if (cfg.hasCheckpoint) {
             req.put("overlay_delta_path", cfg.deltaImagePath)
+        }
+        if (!driverOverlayDir.isNullOrBlank()) {
+            req.put("driver_overlay_dir", driverOverlayDir)
         }
         if (!audioToken.isNullOrBlank()) {
             req.put("audio_token", audioToken)

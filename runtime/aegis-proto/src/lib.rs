@@ -15,6 +15,20 @@ pub fn instance_uid(inst_id: u32) -> u32 {
     CONTAINER_UID_BASE.saturating_add(inst_id)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuMode {
+    /// Automatically choose Track 1 on Adreno KGSL, Track 2 (virglrenderer) on non-Adreno, or Track 3 if GPU disabled.
+    #[default]
+    Auto,
+    /// Track 1: Qualcomm Adreno KGSL (/dev/kgsl-3d0 + /dev/dma_heap) + Turnip/Zink read-only driver overlay.
+    Track1AdrenoTurnip,
+    /// Track 2: Brand-agnostic upstream virglrenderer (VirGL EGL/GLES + Venus Vulkan) over virgl.sock.
+    Track2VirglVenus,
+    /// Track 3: Zero-fail CPU llvmpipe software rendering (no host GPU nodes exposed).
+    Track3Software,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SecurityTier {
     /// GKI 5.15 (Android 13 or GRF Android 15 on 5.15): no Landlock, no PID_NS.
@@ -60,6 +74,10 @@ pub struct ProbeReport {
     pub has_mali: bool,
     pub has_dma_heap_system: bool,
     pub has_dma_heap_qcom: bool,
+    #[serde(default)]
+    pub gpu_egl_hardware: String,
+    #[serde(default)]
+    pub recommended_gpu_mode: GpuMode,
     pub data_total_bytes: u64,
     pub data_avail_bytes: u64,
     pub cgroup: CgroupProbe,
@@ -86,6 +104,10 @@ pub struct InstanceSummary {
     pub overlay_active: bool,
     #[serde(default)]
     pub presenter_pid: Option<i32>,
+    #[serde(default)]
+    pub gpu_mode_active: GpuMode,
+    #[serde(default)]
+    pub virgl_pid: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +124,12 @@ pub struct StartInstanceParams {
     pub memory_limit_mb: Option<u64>,
     /// Enable optional GPU nodes (/dev/kgsl-3d0 + dma_heap) when present
     pub enable_gpu_passthrough: bool,
+    /// Requested GPU acceleration track (Auto / Track1AdrenoTurnip / Track2VirglVenus / Track3Software)
+    #[serde(default)]
+    pub gpu_mode: GpuMode,
+    /// Optional read-only external GPU driver overlay dir (vault/drivers/<profile>/ -> /run/aegis/drivers/)
+    #[serde(default)]
+    pub driver_overlay_dir: Option<String>,
     /// Optional App-side DNS backend port (127.0.0.1:<port>)
     pub app_dns_port: Option<u16>,
     /// Optional read-only path containing aegis-init, aegis-sudo, libaegis-sysvshm binaries (nativeLibraryDir)
@@ -255,6 +283,7 @@ mod tests {
         assert_ne!(instance_uid(1), 1000); // Never AID_SYSTEM!
         assert_eq!(PROCFS_HIDEPID_GID, 65533); // Non-zero unused gid
         assert_eq!(DNS_FORWARD_BIND_ADDR, "127.0.53.1:53");
+        assert_eq!(GpuMode::default(), GpuMode::Auto);
     }
 
     #[test]

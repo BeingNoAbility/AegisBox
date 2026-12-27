@@ -116,6 +116,12 @@ fun AegisBoxRoot(vm: AegisViewModel) {
         if (uri != null && id != null) vm.sendSafFileToExchange(id, uri)
     }
 
+    val safDriverPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) vm.importDriverOverlayViaSaf(uri)
+    }
+
     MaterialTheme(colorScheme = AegisColorScheme) {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
@@ -132,7 +138,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                                 fontSize = 19.sp
                             )
                             Text(
-                                "Zero-Kernel-Invasion Hardened Linux Host · M2a",
+                                "Zero-Kernel-Invasion Hardened Linux Host · M2b",
                                 color = TextSecondary,
                                 fontSize = 11.sp
                             )
@@ -206,6 +212,8 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         onCreateCheckpoint = { vm.createCheckpoint(it) },
                         onRollbackCheckpoint = { vm.rollbackCheckpoint(it) },
                         onCommitCheckpoint = { vm.commitCheckpoint(it) },
+                        onCycleGpuMode = { vm.cycleInstanceGpuMode(it) },
+                        onCycleDriverProfile = { vm.cycleInstanceDriverProfile(it) },
                         onSendSafFile = { id ->
                             exchangeTargetInstId = id
                             safExchangePicker.launch(arrayOf("*/*"))
@@ -220,6 +228,8 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                     else -> DiagnosticsTab(
                         state = state,
                         onRunSelfTest = { id -> vm.runIsolationSelfCheck(id) },
+                        onImportDriver = { safDriverPicker.launch(arrayOf("*/*")) },
+                        onDeleteDriver = { vm.deleteDriverProfile(it) },
                         onTracelessUninstall = {
                             val delIntent = vm.prepareTracelessUninstall()
                             context.startActivity(delIntent)
@@ -248,6 +258,8 @@ private fun DashboardTab(
     onCreateCheckpoint: (InstanceConfig) -> Unit,
     onRollbackCheckpoint: (InstanceConfig) -> Unit,
     onCommitCheckpoint: (InstanceConfig) -> Unit,
+    onCycleGpuMode: (InstanceConfig) -> Unit,
+    onCycleDriverProfile: (InstanceConfig) -> Unit,
     onSendSafFile: (Int) -> Unit,
 ) {
     LazyColumn(
@@ -335,6 +347,8 @@ private fun DashboardTab(
                 onCreateCheckpoint = { onCreateCheckpoint(cfg) },
                 onRollbackCheckpoint = { onRollbackCheckpoint(cfg) },
                 onCommitCheckpoint = { onCommitCheckpoint(cfg) },
+                onCycleGpuMode = { onCycleGpuMode(cfg) },
+                onCycleDriverProfile = { onCycleDriverProfile(cfg) },
                 onSendSafFile = { onSendSafFile(cfg.id) },
             )
         }
@@ -357,6 +371,8 @@ private fun InstanceCard(
     onCreateCheckpoint: () -> Unit,
     onRollbackCheckpoint: () -> Unit,
     onCommitCheckpoint: () -> Unit,
+    onCycleGpuMode: () -> Unit,
+    onCycleDriverProfile: () -> Unit,
     onSendSafFile: () -> Unit,
 ) {
     val running = live != null
@@ -397,8 +413,13 @@ private fun InstanceCard(
 
             if (live != null) {
                 val memMb = live.memoryBytes / (1024 * 1024)
+                val gpuLabel = when (live.gpuModeActive) {
+                    "track1_adreno_turnip" -> "GPU:Turnip"
+                    "track2_virgl_venus" -> "GPU:VirGL"
+                    else -> "GPU:CPU"
+                }
                 Text(
-                    "Tasks: ${live.taskCount} · RAM: ${memMb} MiB · Tier: ${live.securityTier}" +
+                    "Tasks: ${live.taskCount} · RAM: ${memMb} MiB · ${live.securityTier} · $gpuLabel" +
                         if (live.overlayActive) " · OverlayFS" else "",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
@@ -450,11 +471,35 @@ private fun InstanceCard(
                 }
             }
 
-            // Single-layer OverlayFS Checkpoint row
+            // Single-layer OverlayFS Checkpoint + M2b GPU Track / Driver Slot row
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val gpuChip = when (cfg.gpuMode) {
+                    "track1_adreno_turnip" -> "GPU: Adreno Turnip"
+                    "track2_virgl_venus" -> "GPU: VirGL/Venus"
+                    "track3_software" -> "GPU: CPU Software"
+                    else -> "GPU: Auto"
+                }
+                OutlinedButton(
+                    onClick = onCycleGpuMode,
+                    enabled = !running && !busy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(gpuChip, fontSize = 11.sp, color = CyanAccent)
+                }
+                OutlinedButton(
+                    onClick = onCycleDriverProfile,
+                    enabled = !running && !busy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        if (cfg.driverProfile.isBlank()) "Driver: System Mesa" else "Driver: ${cfg.driverProfile}",
+                        fontSize = 11.sp,
+                        color = TextSecondary
+                    )
+                }
                 if (!cfg.hasCheckpoint) {
                     OutlinedButton(
                         onClick = onCreateCheckpoint,
@@ -536,6 +581,14 @@ private fun DesktopTab(vm: AegisViewModel, state: AegisUiState) {
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                     ) {
                         Text("Start X11 Desktop", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                    Button(
+                        onClick = { instId?.let { vm.launch3dGpuDemo(it) } },
+                        enabled = instId != null && !state.x11Booting,
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgDark),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text("3D GPU Gears", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     }
                     OutlinedButton(
                         onClick = { vm.toggleTouchpadMode() },
@@ -883,6 +936,8 @@ private fun TerminalTab(
 private fun DiagnosticsTab(
     state: AegisUiState,
     onRunSelfTest: (Int) -> Unit,
+    onImportDriver: () -> Unit,
+    onDeleteDriver: (String) -> Unit,
     onTracelessUninstall: () -> Unit,
 ) {
     val runningId = state.liveStatuses.keys.firstOrNull()
@@ -895,7 +950,43 @@ private fun DiagnosticsTab(
     ) {
         Card(colors = CardDefaults.cardColors(containerColor = CardDark)) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Red-Line Security & M2a Self-Check", fontWeight = FontWeight.Bold, color = TextPrimary)
+                Text("External GPU Driver Overlay Slot (Track 1 Turnip / Vulkan)", fontWeight = FontWeight.Bold, color = TextPrimary)
+                Text(
+                    "Import Turnip KGSL / AdrenoTools .zip, .so, or ICD .json via SAF into read-only /run/aegis/drivers — never pollutes Linux distro apt/apk packages.",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Button(
+                    onClick = onImportDriver,
+                    colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark)
+                ) {
+                    Text("Import Driver Overlay (SAF)", fontWeight = FontWeight.Bold)
+                }
+                if (state.driverProfiles.isEmpty()) {
+                    Text("No custom driver overlays installed (using Track 2 VirGL/Venus or distro Mesa).", color = TextSecondary, fontSize = 12.sp)
+                } else {
+                    state.driverProfiles.forEach { prof ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("· $prof", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = CyanAccent)
+                            OutlinedButton(
+                                onClick = { onDeleteDriver(prof) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                            ) {
+                                Text("Remove", fontSize = 11.sp, color = Crimson)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Card(colors = CardDefaults.cardColors(containerColor = CardDark)) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Red-Line Security & M2b Self-Check", fontWeight = FontWeight.Bold, color = TextPrimary)
                 Button(
                     onClick = { runningId?.let(onRunSelfTest) },
                     enabled = runningId != null,

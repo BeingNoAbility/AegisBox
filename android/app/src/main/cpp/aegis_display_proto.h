@@ -74,6 +74,24 @@ typedef struct __attribute__((packed)) {
     uint32_t is_keysym; /* 1=KeySym lookup, 0=direct X11 keycode */
 } AegisKeyEvent;
 
+/*
+ * Container -> aegis-presenter zero-copy frame submission over /run/aegis/host/dmabuf.sock (SCM_RIGHTS).
+ * Stays strictly inside privileged/container domains; App receives ONLY 8-byte FrameReady (zero su:fd!).
+ */
+#define AEGIS_DMABUF_MAGIC       0x41474442u /* 'AGDB' */
+#define AEGIS_DMABUF_KIND_DMABUF 1u          /* Linux DMA-BUF FD (VK_EXT_external_memory_dma_buf -> vkCmdBlitImage) */
+#define AEGIS_DMABUF_KIND_MEMFD  2u          /* Zero-copy memfd/SHM FD -> mmap -> Vulkan staging -> AHB */
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t kind;      /* 1=DMA-BUF, 2=memfd */
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;    /* bytes per row (0 => width * 4) */
+    uint32_t format;    /* 0=RGBA8888, 1=BGRA8888 */
+    uint32_t offset;    /* byte offset into FD */
+} AegisDmabufFrameMsg;
+
 #ifdef __cplusplus
 }
 #endif

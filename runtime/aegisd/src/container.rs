@@ -10,7 +10,7 @@
 //! - Interactive PTY bridge over reverse-connected Unix socket to App
 
 use aegis_proto::{
-    instance_uid, ExecResult, InstanceState, InstanceSummary, ProbeReport, SecurityTier,
+    instance_uid, ExecResult, GpuMode, InstanceState, InstanceSummary, ProbeReport, SecurityTier,
     StartInstanceParams, SudoProxyRequest, SudoProxyResponse, PROCFS_HIDEPID_GID, PTY_MSG_DATA,
     PTY_MSG_EXIT, PTY_MSG_RESIZE,
 };
@@ -49,6 +49,9 @@ pub struct RunningInstance {
     pub host_socket_dir: String,
     pub audio_token: Option<String>,
     pub presenter_pid: Option<i32>,
+    pub gpu_mode_active: GpuMode,
+    pub virgl_pid: Option<i32>,
+    pub driver_icd_in_container: Option<String>,
     pub sudo_stop: Arc<AtomicBool>,
     /// On L3 (Landlock ABI >= 6), holds serialized socketpair fd to aegis-anchor for spawning inside shared Landlock domain.
     pub anchor_ctrl_fd: Option<Arc<Mutex<RawFd>>>,
@@ -132,6 +135,8 @@ impl ContainerRuntime {
                     memory_bytes: mem,
                     overlay_active: inst.overlay_delta_path.is_some(),
                     presenter_pid: inst.presenter_pid,
+                    gpu_mode_active: inst.gpu_mode_active,
+                    virgl_pid: inst.virgl_pid,
                 }
             })
             .collect()
@@ -176,6 +181,57 @@ impl ContainerRuntime {
                 let _ = libc::chmod(fc.as_ptr(), 0o755);
             }
         }
+
+        // Resolve effective M2b GPU Track dynamically from hardware probe & requested mode
+        let virgl_bin = format!("{}/libaegis_virgl.so", params.helper_bin_dir);
+        let effective_gpu_mode = match params.gpu_mode {
+            GpuMode::Track3Software => GpuMode::Track3Software,
+            GpuMode::Track1AdrenoTurnip => {
+                if self.probe.has_kgsl {
+                    GpuMode::Track1AdrenoTurnip
+                } else if Path::new(&virgl_bin).exists() {
+                    GpuMode::Track2VirglVenus
+                } else {
+                    GpuMode::Track3Software
+                }
+            }
+            GpuMode::Track2VirglVenus => {
+                if Path::new(&virgl_bin).exists() {
+                    GpuMode::Track2VirglVenus
+                } else {
+                    GpuMode::Track3Software
+                }
+            }
+            GpuMode::Auto => {
+                if !params.enable_gpu_passthrough {
+                    GpuMode::Track3Software
+                } else if self.probe.has_kgsl {
+                    GpuMode::Track1AdrenoTurnip
+                } else if Path::new(&virgl_bin).exists() {
+                    GpuMode::Track2VirglVenus
+                } else {
+                    GpuMode::Track3Software
+                }
+            }
+        };
+
+        // If Track 2 (VirGL/Venus) is active, launch upstream virgl_test_server in its own process group!
+        let mut virgl_pid: Option<i32> = None;
+        if effective_gpu_mode == GpuMode::Track2VirglVenus {
+            let virgl_sock = format!("{}/virgl.sock", params.host_socket_dir);
+            let _ = fs::remove_file(&virgl_sock);
+            match spawn_virgl_server(&virgl_bin, &virgl_sock) {
+                Ok(vp) => virgl_pid = Some(vp),
+                Err(e) => eprintln!("[aegisd] Track 2 virgl_test_server warning: {e}"),
+            }
+        }
+
+        // Pre-compute container ICD JSON path if read-only external driver overlay contains a Vulkan ICD / .so
+        let driver_icd_in_container = params
+            .driver_overlay_dir
+            .as_deref()
+            .filter(|d| !d.is_empty() && Path::new(d).is_dir())
+            .and_then(discover_driver_overlay_icd);
 
         // Create Hybrid Cgroup slice
         let mem_active = self
@@ -251,6 +307,7 @@ impl ContainerRuntime {
             let res = run_container_leader_child(
                 &self.probe,
                 &params,
+                effective_gpu_mode,
                 lane_a_uid,
                 ready_pipe[1],
                 if use_l3_anchor { Some(anchor_pair[1]) } else { None },
@@ -311,6 +368,9 @@ impl ContainerRuntime {
 
         let ready_str = String::from_utf8_lossy(&msg_buf).to_string();
         if ready_str != "OK" {
+            if let Some(vpid) = virgl_pid {
+                kill_process_group(vpid);
+            }
             let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
             if anchor_pair[0] >= 0 {
                 unsafe { libc::close(anchor_pair[0]); }
@@ -340,6 +400,9 @@ impl ContainerRuntime {
             host_socket_dir: params.host_socket_dir.clone(),
             audio_token: params.audio_token.clone(),
             presenter_pid: None,
+            gpu_mode_active: effective_gpu_mode,
+            virgl_pid,
+            driver_icd_in_container,
             sudo_stop: Arc::clone(&sudo_stop),
             anchor_ctrl_fd: if use_l3_anchor {
                 Some(Arc::new(Mutex::new(anchor_pair[0])))
@@ -373,6 +436,8 @@ impl ContainerRuntime {
             memory_bytes: self.cgroups.memory_usage_bytes(params.id),
             overlay_active,
             presenter_pid: None,
+            gpu_mode_active: effective_gpu_mode,
+            virgl_pid,
         })
     }
 
@@ -393,6 +458,9 @@ impl ContainerRuntime {
                     let _ = libc::kill(ppid, libc::SIGKILL);
                 }
             }
+            if let Some(vpid) = inst.virgl_pid {
+                kill_process_group(vpid);
+            }
             inst.sudo_stop.store(true, Ordering::SeqCst);
             if let Some(fd_lock) = inst.anchor_ctrl_fd {
                 if let Ok(fd) = fd_lock.lock() {
@@ -400,6 +468,8 @@ impl ContainerRuntime {
                 }
             }
             let _ = fs::remove_file(format!("{}/sudo.sock", inst.host_socket_dir));
+            let _ = fs::remove_file(format!("{}/virgl.sock", inst.host_socket_dir));
+            let _ = fs::remove_file(format!("{}/dmabuf.sock", inst.host_socket_dir));
         }
         self.cgroups.atomic_kill_and_cleanup(id, graceful_ms)?;
         // Reap any direct child leader/presenter zombie
@@ -756,7 +826,7 @@ impl ContainerRuntime {
         stdio_fds: [RawFd; 3],
         set_ctty: bool,
     ) -> Result<SpawnHandle, String> {
-        let (leader_pid, lane_a_uid, mem_active, anchor_fd, audio_token) = {
+        let (leader_pid, lane_a_uid, mem_active, anchor_fd, audio_token, gpu_mode, driver_icd) = {
             let guard = self.instances.lock().unwrap();
             let inst = guard
                 .get(&id)
@@ -767,17 +837,49 @@ impl ContainerRuntime {
                 inst.mem_controller_active,
                 inst.anchor_ctrl_fd.clone(),
                 inst.audio_token.clone(),
+                inst.gpu_mode_active,
+                inst.driver_icd_in_container.clone(),
             )
         };
 
         let mut merged_env: Vec<String> = extra_env.to_vec();
         merged_env.push("DISPLAY=:0".into());
         merged_env.push("AEGIS_AUDIO_SOCK=/run/aegis/host/pulse.sock".into());
+        merged_env.push("AEGIS_DMABUF_SOCK=/run/aegis/host/dmabuf.sock".into());
+        merged_env.push("MOZ_DISABLE_VAAPI=1".into());
         if let Some(ref atok) = audio_token {
             merged_env.push(format!("AEGIS_AUDIO_TOKEN={atok}"));
         }
         if !self.probe.has_sysvipc {
             merged_env.push("AEGIS_SYSVSHM_SHIM=/run/aegis/bin/libaegis-sysvshm.so".into());
+        }
+        match gpu_mode {
+            GpuMode::Track1AdrenoTurnip => {
+                merged_env.push("AEGIS_GPU_TRACK=track1_adreno".into());
+                merged_env.push("MESA_LOADER_DRIVER_OVERRIDE=zink".into());
+                merged_env.push("TU_DEBUG=noconform".into());
+                if let Some(ref icd) = driver_icd {
+                    merged_env.push(format!("VK_ICD_FILENAMES={icd}"));
+                    merged_env.push("LIBGL_DRIVERS_PATH=/run/aegis/drivers".into());
+                }
+            }
+            GpuMode::Track2VirglVenus => {
+                merged_env.push("AEGIS_GPU_TRACK=track2_virgl".into());
+                // Without host /dev/dri/renderD128, Mesa GLX/EGL uses drisw loader to instantiate GALLIUM_DRIVER=virpipe!
+                merged_env.push("LIBGL_ALWAYS_SOFTWARE=1".into());
+                merged_env.push("GALLIUM_DRIVER=virpipe".into());
+                merged_env.push("VTEST_SOCKET_NAME=/run/aegis/host/virgl.sock".into());
+                merged_env.push("MESA_GL_VERSION_OVERRIDE=4.3".into());
+                merged_env.push("MESA_GLSL_VERSION_OVERRIDE=430".into());
+                if let Some(ref icd) = driver_icd {
+                    merged_env.push(format!("VK_ICD_FILENAMES={icd}"));
+                }
+            }
+            GpuMode::Track3Software | GpuMode::Auto => {
+                merged_env.push("AEGIS_GPU_TRACK=track3_software".into());
+                merged_env.push("LIBGL_ALWAYS_SOFTWARE=1".into());
+                merged_env.push("GALLIUM_DRIVER=llvmpipe".into());
+            }
         }
 
         // On L3 (Landlock ABI >= 6), delegate spawn to container's shared-domain aegis-anchor!
@@ -973,6 +1075,7 @@ impl ContainerRuntime {
 fn run_container_leader_child(
     probe: &ProbeReport,
     params: &StartInstanceParams,
+    effective_gpu_mode: GpuMode,
     lane_a_uid: u32,
     ready_fd: RawFd,
     l3_anchor_ctrl: Option<RawFd>,
@@ -1075,7 +1178,8 @@ fn run_container_leader_child(
     }
 
     // 4. Populate synthetic minimal /dev (NO /dev/block/*, /dev/mem, /dev/binder!)
-    setup_minimal_dev(newroot, params.enable_gpu_passthrough)?;
+    //    Expose Adreno KGSL + dma_heap ONLY when Track 1 is active!
+    setup_minimal_dev(newroot, effective_gpu_mode == GpuMode::Track1AdrenoTurnip)?;
 
     // 5. Mount independent per-superblock /proc with hidepid=2,gid=65533,nosuid,nodev,noexec
     let proc_dir = format!("{newroot}/proc");
@@ -1126,6 +1230,16 @@ fn run_container_leader_child(
         if Path::new(&src_p).exists() && !Path::new(&dst_p).exists() {
             let _ = fs::write(&dst_p, b"");
             let _ = bind_mount(&src_p, &dst_p, true, false);
+        }
+    }
+
+    // Bind-mount optional read-only external GPU driver overlay (/run/aegis/drivers, never touches distro packages!)
+    if let Some(ref drv_dir) = params.driver_overlay_dir.as_deref().filter(|d| !d.is_empty() && Path::new(d).is_dir()) {
+        let drv_dst = format!("{run_dir}/aegis/drivers");
+        let _ = fs::create_dir_all(&drv_dst);
+        let _ = bind_mount(drv_dir, &drv_dst, true, false);
+        if let Some(icd_json) = synthesize_driver_icd_json(drv_dir) {
+            let _ = fs::write(format!("{run_dir}/aegis/drivers_icd.json"), icd_json);
         }
     }
 
@@ -2315,4 +2429,118 @@ fn read_line_fd(fd: RawFd) -> Result<String, String> {
         }
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Spawn upstream `virgl_test_server` (`libaegis_virgl.so`) in its own session/process group so
+/// stopping the instance or uninstalling atomically cleans up both parent and forked per-client workers.
+fn spawn_virgl_server(virgl_bin: &str, virgl_sock: &str) -> Result<i32, String> {
+    if !Path::new(virgl_bin).exists() {
+        return Err(format!("virgl binary missing: {virgl_bin}"));
+    }
+    let bin_c = CString::new(virgl_bin).map_err(|e| e.to_string())?;
+    let arg_sock = CString::new("--socket-path").unwrap();
+    let arg_sock_val = CString::new(virgl_sock).map_err(|e| e.to_string())?;
+    let arg_surf = CString::new("--use-egl-surfaceless").unwrap();
+    let arg_gles = CString::new("--use-gles").unwrap();
+
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err("fork for virgl_test_server failed".into());
+    }
+    if pid == 0 {
+        unsafe {
+            let _ = libc::setsid();
+            // Auto-terminate if parent aegisd dies unexpectedly (zero orphaned virgl helpers ever!)
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+            set_non_dumpable();
+            let devnull = libc::open(b"/dev/null\0".as_ptr() as *const libc::c_char, libc::O_RDWR);
+            if devnull >= 0 {
+                let _ = libc::dup2(devnull, 0);
+                let _ = libc::dup2(devnull, 1);
+                if devnull > 2 {
+                    libc::close(devnull);
+                }
+            }
+            close_fds_from(3);
+            let argv = [
+                bin_c.as_ptr(),
+                arg_sock.as_ptr(),
+                arg_sock_val.as_ptr(),
+                arg_surf.as_ptr(),
+                arg_gles.as_ptr(),
+                std::ptr::null(),
+            ];
+            libc::execv(bin_c.as_ptr(), argv.as_ptr());
+            libc::_exit(127);
+        }
+    }
+
+    // Wait up to 1.5s for virgl_test_server to bind & chmod(0666) virgl.sock
+    for _ in 0..30 {
+        if Path::new(virgl_sock).exists() {
+            return Ok(pid);
+        }
+        let mut st: libc::c_int = 0;
+        let done = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
+        if done == pid {
+            return Err("virgl_test_server exited immediately".into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Ok(pid)
+}
+
+fn kill_process_group(pgid: i32) {
+    if pgid <= 1 {
+        return;
+    }
+    unsafe {
+        let _ = libc::kill(-pgid, libc::SIGTERM);
+    }
+    thread::sleep(Duration::from_millis(80));
+    unsafe {
+        let _ = libc::kill(-pgid, libc::SIGKILL);
+        let mut st: libc::c_int = 0;
+        while libc::waitpid(-1, &mut st, libc::WNOHANG) > 0 {}
+    }
+}
+
+/// Inspect a host driver overlay directory and return the container-visible VK_ICD_FILENAMES path.
+fn discover_driver_overlay_icd(host_driver_dir: &str) -> Option<String> {
+    let entries = fs::read_dir(host_driver_dir).ok()?;
+    let mut found_so = false;
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.ends_with(".json") {
+            return Some(format!("/run/aegis/drivers/{name}"));
+        }
+        if name.ends_with(".so") && (name.contains("vulkan") || name.contains("turnip") || name.contains("freedreno")) {
+            found_so = true;
+        }
+    }
+    if found_so {
+        Some("/run/aegis/drivers_icd.json".into())
+    } else {
+        None
+    }
+}
+
+/// Generate a standard Khronos Vulkan ICD JSON manifest pointing to the first Vulkan/Turnip .so in /run/aegis/drivers.
+fn synthesize_driver_icd_json(host_driver_dir: &str) -> Option<String> {
+    let entries = fs::read_dir(host_driver_dir).ok()?;
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.ends_with(".json") {
+            return None; // User provided explicit ICD JSON already
+        }
+    }
+    for ent in fs::read_dir(host_driver_dir).ok()?.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.ends_with(".so") && (name.contains("vulkan") || name.contains("turnip") || name.contains("freedreno")) {
+            return Some(format!(
+                "{{\n  \"file_format_version\": \"1.0.0\",\n  \"ICD\": {{\n    \"library_path\": \"/run/aegis/drivers/{name}\",\n    \"api_version\": \"1.3.290\"\n  }}\n}}\n"
+            ));
+        }
+    }
+    None
 }

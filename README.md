@@ -31,18 +31,19 @@ Engineering invariants: [`GEMINI.md`](GEMINI.md)
   - `aegis-redteam` — Host/AVD destructive Red-Team verification binary (never bundled into the APK).
 - `android/app/src/main/cpp/` — 16KB-aligned C/C++20 native layer:
   - `aegis_sysvshm.c` → `libaegis_sysvshm.so` — Zero-`libc` (`DT_NEEDED: none`, raw syscalls) SysV SHM preload shim for stock `CONFIG_SYSVIPC=n` GKI kernels.
-  - `aegis_presenter_main.cpp` → `libaegis_presenter.so` — Crash-isolated privileged C++20 PIE (`PR_SET_DUMPABLE=0`): reverse-connects to App `display.sock`, imports App's triple-buffered `AHardwareBuffer` swapchain into Vulkan (`VK_ANDROID_external_memory_android_hardware_buffer`, 200ms GPU canary, in-domain `vkWaitForFences` with CPU AHB fallback, zero `su:fd` ever sent to App), zero-copy mmaps live X11 `Xvfb_screen0`, and injects wire-level X11 `XTEST` mouse/keyboard events.
+  - `aegis_presenter_main.cpp` → `libaegis_presenter.so` — Crash-isolated privileged C++20 PIE (`PR_SET_DUMPABLE=0`): reverse-connects to App `display.sock`, imports App's triple-buffered `AHardwareBuffer` swapchain into Vulkan (`VK_ANDROID_external_memory_android_hardware_buffer`, 200ms GPU canary, in-domain `vkWaitForFences` with CPU AHB fallback, zero `su:fd` ever sent to App), supports `dmabuf.sock` (`VK_EXT_external_memory_dma_buf` → `vkCmdBlitImage` + `memfd` fallback), zero-copy mmaps live X11 `Xvfb_screen0`, and injects wire-level X11 `XTEST` mouse/keyboard events.
+  - `scripts/build_virgl.ps1` → `libaegis_virgl.so` — Cross-compiled official upstream `virglrenderer 1.3.0` (`libepoxy` Android EGL/GLES + in-process thread-mode `venus-protocol 1.1.3` Vulkan + `virgl_test_server`, `PR_SET_DUMPABLE=0`, 16KB aligned for `arm64-v8a` & `x86_64`) providing brand-agnostic Track 2 hardware OpenGL 4.3 / Vulkan 3D acceleration over `/run/aegis/host/virgl.sock`.
   - `aegis_ipc_jni.c`, `aegis_display_jni.c`, `aegis_audio_jni.c` → `libaegis_ipc.so` — Filesystem-path `AF_UNIX` + `SO_PEERCRED` sockets, `ASurfaceControl` + triple-buffered `AHardwareBuffer` swapchain presenter client, and low-latency `AAudio` MMAP audio bridge (`pulse.sock` + 256-bit Keystore-derived token).
 - `android/` — Jetpack Compose + Material 3 Android App (`minSdk 33`, `targetSdk 35`, `compileSdk 36`):
   - Android Keystore 256-bit mutual auth (`KeystoreTokenManager`) and unprivileged `DnsResolver.rawQuery()` local DNS backend (`AegisDnsServer`).
-  - 4-tab workstation UI (`Instances`, `Desktop`, `Terminal`, `Diagnostics`): single-layer OverlayFS Checkpoint / 1s Rollback / Cold Commit, SAF File Exchange (`~/Exchange`), live zero-copy X11 Desktop (`SurfaceView`, Touch & Trackpad modes, Pointer Capture, IME bridge, one-click Alpine `Xvfb + openbox + xclock + xterm`), `AAudio` bridge, and USB-C DP Alt Mode `Presentation` external monitor switcher.
+  - 4-tab workstation UI (`Instances`, `Desktop`, `Terminal`, `Diagnostics`): single-layer OverlayFS Checkpoint / 1s Rollback / Cold Commit, per-instance GPU Track selector (`Auto` / Track 1 Adreno Turnip+Zink / Track 2 VirGL+Venus / Track 3 CPU), read-only External GPU Driver Overlay Slot (`/run/aegis/drivers`, zero distro pollution), SAF File Exchange (`~/Exchange`), live zero-copy X11 Desktop + one-click `3D GPU Gears`, `AAudio` bridge, and USB-C DP Alt Mode `Presentation` external monitor switcher.
 - `scripts/probe_device.sh` — 100% read-only kernel/cgroup/SELinux/GPU probe safe for physical daily-driver devices.
 - `tests/redteam_avd.ps1` — Automated destructive Red-Team suite for the 3-tier AVD lab (`aegis_a13_api33`, `aegis_a15_api35`, `aegis_a16_ps16k`).
 
-## Building (M1 + M2a)
+## Building (M1 + M2a + M2b)
 
 ```powershell
-# Reproducible one-command build (Rust 16KB arm64-v8a + x86_64 + static Bionic helpers + C++20 presenter + zero-libc SysV SHM + Android APK + 16KB ELF / DT_NEEDED checks)
+# Reproducible one-command build (Rust 16KB arm64-v8a + x86_64 + static Bionic helpers + C++20 presenter + zero-libc SysV SHM + upstream virglrenderer + Android APK + 16KB ELF / DT_NEEDED checks)
 .\scripts\build_m1.ps1 -Verify16KB
 ```
 

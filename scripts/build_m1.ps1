@@ -70,6 +70,13 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     "$cppDir\aegis_presenter_main.cpp" -landroid -lvulkan -llog -o "$x64Dir\libaegis_presenter.so"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+# 4. Ensure upstream virglrenderer (VirGL + Venus) 16KB binaries exist in jniLibs/<abi>/libaegis_virgl.so
+if (-not (Test-Path "$armDir\libaegis_virgl.so") -or -not (Test-Path "$x64Dir\libaegis_virgl.so")) {
+    Write-Host ">>> Building upstream virglrenderer (libaegis_virgl.so) for arm64-v8a & x86_64..." -ForegroundColor Cyan
+    & (Join-Path $PSScriptRoot 'build_virgl.ps1')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
 Write-Host ">>> Building Android Debug APK..." -ForegroundColor Cyan
 if (-not $env:JAVA_HOME) {
     $jdk = Get-ChildItem 'C:\Program Files\Eclipse Adoptium' -Directory | Sort-Object Name -Descending | Select-Object -First 1
@@ -99,10 +106,10 @@ if ($Verify16KB) {
             Write-Host ("    Zero-libc check: {0}/{1} -> DT_NEEDED={2}" -f $_.Directory.Name, $_.Name, $needed.Count)
             if ($needed.Count -gt 0) { throw "libaegis_sysvshm.so MUST have zero DT_NEEDED entries!" }
         }
-        if ($_.Name -eq 'libaegis_presenter.so') {
+        if ($_.Name -eq 'libaegis_presenter.so' -or $_.Name -eq 'libaegis_virgl.so') {
             $interp = & $readelf -l $_.FullName | Select-String 'INTERP'
             Write-Host ("    PIE executable check: {0}/{1} -> INTERP={2}" -f $_.Directory.Name, $_.Name, $interp.Count)
-            if ($interp.Count -eq 0) { throw "libaegis_presenter.so MUST be an executable PIE with PT_INTERP!" }
+            if ($interp.Count -eq 0) { throw "$($_.Name) MUST be an executable PIE with PT_INTERP!" }
         }
     }
     Remove-Item -Recurse -Force $tmpUnzip

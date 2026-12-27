@@ -1,9 +1,32 @@
-use aegis_proto::{CgroupProbe, ProbeReport, SecurityTier};
-use std::ffi::CStr;
+use aegis_proto::{CgroupProbe, GpuMode, ProbeReport, SecurityTier};
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::Path;
 
 use crate::landlock::probe_landlock_abi;
+
+#[cfg(target_os = "android")]
+extern "C" {
+    fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> libc::c_int;
+}
+
+fn read_android_prop(name: &str) -> String {
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(cname) = CString::new(name) {
+            let mut buf = [0u8; 92];
+            let n = unsafe {
+                __system_property_get(cname.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char)
+            };
+            if n > 0 {
+                return String::from_utf8_lossy(&buf[..n as usize]).trim().to_string();
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = name;
+    String::new()
+}
 
 fn probe_unshare_flag(flag: libc::c_int) -> bool {
     unsafe {
@@ -207,6 +230,22 @@ pub fn probe_system() -> ProbeReport {
     let has_dma_heap_system = Path::new("/dev/dma_heap/system").exists();
     let has_dma_heap_qcom = Path::new("/dev/dma_heap/qcom,system").exists();
 
+    let prop_egl = read_android_prop("ro.hardware.egl");
+    let prop_vk = read_android_prop("ro.hardware.vulkan");
+    let gpu_egl_hardware = match (prop_egl.is_empty(), prop_vk.is_empty()) {
+        (false, false) if prop_egl != prop_vk => format!("{prop_egl}/{prop_vk}"),
+        (false, _) => prop_egl,
+        (_, false) => prop_vk,
+        _ if has_kgsl => "adreno-kgsl".into(),
+        _ if has_mali => "mali".into(),
+        _ => "generic-egl".into(),
+    };
+    let recommended_gpu_mode = if has_kgsl {
+        GpuMode::Track1AdrenoTurnip
+    } else {
+        GpuMode::Track2VirglVenus
+    };
+
     let (data_total_bytes, data_avail_bytes) = statvfs_data();
     let cgroup = probe_cgroups();
 
@@ -230,6 +269,8 @@ pub fn probe_system() -> ProbeReport {
         has_mali,
         has_dma_heap_system,
         has_dma_heap_qcom,
+        gpu_egl_hardware,
+        recommended_gpu_mode,
         data_total_bytes,
         data_avail_bytes,
         cgroup,
