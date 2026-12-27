@@ -44,6 +44,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
@@ -134,6 +135,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
     var runOciImageTarget by remember { mutableStateOf<OciImageRecord?>(null) }
     var editOciContainerTarget by remember { mutableStateOf<OciContainerConfig?>(null) }
     var logExportContainerId by remember { mutableStateOf<Int?>(null) }
+    var confirmOciCtlTarget by remember { mutableStateOf<InstanceConfig?>(null) }
 
     val safTarPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -177,9 +179,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-            }.getOrNull()?.let { text ->
+            vm.readComposeYamlViaSaf(uri) { text ->
                 composeYamlDraft = text
                 showDeployComposeDialog = true
             }
@@ -245,6 +245,38 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                 composeYamlDraft = yaml
                 showDeployComposeDialog = false
                 vm.deployComposeStack(yaml)
+            },
+        )
+    }
+
+    confirmOciCtlTarget?.let { targetInst ->
+        AlertDialog(
+            onDismissRequest = { confirmOciCtlTarget = null },
+            containerColor = CardDark,
+            title = { Text("Enable OCI Control CLI?", color = Amber, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Enabling opt-in /run/aegis/host/oci-ctl.sock on '${targetInst.name}' lets processes inside this desktop Linux instance list, inspect (non-secret metadata), read logs, stop, and restart ALL running OCI containers using `/run/aegis/bin/aegis-oci` (authenticated via SO_PEERCRED + AEGIS_OCI_CTL_TOKEN).\n\nSecrets and arbitrary mounts remain strictly blocked.",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val target = targetInst
+                        confirmOciCtlTarget = null
+                        vm.toggleInstanceOciCtl(target)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = BgDark),
+                ) {
+                    Text("Enable OCI CLI", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmOciCtlTarget = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
             },
         )
     }
@@ -524,7 +556,13 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         onCycleSudoPolicy = { vm.cycleInstanceSudoPolicy(it) },
                         onCyclePowerProfile = { vm.cycleInstancePowerProfile(it) },
                         onToggleAutoStart = { vm.toggleInstanceAutoStart(it) },
-                        onToggleOciCtl = { vm.toggleInstanceOciCtl(it) },
+                        onToggleOciCtl = { cfg ->
+                            if (!cfg.enableOciCtl) {
+                                confirmOciCtlTarget = cfg
+                            } else {
+                                vm.toggleInstanceOciCtl(cfg)
+                            }
+                        },
                         onExportAbox = { cfg ->
                             backupExportTarget = cfg
                             safExportAboxPicker.launch("${cfg.name}.abox")
@@ -548,6 +586,8 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         onOpenRegistrySettings = { showRegistrySettingsDialog = true },
                         onImportDockerSave = { safImportOciTarPicker.launch(arrayOf("*/*")) },
                         onOpenCreateVolume = { showCreateVolDialog = true },
+                        onCancelComposeDeploy = { vm.cancelComposeDeploy() },
+                        onStartPod = { vm.startPod(it) },
                         onStopPod = { vm.stopPod(it) },
                         onDeletePod = { vm.deletePod(it) },
                         onRunImage = { img -> runOciImageTarget = img },
@@ -1067,7 +1107,7 @@ private fun InstanceCard(
                     Text(
                         if (cfg.enableOciCtl) "OCI CLI: ON" else "OCI CLI: OFF",
                         fontSize = 11.sp,
-                        color = if (cfg.enableOciCtl) Emerald else TextSecondary
+                        color = if (cfg.enableOciCtl) Amber else TextSecondary
                     )
                 }
                 if (!cfg.hasCheckpoint) {
@@ -1715,6 +1755,8 @@ private fun OciTab(
     onOpenRegistrySettings: () -> Unit,
     onImportDockerSave: () -> Unit,
     onOpenCreateVolume: () -> Unit,
+    onCancelComposeDeploy: () -> Unit,
+    onStartPod: (String) -> Unit,
     onStopPod: (String) -> Unit,
     onDeletePod: (String) -> Unit,
     onRunImage: (OciImageRecord) -> Unit,
@@ -1785,6 +1827,11 @@ private fun OciTab(
                         ) {
                             Text("Deploy Compose", fontWeight = FontWeight.Bold)
                         }
+                        if (state.composeDeployInProgress) {
+                            OutlinedButton(onClick = onCancelComposeDeploy) {
+                                Text("Cancel Deploy", color = Crimson, fontWeight = FontWeight.Bold)
+                            }
+                        }
                         OutlinedButton(onClick = onOpenRegistrySettings, enabled = !state.busy) {
                             Text("Mirrors & Logins", color = CyanAccent)
                         }
@@ -1854,6 +1901,14 @@ private fun OciTab(
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                                 ) {
                                     Text("Stop Pod", color = Amber, fontSize = 11.sp)
+                                }
+                            } else if (members.isNotEmpty()) {
+                                OutlinedButton(
+                                    onClick = { onStartPod(pid) },
+                                    enabled = state.daemonConnected && !state.busy,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                ) {
+                                    Text("Start Pod", color = Emerald, fontSize = 11.sp)
                                 }
                             }
                             OutlinedButton(
@@ -2229,6 +2284,8 @@ private fun DeployComposeDialog(
 
     var yamlText by remember(initialYaml) { mutableStateOf(initialYaml.ifBlank { sampleNginxHealth }) }
     val previewResult = remember(yamlText) { runCatching { OciComposeParser.parse(yamlText) } }
+    val hasLanWarnings = previewResult.getOrNull()?.warnings?.isNotEmpty() == true
+    var lanRiskAcknowledged by remember(yamlText) { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2289,6 +2346,22 @@ private fun DeployComposeDialog(
                     for (w in stack.warnings) {
                         Text("⚠ $w", color = Amber, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     }
+                    if (stack.warnings.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Checkbox(
+                                checked = lanRiskAcknowledged,
+                                onCheckedChange = { lanRiskAcknowledged = it },
+                            )
+                            Text(
+                                "I understand these ports are exposed on 0.0.0.0 LAN",
+                                color = Amber,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
                 }.onFailure { err ->
                     Text("Blocked / Invalid YAML: ${err.message}", color = Crimson, fontSize = 11.sp)
                 }
@@ -2297,7 +2370,7 @@ private fun DeployComposeDialog(
         confirmButton = {
             Button(
                 onClick = { if (previewResult.isSuccess) onDeploy(yamlText) },
-                enabled = daemonConnected && previewResult.isSuccess,
+                enabled = daemonConnected && previewResult.isSuccess && (!hasLanWarnings || lanRiskAcknowledged),
                 colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
             ) {
                 Text("Deploy Pod", fontWeight = FontWeight.Bold)

@@ -144,6 +144,61 @@ class OciComposeParserTest {
                     image: alpine
                     volumes: ["shared_vol:/b"]
             """,
+            "env_file forbidden" to """
+                services:
+                  a:
+                    image: alpine
+                    env_file: .env
+            """,
+            "top-level secrets forbidden" to """
+                services:
+                  a:
+                    image: alpine
+                secrets:
+                  my_sec:
+                    file: /etc/passwd
+            """,
+            "service configs forbidden" to """
+                services:
+                  a:
+                    image: alpine
+                    configs: [app_cfg]
+            """,
+            "protected volume target /etc" to """
+                services:
+                  a:
+                    image: alpine
+                    volumes: ["v1:/etc/"]
+            """,
+            "duplicate normalized volume target" to """
+                services:
+                  a:
+                    image: alpine
+                    volumes: ["v1:/data", "v2:/data/"]
+            """,
+            "shared pod duplicate container port" to """
+                services:
+                  a:
+                    image: nginx:alpine
+                    ports: ["18080:80"]
+                  b:
+                    image: nginx:alpine
+                    ports: ["18081:80"]
+            """,
+            "reserved env key AEGIS_OCI" to """
+                services:
+                  a:
+                    image: alpine
+                    environment:
+                      AEGIS_OCI: "0"
+            """,
+            "empty CMD-SHELL healthcheck" to """
+                services:
+                  a:
+                    image: alpine
+                    healthcheck:
+                      test: ["CMD-SHELL", "   "]
+            """,
         )
 
         for ((label, yaml) in cases) {
@@ -154,5 +209,49 @@ class OciComposeParserTest {
                 // Expected Fail-Closed rejection!
             }
         }
+    }
+
+    @Test
+    fun rejectsDeepNestingBombAndAliasBombWithoutStackOverflow() {
+        val deepBomb = "a: " + "[".repeat(10_000) + "]".repeat(10_000)
+        try {
+            OciComposeParser.parse(deepBomb)
+            fail("Expected nesting bomb to be rejected safely")
+        } catch (_: SecurityException) {
+            // Expected iterative Parse() depth rejection (zero StackOverflowError!)
+        }
+
+        val aliasBomb = """
+            a: &a ["x", "x", "x", "x", "x"]
+            b: &b [*a, *a, *a, *a, *a]
+            c: &c [*b, *b, *b, *b, *b]
+            d: &d [*c, *c, *c, *c, *c]
+            services:
+              s:
+                image: alpine
+        """.trimIndent()
+        try {
+            OciComposeParser.parse(aliasBomb)
+            fail("Expected alias bomb to be rejected safely")
+        } catch (_: Exception) {
+            // Expected alias limit rejection
+        }
+    }
+
+    @Test
+    fun handlesHugeNumbersAndNoneHealthcheckSafelyWithoutOverflow() {
+        val yaml = """
+            services:
+              app:
+                image: alpine
+                mem_limit: 999999999999999999999999g
+                healthcheck:
+                  test: "NONE"
+                  interval: 999999999999999999999h
+        """.trimIndent()
+        val stack = OciComposeParser.parse(yaml)
+        assertEquals(16384, stack.services[0].memoryLimitMb)
+        assertEquals(null, stack.services[0].healthcheck)
+        assertEquals(86400, OciComposeParser.parseDurationSecs("999999999999999999999h", 30))
     }
 }

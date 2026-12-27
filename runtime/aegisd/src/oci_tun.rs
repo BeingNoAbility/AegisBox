@@ -415,6 +415,10 @@ impl TunSmolDevice {
             self.rx_queue.push_back(pkt);
         }
     }
+
+    fn enqueue_rx_force(&mut self, pkt: Vec<u8>) {
+        self.rx_queue.push_back(pkt);
+    }
 }
 
 struct TunRxToken(Vec<u8>);
@@ -526,6 +530,15 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn volatile_zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
 /// Connect inward to App's `0700` `net_relay.sock`, verify `SO_PEERCRED == expected_app_uid`,
 /// perform mutual 256-bit Keystore token handshake, and open a TCP or UDP relay session!
 fn open_app_relay_session(
@@ -553,19 +566,24 @@ fn open_app_relay_session(
     init[65..69].copy_from_slice(&inst_id.to_be_bytes());
     init[69..73].copy_from_slice(&dst_ip);
     init[73..75].copy_from_slice(&dst_port.to_be_bytes());
-    if stream.write_all(&init).is_err() {
+    let write_ok = stream.write_all(&init).is_ok();
+    volatile_zeroize_bytes(&mut init);
+    if !write_ok {
         return Err(RELAY_STATUS_CONNECT_ERR);
     }
 
     // 2. Receive mutual 64-byte token echo + 1-byte status
     let mut reply = [0u8; 65];
     if stream.read_exact(&mut reply).is_err() {
+        volatile_zeroize_bytes(&mut reply);
         return Err(RELAY_STATUS_CONNECT_ERR);
     }
-    if !constant_time_eq_bytes(&reply[..64], tok_bytes) {
+    let tok_ok = constant_time_eq_bytes(&reply[..64], tok_bytes);
+    let status = reply[64];
+    volatile_zeroize_bytes(&mut reply);
+    if !tok_ok {
         return Err(RELAY_STATUS_SSRF_BLOCKED);
     }
-    let status = reply[64];
     if status != RELAY_STATUS_OK {
         return Err(status);
     }
@@ -737,19 +755,36 @@ fn run_tun_event_loop(
                             };
                             if sock.listen(ep).is_ok() {
                                 let handle = sockets.add(sock);
-                                device.enqueue_rx(held_syn);
-                                tcp_tunnels.insert(
-                                    key,
-                                    TcpTunnelState::Active {
-                                        handle,
-                                        relay,
-                                        to_relay: VecDeque::new(),
-                                        to_guest: VecDeque::new(),
-                                        relay_eof: false,
-                                        guest_eof_sent: false,
-                                        last_active: now,
-                                    },
-                                );
+                                // Force-enqueue held_syn (never dropped by 256-pkt cap) and IMMEDIATELY
+                                // poll smoltcp so this listener binds strictly to `held_syn`'s guest_port!
+                                device.enqueue_rx_force(held_syn);
+                                let _ = iface.poll(s_now, &mut device, &mut sockets);
+                                let bound = sockets.get::<tcp::Socket>(handle).state() != TcpState::Listen;
+                                if bound {
+                                    tcp_tunnels.insert(
+                                        key,
+                                        TcpTunnelState::Active {
+                                            handle,
+                                            relay,
+                                            to_relay: VecDeque::new(),
+                                            to_guest: VecDeque::new(),
+                                            relay_eof: false,
+                                            guest_eof_sent: false,
+                                            last_active: now,
+                                        },
+                                    );
+                                } else {
+                                    sockets.get_mut::<tcp::Socket>(handle).abort();
+                                    sockets.remove(handle);
+                                    let rst = build_ipv4_tcp_rst(
+                                        key.dst_ip,
+                                        key.dst_port,
+                                        TUN_GUEST_IP,
+                                        key.guest_port,
+                                        syn_seq,
+                                    );
+                                    write_tun_raw(tun_fd, &rst);
+                                }
                             } else {
                                 let rst = build_ipv4_tcp_rst(
                                     key.dst_ip,
@@ -800,8 +835,9 @@ fn run_tun_event_loop(
         pump_tcp_tunnels(&mut tcp_tunnels, &mut sockets, now);
         let _ = iface.poll(s_now, &mut device, &mut sockets);
 
-        // 3. Reap closed or idle TCP tunnels & idle UDP sessions
-        let mut dead_tcp: Vec<(FlowKey, Option<SocketHandle>)> = Vec::new();
+        // 3. Reap closed/TimeWait or idle TCP tunnels & idle UDP sessions
+        // NEVER abort() while smoltcp TX buffer is still draining (e.g. half-close / LastAck / FinWait)!
+        let mut dead_tcp: Vec<(FlowKey, Option<(SocketHandle, bool)>)> = Vec::new();
         for (&k, st) in &tcp_tunnels {
             match st {
                 TcpTunnelState::Connecting { started_at, .. } => {
@@ -811,26 +847,24 @@ fn run_tun_event_loop(
                 }
                 TcpTunnelState::Active {
                     handle,
-                    relay_eof,
-                    to_guest,
-                    to_relay,
                     last_active,
                     ..
                 } => {
                     let s = sockets.get::<tcp::Socket>(*handle);
-                    let closed = s.state() == TcpState::Closed;
+                    let finished = matches!(s.state(), TcpState::Closed | TcpState::TimeWait);
                     let idle = now.duration_since(*last_active) >= Duration::from_secs(TCP_IDLE_TIMEOUT_SECS);
-                    let half_done = *relay_eof && to_guest.is_empty() && to_relay.is_empty() && !s.may_recv();
-                    if closed || idle || half_done {
-                        dead_tcp.push((k, Some(*handle)));
+                    if finished || idle {
+                        dead_tcp.push((k, Some((*handle, idle && !finished))));
                     }
                 }
             }
         }
         for (k, h_opt) in dead_tcp {
             tcp_tunnels.remove(&k);
-            if let Some(h) = h_opt {
-                sockets.get_mut::<tcp::Socket>(h).abort();
+            if let Some((h, should_abort)) = h_opt {
+                if should_abort {
+                    sockets.get_mut::<tcp::Socket>(h).abort();
+                }
                 sockets.remove(h);
             }
         }
@@ -1126,18 +1160,27 @@ fn run_tun_event_loop(
                         let pc = Arc::clone(&pending_connects);
                         let tx = conn_tx.clone();
                         let ew = Arc::clone(&evt_wr);
-                        let _ = thread::Builder::new().name("tun-tc".into()).spawn(move || {
-                            let res = open_app_relay_session(
-                                &rcfg,
-                                RELAY_OP_TCP_OPEN,
-                                inst_id,
-                                key.dst_ip,
-                                key.dst_port,
-                            );
-                            pc.fetch_sub(1, Ordering::AcqRel);
-                            let _ = tx.send(ConnectOutcome::Tcp { key, res });
-                            signal_evt_pipe(&ew);
-                        });
+                        if thread::Builder::new()
+                            .name("tun-tc".into())
+                            .spawn(move || {
+                                let res = open_app_relay_session(
+                                    &rcfg,
+                                    RELAY_OP_TCP_OPEN,
+                                    inst_id,
+                                    key.dst_ip,
+                                    key.dst_port,
+                                );
+                                pc.fetch_sub(1, Ordering::AcqRel);
+                                let _ = tx.send(ConnectOutcome::Tcp { key, res });
+                                signal_evt_pipe(&ew);
+                            })
+                            .is_err()
+                        {
+                            pending_connects.fetch_sub(1, Ordering::AcqRel);
+                            tcp_tunnels.remove(&key);
+                            let rst = build_ipv4_tcp_rst(dst_ip, dst_port, TUN_GUEST_IP, guest_port, seq_num);
+                            write_tun_raw(tun_fd, &rst);
+                        }
                     } else if matches!(tcp_tunnels.get(&key), Some(TcpTunnelState::Active { .. })) {
                         device.enqueue_rx(pkt.to_vec());
                     }
@@ -1203,18 +1246,25 @@ fn run_tun_event_loop(
                         let pc = Arc::clone(&pending_connects);
                         let tx = conn_tx.clone();
                         let ew = Arc::clone(&evt_wr);
-                        let _ = thread::Builder::new().name("tun-uc".into()).spawn(move || {
-                            let res = open_app_relay_session(
-                                &rcfg,
-                                RELAY_OP_UDP_SESSION,
-                                inst_id,
-                                key.dst_ip,
-                                key.dst_port,
-                            );
-                            pc.fetch_sub(1, Ordering::AcqRel);
-                            let _ = tx.send(ConnectOutcome::Udp { key, res });
-                            signal_evt_pipe(&ew);
-                        });
+                        if thread::Builder::new()
+                            .name("tun-uc".into())
+                            .spawn(move || {
+                                let res = open_app_relay_session(
+                                    &rcfg,
+                                    RELAY_OP_UDP_SESSION,
+                                    inst_id,
+                                    key.dst_ip,
+                                    key.dst_port,
+                                );
+                                pc.fetch_sub(1, Ordering::AcqRel);
+                                let _ = tx.send(ConnectOutcome::Udp { key, res });
+                                signal_evt_pipe(&ew);
+                            })
+                            .is_err()
+                        {
+                            pending_connects.fetch_sub(1, Ordering::AcqRel);
+                            udp_sessions.remove(&key);
+                        }
                     }
                 }
             }

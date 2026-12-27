@@ -1075,6 +1075,26 @@ class VaultManager(private val context: Context) {
     }
 
     @Synchronized
+    fun removeMemberFromOciPods(memberId: Int) {
+        val cur = listOciPods()
+        if (cur.none { memberId in it.memberIds }) return
+        val updated = cur.mapNotNull { p ->
+            val rem = p.memberIds.filterNot { it == memberId }
+            if (rem.isEmpty()) null else p.copy(memberIds = rem)
+        }
+        val arr = JSONArray()
+        for (p in updated) {
+            arr.put(
+                JSONObject()
+                    .put("podId", p.podId)
+                    .put("name", p.name)
+                    .put("memberIds", JSONArray(p.memberIds))
+            )
+        }
+        atomicWriteText(ociPodsFile, arr.toString(2))
+    }
+
+    @Synchronized
     fun updateOciContainerConfig(updated: OciContainerConfig) {
         val list = listOciContainers().map { if (it.id == updated.id) updated else it }
         saveOciContainers(list)

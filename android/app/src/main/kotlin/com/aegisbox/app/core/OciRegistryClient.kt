@@ -233,21 +233,28 @@ class OciRegistryClient(
             val items = (0 until testArr.length()).map { testArr.optString(it, "") }.filter { it.isNotEmpty() }
             val cmd = when (items.firstOrNull()?.uppercase()) {
                 null, "NONE" -> return null
-                "CMD" -> items.drop(1)
-                "CMD-SHELL" -> listOf("/bin/sh", "-c", items.drop(1).joinToString(" "))
-                else -> items
+                "CMD" -> items.drop(1).takeIf { it.isNotEmpty() && it.first().isNotBlank() } ?: return null
+                "CMD-SHELL" -> {
+                    val shellCmd = items.drop(1).joinToString(" ").trim()
+                    if (shellCmd.isEmpty()) return null
+                    listOf("/bin/sh", "-c", shellCmd)
+                }
+                else -> items.takeIf { it.first().isNotBlank() } ?: return null
             }
             if (cmd.isEmpty()) return null
-            fun nanosToSecs(key: String, def: Int): Int {
+            fun nanosToSecs(key: String, def: Int, minVal: Int, maxVal: Int): Int {
                 val ns = hc.optLong(key, 0L)
-                return if (ns > 0L) ((ns + 999_999_999L) / 1_000_000_000L).toInt() else def
+                if (ns <= 0L) return def
+                // Overflow-safe ceiling division (never wraps Long.MAX_VALUE to negative!)
+                val secs = (ns - 1L) / 1_000_000_000L + 1L
+                return secs.coerceIn(minVal.toLong(), maxVal.toLong()).toInt()
             }
             return OciHealthCheckConfig(
                 testCmd = cmd,
                 tcpPort = null,
-                intervalSecs = nanosToSecs("Interval", 30).coerceIn(5, 300),
-                timeoutSecs = nanosToSecs("Timeout", 10).coerceIn(1, 60),
-                startPeriodSecs = nanosToSecs("StartPeriod", 0).coerceIn(0, 600),
+                intervalSecs = nanosToSecs("Interval", 30, 5, 300),
+                timeoutSecs = nanosToSecs("Timeout", 10, 1, 60),
+                startPeriodSecs = nanosToSecs("StartPeriod", 0, 0, 600),
                 retries = hc.optInt("Retries", 3).coerceIn(1, 20),
             )
         }

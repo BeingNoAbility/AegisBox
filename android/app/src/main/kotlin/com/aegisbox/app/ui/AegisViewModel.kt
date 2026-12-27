@@ -38,7 +38,10 @@ import com.aegisbox.app.core.OciVolumeConfig
 import com.aegisbox.app.core.OciVolumeMountConfig
 import com.aegisbox.app.core.PtySession
 import com.aegisbox.app.core.RegistryCredSummary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,6 +49,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
 
@@ -73,6 +77,7 @@ data class AegisUiState(
     val ociPods: List<OciPodRecord> = emptyList(),
     val livePods: Map<String, LivePodStatus> = emptyMap(),
     val netRelayActive: Boolean = false,
+    val composeDeployInProgress: Boolean = false,
     val ociMirrors: List<String> = emptyList(),
     val ociRegistryCreds: List<RegistryCredSummary> = emptyList(),
     val ociLogContainerId: Int? = null,
@@ -113,6 +118,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     @Volatile
     private var activePty: PtySession? = null
+    @Volatile
+    private var composeDeployJob: Job? = null
     private val ansiRegex = Regex("\u001B\\[[;?0-9]*[a-zA-Z]")
 
     private val externalDisplayMgr = ExternalDisplayManager(application)
@@ -1472,14 +1479,17 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     private fun ensureNetRelayPair(): Pair<String, String>? =
         runCatching { AegisRuntimeHolder.netRelay.start() }.getOrNull()
 
-    private fun ensurePodRunning(podId: String, podName: String = podId) {
+    private fun ensurePodRunning(podId: String, podName: String? = null) {
         val live = runCatching { AegisRuntimeHolder.daemon.listPods() }.getOrDefault(emptyList())
         if (live.any { it.podId == podId }) return
+        val resolvedName = podName?.takeIf { it.isNotBlank() }
+            ?: AegisRuntimeHolder.vault.listOciPods().firstOrNull { it.podId == podId }?.name
+            ?: podId
         val relay = ensureNetRelayPair()
         val proxyUrl = ensureOciEgressProxyUrl()
         AegisRuntimeHolder.daemon.createPod(
             podId = podId,
-            name = podName,
+            name = resolvedName,
             dnsPort = AegisRuntimeHolder.dnsServer.boundPort,
             proxyUrl = proxyUrl,
             netRelaySockPath = relay?.first,
@@ -1487,32 +1497,107 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    /**
+     * Read a SAF-selected Compose YAML file strictly off the UI thread with a hard 256 KiB cap
+     * so selecting a large file NEVER causes ANR or OutOfMemoryError on the main thread!
+     */
+    fun readComposeYamlViaSaf(uri: Uri, onLoaded: (String) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val cr = getApplication<Application>().contentResolver
+                val inp = cr.openInputStream(uri)
+                    ?: throw IllegalStateException("Cannot open selected YAML file")
+                val bytes = inp.use { stream ->
+                    val baos = ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    val limit = OciComposeParser.MAX_YAML_BYTES
+                    var total = 0
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > limit) {
+                            throw IllegalArgumentException(
+                                "Selected file exceeds 256 KiB Compose YAML safety limit"
+                            )
+                        }
+                        baos.write(buf, 0, n)
+                    }
+                    baos.toByteArray()
+                }
+                val text = String(bytes, Charsets.UTF_8)
+                withContext(Dispatchers.Main) {
+                    onLoaded(text)
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(statusBanner = "Compose YAML load failed: ${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun mergeBaseAndOverrideEnv(
+        baseEnv: List<String>,
+        overridePlainEnv: List<String>,
+        secretKeys: Set<String>,
+    ): List<String> {
+        val merged = LinkedHashMap<String, String>()
+        for (kv in baseEnv) {
+            val eq = kv.indexOf('=')
+            if (eq > 0) merged[kv.substring(0, eq)] = kv.substring(eq + 1)
+        }
+        for (kv in overridePlainEnv) {
+            val eq = kv.indexOf('=')
+            if (eq > 0) merged[kv.substring(0, eq)] = kv.substring(eq + 1)
+        }
+        // Never allow any secret key into plaintext oci_containers.json!
+        for (sk in secretKeys) {
+            merged.remove(sk)
+        }
+        return merged.entries.map { "${it.key}=${it.value}" }
+    }
+
+    fun cancelComposeDeploy() {
+        composeDeployJob?.cancel(CancellationException("Compose deployment cancelled by user"))
+    }
+
     fun deployComposeStack(yamlText: String) {
         if (!AegisRuntimeHolder.daemon.isConnected) {
             _state.update { it.copy(statusBanner = "Connect to aegisd first.") }
             return
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            _state.update { it.copy(busy = true, statusBanner = "Validating compose.yaml...") }
+        if (composeDeployJob?.isActive == true) {
+            _state.update { it.copy(statusBanner = "A Compose deployment is already in progress.") }
+            return
+        }
+        composeDeployJob = viewModelScope.launch(Dispatchers.IO) {
+            _state.update {
+                it.copy(
+                    busy = true,
+                    composeDeployInProgress = true,
+                    statusBanner = "Validating compose.yaml...",
+                )
+            }
             val createdContainerIds = mutableListOf<Int>()
+            val createdVolumes = mutableListOf<String>()
             var podCreatedId: String? = null
             try {
                 val stack = OciComposeParser.parse(yamlText)
                 val vault = AegisRuntimeHolder.vault
                 val regClient = OciRegistryClient(vault, AegisRuntimeHolder.ociSecrets)
 
-                // 1. Ensure all declared Named Volumes exist & are ext4-formatted
-                val existingVols = vault.listOciVolumes().map { it.name }.toMutableSet()
-                for (volName in stack.declaredVolumes) {
-                    if (volName !in existingVols) {
-                        _state.update { it.copy(statusBanner = "Creating Named Volume '$volName'...") }
-                        val vol = vault.allocateNamedVolume(volName, 1)
-                        AegisRuntimeHolder.daemon.formatVolume(vol.name, vol.imagePath)
-                        existingVols.add(volName)
-                    }
+                // Fail-Closed: refuse silently overwriting an existing Pod (avoids orphaning containers/volumes/secrets!)
+                val podAlreadyExists = vault.listOciPods().any { it.podId == stack.podId } ||
+                    vault.listOciContainers().any { it.podId == stack.podId } ||
+                    runCatching { AegisRuntimeHolder.daemon.listPods().any { it.podId == stack.podId } }.getOrDefault(false)
+                if (podAlreadyExists) {
+                    throw IllegalStateException(
+                        "Pod '${stack.podId}' already exists — delete the existing Pod first before redeploying."
+                    )
                 }
 
-                // 2. Ensure all required OCI images are cached locally (pull missing over HTTPS)
+                // 1. Ensure all required OCI images are cached locally FIRST (pull missing over HTTPS)
                 val cachedByRef = vault.listOciImages().associateBy { it.reference }.toMutableMap()
                 val resolvedImages = HashMap<String, OciImageRecord>()
                 for (svc in stack.services) {
@@ -1531,8 +1616,35 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     resolvedImages[svc.serviceName] = img
                 }
 
-                // 3. Create fresh shared Pod NetNS (stop any previous pod with same ID cleanly first)
-                runCatching { AegisRuntimeHolder.daemon.stopPod(stack.podId) }
+                // 2. Pre-validate that every `depends_on: service_healthy` target actually has a HEALTHCHECK
+                val effectiveHealthchecks = stack.services.associate { svc ->
+                    val img = resolvedImages.getValue(svc.serviceName)
+                    svc.serviceName to (svc.healthcheck ?: img.healthcheck)
+                }
+                for (svc in stack.services) {
+                    for (dep in svc.dependsOn) {
+                        if (dep.requireHealthy && effectiveHealthchecks[dep.serviceName] == null) {
+                            throw IllegalArgumentException(
+                                "Service '${svc.serviceName}' requires '${dep.serviceName}' (condition: service_healthy), " +
+                                    "but '${dep.serviceName}' defines neither a YAML healthcheck nor an image HEALTHCHECK."
+                            )
+                        }
+                    }
+                }
+
+                // 3. Allocate & format missing Named Volumes (tracking createdVolumes for clean rollback!)
+                val existingVols = vault.listOciVolumes().map { it.name }.toMutableSet()
+                for (volName in stack.declaredVolumes) {
+                    if (volName !in existingVols) {
+                        _state.update { it.copy(statusBanner = "Creating Named Volume '$volName'...") }
+                        val vol = vault.allocateNamedVolume(volName, 1)
+                        createdVolumes.add(vol.name)
+                        AegisRuntimeHolder.daemon.formatVolume(vol.name, vol.imagePath)
+                        existingVols.add(volName)
+                    }
+                }
+
+                // 4. Create fresh shared Pod NetNS
                 val relay = ensureNetRelayPair()
                 val proxyUrl = ensureOciEgressProxyUrl()
                 _state.update { it.copy(statusBanner = "Creating Pod '${stack.podId}' (shared CLONE_NEWNET + Pod DNS + tun0)...") }
@@ -1546,18 +1658,25 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 podCreatedId = stack.podId
 
-                // 4. Provision & start each service in topological depends_on order (honoring service_healthy!)
+                // 5. Provision & start each service in topological depends_on order (honoring service_healthy!)
                 val startedBySvc = HashMap<String, Int>()
                 for (svc in stack.services) {
                     for (dep in svc.dependsOn) {
                         if (dep.requireHealthy) {
                             val depId = startedBySvc[dep.serviceName]
                                 ?: throw IllegalStateException("Missing started dependency '${dep.serviceName}'")
+                            val depHc = effectiveHealthchecks[dep.serviceName]
+                            val maxWaitSecs = if (depHc != null) {
+                                maxOf(60, depHc.startPeriodSecs + depHc.intervalSecs * depHc.retries + 15)
+                                    .coerceAtMost(600)
+                            } else {
+                                60
+                            }
                             _state.update {
-                                it.copy(statusBanner = "Waiting for '${dep.serviceName}' (#$depId) HEALTHCHECK == healthy...")
+                                it.copy(statusBanner = "Waiting for '${dep.serviceName}' (#$depId) HEALTHCHECK == healthy (max ${maxWaitSecs}s)...")
                             }
                             var healthy = false
-                            for (_tick in 0 until 60) {
+                            for (_tick in 0 until maxWaitSecs) {
                                 val st = AegisRuntimeHolder.daemon.listInstances().firstOrNull { it.id == depId }
                                 if (st == null || st.state == "Stopped") {
                                     throw IllegalStateException("Dependency '${dep.serviceName}' exited before becoming healthy")
@@ -1566,16 +1685,21 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                                     healthy = true
                                     break
                                 }
-                                Thread.sleep(1000L)
+                                if (st.ociHealthStatus == "unhealthy") {
+                                    throw IllegalStateException(
+                                        "Dependency '${dep.serviceName}' became unhealthy (failing streak: ${st.ociHealthFailingStreak})"
+                                    )
+                                }
+                                delay(1000L)
                             }
                             if (!healthy) {
-                                throw IllegalStateException("Timed out waiting for '${dep.serviceName}' to become healthy (60s)")
+                                throw IllegalStateException("Timed out waiting for '${dep.serviceName}' to become healthy (${maxWaitSecs}s)")
                             }
                         }
                     }
 
                     val img = resolvedImages.getValue(svc.serviceName)
-                    val safePlainEnv = svc.plainEnv.filterNot { it.substringBefore('=') in svc.secretEnv.keys }
+                    val mergedPlainEnv = mergeBaseAndOverrideEnv(img.env, svc.plainEnv, svc.secretEnv.keys)
                     val ctName = "${stack.stackName}-${svc.serviceName}".take(48)
                     val cfg = vault.allocateOciContainer(
                         name = ctName,
@@ -1586,7 +1710,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                         volumes = svc.volumes,
                         overrideCmd = svc.cmdOverride,
                         overrideEntrypoint = svc.entrypointOverride,
-                        customEnv = if (safePlainEnv.isEmpty() && svc.secretEnv.isEmpty()) img.env else safePlainEnv,
+                        customEnv = mergedPlainEnv,
                         secretEnvKeys = svc.secretEnv.keys.toList(),
                         workingDir = svc.workingDir,
                         user = svc.user,
@@ -1595,7 +1719,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                         restartPolicy = svc.restartPolicy,
                         podId = stack.podId,
                         serviceName = svc.serviceName,
-                        healthcheck = svc.healthcheck ?: img.healthcheck,
+                        healthcheck = effectiveHealthchecks[svc.serviceName],
                     )
                     createdContainerIds.add(cfg.id)
                     if (svc.secretEnv.isNotEmpty()) {
@@ -1634,19 +1758,89 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 val warnSuffix = if (stack.warnings.isNotEmpty()) " (${stack.warnings.size} LAN warning)" else ""
                 _state.update {
                     it.copy(
+                        composeDeployInProgress = false,
                         statusBanner = "Compose stack '${stack.stackName}' online (${stack.services.size} services in Pod '${stack.podId}')$warnSuffix"
                     )
                 }
                 refreshDaemonState()
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e is Error && e !is AssertionError) throw e
                 podCreatedId?.let { runCatching { AegisRuntimeHolder.daemon.stopPod(it) } }
                 for (cid in createdContainerIds) {
                     runCatching { AegisRuntimeHolder.daemon.stopInstance(cid) }
                     runCatching { AegisRuntimeHolder.ociSecrets.deleteContainerSecrets(cid) }
                     runCatching { AegisRuntimeHolder.vault.deleteOciContainerFiles(cid) }
                 }
+                val stillReferenced = AegisRuntimeHolder.vault.listOciContainers()
+                    .flatMap { it.volumes }
+                    .map { it.volumeName }
+                    .toSet()
+                for (vname in createdVolumes) {
+                    if (vname !in stillReferenced) {
+                        runCatching { AegisRuntimeHolder.vault.deleteNamedVolume(vname) }
+                    }
+                }
                 refreshDaemonState()
-                _state.update { it.copy(busy = false, statusBanner = "Compose deploy failed: ${e.message}") }
+                val msg = if (e is CancellationException) {
+                    "Compose deployment cancelled and rolled back cleanly"
+                } else {
+                    "Compose deploy failed: ${e.message}"
+                }
+                _state.update { it.copy(busy = false, composeDeployInProgress = false, statusBanner = msg) }
+            } finally {
+                _state.update { it.copy(composeDeployInProgress = false) }
+            }
+        }
+    }
+
+    fun startPod(podId: String) {
+        if (!AegisRuntimeHolder.daemon.isConnected) {
+            _state.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busy = true, statusBanner = "Starting Pod '$podId' & member services...") }
+            try {
+                val vault = AegisRuntimeHolder.vault
+                val podRec = vault.listOciPods().firstOrNull { it.podId == podId }
+                val allMembers = vault.listOciContainers().filter { it.podId == podId }
+                if (allMembers.isEmpty()) {
+                    throw IllegalStateException("Pod '$podId' has no member containers")
+                }
+                // Preserve saved topological memberIds order first, then any extra members
+                val orderedMembers = buildList {
+                    val byId = allMembers.associateBy { it.id }
+                    podRec?.memberIds?.forEach { mid -> byId[mid]?.let { add(it) } }
+                    allMembers.forEach { m -> if (none { it.id == m.id }) add(m) }
+                }
+                ensurePodRunning(podId, podRec?.name)
+                val relay = ensureNetRelayPair()
+                val proxyUrl = ensureOciEgressProxyUrl()
+                var startedCount = 0
+                for (cfg in orderedMembers) {
+                    val live = AegisRuntimeHolder.daemon.listInstances().firstOrNull { it.id == cfg.id }
+                    if (live != null && live.state != "Stopped") {
+                        startedCount++
+                        continue
+                    }
+                    val resolvedEnv = mergeOciEnvWithSecrets(cfg)
+                    AegisRuntimeHolder.daemon.startOciContainer(
+                        cfg = cfg,
+                        dnsPort = AegisRuntimeHolder.dnsServer.boundPort,
+                        proxyUrl = proxyUrl,
+                        vaultMgr = vault,
+                        resolvedEnv = resolvedEnv,
+                        netRelaySockPath = relay?.first,
+                        netRelayToken = relay?.second,
+                    )
+                    vault.setOciContainerManuallyStopped(cfg.id, false)
+                    startedCount++
+                }
+                _state.update { it.copy(statusBanner = "Pod '${podRec?.name ?: podId}' online ($startedCount/${orderedMembers.size} services)") }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                refreshDaemonState()
+                _state.update { it.copy(busy = false, statusBanner = "Start Pod failed: ${e.message}") }
             }
         }
     }
@@ -2131,6 +2325,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             runCatching { AegisRuntimeHolder.daemon.stopInstance(id) }
             AegisRuntimeHolder.ociSecrets.deleteContainerSecrets(id)
             AegisRuntimeHolder.vault.deleteOciContainerFiles(id)
+            AegisRuntimeHolder.vault.removeMemberFromOciPods(id)
             refreshDaemonState()
             _state.update { it.copy(statusBanner = "Deleted OCI container #$id cleanly") }
         }

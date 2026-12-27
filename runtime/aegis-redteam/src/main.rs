@@ -2415,11 +2415,21 @@ mod runner {
                                         let mut buf = [0u8; 64];
                                         if let Ok(n) = s.read(&mut buf) {
                                             if &buf[..n] == b"HELLO_TUN_TCP" {
-                                                let _ = s.write_all(b"REPLY_TUN_TCP_OK");
+                                                // Stream 16 KiB + header AFTER guest half-close to prove
+                                                // smoltcp NEVER truncates/RSTs TX buffer on half-close!
+                                                let mut resp = Vec::with_capacity(16 + 16384);
+                                                resp.extend_from_slice(b"REPLY_TUN_TCP_OK");
+                                                resp.resize(16 + 16384, b'Z');
+                                                let _ = s.write_all(&resp);
                                                 let _ = s.flush();
                                                 let _ = s.shutdown(std::net::Shutdown::Write);
                                             }
                                         }
+                                    } else if dst_ip == [198, 51, 100, 77] && op == 0x01 && dst_port == 8082 {
+                                        // Rogue/spoofed relay returning WRONG mutual-auth token MUST be rejected!
+                                        reply[..64].fill(b'X');
+                                        reply[64] = 0x00;
+                                        let _ = s.write_all(&reply);
                                     } else if dst_ip == [198, 51, 100, 77] && op == 0x02 && dst_port == 9091 {
                                         reply[64] = 0x00;
                                         if s.write_all(&reply).is_err() {
@@ -2510,12 +2520,14 @@ mod runner {
                     .unwrap_or(ExecResult { exit_code: -1, stdout: String::new(), stderr: String::new() });
 
                 // Fork tiny pure-Rust test client inside container #103's CLONE_NEWNET to test:
-                // 1) Raw TCP 198.51.100.77:8081 -> REPLY_TUN_TCP_OK
+                // 1) Raw TCP half-close 198.51.100.77:8081 -> full 16400-byte response (zero RST truncation!)
                 // 2) Raw UDP 198.51.100.77:9091 -> PONG_TUN_UDP_OK
-                // 3) Anti-SSRF TCP 169.254.169.254:80 -> immediate ConnectionRefused (synthesized RST+ACK!)
+                // 3) Anti-SSRF TCP 169.254.169.254:80 -> IMMEDIATE ConnectionRefused (< 1s, synthesized RST+ACK!)
+                // 4) Wrong mutual-auth token relay 198.51.100.77:8082 -> rejected with ConnectionRefused!
                 let mut tun_tcp_ok = false;
                 let mut tun_udp_ok = false;
                 let mut tun_ssrf_rst_ok = false;
+                let mut tun_bad_tok_rst_ok = false;
                 if let Some(lpid) = leader_103 {
                     let mut p = [0i32; 2];
                     if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
@@ -2527,17 +2539,22 @@ mod runner {
                             let mut tcp_ok = false;
                             let mut udp_ok = false;
                             let mut ssrf_ok = false;
+                            let mut bad_tok_ok = false;
                             if nfd >= 0 && unsafe { libc::setns(nfd, libc::CLONE_NEWNET) } == 0 {
                                 unsafe { libc::close(nfd); }
                                 if let Ok(mut ts) = TcpStream::connect_timeout(
                                     &"198.51.100.77:8081".parse().unwrap(),
                                     Duration::from_secs(4),
                                 ) {
-                                    let _ = ts.set_read_timeout(Some(Duration::from_secs(3)));
+                                    let _ = ts.set_read_timeout(Some(Duration::from_secs(4)));
                                     if ts.write_all(b"HELLO_TUN_TCP").is_ok() {
-                                        let mut out = String::new();
-                                        let _ = ts.read_to_string(&mut out);
-                                        tcp_ok = out == "REPLY_TUN_TCP_OK";
+                                        // Explicitly half-close guest write side BEFORE reading full 16 KiB response!
+                                        let _ = ts.shutdown(std::net::Shutdown::Write);
+                                        let mut out = Vec::new();
+                                        let _ = ts.read_to_end(&mut out);
+                                        tcp_ok = out.len() == 16 + 16384
+                                            && out.starts_with(b"REPLY_TUN_TCP_OK")
+                                            && out[16..].iter().all(|&b| b == b'Z');
                                     }
                                 }
                                 if let Ok(us) = UdpSocket::bind("0.0.0.0:0") {
@@ -2549,21 +2566,24 @@ mod runner {
                                         }
                                     }
                                 }
-                                match TcpStream::connect_timeout(
+                                let t_ssrf = std::time::Instant::now();
+                                if let Err(e) = TcpStream::connect_timeout(
                                     &"169.254.169.254:80".parse().unwrap(),
                                     Duration::from_secs(2),
                                 ) {
-                                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                                        ssrf_ok = true;
-                                    }
-                                    Err(_) => {
-                                        // Blocked / unreachable is also blocked, though RST gives ConnectionRefused
-                                        ssrf_ok = true;
-                                    }
-                                    Ok(_) => ssrf_ok = false,
+                                    ssrf_ok = e.kind() == std::io::ErrorKind::ConnectionRefused
+                                        && t_ssrf.elapsed() < Duration::from_secs(1);
+                                }
+                                let t_bt = std::time::Instant::now();
+                                if let Err(e) = TcpStream::connect_timeout(
+                                    &"198.51.100.77:8082".parse().unwrap(),
+                                    Duration::from_secs(2),
+                                ) {
+                                    bad_tok_ok = e.kind() == std::io::ErrorKind::ConnectionRefused
+                                        && t_bt.elapsed() < Duration::from_secs(1);
                                 }
                             }
-                            let msg = format!("{tcp_ok},{udp_ok},{ssrf_ok}");
+                            let msg = format!("{tcp_ok},{udp_ok},{ssrf_ok},{bad_tok_ok}");
                             unsafe {
                                 let _ = libc::write(p[1], msg.as_ptr() as *const libc::c_void, msg.len());
                                 libc::close(p[1]);
@@ -2582,10 +2602,11 @@ mod runner {
                             .unwrap_or("")
                             .split(',')
                             .collect();
-                        if parts.len() == 3 {
+                        if parts.len() == 4 {
                             tun_tcp_ok = parts[0] == "true";
                             tun_udp_ok = parts[1] == "true";
                             tun_ssrf_rst_ok = parts[2] == "true";
+                            tun_bad_tok_rst_ok = parts[3] == "true";
                         }
                     }
                 }
@@ -2605,16 +2626,18 @@ mod runner {
                         && r_no_proxy.stdout.contains("NO_PROXY_OK")
                         && tun_tcp_ok
                         && tun_udp_ok
-                        && tun_ssrf_rst_ok,
+                        && tun_ssrf_rst_ok
+                        && tun_bad_tok_rst_ok,
                     format!(
-                        "probe_tun={} bad_relay_blk={} tun_active={} no_proxy={} raw_tcp={} raw_udp={} ssrf_rst={}",
+                        "probe_tun={} bad_relay_blk={} tun_active={} no_proxy={} raw_tcp_halfclose={} raw_udp={} ssrf_rst={} bad_tok_rst={}",
                         probe.has_netns_tun,
                         bad_relay_rejected,
                         tun_reported,
                         r_no_proxy.stdout.trim(),
                         tun_tcp_ok,
                         tun_udp_ok,
-                        tun_ssrf_rst_ok
+                        tun_ssrf_rst_ok,
+                        tun_bad_tok_rst_ok
                     ),
                 );
             }
@@ -2736,7 +2759,14 @@ mod runner {
                             restart_policy: OciRestartPolicy::No,
                             pod_id: Some(pod_id.clone()),
                             service_name: Some("frontend".into()),
-                            healthcheck: None,
+                            healthcheck: Some(OciHealthCheckSpec {
+                                test_cmd: Vec::new(),
+                                tcp_port: Some(18099),
+                                interval_secs: 5,
+                                timeout_secs: 2,
+                                start_period_secs: 0,
+                                retries: 2,
+                            }),
                         }),
                     }))
                     .expect("start pod frontend 105");
@@ -2813,15 +2843,73 @@ mod runner {
                     }
                 }
 
-                // Wait for HEALTHCHECK on #104 -> Healthy, then remove /tmp/healthy -> Unhealthy WITHOUT killing #104!
+                // Fork a pure-Rust TCP listener on 127.0.0.1:18099 inside Pod netns so #105's
+                // TCP-port HEALTHCHECK (`tcp_port: Some(18099)`) transitions cleanly to Healthy!
+                let mut tcp_hc_pipe = [-1i32; 2];
+                let mut tcp_hc_pid: i32 = -1;
+                if let Some(p5) = leader_105 {
+                    if unsafe { libc::pipe2(tcp_hc_pipe.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
+                        let cpid = unsafe { libc::fork() };
+                        if cpid == 0 {
+                            unsafe { libc::close(tcp_hc_pipe[1]); }
+                            let ns_c = std::ffi::CString::new(format!("/proc/{p5}/ns/net")).unwrap();
+                            let nfd = unsafe { libc::open(ns_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                            if nfd >= 0 && unsafe { libc::setns(nfd, libc::CLONE_NEWNET) } == 0 {
+                                unsafe { libc::close(nfd); }
+                                if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:18099") {
+                                    let _ = listener.set_nonblocking(true);
+                                    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+                                    while std::time::Instant::now() < deadline {
+                                        let mut pfd = libc::pollfd {
+                                            fd: tcp_hc_pipe[0],
+                                            events: libc::POLLIN,
+                                            revents: 0,
+                                        };
+                                        if unsafe { libc::poll(&mut pfd, 1, 100) } > 0 {
+                                            break;
+                                        }
+                                        let _ = listener.accept();
+                                    }
+                                }
+                            }
+                            unsafe {
+                                libc::close(tcp_hc_pipe[0]);
+                                libc::_exit(0);
+                            }
+                        }
+                        unsafe { libc::close(tcp_hc_pipe[0]); }
+                        tcp_hc_pid = cpid;
+                    }
+                }
+
+                // Wait for cmd HEALTHCHECK on #104 AND tcp_port HEALTHCHECK on #105 -> Healthy,
+                // then remove /tmp/healthy -> #104 becomes Unhealthy WITHOUT killing #104!
                 let mut became_healthy = false;
-                for _ in 0..16 {
+                let mut tcp_hc_healthy = false;
+                for _ in 0..18 {
                     thread::sleep(Duration::from_millis(500));
                     if let Ok(ControlResponse::Ok { instances: Some(v), .. }) = client.rpc(&ControlRequest::ListInstances) {
                         if v.iter().any(|i| i.id == 104 && i.oci_health_status == Some(OciHealthStatus::Healthy)) {
                             became_healthy = true;
+                        }
+                        if v.iter().any(|i| i.id == 105 && i.oci_health_status == Some(OciHealthStatus::Healthy)) {
+                            tcp_hc_healthy = true;
+                        }
+                        if became_healthy && tcp_hc_healthy {
                             break;
                         }
+                    }
+                }
+                if tcp_hc_pipe[1] >= 0 {
+                    unsafe {
+                        let _ = libc::write(tcp_hc_pipe[1], b"Q".as_ptr() as *const libc::c_void, 1);
+                        libc::close(tcp_hc_pipe[1]);
+                    }
+                }
+                if tcp_hc_pid > 0 {
+                    unsafe {
+                        let mut st: libc::c_int = 0;
+                        let _ = libc::waitpid(tcp_hc_pid, &mut st, 0);
                     }
                 }
                 let _ = client.exec(104, true, &shell_bin, "rm -f /tmp/healthy");
@@ -2918,6 +3006,31 @@ mod runner {
                 let r_ctl_badtok = client
                     .exec(3, false, &shell_bin, "AEGIS_OCI_CTL_TOKEN=wrongtoken /run/aegis/bin/aegis-oci ps")
                     .unwrap_or(ExecResult { exit_code: 0, stdout: String::new(), stderr: String::new() });
+                // Verify cross-type rejection: desktop instance #3 MUST NEVER be inspectable or stoppable via aegis-oci!
+                let r_ctl_desktop_insp = client
+                    .exec(3, false, &shell_bin, "/run/aegis/bin/aegis-oci inspect 3")
+                    .unwrap_or(ExecResult { exit_code: 0, stdout: String::new(), stderr: String::new() });
+                let r_ctl_desktop_stop = client
+                    .exec(3, false, &shell_bin, "/run/aegis/bin/aegis-oci stop 3")
+                    .unwrap_or(ExecResult { exit_code: 0, stdout: String::new(), stderr: String::new() });
+                // Verify aegis-oci logs rejects symlinked oci.log (O_NOFOLLOW)!
+                let log105_path = format!("{ct105_dir}/oci.log");
+                let _ = fs::remove_file(&log105_path);
+                let _ = std::os::unix::fs::symlink("/proc/version", &log105_path);
+                let r_ctl_log_sym = client
+                    .exec(3, false, &shell_bin, "/run/aegis/bin/aegis-oci logs 105 --tail 5")
+                    .unwrap_or(ExecResult { exit_code: 0, stdout: String::new(), stderr: String::new() });
+                let _ = fs::remove_file(&log105_path);
+                // Verify aegis-oci restart 104 works cleanly on running OCI container!
+                let r_ctl_restart104 = client
+                    .exec(3, false, &shell_bin, "/run/aegis/bin/aegis-oci restart 104")
+                    .unwrap_or(ExecResult { exit_code: -1, stdout: String::new(), stderr: String::new() });
+                let restarted_104_running = match client.rpc(&ControlRequest::ListInstances) {
+                    Ok(ControlResponse::Ok { instances: Some(v), .. }) => v
+                        .iter()
+                        .any(|i| i.id == 104 && i.state == aegis_proto::InstanceState::Running),
+                    _ => false,
+                };
                 let r_ctl_stop105 = client
                     .exec(3, false, &shell_bin, "/run/aegis/bin/aegis-oci stop 105")
                     .unwrap_or(ExecResult { exit_code: -1, stdout: String::new(), stderr: String::new() });
@@ -2941,6 +3054,12 @@ mod runner {
                     && r_ctl_logs.exit_code == 0
                     && r_ctl_logs.stdout.contains("BACKEND_LOG_OK")
                     && r_ctl_badtok.exit_code != 0
+                    && r_ctl_desktop_insp.exit_code != 0
+                    && r_ctl_desktop_stop.exit_code != 0
+                    && r_ctl_log_sym.exit_code != 0
+                    && !r_ctl_log_sym.stdout.contains("Linux version")
+                    && r_ctl_restart104.exit_code == 0
+                    && restarted_104_running
                     && r_ctl_stop105.exit_code == 0;
 
                 assert_pass(
@@ -2954,12 +3073,13 @@ mod runner {
                         && r_mnt_sep.stdout.contains("MNT_ISOLATED")
                         && pod_dns_ok
                         && became_healthy
+                        && tcp_hc_healthy
                         && became_unhealthy_still_running
                         && ctl_ok
                         && matches!(r_stop_pod, ControlResponse::Ok { .. })
                         && pod_cg_gone,
                     format!(
-                        "pod_ok={pod_listed} same_netns={same_netns} mnt_sep={} pod_dns={pod_dns_ok} hc_ok={became_healthy} hc_unhealthy_alive={became_unhealthy_still_running} ctl_ok={ctl_ok} pod_cg_gone={pod_cg_gone}",
+                        "pod_ok={pod_listed} same_netns={same_netns} mnt_sep={} pod_dns={pod_dns_ok} hc_cmd={became_healthy} hc_tcp={tcp_hc_healthy} hc_unhealthy_alive={became_unhealthy_still_running} ctl_ok={ctl_ok} pod_cg_gone={pod_cg_gone}",
                         r_mnt_sep.stdout.trim()
                     ),
                 );

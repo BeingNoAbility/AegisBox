@@ -76,7 +76,7 @@ Java_com_aegisbox_app_core_NativeUnixSocket_nativeBindListen(
     chmod(path, (mode_t)(mode & 0777));
     (*env)->ReleaseStringUTFChars(env, jpath, path);
 
-    if (listen(fd, 8) != 0) {
+    if (listen(fd, 64) != 0) {
         int e = errno;
         close(fd);
         throw_io(env, "listen(AF_UNIX) failed", e);

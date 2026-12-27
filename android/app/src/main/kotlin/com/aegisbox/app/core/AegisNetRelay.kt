@@ -18,8 +18,8 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -61,7 +61,7 @@ class AegisNetRelay(
     private val acceptExec = Executors.newSingleThreadExecutor()
     private val workerExec = Executors.newCachedThreadPool()
     private val globalSlots = Semaphore(GLOBAL_MAX_TUNNELS)
-    private val perContainerCounts = ConcurrentHashMap<Int, AtomicInteger>()
+    private val perContainerCounts = ConcurrentHashMap<Int, Int>()
     private val activeClients = ConcurrentHashMap.newKeySet<UnixClientSocket>()
     private val activeTcpSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val activeUdpSockets = ConcurrentHashMap.newKeySet<DatagramSocket>()
@@ -129,48 +129,75 @@ class AegisNetRelay(
     }
 
     private fun acceptLoop(ss: UnixServerSocket, expectedToken: ByteArray) {
-        while (running.get()) {
-            val client = try {
-                // Strictly accept ONLY root aegisd (`SO_PEERCRED == 0`)!
-                ss.accept(expectedPeerUid = 0)
-            } catch (_: Exception) {
-                break
-            }
-            if (!running.get() || !globalSlots.tryAcquire()) {
-                runCatching { client.close() }
-                continue
-            }
-            activeClients.add(client)
-            workerExec.execute {
-                var acquiredInstId: Int? = null
-                try {
-                    acquiredInstId = handleRelayClient(client, expectedToken)
-                } catch (_: Exception) {
-                    // Disconnected / invalid auth / closed
-                } finally {
-                    acquiredInstId?.let { releaseContainerSlot(it) }
-                    activeClients.remove(client)
+        try {
+            while (running.get()) {
+                val client = try {
+                    // Strictly accept ONLY root aegisd (`SO_PEERCRED == 0`)!
+                    ss.accept(expectedPeerUid = 0)
+                } catch (e: Exception) {
+                    if (!running.get()) break
+                    val msg = e.message.orEmpty()
+                    val isFatalClosed = msg.contains("invalid server fd") ||
+                        msg.contains("errno=9:") ||
+                        msg.contains("errno=22:") ||
+                        msg.contains("errno=88:")
+                    if (isFatalClosed) break
+                    // SO_PEERCRED rejection or transient accept4 errors (EINTR/EAGAIN/ECONNABORTED/EMFILE)
+                    // MUST NOT permanently kill the relay accept loop!
+                    if (msg.contains("errno=24:") || msg.contains("errno=23:")) {
+                        runCatching { Thread.sleep(20L) }
+                    }
+                    continue
+                }
+                if (!running.get() || !globalSlots.tryAcquire()) {
                     runCatching { client.close() }
-                    globalSlots.release()
+                    continue
+                }
+                activeClients.add(client)
+                workerExec.execute {
+                    var acquiredInstId: Int? = null
+                    try {
+                        acquiredInstId = handleRelayClient(client, expectedToken)
+                    } catch (_: Exception) {
+                        // Disconnected / invalid auth / closed
+                    } finally {
+                        acquiredInstId?.let { releaseContainerSlot(it) }
+                        activeClients.remove(client)
+                        runCatching { client.close() }
+                        globalSlots.release()
+                    }
+                }
+            }
+        } finally {
+            synchronized(this) {
+                if (serverSocket === ss) {
+                    running.set(false)
+                    runCatching { ss.close() }
+                    serverSocket = null
                 }
             }
         }
     }
 
     private fun tryAcquireContainerSlot(instId: Int): Boolean {
-        val counter = perContainerCounts.computeIfAbsent(instId) { AtomicInteger(0) }
-        while (true) {
-            val cur = counter.get()
-            if (cur >= PER_CONTAINER_MAX_TUNNELS) return false
-            if (counter.compareAndSet(cur, cur + 1)) return true
+        var acquired = false
+        perContainerCounts.compute(instId) { _, cur ->
+            val n = cur ?: 0
+            if (n >= PER_CONTAINER_MAX_TUNNELS) {
+                acquired = false
+                n
+            } else {
+                acquired = true
+                n + 1
+            }
         }
+        return acquired
     }
 
     private fun releaseContainerSlot(instId: Int) {
-        perContainerCounts[instId]?.let { c ->
-            if (c.decrementAndGet() <= 0) {
-                perContainerCounts.remove(instId, c)
-            }
+        perContainerCounts.compute(instId) { _, cur ->
+            val next = (cur ?: 0) - 1
+            if (next <= 0) null else next
         }
     }
 
@@ -320,21 +347,33 @@ class AegisNetRelay(
             }
         }
 
+        var clientEofClean = false
         try {
             val buf = ByteArray(16384)
             while (running.get()) {
                 val n = cIn.read(buf)
-                if (n <= 0) break
+                if (n <= 0) {
+                    clientEofClean = true
+                    break
+                }
                 lastActiveMs.set(System.currentTimeMillis())
                 uOut.write(buf, 0, n)
                 uOut.flush()
+            }
+            // Honor TCP half-close cleanly: propagate guest FIN to upstream and wait for upstream
+            // to finish streaming its full response before closing sockets!
+            if (clientEofClean && running.get()) {
+                runCatching { upstream.shutdownOutput() }
+                runCatching { upToClient.get(30L, TimeUnit.SECONDS) }
             }
         } catch (_: Exception) {
         } finally {
             runCatching { upstream.shutdownOutput() }
             activeTcpSockets.remove(upstream)
             runCatching { upstream.close() }
-            runCatching { upToClient.cancel(true) }
+            runCatching { client.close() }
+            // Synchronously join child pump thread BEFORE returning so quota slots never release early!
+            runCatching { upToClient.get(5L, TimeUnit.SECONDS) }
         }
     }
 
@@ -413,7 +452,9 @@ class AegisNetRelay(
             closed.set(true)
             activeUdpSockets.remove(dgramSock)
             runCatching { dgramSock.close() }
-            runCatching { rxThread.cancel(true) }
+            runCatching { client.close() }
+            // Synchronously join UDP RX thread BEFORE returning so quota slots never release early!
+            runCatching { rxThread.get(5L, TimeUnit.SECONDS) }
         }
     }
 }

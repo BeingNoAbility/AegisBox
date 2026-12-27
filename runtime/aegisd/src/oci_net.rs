@@ -491,6 +491,9 @@ impl OciNetBridge {
         member_id: u32,
         ports: &[OciPortMapping],
     ) -> Result<(), String> {
+        if self.stop.load(Ordering::SeqCst) {
+            return Err("network bridge already stopped".into());
+        }
         if ports.is_empty() {
             return Ok(());
         }
@@ -768,13 +771,12 @@ pub fn try_resolve_pod_dns(query: &[u8], hosts: &HashSet<String>) -> Option<Vec<
             127, 0, 0, 1,
         ]);
         Some(resp)
-    } else if qtype == 28 {
-        // AAAA record -> NOERROR empty answer (forces immediate IPv4 127.0.0.1)
+    } else {
+        // AAAA / SRV / TXT / HTTPS / etc. on a matched internal Pod service name ->
+        // return NOERROR NODATA directly so internal Pod service names NEVER leak upstream!
         resp[6] = 0;
         resp[7] = 0;
         Some(resp)
-    } else {
-        None
     }
 }
 
@@ -1216,6 +1218,11 @@ mod tests {
         let resp_aaaa = try_resolve_pod_dns(&q_aaaa, &hosts).expect("db AAAA must return NOERROR NODATA");
         assert_eq!(resp_aaaa[3] & 0x0F, 0); // NOERROR
         assert_eq!(resp_aaaa[7], 0); // ANCOUNT=0
+
+        let q_srv = build_dns_query("db", 33);
+        let resp_srv = try_resolve_pod_dns(&q_srv, &hosts).expect("db SRV must return NOERROR NODATA without leaking upstream");
+        assert_eq!(resp_srv[3] & 0x0F, 0); // NOERROR
+        assert_eq!(resp_srv[7], 0); // ANCOUNT=0
 
         let q_ext = build_dns_query("example.com", 1);
         assert!(try_resolve_pod_dns(&q_ext, &hosts).is_none());

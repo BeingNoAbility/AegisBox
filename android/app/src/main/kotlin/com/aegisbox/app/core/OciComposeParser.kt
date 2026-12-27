@@ -2,6 +2,13 @@ package com.aegisbox.app.core
 
 import org.snakeyaml.engine.v2.api.Load
 import org.snakeyaml.engine.v2.api.LoadSettings
+import org.snakeyaml.engine.v2.api.lowlevel.Parse
+import org.snakeyaml.engine.v2.events.AliasEvent
+import org.snakeyaml.engine.v2.events.MappingEndEvent
+import org.snakeyaml.engine.v2.events.MappingStartEvent
+import org.snakeyaml.engine.v2.events.SequenceEndEvent
+import org.snakeyaml.engine.v2.events.SequenceStartEvent
+import java.math.BigInteger
 
 data class ParsedComposeDependency(
     val serviceName: String,
@@ -46,15 +53,41 @@ data class ParsedComposeStack(
  * 6. Topologically sorts `services` by `depends_on` and hard-rejects dependency cycles.
  */
 object OciComposeParser {
-    private const val MAX_YAML_BYTES = 256 * 1024
+    const val MAX_YAML_BYTES = 256 * 1024
+    private const val MAX_YAML_DEPTH = 32
+    private const val MAX_YAML_ALIASES = 10
+    private const val MAX_YAML_EVENTS = 10_000
     private const val MAX_SERVICES = 16
+    private const val MAX_ENV_VARS_PER_SERVICE = 128
+    private const val MAX_ENV_BYTES_PER_SERVICE = 65_536
     private val SAFE_NAME_RE = Regex("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
     private val SAFE_SVC_RE = Regex("^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$")
     private val SAFE_ENV_KEY_RE = Regex("^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+    private val RESERVED_ENV_KEYS = setOf("AEGIS_OCI", "AEGIS_PAGE_SIZE")
+    private val PROTECTED_VOLUME_TARGETS = setOf(
+        "/",
+        "/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/run",
+        "/run/aegis",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/var/run",
+    )
+    private val FORBIDDEN_TOP_LEVEL_KEYS = setOf(
+        "secrets",
+        "configs",
+    )
     private val FORBIDDEN_SERVICE_KEYS = setOf(
         "privileged",
         "cap_add",
         "devices",
+        "device_cgroup_rules",
         "pid",
         "ipc",
         "build",
@@ -64,25 +97,73 @@ object OciComposeParser {
         "userns_mode",
         "uts",
         "volumes_from",
+        "env_file",
+        "secrets",
+        "configs",
     )
 
     fun parse(yamlText: String, fallbackStackName: String = "compose-stack"): ParsedComposeStack {
         if (yamlText.isBlank()) {
             throw IllegalArgumentException("Compose YAML is empty")
         }
-        if (yamlText.length > MAX_YAML_BYTES) {
-            throw IllegalArgumentException("Compose YAML exceeds 256 KiB safety cap")
+        val utf8Bytes = yamlText.toByteArray(Charsets.UTF_8)
+        if (utf8Bytes.size > MAX_YAML_BYTES) {
+            throw IllegalArgumentException("Compose YAML exceeds 256 KiB safety cap (${utf8Bytes.size} bytes)")
         }
 
         val settings = LoadSettings.builder()
             .setAllowDuplicateKeys(false)
             .setAllowRecursiveKeys(false)
-            .setMaxAliasesForCollections(10)
+            .setMaxAliasesForCollections(MAX_YAML_ALIASES)
             .setCodePointLimit(MAX_YAML_BYTES)
             .build()
-        val loaded = Load(settings).loadFromString(yamlText)
+
+        // Pre-scan event stream iteratively using Parse(settings) BEFORE recursive Load(settings)
+        // to eliminate snakeyaml-engine StackOverflowError nesting bombs & event floods!
+        var depth = 0
+        var aliasCount = 0
+        var eventCount = 0
+        for (ev in Parse(settings).parseString(yamlText)) {
+            eventCount++
+            if (eventCount > MAX_YAML_EVENTS) {
+                throw SecurityException("Compose YAML exceeds maximum event limit ($MAX_YAML_EVENTS)")
+            }
+            when (ev) {
+                is MappingStartEvent, is SequenceStartEvent -> {
+                    depth++
+                    if (depth > MAX_YAML_DEPTH) {
+                        throw SecurityException("Compose YAML exceeds maximum nesting depth ($MAX_YAML_DEPTH)")
+                    }
+                }
+                is MappingEndEvent, is SequenceEndEvent -> {
+                    depth = (depth - 1).coerceAtLeast(0)
+                }
+                is AliasEvent -> {
+                    aliasCount++
+                    if (aliasCount > MAX_YAML_ALIASES) {
+                        throw SecurityException("Compose YAML exceeds maximum alias limit ($MAX_YAML_ALIASES)")
+                    }
+                }
+            }
+        }
+
+        val loaded = try {
+            Load(settings).loadFromString(yamlText)
+        } catch (_: StackOverflowError) {
+            throw SecurityException("Compose YAML nesting depth overflow rejected")
+        }
         val root = loaded as? Map<*, *>
             ?: throw IllegalArgumentException("Compose root must be a YAML mapping")
+
+        // Fail-Closed reject unsupported top-level secrets/configs (never silently ignore!)
+        for (badTop in FORBIDDEN_TOP_LEVEL_KEYS) {
+            val v = root[badTop]
+            if (v != null && !(v is Map<*, *> && v.isEmpty()) && !(v is List<*> && v.isEmpty())) {
+                throw SecurityException(
+                    "Top-level '$badTop:' is unsupported (put secrets in service 'environment:' so AegisBox routes them to Hardware Keystore)"
+                )
+            }
+        }
 
         val rawStackName = root["name"]?.toString()?.trim()?.ifBlank { null } ?: fallbackStackName
         val safeStack = rawStackName.lowercase()
@@ -122,6 +203,7 @@ object OciComposeParser {
         val parsedByName = LinkedHashMap<String, ParsedComposeService>()
         val usedVolumes = HashMap<String, String>() // volumeName -> ownerService
         val usedHostPorts = HashSet<Pair<Int, String>>() // (hostPort, protocol)
+        val usedContainerPorts = HashMap<Pair<Int, String>, String>() // (containerPort, proto) -> ownerService
 
         for ((rawKey, rawVal) in servicesRaw) {
             val svcName = rawKey?.toString()?.trim()?.lowercase().orEmpty()
@@ -157,13 +239,13 @@ object OciComposeParser {
                 throw IllegalArgumentException("Service '$svcName' requires an 'image:' reference")
             }
 
-            // 3. Ports (default 127.0.0.1, privileged < 1024 rejected, 0.0.0.0 warns!)
-            val ports = parsePorts(svcName, svcMap["ports"], usedHostPorts, warnings)
+            // 3. Ports (default 127.0.0.1, privileged < 1024 rejected, shared-Pod container port collision rejected, 0.0.0.0 warns!)
+            val ports = parsePorts(svcName, svcMap["ports"], usedHostPorts, usedContainerPorts, warnings)
 
-            // 4. Volumes (STRICTLY Named Volumes only; host bind-mounts hard-rejected!)
+            // 4. Volumes (STRICTLY Named Volumes only; host bind-mounts & protected targets hard-rejected!)
             val vols = parseVolumes(svcName, svcMap["volumes"], declaredVolumes, usedVolumes)
 
-            // 5. Environment (secret-looking keys split into Keystore secretEnv!)
+            // 5. Environment (secret-looking keys split into Keystore secretEnv; bounded & reserved-key protected!)
             val (plainEnv, secretEnv) = parseEnvironment(svcName, svcMap["environment"])
 
             // 6. Entrypoint & Command
@@ -171,7 +253,7 @@ object OciComposeParser {
             val cmdOverride = parseArgvOpt(svcMap["command"]) ?: emptyList()
 
             // 7. WorkingDir, User, Restart, Memory
-            val workingDir = svcMap["working_dir"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            val workingDir = parseWorkingDir(svcName, svcMap["working_dir"]?.toString())
             val user = svcMap["user"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
             val restartPolicy = parseRestart(svcName, svcMap["restart"]?.toString())
             val memoryLimitMb = parseMemoryMb(svcName, svcMap)
@@ -225,6 +307,7 @@ object OciComposeParser {
         svcName: String,
         raw: Any?,
         usedHostPorts: MutableSet<Pair<Int, String>>,
+        usedContainerPorts: MutableMap<Pair<Int, String>, String>,
         warnings: MutableList<String>,
     ): List<OciPortConfig> {
         if (raw == null) return emptyList()
@@ -251,6 +334,12 @@ object OciComposeParser {
             if (!usedHostPorts.add(pc.hostPort to pc.protocol)) {
                 throw IllegalArgumentException(
                     "Duplicate host port ${pc.hostPort}/${pc.protocol} in Compose stack (service '$svcName')"
+                )
+            }
+            val prevSvc = usedContainerPorts.putIfAbsent(pc.containerPort to pc.protocol, svcName)
+            if (prevSvc != null) {
+                throw IllegalArgumentException(
+                    "Container port ${pc.containerPort}/${pc.protocol} collision between '$prevSvc' and '$svcName' inside shared Pod NetNS (use distinct service listening ports)"
                 )
             }
             if (pc.bindLan) {
@@ -371,11 +460,9 @@ object OciComposeParser {
                     "Host bind mount '$src' in '$svcName' is FORBIDDEN (only Named Volumes inside AegisBox vault are allowed)"
                 )
             }
-            if (!target.startsWith("/") || target == "/" || target.contains("..")) {
-                throw IllegalArgumentException("Invalid volume target '$target' in '$svcName'")
-            }
-            if (!seenTargets.add(target)) {
-                throw IllegalArgumentException("Duplicate volume target '$target' in '$svcName'")
+            val normTarget = normalizeVolumeTarget(svcName, target)
+            if (!seenTargets.add(normTarget)) {
+                throw IllegalArgumentException("Duplicate volume target '$normTarget' in '$svcName'")
             }
             val prevOwner = usedVolumes.putIfAbsent(src, svcName)
             if (prevOwner != null) {
@@ -384,9 +471,38 @@ object OciComposeParser {
                 )
             }
             declaredVolumes.add(src)
-            out.add(OciVolumeMountConfig(volumeName = src, targetPath = target, readOnly = ro))
+            out.add(OciVolumeMountConfig(volumeName = src, targetPath = normTarget, readOnly = ro))
         }
         return out
+    }
+
+    private fun normalizeVolumeTarget(svcName: String, rawTarget: String): String {
+        if (rawTarget.isEmpty() || !rawTarget.startsWith("/") || rawTarget.any { it.code < 0x20 }) {
+            throw IllegalArgumentException("Invalid volume target '$rawTarget' in '$svcName'")
+        }
+        val collapsed = rawTarget.replace(Regex("/+"), "/")
+        val norm = if (collapsed.length > 1) collapsed.trimEnd('/') else collapsed
+        val segs = norm.split('/')
+        if (segs.any { it == ".." || it == "." }) {
+            throw IllegalArgumentException("Invalid volume target '$rawTarget' in '$svcName' (relative segments forbidden)")
+        }
+        if (norm in PROTECTED_VOLUME_TARGETS ||
+            norm.startsWith("/proc/") ||
+            norm.startsWith("/sys/") ||
+            norm.startsWith("/dev/") ||
+            norm.startsWith("/run/aegis/")
+        ) {
+            throw SecurityException("Volume target '$norm' in '$svcName' is a protected system directory")
+        }
+        return norm
+    }
+
+    private fun parseWorkingDir(svcName: String, raw: String?): String? {
+        val w = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (!w.startsWith("/") || w.any { it.code < 0x20 } || w.split('/').any { it == ".." }) {
+            throw IllegalArgumentException("Invalid working_dir '$w' in '$svcName'")
+        }
+        return w
     }
 
     private fun parseEnvironment(svcName: String, raw: Any?): Pair<List<String>, Map<String, String>> {
@@ -418,9 +534,23 @@ object OciComposeParser {
             }
             else -> throw IllegalArgumentException("'environment' in '$svcName' must be a list or mapping")
         }
+        if (pairs.size > MAX_ENV_VARS_PER_SERVICE) {
+            throw IllegalArgumentException("Service '$svcName' exceeds max $MAX_ENV_VARS_PER_SERVICE environment variables")
+        }
+        var totalEnvBytes = 0
         val plain = mutableListOf<String>()
         val secrets = LinkedHashMap<String, String>()
         for ((k, v) in pairs) {
+            if (k in RESERVED_ENV_KEYS) {
+                throw SecurityException("Reserved environment key '$k' in '$svcName' cannot be overridden")
+            }
+            if (v.any { it == '\u0000' }) {
+                throw IllegalArgumentException("NUL character in environment variable '$k' in '$svcName'")
+            }
+            totalEnvBytes += k.toByteArray(Charsets.UTF_8).size + v.toByteArray(Charsets.UTF_8).size + 1
+            if (totalEnvBytes > MAX_ENV_BYTES_PER_SERVICE) {
+                throw IllegalArgumentException("Service '$svcName' exceeds 64 KiB total environment limit")
+            }
             if (OciSecretStore.isLikelySecretEnvKey(k)) {
                 secrets[k] = v
             } else {
@@ -518,35 +648,48 @@ object OciComposeParser {
         val s = rawMem.trim().lowercase()
         val m = Regex("^([0-9]+)\\s*(b|k|kb|m|mb|g|gb)?$").matchEntire(s)
             ?: throw IllegalArgumentException("Invalid memory limit '$rawMem' in '$svcName'")
-        val n = m.groupValues[1].toLong()
-        val mb = when (m.groupValues[2]) {
-            "", "b" -> (n / (1024L * 1024L)).coerceAtLeast(32L)
-            "k", "kb" -> (n / 1024L).coerceAtLeast(32L)
-            "m", "mb" -> n
-            "g", "gb" -> n * 1024L
-            else -> 512L
+        val n = try {
+            BigInteger(m.groupValues[1])
+        } catch (_: Exception) {
+            throw IllegalArgumentException("Invalid numeric memory limit '$rawMem' in '$svcName'")
         }
-        return mb.coerceIn(32L, 16384L).toInt()
+        val mbBig = when (m.groupValues[2]) {
+            "", "b" -> n.divide(BigInteger.valueOf(1024L * 1024L))
+            "k", "kb" -> n.divide(BigInteger.valueOf(1024L))
+            "m", "mb" -> n
+            "g", "gb" -> n.multiply(BigInteger.valueOf(1024L))
+            else -> BigInteger.valueOf(512L)
+        }
+        val clamped = mbBig.max(BigInteger.valueOf(32L)).min(BigInteger.valueOf(16384L))
+        return clamped.toInt()
     }
 
     internal fun parseDurationSecs(raw: String?, defaultSecs: Int): Int {
         if (raw.isNullOrBlank()) return defaultSecs
         val s = raw.trim().lowercase()
-        s.toIntOrNull()?.let { return it }
-        var totalMs = 0L
+        if (Regex("^[0-9]+$").matches(s)) {
+            return BigInteger(s).min(BigInteger.valueOf(86_400L)).toInt()
+        }
+        var totalMs = BigInteger.ZERO
+        val maxMs = BigInteger.valueOf(86_400_000L)
         val matcher = Regex("([0-9]+)(ms|s|m|h)").findAll(s).toList()
         if (matcher.isEmpty()) return defaultSecs
         for (m in matcher) {
-            val v = m.groupValues[1].toLong()
-            totalMs += when (m.groupValues[2]) {
-                "ms" -> v
-                "s" -> v * 1000L
-                "m" -> v * 60_000L
-                "h" -> v * 3_600_000L
+            val v = BigInteger(m.groupValues[1])
+            val mult = when (m.groupValues[2]) {
+                "ms" -> 1L
+                "s" -> 1000L
+                "m" -> 60_000L
+                "h" -> 3_600_000L
                 else -> 0L
             }
+            totalMs = totalMs.add(v.multiply(BigInteger.valueOf(mult))).min(maxMs)
         }
-        return ((totalMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+        if (totalMs <= BigInteger.ZERO) return 0
+        return totalMs.add(BigInteger.valueOf(999L))
+            .divide(BigInteger.valueOf(1000L))
+            .max(BigInteger.ONE)
+            .toInt()
     }
 
     private fun parseHealthcheck(svcName: String, raw: Any?): OciHealthCheckConfig? {
@@ -555,17 +698,50 @@ object OciComposeParser {
             ?: throw IllegalArgumentException("'healthcheck' in '$svcName' must be a mapping")
         if (map["disable"] == true) return null
 
-        val tcpPort = map["tcp_port"]?.toString()?.toIntOrNull()
+        val rawTcpPort = map["tcp_port"]
+        val tcpPort = if (rawTcpPort != null) {
+            rawTcpPort.toString().trim().toIntOrNull()
+                ?: throw IllegalArgumentException("Invalid healthcheck.tcp_port '$rawTcpPort' in '$svcName'")
+        } else {
+            null
+        }
         val testCmd: List<String> = when (val t = map["test"]) {
             null -> emptyList()
-            is String -> listOf("/bin/sh", "-c", t)
+            is String -> {
+                val trimmed = t.trim()
+                if (trimmed.isEmpty()) {
+                    throw IllegalArgumentException("Empty 'healthcheck.test' string in '$svcName'")
+                }
+                if (trimmed.equals("NONE", ignoreCase = true)) return null
+                listOf("/bin/sh", "-c", trimmed)
+            }
             is List<*> -> {
                 val items = t.map { it?.toString().orEmpty() }.filter { it.isNotEmpty() }
-                when (items.firstOrNull()?.uppercase()) {
-                    null, "NONE" -> return null
-                    "CMD" -> items.drop(1)
-                    "CMD-SHELL" -> listOf("/bin/sh", "-c", items.drop(1).joinToString(" "))
-                    else -> items
+                if (items.isEmpty()) {
+                    throw IllegalArgumentException("Empty 'healthcheck.test' list in '$svcName'")
+                }
+                when (items.first().uppercase()) {
+                    "NONE" -> return null
+                    "CMD" -> {
+                        val args = items.drop(1)
+                        if (args.isEmpty() || args.first().isBlank()) {
+                            throw IllegalArgumentException("Empty 'healthcheck.test' CMD args in '$svcName'")
+                        }
+                        args
+                    }
+                    "CMD-SHELL" -> {
+                        val shellCmd = items.drop(1).joinToString(" ").trim()
+                        if (shellCmd.isEmpty()) {
+                            throw IllegalArgumentException("Empty 'healthcheck.test' CMD-SHELL command in '$svcName'")
+                        }
+                        listOf("/bin/sh", "-c", shellCmd)
+                    }
+                    else -> {
+                        if (items.first().isBlank()) {
+                            throw IllegalArgumentException("Blank 'healthcheck.test' executable in '$svcName'")
+                        }
+                        items
+                    }
                 }
             }
             else -> throw IllegalArgumentException("Invalid 'healthcheck.test' in '$svcName'")

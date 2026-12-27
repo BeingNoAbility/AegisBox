@@ -357,20 +357,21 @@ class AegisForegroundService : Service() {
         }
         // Start opted-in `unless_stopped` OCI containers (Keystore unlocked post-BOOT_COMPLETED)
         // Uses shared Fail-Closed resolveContainerEnv() so missing Keystore secrets NEVER boot passwordless!
+        val podRecordsById = vault.listOciPods().associateBy { it.podId }
         val createdPods = HashSet<String>()
+        val podStartedCounts = HashMap<String, Int>()
         for (oct in ociTargets) {
             runCatching {
-                if (!oct.podId.isNullOrBlank() && createdPods.add(oct.podId)) {
-                    runCatching {
-                        AegisRuntimeHolder.daemon.createPod(
-                            podId = oct.podId,
-                            name = oct.podId,
-                            dnsPort = dnsPort,
-                            proxyUrl = ociAlwaysProxyUrl,
-                            netRelaySockPath = relaySock,
-                            netRelayToken = relayTok,
-                        )
-                    }
+                val pid = oct.podId?.takeIf { it.isNotBlank() }
+                if (pid != null && createdPods.add(pid)) {
+                    AegisRuntimeHolder.daemon.createPod(
+                        podId = pid,
+                        name = podRecordsById[pid]?.name ?: pid,
+                        dnsPort = dnsPort,
+                        proxyUrl = ociAlwaysProxyUrl,
+                        netRelaySockPath = relaySock,
+                        netRelayToken = relayTok,
+                    )
                 }
                 val mergedEnv = AegisRuntimeHolder.ociSecrets.resolveContainerEnv(oct)
                 val effProxy = if (oct.networkMode == "isolated_net_ns") ociAlwaysProxyUrl else proxyUrl
@@ -383,7 +384,16 @@ class AegisForegroundService : Service() {
                     netRelaySockPath = relaySock,
                     netRelayToken = relayTok,
                 )
+                if (pid != null) {
+                    podStartedCounts[pid] = (podStartedCounts[pid] ?: 0) + 1
+                }
                 started++
+            }
+        }
+        // Roll back any empty Pod whose auto-start members all failed (e.g. missing Keystore secret)
+        for (pid in createdPods) {
+            if ((podStartedCounts[pid] ?: 0) == 0) {
+                runCatching { AegisRuntimeHolder.daemon.stopPod(pid) }
             }
         }
         val totalTargets = targets.size + ociTargets.size

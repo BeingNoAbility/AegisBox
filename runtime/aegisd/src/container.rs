@@ -301,8 +301,8 @@ pub struct RunningInstance {
     /// M4 / M4.5 / M5a OCI container runtime state
     pub is_oci: bool,
     pub oci_uid_range: Option<(u32, u32)>,
-    #[allow(dead_code)]
     pub oci_target_uid: u32,
+    pub oci_target_gid: u32,
     pub oci_network_mode: Option<OciNetworkMode>,
     pub oci_ports: Vec<OciPortMapping>,
     pub oci_net_bridge: Option<Arc<OciNetBridge>>,
@@ -322,6 +322,7 @@ pub struct RunningInstance {
     pub oci_ctl_enabled: bool,
     pub oci_ctl_token: Option<String>,
     pub oci_ctl_stop: Arc<AtomicBool>,
+    pub oci_ctl_wake_wr: Mutex<Option<fs::File>>,
     pub oci_ctl_inflight: Arc<AtomicUsize>,
 }
 
@@ -355,6 +356,7 @@ pub struct PodState {
     pub holder_pid: i32,
     pub bridge: Arc<OciNetBridge>,
     pub members: Mutex<HashMap<u32, Option<String>>>,
+    pub stopping: AtomicBool,
 }
 
 struct ExitedOciRecord {
@@ -610,9 +612,16 @@ impl ContainerRuntime {
             holder_pid,
             bridge,
             members: Mutex::new(HashMap::new()),
+            stopping: AtomicBool::new(false),
         });
         {
             let mut guard = self.pods.lock().unwrap();
+            if self.shutting_down.load(Ordering::SeqCst) {
+                state.bridge.stop();
+                self.cgroups.kill_and_cleanup_pod(&pod_id);
+                reap_pid_blocking(holder_pid);
+                return Err("daemon is shutting down".into());
+            }
             if guard.contains_key(&pod_id) {
                 state.bridge.stop();
                 self.cgroups.kill_and_cleanup_pod(&pod_id);
@@ -660,9 +669,18 @@ impl ContainerRuntime {
             return Ok(());
         };
 
-        let member_ids: Vec<u32> = pod.members.lock().unwrap().keys().copied().collect();
-        for mid in member_ids {
-            let _ = self.stop_instance(mid, 2500);
+        // Mark stopping FIRST so no racing start_instance_inner can attach a new member to this dying Pod!
+        pod.stopping.store(true, Ordering::SeqCst);
+        loop {
+            let member_ids: Vec<u32> = pod.members.lock().unwrap().keys().copied().collect();
+            if member_ids.is_empty() {
+                break;
+            }
+            for mid in member_ids {
+                let _ = self.stop_instance(mid, 2500);
+                // Ensure member entry is cleared even if stop_instance saw it already exited
+                pod.members.lock().unwrap().remove(&mid);
+            }
         }
 
         self.pods.lock().unwrap().remove(pod_id);
@@ -1225,6 +1243,9 @@ impl ContainerRuntime {
                     .get(raw_pod_id)
                     .cloned()
                     .ok_or_else(|| format!("pod '{raw_pod_id}' does not exist"))?;
+                if pod.stopping.load(Ordering::SeqCst) {
+                    return Err(format!("pod '{raw_pod_id}' is stopping"));
+                }
                 let ns_path = CString::new(format!("/proc/{}/ns/net", pod.holder_pid)).unwrap();
                 let nfd = unsafe { libc::open(ns_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
                 if nfd < 0 {
@@ -1807,12 +1828,21 @@ impl ContainerRuntime {
         };
 
         let ready_str = String::from_utf8_lossy(&msg_buf).to_string();
-        let (ready_ok, oci_target_uid) = if ready_str == "OK" {
-            (true, lane_a_uid)
-        } else if let Some(u_str) = ready_str.strip_prefix("OK:") {
-            (true, u_str.trim().parse::<u32>().unwrap_or(lane_a_uid))
+        let (ready_ok, oci_target_uid, oci_target_gid) = if ready_str == "OK" {
+            (true, lane_a_uid, lane_a_uid)
+        } else if let Some(ug_str) = ready_str.strip_prefix("OK:") {
+            let mut parts = ug_str.trim().split(':');
+            let u = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(lane_a_uid);
+            let g = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(u);
+            (true, u, g)
         } else {
-            (false, lane_a_uid)
+            (false, lane_a_uid, lane_a_uid)
         };
         if !ready_ok {
             if let Some(fd) = ov_upper_fd {
@@ -1863,8 +1893,27 @@ impl ContainerRuntime {
                 .map(|o| o.ports.as_slice())
                 .unwrap_or(&[]);
             if let Some(ref pod) = oci_pod_state {
-                // Pod member: publish member's ports & register sibling DNS on the shared Pod bridge!
-                if let Err(e) = pod.bridge.publish_member_ports(params.id, ports) {
+                // Pod member: check stopping + publish member's ports + register under pod.members lock!
+                let join_err: Option<String> = if pod.stopping.load(Ordering::SeqCst) {
+                    Some("pod is stopping".into())
+                } else if let Err(e) = pod.bridge.publish_member_ports(params.id, ports) {
+                    Some(e)
+                } else {
+                    let mut mguard = pod.members.lock().unwrap();
+                    if pod.stopping.load(Ordering::SeqCst) {
+                        drop(mguard);
+                        pod.bridge.unpublish_member_ports(params.id);
+                        Some("pod is stopping".into())
+                    } else {
+                        mguard.insert(params.id, oci_service_name.clone());
+                        drop(mguard);
+                        if let Some(ref sname) = oci_service_name {
+                            pod.bridge.register_service_host(sname);
+                        }
+                        None
+                    }
+                };
+                if let Some(e) = join_err {
                     unsafe {
                         libc::close(oci_net_sync_pipe[1]);
                         if oci_notif_pair[0] >= 0 {
@@ -1878,15 +1927,8 @@ impl ContainerRuntime {
                     vol_guard.armed = false;
                     self.release_oci_volumes_for_gen(params.id, inst_gen);
                     restore_parent_selinux_context(&params.image_path);
-                    return Err(format!("Pod '{}' port publish failed: {e}", pod.pod_id));
+                    return Err(format!("Pod '{}' join/port publish failed: {e}", pod.pod_id));
                 }
-                if let Some(ref sname) = oci_service_name {
-                    pod.bridge.register_service_host(sname);
-                }
-                pod.members
-                    .lock()
-                    .unwrap()
-                    .insert(params.id, oci_service_name.clone());
                 oci_tun_active = pod.bridge.tun_active;
                 oci_pod_id = Some(pod.pod_id.clone());
                 let eport_bytes = pod.bridge.egress_port.to_ne_bytes();
@@ -1991,8 +2033,19 @@ impl ContainerRuntime {
             .unwrap_or_default();
         // Keep running OCI StartInstanceParams in RAM (strictly zeroized on stop/Drop!) so both
         // `--restart` policy AND opt-in `aegis-oci restart <running>` work cleanly without persisting secrets!
+        // IMPORTANT: strip `net_relay_sock_path`/`net_relay_token` from saved params so restarts ALWAYS
+        // use the daemon's current global `self.net_relay_cfg` instead of overwriting it with a stale token!
         let oci_restart_params = if is_oci {
-            Some(Box::new(params.clone()))
+            let mut saved = params.clone();
+            if let Some(ref mut s) = saved.net_relay_sock_path {
+                zeroize_string(s);
+            }
+            if let Some(ref mut s) = saved.net_relay_token {
+                zeroize_string(s);
+            }
+            saved.net_relay_sock_path = None;
+            saved.net_relay_token = None;
+            Some(Box::new(saved))
         } else {
             None
         };
@@ -2012,6 +2065,19 @@ impl ContainerRuntime {
         let sudo_inflight = Arc::new(AtomicUsize::new(0));
         let oci_ctl_stop = Arc::new(AtomicBool::new(false));
         let oci_ctl_inflight = Arc::new(AtomicUsize::new(0));
+        let (oci_ctl_wake_rd, oci_ctl_wake_wr) = if oci_ctl_listener.is_some() {
+            let mut wp = [-1i32; 2];
+            if unsafe { libc::pipe2(wp.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0 {
+                (
+                    Some(unsafe { fs::File::from_raw_fd(wp[0]) }),
+                    Some(unsafe { fs::File::from_raw_fd(wp[1]) }),
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         let inst = RunningInstance {
             id: params.id,
             gen: inst_gen,
@@ -2046,6 +2112,7 @@ impl ContainerRuntime {
             is_oci,
             oci_uid_range,
             oci_target_uid,
+            oci_target_gid,
             oci_network_mode,
             oci_ports: oci_ports.clone(),
             oci_net_bridge,
@@ -2064,6 +2131,7 @@ impl ContainerRuntime {
             oci_ctl_enabled: enable_oci_ctl,
             oci_ctl_token: if enable_oci_ctl { params.oci_ctl_token.clone() } else { None },
             oci_ctl_stop: Arc::clone(&oci_ctl_stop),
+            oci_ctl_wake_wr: Mutex::new(oci_ctl_wake_wr),
             oci_ctl_inflight: Arc::clone(&oci_ctl_inflight),
         };
 
@@ -2097,7 +2165,14 @@ impl ContainerRuntime {
             let _ = thread::Builder::new()
                 .name(format!("ocictl-ct-{inst_id}"))
                 .spawn(move || {
-                    serve_oci_ctl_socket(rt_clone, inst_id, lane_a_uid, ctl_listener, oci_ctl_stop);
+                    serve_oci_ctl_socket(
+                        rt_clone,
+                        inst_id,
+                        lane_a_uid,
+                        ctl_listener,
+                        oci_ctl_stop,
+                        oci_ctl_wake_rd,
+                    );
                 });
         }
 
@@ -2442,6 +2517,12 @@ impl ContainerRuntime {
             }
             inst.sudo_stop.store(true, Ordering::SeqCst);
             inst.oci_ctl_stop.store(true, Ordering::SeqCst);
+            if let Ok(mut wg) = inst.oci_ctl_wake_wr.lock() {
+                if let Some(mut wr) = wg.take() {
+                    let _ = wr.write_all(b"S");
+                    drop(wr);
+                }
+            }
             if let Some(ref fd_lock) = inst.anchor_ctrl_fd {
                 if let Ok(fd) = fd_lock.lock() {
                     unsafe { libc::close(*fd); }
@@ -3048,12 +3129,14 @@ impl ContainerRuntime {
             pid_ns_active,
             is_oci,
             oci_uid_range,
+            oci_target_uid,
+            oci_target_gid,
             oci_net_isolated,
             oci_egress_port,
             oci_tun_active,
             mut oci_env,
             oci_ctl_enabled,
-            oci_ctl_token,
+            mut oci_ctl_token,
         ) = {
             let guard = self.instances.lock().unwrap();
             let inst = guard
@@ -3072,6 +3155,8 @@ impl ContainerRuntime {
                 inst.pid_ns_active,
                 inst.is_oci,
                 inst.oci_uid_range,
+                inst.oci_target_uid,
+                inst.oci_target_gid,
                 inst.oci_network_mode == Some(OciNetworkMode::IsolatedNetNs),
                 inst.oci_net_bridge.as_ref().map(|b| b.egress_port),
                 inst.oci_tun_active,
@@ -3122,10 +3207,14 @@ impl ContainerRuntime {
             merged_env.push("AEGIS_DMABUF_SOCK=/run/aegis/host/dmabuf.sock".into());
             merged_env.push("MOZ_DISABLE_VAAPI=1".into());
             if oci_ctl_enabled {
-                if let Some(ref ctok) = oci_ctl_token {
+                if let Some(ref mut ctok) = oci_ctl_token {
                     merged_env.push("AEGIS_OCI_CTL_SOCK=/run/aegis/host/oci-ctl.sock".into());
                     merged_env.push(format!("AEGIS_OCI_CTL_TOKEN={ctok}"));
+                    zeroize_string(ctok);
                 }
+            }
+            if let Some(ref mut ctok) = oci_ctl_token {
+                zeroize_string(ctok);
             }
         }
         merged_env.push(format!("AEGIS_PAGE_SIZE={}", self.probe.page_size));
@@ -3186,8 +3275,21 @@ impl ContainerRuntime {
             }
         }
 
+        // For non-root OCI containers, run non-Lane-B exec children (e.g. HEALTHCHECK / interactive shell)
+        // under the container's real mapped `(oci_target_uid, oci_target_gid)` rather than `oci_uid_base`!
+        let exec_uid = if is_oci && !lane_b && oci_target_uid != 0 {
+            oci_target_uid
+        } else {
+            lane_a_uid
+        };
+        let exec_gid = if is_oci && !lane_b && oci_target_uid != 0 {
+            oci_target_gid
+        } else {
+            lane_a_uid
+        };
+
         // Validate & pre-allocate exec CStrings BEFORE fork() to minimize post-fork heap usage!
-        let prepared = prepare_exec(argv, cwd, &merged_env, lane_b, lane_a_uid)?;
+        let prepared = prepare_exec(argv, cwd, &merged_env, lane_b, exec_uid)?;
 
         // On L3 (Landlock ABI >= 6), delegate spawn to container's shared-domain aegis-anchor!
         if let Some(ctrl_lock) = anchor_fd {
@@ -3276,7 +3378,8 @@ impl ContainerRuntime {
             let err = exec_child_in_container(
                 &self.probe,
                 leader_pid,
-                lane_a_uid,
+                exec_uid,
+                exec_gid,
                 lane_b,
                 pid_ns_active,
                 oci_uid_range,
@@ -3348,12 +3451,12 @@ impl ContainerRuntime {
         rows: u16,
         shell: Option<String>,
     ) -> Result<(), String> {
-        let (leader_pid, lane_a_uid, is_oci) = {
+        let (leader_pid, lane_a_uid, is_oci, oci_target_uid) = {
             let guard = self.instances.lock().unwrap();
             let inst = guard
                 .get(&id)
                 .ok_or_else(|| format!("instance {id} is not running"))?;
-            (inst.leader_pid, inst.lane_a_uid, inst.is_oci)
+            (inst.leader_pid, inst.lane_a_uid, inst.is_oci, inst.oci_target_uid)
         };
 
         // Connect INWARD to App's listening PTY socket and verify SO_PEERCRED == expected_app_uid
@@ -3362,7 +3465,12 @@ impl ContainerRuntime {
         verify_peer_uid(sock.as_raw_fd(), self.expected_app_uid)?;
 
         // Allocate PTY master/slave inside container's private devpts via helper fork
-        let (master_fd, slave_fd) = allocate_container_pty(leader_pid, lane_a_uid, cols, rows)?;
+        let pty_uid = if is_oci && oci_target_uid != 0 {
+            oci_target_uid
+        } else {
+            lane_a_uid
+        };
+        let (master_fd, slave_fd) = allocate_container_pty(leader_pid, pty_uid, cols, rows)?;
 
         let sh = shell.unwrap_or_else(|| "/bin/sh".into());
         let argv = if is_oci { vec![sh] } else { vec![sh, "-l".into()] };
@@ -3760,8 +3868,8 @@ fn run_container_leader_child(
     };
 
     // Notify parent aegisd that mount + pivot_root (+ CLONE_NEWNET loopback + OCI user validation) succeeded
-    let ready_msg = if let Some((u, _, _, _)) = oci_resolved_user {
-        format!("OK:{u}")
+    let ready_msg = if let Some((u, g, _, _)) = oci_resolved_user {
+        format!("OK:{u}:{g}")
     } else {
         "OK".to_string()
     };
@@ -4251,7 +4359,8 @@ fn run_l3_anchor_loop(ctrl_fd: RawFd, lane_a_uid: u32) {
 fn exec_child_in_container(
     probe: &ProbeReport,
     leader_pid: i32,
-    lane_a_uid: u32,
+    exec_uid: u32,
+    exec_gid: u32,
     lane_b: bool,
     pid_ns_active: bool,
     oci_uid_range: Option<(u32, u32)>,
@@ -4460,7 +4569,15 @@ fn exec_child_in_container(
                 }
             }
         } else {
-            drop_to_lane_a(lane_a_uid, &[lane_a_uid, 3003])?;
+            let gids = if exec_gid == 3003 {
+                vec![3003]
+            } else {
+                vec![exec_gid, 3003]
+            };
+            drop_to_lane_a(exec_uid, &gids)?;
+            if probe.landlock_abi >= 1 {
+                apply_container_landlock(probe.landlock_abi, false, probe.landlock_abi >= 6)?;
+            }
             install_seccomp(SeccompProfile::LaneA)?;
         }
 
@@ -5110,7 +5227,10 @@ fn run_bounded_health_cmd(
             return handle.wait_exit_code() == 0;
         }
         if handle.pid > 1 {
-            unsafe { let _ = libc::kill(handle.pid, libc::SIGKILL); }
+            unsafe {
+                let _ = libc::kill(-handle.pid, libc::SIGKILL);
+                let _ = libc::kill(handle.pid, libc::SIGKILL);
+            }
         }
         unsafe { libc::close(wfd); }
         return false;
@@ -5126,6 +5246,9 @@ fn run_bounded_health_cmd(
         }
         if Instant::now() >= deadline {
             unsafe {
+                // `setsid()` made handle.pid its own PGID leader: kill the entire process group
+                // so timed-out `/bin/sh -c "curl/wget ..."` children NEVER leak as orphans!
+                let _ = libc::kill(-handle.pid, libc::SIGKILL);
                 let _ = libc::kill(handle.pid, libc::SIGKILL);
                 let _ = libc::waitpid(handle.pid, &mut st, 0);
             }
@@ -5135,7 +5258,8 @@ fn run_bounded_health_cmd(
     }
 }
 
-/// M5a: Serve strictly opt-in desktop `/run/aegis/host/oci-ctl.sock`.
+/// M5a: Serve strictly opt-in desktop `/run/aegis/host/oci-ctl.sock` using blocking `poll(-1)` +
+/// wake pipe (ZERO idle CPU wakeups!).
 /// Authenticates BOTH `SO_PEERCRED` (caller PID in this desktop instance's cgroup + expected UID)
 /// AND constant-time per-instance `AEGIS_OCI_CTL_TOKEN`.
 fn serve_oci_ctl_socket(
@@ -5144,6 +5268,7 @@ fn serve_oci_ctl_socket(
     expected_uid: u32,
     listener: UnixListener,
     stop: Arc<AtomicBool>,
+    wake_rd: Option<fs::File>,
 ) {
     let inflight_counter = {
         let guard = rt.instances.lock().unwrap();
@@ -5153,7 +5278,37 @@ fn serve_oci_ctl_socket(
             .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)))
     };
 
+    let lfd = listener.as_raw_fd();
+    let wfd = wake_rd.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
+
     while !stop.load(Ordering::Relaxed) {
+        if wfd >= 0 {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: lfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+            if stop.load(Ordering::Relaxed) || rc < 0 {
+                if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                break;
+            }
+            if (pfds[0].revents & libc::POLLIN) == 0 {
+                continue;
+            }
+        }
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
@@ -5175,13 +5330,19 @@ fn serve_oci_ctl_socket(
                     .spawn(move || handle_oci_ctl_client(rt_c, inst_id, expected_uid, stream, slot));
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(50));
+                if wfd < 0 {
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
             Err(_) => {
-                thread::sleep(Duration::from_millis(100));
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
             }
         }
     }
+    drop(wake_rd);
 }
 
 fn try_acquire_limited_slot(counter: &Arc<AtomicUsize>, max: usize) -> Option<SudoSlotGuard> {
@@ -5275,7 +5436,16 @@ fn handle_oci_ctl_client(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let expected_token = {
+    struct ZeroizeOptString(Option<String>);
+    impl Drop for ZeroizeOptString {
+        fn drop(&mut self) {
+            if let Some(ref mut s) = self.0 {
+                zeroize_string(s);
+            }
+        }
+    }
+
+    let expected_token = ZeroizeOptString({
         let guard = rt.instances.lock().unwrap();
         let Some(inst) = guard.get(&inst_id) else {
             return;
@@ -5292,7 +5462,7 @@ fn handle_oci_ctl_client(
             return;
         }
         inst.oci_ctl_token.clone()
-    };
+    });
 
     let peer = match get_peer_cred(stream.as_raw_fd()) {
         Ok(c) => c,
@@ -5347,10 +5517,11 @@ fn handle_oci_ctl_client(
         }
     };
 
-    let auth_ok = match expected_token.as_deref() {
+    let auth_ok = match expected_token.0.as_deref() {
         Some(exp) if !exp.is_empty() => sudo_constant_time_eq(exp, &req.token),
         _ => false,
     };
+    drop(expected_token);
     zeroize_string(&mut req.token);
     if !auth_ok {
         send_oci_ctl_resp(
