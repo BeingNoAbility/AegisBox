@@ -2305,7 +2305,8 @@ fn exec_child_in_container(
             enter_ns(leader_pid, "pid", libc::CLONE_NEWPID)?;
             // Per pid_namespaces(7), setns(CLONE_NEWPID) applies to children -> fork once, close stdio
             // & drop caps in the outer wrapper, set PR_SET_PDEATHSIG in the grandchild, and wait with EINTR retry!
-            let wrapper_pid = unsafe { libc::getpid() };
+            // Note: because wrapper lives in the ancestor PID NS, getppid() inside `gp` returns 0 while wrapper
+            // is alive, and 1 if wrapper died before PR_SET_PDEATHSIG and `gp` was reparented to container PID 1.
             let gp = unsafe { libc::fork() };
             if gp < 0 {
                 return Err("Tier 2 PID_NS inner fork failed".into());
@@ -2313,7 +2314,7 @@ fn exec_child_in_container(
             if gp == 0 {
                 unsafe {
                     let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
-                    if libc::getppid() != wrapper_pid {
+                    if libc::getppid() != 0 {
                         libc::_exit(137);
                     }
                 }
