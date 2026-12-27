@@ -7,12 +7,12 @@
 #[cfg(unix)]
 mod runner {
     use aegis_proto::{
-        ControlRequest, ControlResponse, ExecResult, GpuMode, ProbeReport, StartInstanceParams,
-        SudoPolicy,
+        ControlRequest, ControlResponse, ExecResult, GpuMode, PowerProfile, ProbeReport,
+        StartInstanceParams, SudoPolicy,
     };
     use std::env;
     use std::fs::{self, OpenOptions};
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
@@ -127,6 +127,8 @@ mod runner {
         let overlay_tar = parse_arg(&args, "--overlay-tar");
         let shell_bin = parse_arg(&args, "--shell").unwrap_or_else(|| "/bin/sh".into());
         let keep_img = parse_arg(&args, "--keep-img");
+        let keep_abox = parse_arg(&args, "--keep-abox");
+        let import_abox = parse_arg(&args, "--import-abox");
 
         let _ = fs::remove_dir_all(&work_dir);
         fs::create_dir_all(&work_dir).expect("mkdir work_dir");
@@ -259,6 +261,8 @@ mod runner {
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
                 proxy_url: None,
+                power_profile: PowerProfile::Balanced,
+                enable_systemd: false,
             }))
             .expect("start_instance");
         assert!(matches!(start_r, ControlResponse::Ok { .. }), "start failed: {start_r:?}");
@@ -624,6 +628,8 @@ mod runner {
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
                 proxy_url: None,
+                power_profile: PowerProfile::Balanced,
+                enable_systemd: false,
             }))
             .expect("start ov prep");
         let _ = client.exec(
@@ -660,6 +666,8 @@ mod runner {
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
                 proxy_url: None,
+                power_profile: PowerProfile::Balanced,
+                enable_systemd: false,
             }))
             .expect("start overlay 1");
         let ov1_active = matches!(
@@ -695,6 +703,8 @@ mod runner {
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
                 proxy_url: None,
+                power_profile: PowerProfile::Balanced,
+                enable_systemd: false,
             }))
             .expect("start post rollback");
         let r_rb = client
@@ -742,6 +752,8 @@ mod runner {
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
                 proxy_url: None,
+                power_profile: PowerProfile::Balanced,
+                enable_systemd: false,
             }))
             .expect("start ov commit");
         // Audit #11: Test commit of regular file, copy-up, whiteout, opaque dir, FIFO, and hardlinks!
@@ -777,6 +789,8 @@ mod runner {
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
                 proxy_url: None,
+                power_profile: PowerProfile::Balanced,
+                enable_systemd: false,
             }))
             .expect("start post commit");
         let r_cm_chk = client
@@ -787,6 +801,48 @@ mod runner {
                 "cat /etc/aegis_ov_committed_test; test ! -e /etc/aegis_lower_del && echo WHITEOUT_OK; test ! -e /etc/aegis_lower_dir/old.txt && test -f /etc/aegis_lower_dir/fresh.txt && echo OPAQUE_OK; test -p /etc/aegis_fifo_test && echo FIFO_OK; [ /etc/aegis_hl1 -ef /etc/aegis_hl2 ] && echo HARDLINK_OK",
             )
             .expect("verify commit");
+
+        // M3: Dynamic PowerProfile switching (Performance -> Server -> Balanced) on running instance #1
+        let pp_perf = client
+            .rpc(&ControlRequest::SetPowerProfile {
+                id: 1,
+                profile: PowerProfile::Performance,
+            })
+            .expect("set power perf");
+        let pp_srv = client
+            .rpc(&ControlRequest::SetPowerProfile {
+                id: 1,
+                profile: PowerProfile::Server,
+            })
+            .expect("set power server");
+        let list_srv = client.rpc(&ControlRequest::ListInstances).expect("list inst server");
+        let srv_reported = matches!(
+            &list_srv,
+            ControlResponse::Ok { instances: Some(v), .. }
+                if v.iter().any(|i| i.id == 1 && i.power_profile == PowerProfile::Server)
+        );
+        let pp_bal = client
+            .rpc(&ControlRequest::SetPowerProfile {
+                id: 1,
+                profile: PowerProfile::Balanced,
+            })
+            .expect("set power balanced");
+        assert_pass(
+            &mut results,
+            "M3-PowerProfilesDynamicSwitch",
+            matches!(pp_perf, ControlResponse::Ok { .. })
+                && matches!(pp_srv, ControlResponse::Ok { .. })
+                && srv_reported
+                && matches!(pp_bal, ControlResponse::Ok { .. }),
+            format!(
+                "perf={} srv={} reported={} bal={}",
+                matches!(pp_perf, ControlResponse::Ok { .. }),
+                matches!(pp_srv, ControlResponse::Ok { .. }),
+                srv_reported,
+                matches!(pp_bal, ControlResponse::Ok { .. })
+            ),
+        );
+
         let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop post commit");
         assert_pass(
             &mut results,
@@ -803,6 +859,303 @@ mod runner {
                 r_cm_chk.stdout.trim().replace('\n', " ")
             ),
         );
+
+        // M3: Streaming `.abox` (tar.zst + AGSP sparse extents + SHA-256) Export, Restore, Confinement & Tamper Reject!
+        {
+            let vault_bak_dir = "/data/user/0/com.aegisbox.app/files/vault/instances/rt_bak";
+            let _ = fs::remove_dir_all(vault_bak_dir);
+            fs::create_dir_all(vault_bak_dir).expect("mkdir rt_bak");
+            let bak_src_img = format!("{vault_bak_dir}/src.img");
+            let bak_restored_img = format!("{vault_bak_dir}/restored.img");
+            let bak_tampered_img = format!("{vault_bak_dir}/tampered.img");
+            fs::copy(&img1, &bak_src_img).expect("copy src.img into vault");
+            make_sparse_file(&bak_restored_img, 512 * 1024 * 1024).expect("prealloc restored.img");
+            make_sparse_file(&bak_tampered_img, 512 * 1024 * 1024).expect("prealloc tampered.img");
+
+            // 1) Vault confinement check: outside path MUST be rejected fail-closed
+            let r_bak_outside = client
+                .rpc(&ControlRequest::ExportBackup {
+                    id: 1,
+                    image_path: img1.clone(), // outside /data/user/0/com.aegisbox.app/files/vault/instances!
+                    backup_sock_path: format!("{work_dir}/unused.sock"),
+                    token: token.into(),
+                    name: "evil".into(),
+                    distro: "Alpine".into(),
+                    size_gb: 1,
+                    gpu_mode: GpuMode::Auto,
+                    sudo_policy: SudoPolicy::Passwordless,
+                })
+                .expect("outside export rpc");
+
+            // 2) Streaming Export over reverse-connected 0600 backup_exp.sock
+            let exp_sock = format!("{work_dir}/backup_exp.sock");
+            let _ = fs::remove_file(&exp_sock);
+            let exp_listener = UnixListener::bind(&exp_sock).expect("bind exp_sock");
+            let _ = fs::set_permissions(&exp_sock, fs::Permissions::from_mode(0o600));
+            let exp_tok = token.to_string();
+            let abox_path = format!("{work_dir}/rt_backup.abox");
+            let abox_out_path = abox_path.clone();
+            let exp_thread = thread::spawn(move || -> Result<usize, String> {
+                let (mut s, _) = exp_listener.accept().map_err(|e| e.to_string())?;
+                let mut peer_tok = [0u8; 64];
+                s.read_exact(&mut peer_tok).map_err(|e| e.to_string())?;
+                if peer_tok != exp_tok.as_bytes() {
+                    return Err("export token mismatch".into());
+                }
+                s.write_all(exp_tok.as_bytes()).map_err(|e| e.to_string())?;
+                s.flush().map_err(|e| e.to_string())?;
+                let mut f = fs::File::create(&abox_out_path).map_err(|e| e.to_string())?;
+                let n = std::io::copy(&mut s, &mut f).map_err(|e| e.to_string())?;
+                Ok(n as usize)
+            });
+
+            let r_exp = client
+                .rpc(&ControlRequest::ExportBackup {
+                    id: 1,
+                    image_path: bak_src_img.clone(),
+                    backup_sock_path: exp_sock.clone(),
+                    token: token.into(),
+                    name: "rt-bak".into(),
+                    distro: "Alpine Linux 3.21".into(),
+                    size_gb: 1,
+                    gpu_mode: GpuMode::Auto,
+                    sudo_policy: SudoPolicy::Passwordless,
+                })
+                .expect("export_backup rpc");
+            let exp_bytes = exp_thread.join().expect("join exp_thread").unwrap_or(0);
+            let _ = fs::remove_file(&exp_sock);
+
+            let zstd_magic_ok = fs::read(&abox_path)
+                .map(|b| b.len() >= 4 && b[0..4] == [0x28, 0xB5, 0x2F, 0xFD])
+                .unwrap_or(false);
+            let exp_manifest_ok = matches!(
+                &r_exp,
+                ControlResponse::Ok { backup_manifest: Some(m), .. }
+                    if m.block_size == 4096 && m.rootfs_sha256.len() == 64 && m.format_version == 1
+            );
+            if let Some(ref dst_abox) = keep_abox {
+                fs::copy(&abox_path, dst_abox).expect("copy keep_abox");
+                println!(">>> Saved .abox sparse zstd backup ({exp_bytes} bytes) to {dst_abox}");
+            }
+
+            // 3) Streaming Import into fresh sparse image & boot verify!
+            let imp_sock = format!("{work_dir}/backup_imp.sock");
+            let _ = fs::remove_file(&imp_sock);
+            let imp_listener = UnixListener::bind(&imp_sock).expect("bind imp_sock");
+            let _ = fs::set_permissions(&imp_sock, fs::Permissions::from_mode(0o600));
+            let imp_tok = token.to_string();
+            let imp_src_path = abox_path.clone();
+            let imp_thread = thread::spawn(move || -> Result<(), String> {
+                let (mut s, _) = imp_listener.accept().map_err(|e| e.to_string())?;
+                let mut peer_tok = [0u8; 64];
+                s.read_exact(&mut peer_tok).map_err(|e| e.to_string())?;
+                if peer_tok != imp_tok.as_bytes() {
+                    return Err("import token mismatch".into());
+                }
+                s.write_all(imp_tok.as_bytes()).map_err(|e| e.to_string())?;
+                s.flush().map_err(|e| e.to_string())?;
+                let mut f = fs::File::open(&imp_src_path).map_err(|e| e.to_string())?;
+                let _ = std::io::copy(&mut f, &mut s);
+                let _ = s.shutdown(std::net::Shutdown::Write);
+                Ok(())
+            });
+            let r_imp = client
+                .rpc(&ControlRequest::ImportBackup {
+                    image_path: bak_restored_img.clone(),
+                    backup_sock_path: imp_sock.clone(),
+                    token: token.into(),
+                })
+                .expect("import_backup rpc");
+            let _ = imp_thread.join();
+            let _ = fs::remove_file(&imp_sock);
+
+            let imp_boot_ok = if matches!(&r_imp, ControlResponse::Ok { .. }) {
+                let s_imp = client
+                    .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                        id: 1,
+                        name: "rt-restored".into(),
+                        image_path: bak_restored_img.clone(),
+                        overlay_delta_path: None,
+                        host_socket_dir: ct1_sock_dir.clone(),
+                        memory_limit_mb: Some(512),
+                        enable_gpu_passthrough: false,
+                        gpu_mode: GpuMode::Track3Software,
+                        driver_overlay_dir: None,
+                        app_dns_port: None,
+                        helper_bin_dir: helper_dir.clone(),
+                        audio_token: None,
+                        sudo_policy: SudoPolicy::Passwordless,
+                        sudo_token: None,
+                        proxy_url: None,
+                        power_profile: PowerProfile::Balanced,
+                        enable_systemd: false,
+                    }))
+                    .expect("start restored");
+                let out = if matches!(s_imp, ControlResponse::Ok { .. }) {
+                    client
+                        .exec(1, false, &shell_bin, "cat /etc/aegis_ov_committed_test")
+                        .map(|e| e.stdout)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let _ = client.rpc(&ControlRequest::StopInstance { id: 1 });
+                out.contains("COMMITTED_OK")
+            } else {
+                false
+            };
+
+            // 4) Tampered .abox MUST be rejected fail-closed & truncate target image to 0 bytes!
+            let tampered_abox = format!("{work_dir}/tampered.abox");
+            let mut raw_abox = fs::read(&abox_path).unwrap_or_default();
+            if raw_abox.len() > 32 {
+                let mid = raw_abox.len() / 2;
+                raw_abox[mid] ^= 0xFF;
+            }
+            fs::write(&tampered_abox, &raw_abox).expect("write tampered.abox");
+            let tam_sock = format!("{work_dir}/backup_tam.sock");
+            let _ = fs::remove_file(&tam_sock);
+            let tam_listener = UnixListener::bind(&tam_sock).expect("bind tam_sock");
+            let _ = fs::set_permissions(&tam_sock, fs::Permissions::from_mode(0o600));
+            let tam_tok = token.to_string();
+            let tam_thread = thread::spawn(move || {
+                if let Ok((mut s, _)) = tam_listener.accept() {
+                    let mut peer_tok = [0u8; 64];
+                    if s.read_exact(&mut peer_tok).is_ok() {
+                        let _ = s.write_all(tam_tok.as_bytes());
+                        let _ = s.flush();
+                        if let Ok(mut f) = fs::File::open(&tampered_abox) {
+                            let _ = std::io::copy(&mut f, &mut s);
+                        }
+                        let _ = s.shutdown(std::net::Shutdown::Write);
+                    }
+                }
+            });
+            let r_tam = client
+                .rpc(&ControlRequest::ImportBackup {
+                    image_path: bak_tampered_img.clone(),
+                    backup_sock_path: tam_sock.clone(),
+                    token: token.into(),
+                })
+                .expect("tamper import rpc");
+            let _ = tam_thread.join();
+            let _ = fs::remove_file(&tam_sock);
+            let tam_zeroed = fs::metadata(&bak_tampered_img).map(|m| m.len() == 0).unwrap_or(false);
+
+            assert_pass(
+                &mut results,
+                "M3-AboxBackupExportImportAndTamperReject",
+                matches!(r_bak_outside, ControlResponse::Err { .. })
+                    && exp_manifest_ok
+                    && zstd_magic_ok
+                    && exp_bytes > 0
+                    && exp_bytes < 50 * 1024 * 1024
+                    && matches!(r_imp, ControlResponse::Ok { .. })
+                    && imp_boot_ok
+                    && matches!(r_tam, ControlResponse::Err { .. })
+                    && tam_zeroed,
+                format!(
+                    "outside_err={} exp_ok={} zstd={} size={}B imp_ok={} boot={} tam_err={} zeroed={}",
+                    matches!(r_bak_outside, ControlResponse::Err { .. }),
+                    exp_manifest_ok,
+                    zstd_magic_ok,
+                    exp_bytes,
+                    matches!(r_imp, ControlResponse::Ok { .. }),
+                    imp_boot_ok,
+                    matches!(r_tam, ControlResponse::Err { .. }),
+                    tam_zeroed
+                ),
+            );
+
+            // 5) Optional cross-AVD 4KB -> 16KB live .abox migration check!
+            if let Some(ref ext_abox) = import_abox {
+                let mig_img = format!("{vault_bak_dir}/migrated_4k.img");
+                make_sparse_file(&mig_img, 512 * 1024 * 1024).expect("prealloc mig_img");
+                let mig_sock = format!("{work_dir}/backup_mig.sock");
+                let _ = fs::remove_file(&mig_sock);
+                let mig_listener = UnixListener::bind(&mig_sock).expect("bind mig_sock");
+                let _ = fs::set_permissions(&mig_sock, fs::Permissions::from_mode(0o600));
+                let mig_tok = token.to_string();
+                let mig_src = ext_abox.clone();
+                let mig_thread = thread::spawn(move || {
+                    if let Ok((mut s, _)) = mig_listener.accept() {
+                        let mut peer_tok = [0u8; 64];
+                        if s.read_exact(&mut peer_tok).is_ok() {
+                            let _ = s.write_all(mig_tok.as_bytes());
+                            let _ = s.flush();
+                            if let Ok(mut f) = fs::File::open(&mig_src) {
+                                let _ = std::io::copy(&mut f, &mut s);
+                            }
+                            let _ = s.shutdown(std::net::Shutdown::Write);
+                        }
+                    }
+                });
+                let r_mig = client
+                    .rpc(&ControlRequest::ImportBackup {
+                        image_path: mig_img.clone(),
+                        backup_sock_path: mig_sock.clone(),
+                        token: token.into(),
+                    })
+                    .expect("cross-page import rpc");
+                let _ = mig_thread.join();
+                let _ = fs::remove_file(&mig_sock);
+
+                let src_ps = match &r_mig {
+                    ControlResponse::Ok { backup_manifest: Some(m), .. } => m.source_page_size,
+                    _ => 0,
+                };
+                if let Some(ref ov_tar) = overlay_tar {
+                    let _ = client.rpc(&ControlRequest::ExtractRootfs {
+                        image_path: mig_img.clone(),
+                        tar_path: ov_tar.clone(),
+                        inst_id: 1,
+                        username: "aegis".into(),
+                    });
+                }
+                let s_mig = client
+                    .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                        id: 1,
+                        name: "rt-migrated-4k-to-16k".into(),
+                        image_path: mig_img.clone(),
+                        overlay_delta_path: None,
+                        host_socket_dir: ct1_sock_dir.clone(),
+                        memory_limit_mb: Some(512),
+                        enable_gpu_passthrough: false,
+                        gpu_mode: GpuMode::Track3Software,
+                        driver_overlay_dir: None,
+                        app_dns_port: None,
+                        helper_bin_dir: helper_dir.clone(),
+                        audio_token: None,
+                        sudo_policy: SudoPolicy::Passwordless,
+                        sudo_token: None,
+                        proxy_url: None,
+                        power_profile: PowerProfile::Balanced,
+                        enable_systemd: false,
+                    }))
+                    .expect("start migrated");
+                let mig_out = if matches!(s_mig, ControlResponse::Ok { .. }) {
+                    client
+                        .exec(1, false, &shell_bin, "cat /etc/alpine-release && cat /etc/aegis_ov_committed_test")
+                        .map(|e| e.stdout)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let _ = client.rpc(&ControlRequest::StopInstance { id: 1 });
+                assert_pass(
+                    &mut results,
+                    "M3-CrossPage4kTo16kAboxMigration",
+                    matches!(r_mig, ControlResponse::Ok { .. })
+                        && src_ps == 4096
+                        && probe.page_size == 16384
+                        && mig_out.contains("3.21")
+                        && mig_out.contains("COMMITTED_OK"),
+                    format!("src_page={src_ps} dst_page={} out={}", probe.page_size, mig_out.trim().replace('\n', " ")),
+                );
+            }
+
+            let _ = fs::remove_dir_all(vault_bak_dir);
+        }
 
         // M2b + Audit #14: Track 2 upstream virglrenderer (libaegis_virgl.so) + Read-Only Driver Slot (skips meta.json!) + Helpers Cgroup Cleanup
         let mock_drv = format!("{work_dir}/mock_drv");
@@ -826,6 +1179,8 @@ mod runner {
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
                 proxy_url: None,
+                power_profile: PowerProfile::Balanced,
+                enable_systemd: false,
             }))
             .expect("start m2b virgl");
         let (gpu_active_ok, virgl_pid) = match &s_gpu {
@@ -899,6 +1254,8 @@ mod runner {
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
                 proxy_url: None,
+                power_profile: PowerProfile::Balanced,
+                enable_systemd: false,
             }))
             .expect("start inst 2");
         assert!(matches!(s2, ControlResponse::Ok { .. }), "start 2 failed: {s2:?}");

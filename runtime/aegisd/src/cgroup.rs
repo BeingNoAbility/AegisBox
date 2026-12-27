@@ -3,7 +3,7 @@
 //! - v1/v2 adaptive routing for cpuset (handles Android `noprefix` -> `cpus`/`mems` parent copy before PID attach to avoid -ENOSPC),
 //!   cpu, and 3-tier memory wall (v2 memory.max -> v1 /dev/memcg -> guest-only oom_score_adj=+500 while keeping aegisd at -500).
 
-use aegis_proto::CgroupProbe;
+use aegis_proto::{CgroupProbe, PowerProfile};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -333,6 +333,64 @@ impl HybridCgroupManager {
         fs::write(&p, "0").map_err(|e| format!("thaw failed: {e}"))
     }
 
+    /// Dynamically apply CPU scheduling weight & big.LITTLE core affinity for Balanced / Performance / Server.
+    pub fn apply_power_profile(&self, inst_id: u32, profile: PowerProfile) -> Result<(), String> {
+        let (v2_weight, v1_shares, prefer_efficiency) = match profile {
+            PowerProfile::Balanced => ("100", "1024", false),
+            PowerProfile::Performance => ("200", "2048", false),
+            PowerProfile::Server => ("50", "512", true),
+        };
+
+        let v2_dir = self.v2_instance_dir(inst_id);
+        if self.info.v2_has_cpu && v2_dir.join("cpu.weight").exists() {
+            let _ = fs::write(v2_dir.join("cpu.weight"), v2_weight);
+        }
+        if let Some(ref cpuctl_root) = self.info.v1_cpuctl_root {
+            let shares = Path::new(cpuctl_root)
+                .join(AEGIS_CG_NAME)
+                .join(format!("inst_{inst_id}"))
+                .join("cpu.shares");
+            if shares.exists() {
+                let _ = fs::write(shares, v1_shares);
+            }
+        }
+
+        // Core affinity: Server mode pins to lowest-frequency efficiency cluster on big.LITTLE SoCs
+        // (falls back to all online CPUs on homogeneous CPUs like emulators).
+        let target_cpus = if prefer_efficiency {
+            detect_efficiency_cpus()
+        } else {
+            None
+        };
+
+        if let Some(ref cpuset_root) = self.info.v1_cpuset_root {
+            let parent = Path::new(cpuset_root).join(AEGIS_CG_NAME);
+            let child = parent.join(format!("inst_{inst_id}"));
+            if child.exists() {
+                let (cpus_f, _) = self.cpuset_file_names();
+                let cpus_target = if child.join(cpus_f).exists() {
+                    child.join(cpus_f)
+                } else if child.join("cpus").exists() {
+                    child.join("cpus")
+                } else {
+                    child.join("cpuset.cpus")
+                };
+                if let Some(ref eff) = target_cpus {
+                    let _ = fs::write(&cpus_target, eff);
+                } else {
+                    let _ = self.copy_v1_cpuset_config(&parent, &child);
+                }
+            }
+        } else if self.info.v2_has_cpuset && v2_dir.join("cpuset.cpus").exists() {
+            if let Some(ref eff) = target_cpus {
+                let _ = fs::write(v2_dir.join("cpuset.cpus"), eff);
+            } else {
+                let _ = fs::write(v2_dir.join("cpuset.cpus"), "");
+            }
+        }
+        Ok(())
+    }
+
     /// Graceful SIGTERM -> freeze -> atomic cgroup.kill (with 5.10 fallback) -> wait empty -> rmdir v2 & v1 slices.
     pub fn atomic_kill_and_cleanup(&self, inst_id: u32, graceful_ms: u64) -> Result<(), String> {
         let v2_dir = self.v2_instance_dir(inst_id);
@@ -454,4 +512,38 @@ fn default_memory_limit_bytes() -> u64 {
         }
     }
     2 * 1024 * 1024 * 1024 // fallback 2 GiB
+}
+
+/// Detect the efficiency (lowest-frequency) CPU cluster on heterogeneous Android big.LITTLE / tri-cluster SoCs.
+/// Returns `None` on homogeneous CPUs (e.g. AVDs) so all cores remain available.
+fn detect_efficiency_cpus() -> Option<String> {
+    let mut freqs: Vec<(u32, u64)> = Vec::new();
+    for cpu in 0..64u32 {
+        let p = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+        if let Ok(s) = fs::read_to_string(&p) {
+            if let Ok(khz) = s.trim().parse::<u64>() {
+                if khz > 0 {
+                    freqs.push((cpu, khz));
+                }
+            }
+        }
+    }
+    if freqs.len() < 2 {
+        return None;
+    }
+    let min_f = freqs.iter().map(|(_, f)| *f).min()?;
+    let max_f = freqs.iter().map(|(_, f)| *f).max()?;
+    if min_f == max_f {
+        return None; // Homogeneous CPU (all same frequency)
+    }
+    let eff: Vec<String> = freqs
+        .into_iter()
+        .filter(|(_, f)| *f == min_f)
+        .map(|(c, _)| c.to_string())
+        .collect();
+    if eff.is_empty() {
+        None
+    } else {
+        Some(eff.join(","))
+    }
 }

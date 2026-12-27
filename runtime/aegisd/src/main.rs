@@ -2,6 +2,7 @@
 //! Compiled with Android NDK r28c (`aarch64-linux-android` / `x86_64-linux-android`), 16KB ELF aligned.
 //! Packaged inside APK jniLibs/<abi>/libaegisd.so (read-only nativeLibraryDir, vanishes on uninstall).
 
+mod backup;
 mod caps;
 mod cgroup;
 mod container;

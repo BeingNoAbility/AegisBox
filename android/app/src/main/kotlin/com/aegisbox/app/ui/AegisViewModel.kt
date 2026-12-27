@@ -47,6 +47,9 @@ data class AegisUiState(
     val vpnActive: Boolean = false,
     val vpnProxyPort: Int = 0,
     val displayRefreshHz: Int = 60,
+    val screenOffFreezeDelaySec: Int = 60,
+    val bootAutoStartEnabled: Boolean = false,
+    val bootCircuitTripped: Boolean = false,
     val probeJson: JSONObject? = null,
     val configs: List<InstanceConfig> = emptyList(),
     val driverProfiles: List<String> = emptyList(),
@@ -218,9 +221,18 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshConfigs() {
-        val cfgs = AegisRuntimeHolder.vault.listConfigs()
-        val drvs = AegisRuntimeHolder.vault.listDriverProfiles()
-        _state.update { it.copy(configs = cfgs, driverProfiles = drvs) }
+        val vault = AegisRuntimeHolder.vault
+        val cfgs = vault.listConfigs()
+        val drvs = vault.listDriverProfiles()
+        _state.update {
+            it.copy(
+                configs = cfgs,
+                driverProfiles = drvs,
+                screenOffFreezeDelaySec = vault.getScreenOffFreezeDelaySec(),
+                bootAutoStartEnabled = vault.isBootAutoStartGlobalEnabled(),
+                bootCircuitTripped = vault.isBootCircuitBreakerTripped(),
+            )
+        }
     }
 
     fun connectDaemon() {
@@ -303,24 +315,40 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun quickDeployAlpine(name: String = "alpine-host", sizeGb: Int = 4) {
+        deployDistro("alpine_3_21", name, sizeGb)
+    }
+
+    /**
+     * One-click verified multi-distro deployment (Alpine 3.21.3 / Ubuntu 24.04.5 LTS /
+     * Debian 13 Trixie / Debian 12 Bookworm / Arch Linux) with SHA-256 verification and
+     * hardened in-process pure-Rust `.tar.gz`/`.tar.xz`/`.tar.zst` extraction!
+     */
+    fun deployDistro(distroId: String, name: String, sizeGb: Int = 8) {
         if (!AegisRuntimeHolder.daemon.isConnected) {
             _state.update { it.copy(statusBanner = "Connect to aegisd first.") }
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            _state.update { it.copy(busy = true, statusBanner = "Allocating sparse ext4 image in private vault...") }
+            _state.update { it.copy(busy = true, statusBanner = "Preparing $distroId deployment...") }
+            var createdId: Int? = null
             try {
-                val tar = AegisRuntimeHolder.vault.ensureAlpineMiniRootfs { progress ->
+                val (spec, tar) = AegisRuntimeHolder.vault.downloadAndVerifyDistro(distroId) { progress ->
                     _state.update { it.copy(statusBanner = progress) }
                 }
-                val cfg = AegisRuntimeHolder.vault.allocateSparseInstance(name, "Alpine Linux 3.21", sizeGb)
-                _state.update { it.copy(statusBanner = "Formatting ext4 -b 4096 (buffered I/O, journaled)...") }
+                val instName = name.trim().ifBlank { spec.defaultInstanceName }
+                val safeSizeGb = sizeGb.coerceIn(2, 64)
+                _state.update { it.copy(statusBanner = "Allocating ${safeSizeGb}GB sparse ext4 image for '$instName'...") }
+                val cfg = AegisRuntimeHolder.vault.allocateSparseInstance(instName, spec.displayName, safeSizeGb)
+                createdId = cfg.id
+                _state.update { it.copy(statusBanner = "Formatting ext4 -b 4096 (cross-4KB/16KB portable)...") }
                 AegisRuntimeHolder.daemon.formatExt4(cfg.imagePath, cfg.name)
-                _state.update { it.copy(statusBanner = "Extracting rootfs inside isolated Mount NS...") }
+                _state.update { it.copy(statusBanner = "Extracting ${spec.displayName} (pure-Rust hardened extractor)...") }
                 AegisRuntimeHolder.daemon.extractRootfs(cfg.imagePath, tar.absolutePath, cfg.id, "aegis")
-                _state.update { it.copy(statusBanner = "Instance '${cfg.name}' ready! Tap Start.") }
+                _state.update { it.copy(statusBanner = "Instance '${cfg.name}' (${spec.displayName}) ready! Tap Start.") }
                 refreshDaemonState()
             } catch (e: Exception) {
+                createdId?.let { runCatching { AegisRuntimeHolder.vault.deleteInstanceFiles(it) } }
+                refreshConfigs()
                 _state.update { it.copy(busy = false, statusBanner = "Deploy failed: ${e.message}") }
             }
         }
@@ -404,6 +432,159 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(statusBanner = "Sudo policy for '${cfg.name}' -> $next (takes effect on next Start)") }
     }
 
+    fun cycleInstancePowerProfile(cfg: InstanceConfig) {
+        val order = listOf("balanced", "performance", "server")
+        val next = order[(order.indexOf(cfg.powerProfile) + 1) % order.size]
+        AegisRuntimeHolder.vault.updateInstancePowerProfile(cfg.id, next)
+        refreshConfigs()
+        viewModelScope.launch(Dispatchers.IO) {
+            if (_state.value.liveStatuses.containsKey(cfg.id) && AegisRuntimeHolder.daemon.isConnected) {
+                runCatching { AegisRuntimeHolder.daemon.setPowerProfile(cfg.id, next) }
+                refreshDaemonState()
+            }
+            val desc = when (next) {
+                "performance" -> "Performance (max CPU, no auto-freeze)"
+                "server" -> "Server (efficiency cores, 72h background)"
+                else -> "Balanced (screen-off auto-freeze)"
+            }
+            _state.update { it.copy(statusBanner = "Power profile for '${cfg.name}' -> $desc") }
+        }
+    }
+
+    fun toggleInstanceAutoStart(cfg: InstanceConfig) {
+        val next = !cfg.autoStart
+        AegisRuntimeHolder.vault.updateInstanceAutoStart(cfg.id, next)
+        refreshConfigs()
+        _state.update {
+            it.copy(
+                statusBanner = "Boot Auto-Start for '${cfg.name}' -> ${if (next) "ON" else "OFF"}" +
+                    if (next && !_state.value.bootAutoStartEnabled) " (enable global opt-in in Diagnostics)" else ""
+            )
+        }
+    }
+
+    fun cycleScreenOffFreezeDelay() {
+        val order = listOf(60, 15, 300, 0)
+        val cur = AegisRuntimeHolder.vault.getScreenOffFreezeDelaySec()
+        val next = order[(order.indexOf(cur).coerceAtLeast(0) + 1) % order.size]
+        AegisRuntimeHolder.vault.setScreenOffFreezeDelaySec(next)
+        refreshConfigs()
+        val label = if (next == 0) "Disabled" else "${next}s after screen-off"
+        _state.update { it.copy(statusBanner = "Balanced screen-off auto-freeze -> $label") }
+    }
+
+    fun toggleBootAutoStartGlobal() {
+        val vault = AegisRuntimeHolder.vault
+        val next = !vault.isBootAutoStartGlobalEnabled()
+        if (next && vault.isBootCircuitBreakerTripped()) {
+            vault.resetBootCircuitBreaker()
+        }
+        vault.setBootAutoStartGlobalEnabled(next)
+        refreshConfigs()
+        _state.update {
+            it.copy(
+                statusBanner = if (next)
+                    "Safe Opt-In Boot Auto-Start ENABLED (2-strike crash-loop circuit breaker armed)"
+                else "Boot Auto-Start DISABLED"
+            )
+        }
+    }
+
+    fun resetBootCircuitBreaker() {
+        AegisRuntimeHolder.vault.resetBootCircuitBreaker()
+        refreshConfigs()
+        _state.update { it.copy(statusBanner = "Boot 2-strike circuit breaker reset.") }
+    }
+
+    /* ==================== M3 Streaming .abox SAF Backup & Cross-Page Restore ==================== */
+
+    fun exportBackupViaSaf(cfg: InstanceConfig, safUri: Uri) {
+        if (!AegisRuntimeHolder.daemon.isConnected) {
+            _state.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busy = true, statusBanner = "Preparing '${cfg.name}' for .abox streaming backup...") }
+            try {
+                if (_state.value.liveStatuses.containsKey(cfg.id)) {
+                    if (_state.value.activePtyInstanceId == cfg.id) closePty()
+                    if (_state.value.desktopInstanceId == cfg.id) detachDesktopSurfaceSync()
+                    stopAudioBridgeForInstance(cfg.id)
+                    AegisRuntimeHolder.daemon.stopInstance(cfg.id)
+                }
+                val os = getApplication<Application>().contentResolver.openOutputStream(safUri, "w")
+                    ?: throw IllegalStateException("Cannot open SAF output stream")
+                val manifest = os.use { out ->
+                    AegisRuntimeHolder.daemon.exportBackupToStream(cfg, out) { bytes ->
+                        val mb = bytes / (1024.0 * 1024.0)
+                        _state.update {
+                            it.copy(
+                                statusBanner = String.format(
+                                    java.util.Locale.US,
+                                    "Exporting '%s.abox': %.1f MB streamed...",
+                                    cfg.name,
+                                    mb
+                                )
+                            )
+                        }
+                    }
+                }
+                val sha = manifest.optString("rootfs_sha256", "").take(12)
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        statusBanner = "Exported '${cfg.name}.abox' cleanly (zstd sparse, sha256=$sha...)"
+                    )
+                }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                _state.update { it.copy(busy = false, statusBanner = "Backup export failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun importBackupViaSaf(safUri: Uri) {
+        if (!AegisRuntimeHolder.daemon.isConnected) {
+            _state.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busy = true, statusBanner = "Opening .abox backup stream via SAF...") }
+            val (slotId, imgFile) = AegisRuntimeHolder.vault.prepareRestoreSlot()
+            try {
+                val inp = getApplication<Application>().contentResolver.openInputStream(safUri)
+                    ?: throw IllegalStateException("Cannot open selected .abox SAF URI")
+                val manifest = inp.use { stream ->
+                    AegisRuntimeHolder.daemon.importBackupFromStream(imgFile.absolutePath, stream) { bytes ->
+                        val mb = bytes / (1024.0 * 1024.0)
+                        _state.update {
+                            it.copy(
+                                statusBanner = String.format(
+                                    java.util.Locale.US,
+                                    "Restoring .abox (SHA-256 streaming): %.1f MB...",
+                                    mb
+                                )
+                            )
+                        }
+                    }
+                }
+                val cfg = AegisRuntimeHolder.vault.commitRestoredSlot(slotId, manifest)
+                val srcPage = manifest.optLong("source_page_size", 4096) / 1024
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        statusBanner = "Restored '${cfg.name}' (${cfg.distro}, from ${srcPage}KB host, SHA-256 verified)!"
+                    )
+                }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                AegisRuntimeHolder.vault.discardRestoreSlot(slotId)
+                refreshConfigs()
+                _state.update { it.copy(busy = false, statusBanner = "Backup restore failed: ${e.message}") }
+            }
+        }
+    }
+
     fun getSudoTokenExportCommand(instId: Int): String =
         "export AEGIS_SUDO_TOKEN=${deriveSudoToken(instId)}"
 
@@ -470,9 +651,16 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val installScript = """
                     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-                    if ! command -v glxgears >/dev/null 2>&1 || [ ! -f /usr/lib/xorg/modules/dri/swrast_dri.so ]; then
-                      apk update && apk add --no-cache mesa-demos mesa-dri-gallium mesa-gl mesa-gles
-                      apk add --no-cache mesa-vulkan-freedreno 2>/dev/null || true
+                    if ! command -v glxgears >/dev/null 2>&1; then
+                      if command -v apk >/dev/null 2>&1; then
+                        apk update && apk add --no-cache mesa-demos mesa-dri-gallium mesa-gl mesa-gles
+                        apk add --no-cache mesa-vulkan-freedreno 2>/dev/null || true
+                      elif command -v apt-get >/dev/null 2>&1; then
+                        export DEBIAN_FRONTEND=noninteractive
+                        apt-get update && apt-get install -y --no-install-recommends mesa-utils libgl1-mesa-dri libglx-mesa0 libgles2
+                      elif command -v pacman >/dev/null 2>&1; then
+                        pacman -Sy --noconfirm mesa-utils mesa
+                      fi
                     fi
                 """.trimIndent()
                 val ins = AegisRuntimeHolder.daemon.execCommand(instId, true, listOf("/bin/sh", "-c", installScript))
@@ -981,11 +1169,18 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             val h = _state.value.desktopHeight
             _state.update { it.copy(x11Booting = true, desktopStatus = "Installing/starting real X11 desktop (Xlorie + openbox + xterm)...") }
             try {
-                // Install Alpine X11 apps + xkeyboard-config (+ xvfb fallback) via Lane B if missing
+                // Multi-distro X11 apps + xkeyboard-config (+ xvfb fallback) bootstrap via Lane B if missing
                 val installScript = """
                     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-                    if ! command -v openbox >/dev/null 2>&1 || [ ! -d /usr/share/X11/xkb ] || [ ! -f /usr/lib/xorg/modules/dri/swrast_dri.so ]; then
-                      apk update && apk add --no-cache openbox xterm xclock xsetroot font-misc-misc xkeyboard-config xvfb mesa-dri-gallium mesa-gl mesa-gles
+                    if ! command -v openbox >/dev/null 2>&1 || [ ! -d /usr/share/X11/xkb ]; then
+                      if command -v apk >/dev/null 2>&1; then
+                        apk update && apk add --no-cache openbox xterm xclock xsetroot font-misc-misc xkeyboard-config xvfb mesa-dri-gallium mesa-gl mesa-gles
+                      elif command -v apt-get >/dev/null 2>&1; then
+                        export DEBIAN_FRONTEND=noninteractive
+                        apt-get update && apt-get install -y --no-install-recommends openbox xterm x11-apps x11-xserver-utils xkb-data xvfb libgl1-mesa-dri libglx-mesa0
+                      elif command -v pacman >/dev/null 2>&1; then
+                        pacman -Sy --noconfirm openbox xterm xorg-xclock xorg-xsetroot xkeyboard-config xorg-server-xvfb mesa
+                      fi
                     fi
                 """.trimIndent()
                 val ins = AegisRuntimeHolder.daemon.execCommand(instId, true, listOf("/bin/sh", "-c", installScript))
@@ -1208,7 +1403,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun runIsolationSelfCheck(instId: Int) {
         viewModelScope.launch(Dispatchers.IO) {
             val sb = StringBuilder()
-            sb.appendLine("=== AegisBox M2.5 On-Device Security & Subsystem Self-Check (#$instId) ===")
+            sb.appendLine("=== AegisBox v1.0 GA On-Device Security & Subsystem Self-Check (#$instId) ===")
             fun check(title: String, laneB: Boolean, cmd: String) {
                 try {
                     val r = AegisRuntimeHolder.daemon.execCommand(instId, laneB, listOf("/bin/sh", "-c", cmd))
@@ -1220,6 +1415,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             }
             check("Lane A UID 60000+", false, "id")
             check("Lane B sudo proxy", false, "sudo id")
+            check("Host Page Size env", false, "echo AEGIS_PAGE_SIZE=\$AEGIS_PAGE_SIZE")
             check("DNS 127.0.53.1", false, "cat /etc/resolv.conf")
             check("VPN Proxy env", false, "if [ -n \"\$HTTP_PROXY\" ]; then echo ACTIVE_127_PROXY; else echo DIRECT_NO_PROXY; fi")
             check("GPU / Vulkan Compute env", false, "echo track=\$AEGIS_GPU_TRACK vk_compute=\$AEGIS_VULKAN_COMPUTE icd=\$VK_ICD_FILENAMES")

@@ -1,6 +1,12 @@
 # AegisBox Cross-Compilation Configuration (Android NDK r28c + Static musl)
 # All targets enforce 16KB ELF page-size alignment for Android 15/16+ compatibility.
 
+[env]
+CC_aarch64_linux_android = "C:/Workspace/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android33-clang.cmd"
+AR_aarch64_linux_android = "C:/Workspace/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
+CC_x86_64_linux_android = "C:/Workspace/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/x86_64-linux-android33-clang.cmd"
+AR_x86_64_linux_android = "C:/Workspace/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
+
 [target.aarch64-linux-android]
 linker = "C:/Workspace/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android33-clang.cmd"
 ar = "C:/Workspace/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"

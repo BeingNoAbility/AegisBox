@@ -3,6 +3,8 @@ param(
     [string]$TierLabel = "L1-Android13",
     [string]$KeepCrossPageImg = "",
     [string]$ReuseCrossPageImg = "",
+    [string]$KeepAbox = "",
+    [string]$ImportAbox = "",
     [switch]$IncludeRebootTest
 )
 
@@ -103,13 +105,21 @@ if ($ReuseCrossPageImg -and (Test-Path $ReuseCrossPageImg)) {
     Write-Host ">>> Pushing 4KB-created ext4 -b 4096 image for 16KB cross-page portability test..."
     adb -s $Serial push $ReuseCrossPageImg /data/local/tmp/crosspage.img | Out-Null
 }
+if ($ImportAbox -and (Test-Path $ImportAbox)) {
+    Write-Host ">>> Pushing 4KB-exported .abox sparse zstd backup for 16KB live migration test..."
+    adb -s $Serial push $ImportAbox /data/local/tmp/migrate_4k.abox | Out-Null
+}
 
-# 3. Execute Tests #1-#7 (+ #12 cross-page portability) using the ACTUAL APK's nativeLibraryDir binaries!
+# 3. Execute Tests #1-#7 (+ #12 cross-page portability & M3 .abox) using the ACTUAL APK's nativeLibraryDir binaries!
 $extraFlags = ""
 if ($KeepCrossPageImg) { $extraFlags += " --keep-img /data/local/tmp/saved_crosspage.img" }
+if ($KeepAbox) { $extraFlags += " --keep-abox /data/local/tmp/saved_4k.abox" }
 if ($ReuseCrossPageImg -and (Test-Path $ReuseCrossPageImg)) {
     $extraFlags += " --reuse-img /data/local/tmp/crosspage.img"
     if ($isX6416k) { $extraFlags += " --overlay-tar /data/local/tmp/overlay16k.tar.gz --shell /usr/local/bin/sh" }
+}
+if ($ImportAbox -and (Test-Path $ImportAbox)) {
+    $extraFlags += " --import-abox /data/local/tmp/migrate_4k.abox"
 }
 
 $rtOut = Invoke-AdbRootScript @"
@@ -131,9 +141,14 @@ if ($KeepCrossPageImg) {
     Invoke-AdbRootScript 'rm -f /data/local/tmp/saved_crosspage.img' | Out-Null
     Write-Host "  [PASS] Saved 4KB ext4 -b 4096 image to $KeepCrossPageImg" -ForegroundColor Green
 }
+if ($KeepAbox) {
+    adb -s $Serial pull /data/local/tmp/saved_4k.abox $KeepAbox | Out-Null
+    Invoke-AdbRootScript 'rm -f /data/local/tmp/saved_4k.abox' | Out-Null
+    Write-Host "  [PASS] Saved 4KB .abox sparse zstd backup to $KeepAbox" -ForegroundColor Green
+}
 
 # Clean up temporary redteam harness & root-owned redteam lock before testing real App Upgrade vs Forced Uninstall!
-Invoke-AdbRootScript 'rm -rf /data/local/tmp/aegis-redteam /data/local/tmp/crosspage.img /data/local/tmp/overlay16k.tar.gz /data/local/tmp/aegis_rt /data/user/0/com.aegisbox.app/files/vault' | Out-Null
+Invoke-AdbRootScript 'rm -rf /data/local/tmp/aegis-redteam /data/local/tmp/crosspage.img /data/local/tmp/migrate_4k.abox /data/local/tmp/overlay16k.tar.gz /data/local/tmp/aegis_rt /data/user/0/com.aegisbox.app/files/vault' | Out-Null
 
 # 4. Real Unprivileged App <-> aegisd Upgrade vs Forced Uninstall WHILE RUNNING (Test #9)
 Write-Host ">>> Running Test #9 (Live App: APK Upgrade preservation vs Forced Uninstall while running)..." -ForegroundColor Yellow
@@ -276,8 +291,8 @@ Write-Host "  [PASS] RT8+RT9b-TracelessUninstallWhileRunning: $($postUninstall -
 
 # Test #11: Zero SELinux AVC denials attributable to AegisBox (check BOTH dmesg AND logcat -d)!
 $avcs = Invoke-AdbRootScript @'
-DMESG_AVC=$(dmesg | grep 'avc: denied' | grep -iE 'aegis|rootfs\.img|delta\.img|ctrl\.sock|display\.sock|pulse\.sock|virgl\.sock|dmabuf\.sock|pty_|sudo\.sock|presenter|virgl|xlorie|aegis_xlorie|sysvshm|Xvfb|X11|u:r:kernel:s0.*app_data_file' || true)
-LOGCAT_AVC=$(logcat -d 2>/dev/null | grep 'avc: denied' | grep -iE 'aegis|rootfs\.img|delta\.img|ctrl\.sock|display\.sock|pulse\.sock|virgl\.sock|dmabuf\.sock|pty_|sudo\.sock|presenter|virgl|xlorie|aegis_xlorie|sysvshm|Xvfb|X11|u:r:kernel:s0.*app_data_file' || true)
+DMESG_AVC=$(dmesg | grep 'avc: denied' | grep -iE 'aegis|rootfs\.img|delta\.img|ctrl\.sock|display\.sock|pulse\.sock|virgl\.sock|dmabuf\.sock|backup_|pty_|sudo\.sock|presenter|virgl|xlorie|aegis_xlorie|sysvshm|Xvfb|X11|u:r:kernel:s0.*app_data_file' || true)
+LOGCAT_AVC=$(logcat -d 2>/dev/null | grep 'avc: denied' | grep -iE 'aegis|rootfs\.img|delta\.img|ctrl\.sock|display\.sock|pulse\.sock|virgl\.sock|dmabuf\.sock|backup_|pty_|sudo\.sock|presenter|virgl|xlorie|aegis_xlorie|sysvshm|Xvfb|X11|u:r:kernel:s0.*app_data_file' || true)
 if [ -n "$DMESG_AVC" ] || [ -n "$LOGCAT_AVC" ]; then
   [ -n "$DMESG_AVC" ] && echo "DMESG_AVC: $DMESG_AVC"
   [ -n "$LOGCAT_AVC" ] && echo "LOGCAT_AVC: $LOGCAT_AVC"

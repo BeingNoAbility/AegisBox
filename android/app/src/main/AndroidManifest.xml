@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- STRICT RED LINE #3: allowBackup="false" + full dataExtractionRules exclusion -->
     <application
@@ -38,6 +39,16 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Runs local DNS resolver and supervises isolated Linux container control socket" />
         </service>
+
+        <!-- Safe opt-in App-side boot auto-start with 2-strike crash-loop circuit breaker (ZERO /data/adb boot scripts!) -->
+        <receiver
+            android:name=".core.BootCompletedReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

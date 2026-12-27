@@ -94,6 +94,26 @@ fn handled_fs_for_abi(abi: i32) -> u64 {
     fs
 }
 
+pub(crate) fn compute_ruleset_layout(abi: i32, enable_v6_scopes: bool) -> (u64, u64, usize) {
+    if abi < 1 {
+        return (0, 0, 0);
+    }
+    let handled_fs = handled_fs_for_abi(abi);
+    let scoped = if abi >= 6 && enable_v6_scopes {
+        LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
+    } else {
+        0
+    };
+    let attr_size = if abi >= 6 && enable_v6_scopes {
+        std::mem::size_of::<LandlockRulesetAttr>()
+    } else if abi >= 4 {
+        16 // handled_access_fs + handled_access_net
+    } else {
+        8 // handled_access_fs only
+    };
+    (handled_fs, scoped, attr_size)
+}
+
 fn add_path_rule(ruleset_fd: i32, path: &str, allowed: u64) -> Result<(), String> {
     let cpath = CString::new(path).map_err(|_| format!("invalid path {path}"))?;
     let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
@@ -134,25 +154,12 @@ pub fn apply_container_landlock(abi: i32, enable_v6_scopes: bool) -> Result<(), 
         return Ok(());
     }
 
-    let handled_fs = handled_fs_for_abi(abi);
-    let scoped = if abi >= 6 && enable_v6_scopes {
-        LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
-    } else {
-        0
-    };
-
     // Match attr struct size to kernel ABI so older kernels (ABI 1-3) accept it cleanly.
+    let (handled_fs, scoped, attr_size) = compute_ruleset_layout(abi, enable_v6_scopes);
     let attr = LandlockRulesetAttr {
         handled_access_fs: handled_fs,
         handled_access_net: 0,
         scoped,
-    };
-    let attr_size = if abi >= 6 && enable_v6_scopes {
-        std::mem::size_of::<LandlockRulesetAttr>()
-    } else if abi >= 4 {
-        16 // handled_access_fs + handled_access_net
-    } else {
-        8 // handled_access_fs only
     };
 
     let ruleset_fd = unsafe {
@@ -238,4 +245,49 @@ pub fn apply_container_landlock(abi: i32, enable_v6_scopes: bool) -> Result<(), 
         let _ = libc::close(ruleset_fd);
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn landlock_abi_tiers_compute_exact_struct_sizes_and_masks() {
+        // L1 (ABI 0): disabled
+        assert_eq!(compute_ruleset_layout(0, false), (0, 0, 0));
+
+        // L2 (ABI 1..3): 8-byte attr, no net/scope
+        let (fs1, sc1, sz1) = compute_ruleset_layout(1, false);
+        assert_eq!(sz1, 8);
+        assert_eq!(sc1, 0);
+        assert_eq!(fs1 & LANDLOCK_ACCESS_FS_REFER, 0);
+
+        let (fs3, sc3, sz3) = compute_ruleset_layout(3, false);
+        assert_eq!(sz3, 8);
+        assert_eq!(sc3, 0);
+        assert_ne!(fs3 & LANDLOCK_ACCESS_FS_REFER, 0);
+        assert_ne!(fs3 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+        assert_eq!(fs3 & LANDLOCK_ACCESS_FS_IOCTL_DEV, 0);
+
+        // L2 (ABI 4..5): 16-byte attr
+        let (fs5, sc5, sz5) = compute_ruleset_layout(5, false);
+        assert_eq!(sz5, 16);
+        assert_eq!(sc5, 0);
+        assert_ne!(fs5 & LANDLOCK_ACCESS_FS_IOCTL_DEV, 0);
+
+        // L3 (ABI 6+): 24-byte attr with SCOPE_SIGNAL | SCOPE_ABSTRACT_UNIX_SOCKET
+        let (fs6, sc6, sz6) = compute_ruleset_layout(6, true);
+        assert_eq!(sz6, 24);
+        assert_eq!(
+            sc6,
+            LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
+        );
+        // Verify /proc ro_rights strictly has 0 write/truncate permission and rw_rights blocks device creation
+        let ro_rights = (LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_READ_FILE) & fs6;
+        assert_eq!(ro_rights & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+        assert_eq!(ro_rights & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+        let rw_rights = fs6 & !(LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_BLOCK);
+        assert_eq!(rw_rights & LANDLOCK_ACCESS_FS_MAKE_CHAR, 0);
+        assert_eq!(rw_rights & LANDLOCK_ACCESS_FS_MAKE_BLOCK, 0);
+    }
 }

@@ -17,6 +17,37 @@ pub fn instance_uid(inst_id: u32) -> u32 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum PowerProfile {
+    /// Default balanced power: full CPU mask, normal weight, screen-off auto-freeze after idle delay.
+    #[default]
+    Balanced,
+    /// Maximum responsiveness: full CPU mask, elevated CPU weight, no screen-off auto-freeze.
+    Performance,
+    /// 72h headless background server: efficiency/little core affinity when available, lower CPU weight, no auto-freeze.
+    Server,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupManifest {
+    pub format_version: u32,
+    pub aegisbox_version: String,
+    pub name: String,
+    pub distro: String,
+    pub arch: String,
+    pub size_gb: u32,
+    pub block_size: u32,
+    pub source_page_size: u64,
+    #[serde(default)]
+    pub gpu_mode: GpuMode,
+    #[serde(default)]
+    pub sudo_policy: SudoPolicy,
+    pub rootfs_logical_bytes: u64,
+    pub rootfs_sha256: String,
+    pub created_utc: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GpuMode {
     /// Automatically choose Track 1 on Adreno KGSL, Track 2 (virglrenderer) on non-Adreno, or Track 3 if GPU disabled.
     #[default]
@@ -110,6 +141,10 @@ pub struct InstanceSummary {
     pub gpu_mode_active: GpuMode,
     #[serde(default)]
     pub virgl_pid: Option<i32>,
+    #[serde(default)]
+    pub power_profile: PowerProfile,
+    #[serde(default)]
+    pub pid_ns_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -160,6 +195,12 @@ pub struct StartInstanceParams {
     /// Optional App-UID VPN proxy URL (`http://aegis:<token>@127.0.0.1:<port>`)
     #[serde(default)]
     pub proxy_url: Option<String>,
+    /// Power / CPU scheduling profile (Balanced / Performance / Server)
+    #[serde(default)]
+    pub power_profile: PowerProfile,
+    /// Tier 2 opt-in: when host kernel supports `CONFIG_PID_NS=y`, boot native `/sbin/init` (`systemd`) as PID 1
+    #[serde(default)]
+    pub enable_systemd: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +293,31 @@ pub enum ControlRequest {
         #[serde(default)]
         proxy_url: Option<String>,
     },
+    /// Dynamically adjust CPU scheduling / affinity power profile for a running instance
+    SetPowerProfile {
+        id: u32,
+        profile: PowerProfile,
+    },
+    /// Stream a stopped instance's sparse ext4 rootfs as a `.abox` (zstd + AGSP + SHA-256) archive to App SAF socket
+    ExportBackup {
+        id: u32,
+        image_path: String,
+        backup_sock_path: String,
+        token: String,
+        name: String,
+        distro: String,
+        size_gb: u32,
+        #[serde(default)]
+        gpu_mode: GpuMode,
+        #[serde(default)]
+        sudo_policy: SudoPolicy,
+    },
+    /// Stream-restore a `.abox` archive from App SAF socket into an App-preallocated sparse ext4 rootfs
+    ImportBackup {
+        image_path: String,
+        backup_sock_path: String,
+        token: String,
+    },
     ShutdownDaemon,
 }
 
@@ -267,6 +333,8 @@ pub enum ControlResponse {
         instances: Option<Vec<InstanceSummary>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         exec: Option<ExecResult>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_manifest: Option<BackupManifest>,
     },
     Err {
         code: String,

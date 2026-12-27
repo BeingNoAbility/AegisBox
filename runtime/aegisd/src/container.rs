@@ -10,9 +10,9 @@
 //! - Interactive PTY bridge over reverse-connected Unix socket to App
 
 use aegis_proto::{
-    instance_uid, ExecResult, GpuMode, InstanceState, InstanceSummary, ProbeReport, SecurityTier,
-    StartInstanceParams, SudoPolicy, SudoProxyRequest, SudoProxyResponse, PROCFS_HIDEPID_GID,
-    PTY_MSG_DATA, PTY_MSG_EXIT, PTY_MSG_RESIZE,
+    instance_uid, ExecResult, GpuMode, InstanceState, InstanceSummary, PowerProfile, ProbeReport,
+    SecurityTier, StartInstanceParams, SudoPolicy, SudoProxyRequest, SudoProxyResponse,
+    PROCFS_HIDEPID_GID, PTY_MSG_DATA, PTY_MSG_EXIT, PTY_MSG_RESIZE,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -141,6 +141,8 @@ pub struct RunningInstance {
     pub sudo_policy: SudoPolicy,
     pub sudo_token: Option<String>,
     pub proxy_url: Option<String>,
+    pub power_profile: PowerProfile,
+    pub pid_ns_active: bool,
     pub sudo_inflight: Arc<AtomicUsize>,
     pub sudo_stop: Arc<AtomicBool>,
     /// Daemon-only directory FD to mounted `/mnt/ov_upper` ext4 (closed inside container; used by FITRIM on OverlayFS!)
@@ -387,9 +389,31 @@ impl ContainerRuntime {
                     xlorie_pid: inst.xlorie_pid,
                     gpu_mode_active: inst.gpu_mode_active,
                     virgl_pid: inst.virgl_pid,
+                    power_profile: inst.power_profile,
+                    pid_ns_active: inst.pid_ns_active,
                 }
             })
             .collect()
+    }
+
+    /// Returns true if `image_path` (canonicalized) is currently mounted as base or delta by ANY running instance.
+    pub fn is_image_in_use(&self, image_path: &str) -> bool {
+        let target = fs::canonicalize(image_path).unwrap_or_else(|_| PathBuf::from(image_path));
+        let guard = self.instances.lock().unwrap();
+        guard.values().any(|inst| {
+            let base = fs::canonicalize(&inst.image_path)
+                .unwrap_or_else(|_| PathBuf::from(&inst.image_path));
+            if base == target {
+                return true;
+            }
+            if let Some(ref dp) = inst.overlay_delta_path {
+                let delta = fs::canonicalize(dp).unwrap_or_else(|_| PathBuf::from(dp));
+                if delta == target {
+                    return true;
+                }
+            }
+            false
+        })
     }
 
     pub fn start_instance(self: &Arc<Self>, params: StartInstanceParams) -> Result<InstanceSummary, String> {
@@ -508,13 +532,15 @@ impl ContainerRuntime {
             .map(discover_driver_overlay)
             .unwrap_or((None, false));
 
-        // Create Hybrid Cgroup slice
+        // Create Hybrid Cgroup slice & apply initial PowerProfile (Balanced / Performance / Server)
         let mem_active = self
             .cgroups
             .create_instance_slice(params.id, params.memory_limit_mb)?;
+        let _ = self.cgroups.apply_power_profile(params.id, params.power_profile);
 
         let lane_a_uid = instance_uid(params.id);
-        let use_l3_anchor = self.probe.security_tier == SecurityTier::L3LandlockV6;
+        let use_pid_ns = self.probe.has_pid_ns;
+        let use_l3_anchor = !use_pid_ns && self.probe.security_tier == SecurityTier::L3LandlockV6;
 
         // Ready pipe to report mount/pivot_root success/failure cleanly back to aegisd
         let mut ready_pipe = [0i32; 2];
@@ -568,6 +594,24 @@ impl ContainerRuntime {
         }
         let _ = sudo_listener.set_nonblocking(true);
 
+        // Tier 2 (PID_NS) sync + real leader PID pipes (only created when kernel supports CONFIG_PID_NS=y)
+        let mut pid_sync_pipe = [-1i32; 2];
+        let mut pid_out_pipe = [-1i32; 2];
+        if use_pid_ns {
+            if unsafe { libc::pipe2(pid_sync_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0
+                || unsafe { libc::pipe2(pid_out_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0
+            {
+                unsafe {
+                    libc::close(ready_pipe[0]);
+                    libc::close(ready_pipe[1]);
+                    if pid_sync_pipe[0] >= 0 { libc::close(pid_sync_pipe[0]); libc::close(pid_sync_pipe[1]); }
+                    if pid_out_pipe[0] >= 0 { libc::close(pid_out_pipe[0]); libc::close(pid_out_pipe[1]); }
+                }
+                let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
+                return Err("pipe2 for Tier 2 PID_NS failed".into());
+            }
+        }
+
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             unsafe {
@@ -581,6 +625,8 @@ impl ContainerRuntime {
                     libc::close(ov_fd_pair[0]);
                     libc::close(ov_fd_pair[1]);
                 }
+                if pid_sync_pipe[0] >= 0 { libc::close(pid_sync_pipe[0]); libc::close(pid_sync_pipe[1]); }
+                if pid_out_pipe[0] >= 0 { libc::close(pid_out_pipe[0]); libc::close(pid_out_pipe[1]); }
             }
             let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
             return Err("fork container leader failed".into());
@@ -598,12 +644,52 @@ impl ContainerRuntime {
             }
             drop(sudo_listener);
 
+            if use_pid_ns {
+                unsafe {
+                    libc::close(pid_sync_pipe[1]);
+                    libc::close(pid_out_pipe[0]);
+                    let mut b = [0u8; 1];
+                    let _ = libc::read(pid_sync_pipe[0], b.as_mut_ptr() as *mut libc::c_void, 1);
+                    libc::close(pid_sync_pipe[0]);
+                }
+                if unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0 {
+                    let msg = format!("ERR:unshare(CLONE_NEWPID) failed: {}", std::io::Error::last_os_error());
+                    unsafe {
+                        let _ = libc::write(ready_pipe[1], msg.as_ptr() as *const libc::c_void, msg.len());
+                        libc::close(ready_pipe[1]);
+                        libc::close(pid_out_pipe[1]);
+                        libc::_exit(1);
+                    }
+                }
+                let gp = unsafe { libc::fork() };
+                if gp < 0 {
+                    let msg = "ERR:fork PID 1 leader failed";
+                    unsafe {
+                        let _ = libc::write(ready_pipe[1], msg.as_ptr() as *const libc::c_void, msg.len());
+                        libc::close(ready_pipe[1]);
+                        libc::close(pid_out_pipe[1]);
+                        libc::_exit(1);
+                    }
+                }
+                if gp > 0 {
+                    let gp_bytes = gp.to_ne_bytes();
+                    unsafe {
+                        let _ = libc::write(pid_out_pipe[1], gp_bytes.as_ptr() as *const libc::c_void, 4);
+                        libc::close(pid_out_pipe[1]);
+                        libc::close(ready_pipe[1]);
+                        libc::_exit(0);
+                    }
+                }
+                unsafe { libc::close(pid_out_pipe[1]); }
+            }
+
             // Wait briefly for parent to attach us into cgroup v2/v1 before exec
             let res = run_container_leader_child(
                 &self.probe,
                 &params,
                 effective_gpu_mode,
                 lane_a_uid,
+                use_pid_ns,
                 ready_pipe[1],
                 if use_l3_anchor { Some(anchor_pair[1]) } else { None },
                 if ov_fd_pair[1] >= 0 { Some(ov_fd_pair[1]) } else { None },
@@ -632,9 +718,11 @@ impl ContainerRuntime {
             if ov_fd_pair[1] >= 0 {
                 libc::close(ov_fd_pair[1]);
             }
+            if pid_sync_pipe[0] >= 0 { libc::close(pid_sync_pipe[0]); }
+            if pid_out_pipe[1] >= 0 { libc::close(pid_out_pipe[1]); }
         }
 
-        // Immediately place leader into Hybrid Cgroup (and set guest oom_score_adj=+500 if no memcg)
+        // Immediately place leader (or Tier 2 intermediate fork) into Hybrid Cgroup
         if let Err(e) = self.cgroups.attach_pid(params.id, pid, !mem_active) {
             unsafe {
                 let _ = libc::kill(pid, libc::SIGKILL);
@@ -645,10 +733,34 @@ impl ContainerRuntime {
                 if ov_fd_pair[0] >= 0 {
                     libc::close(ov_fd_pair[0]);
                 }
+                if pid_sync_pipe[1] >= 0 { libc::close(pid_sync_pipe[1]); }
+                if pid_out_pipe[0] >= 0 { libc::close(pid_out_pipe[0]); }
             }
             let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
             return Err(e);
         }
+
+        let leader_pid = if use_pid_ns {
+            unsafe {
+                let _ = libc::write(pid_sync_pipe[1], b"G".as_ptr() as *const libc::c_void, 1);
+                libc::close(pid_sync_pipe[1]);
+            }
+            let mut pb = [0u8; 4];
+            let mut off = 0usize;
+            while off < 4 {
+                let n = unsafe { libc::read(pid_out_pipe[0], pb[off..].as_mut_ptr() as *mut libc::c_void, 4 - off) };
+                if n <= 0 { break; }
+                off += n as usize;
+            }
+            unsafe {
+                libc::close(pid_out_pipe[0]);
+                let mut st: libc::c_int = 0;
+                let _ = libc::waitpid(pid, &mut st, 0);
+            }
+            if off == 4 { i32::from_ne_bytes(pb) } else { pid }
+        } else {
+            pid
+        };
 
         // Wait for container mount + pivot_root readiness
         let mut msg_buf = Vec::new();
@@ -701,7 +813,7 @@ impl ContainerRuntime {
             id: params.id,
             name: params.name.clone(),
             state: InstanceState::Running,
-            leader_pid: pid,
+            leader_pid,
             lane_a_uid,
             mem_controller_active: mem_active,
             image_path: params.image_path.clone(),
@@ -717,6 +829,8 @@ impl ContainerRuntime {
             sudo_policy: params.sudo_policy,
             sudo_token: params.sudo_token.clone(),
             proxy_url: validated_proxy_url,
+            power_profile: params.power_profile,
+            pid_ns_active: use_pid_ns,
             sudo_inflight: Arc::clone(&sudo_inflight),
             sudo_stop: Arc::clone(&sudo_stop),
             ov_upper_fd,
@@ -747,7 +861,7 @@ impl ContainerRuntime {
             state: InstanceState::Running,
             lane_a_uid,
             security_tier: self.probe.security_tier,
-            leader_pid: Some(pid),
+            leader_pid: Some(leader_pid),
             task_count: self.cgroups.list_pids(params.id).len(),
             memory_bytes: self.cgroups.memory_usage_bytes(params.id),
             overlay_active,
@@ -755,6 +869,8 @@ impl ContainerRuntime {
             xlorie_pid: None,
             gpu_mode_active: effective_gpu_mode,
             virgl_pid,
+            power_profile: params.power_profile,
+            pid_ns_active: use_pid_ns,
         })
     }
 
@@ -1157,6 +1273,17 @@ impl ContainerRuntime {
         Ok(())
     }
 
+    pub fn set_power_profile(&self, id: u32, profile: PowerProfile) -> Result<(), String> {
+        {
+            let mut guard = self.instances.lock().unwrap();
+            let inst = guard
+                .get_mut(&id)
+                .ok_or_else(|| format!("instance {id} is not running"))?;
+            inst.power_profile = profile;
+        }
+        self.cgroups.apply_power_profile(id, profile)
+    }
+
     pub fn stop_presenter(&self, id: u32) -> Result<(), String> {
         let old_pid = {
             let mut guard = self.instances.lock().unwrap();
@@ -1344,6 +1471,7 @@ impl ContainerRuntime {
             driver_icd,
             driver_has_dri_so,
             proxy_url,
+            pid_ns_active,
         ) = {
             let guard = self.instances.lock().unwrap();
             let inst = guard
@@ -1359,11 +1487,13 @@ impl ContainerRuntime {
                 inst.driver_icd_in_container.clone(),
                 inst.driver_has_dri_so,
                 inst.proxy_url.clone(),
+                inst.pid_ns_active,
             )
         };
 
         let mut merged_env: Vec<String> = extra_env.to_vec();
         merged_env.push("DISPLAY=:0".into());
+        merged_env.push(format!("AEGIS_PAGE_SIZE={}", self.probe.page_size));
         merged_env.push("AEGIS_AUDIO_SOCK=/run/aegis/host/pulse.sock".into());
         merged_env.push("AEGIS_DMABUF_SOCK=/run/aegis/host/dmabuf.sock".into());
         merged_env.push("MOZ_DISABLE_VAAPI=1".into());
@@ -1433,15 +1563,19 @@ impl ContainerRuntime {
             return spawn_via_l3_anchor(ctrl_fd, lane_b, argv, cwd, &merged_env, stdio_fds, set_ctty);
         }
 
-        // Snapshot existing host UID 0 PIDs BEFORE setns (for L1 static procfs PID bind-mask)
-        let host_root_pids = if lane_b && self.probe.security_tier == SecurityTier::L1Stock515 {
+        // Snapshot existing host UID 0 PIDs BEFORE setns (for L1 static procfs PID bind-mask; skipped under Tier 2 PID_NS!)
+        let host_root_pids = if !pid_ns_active
+            && lane_b
+            && self.probe.security_tier == SecurityTier::L1Stock515
+        {
             collect_host_uid0_pids(&self.cgroups.list_pids(id))
         } else {
             Vec::new()
         };
 
         // Socketpair to pass SECCOMP_RET_USER_NOTIF listener FD back to aegisd supervisor thread
-        let need_notif = lane_b
+        let need_notif = !pid_ns_active
+            && lane_b
             && matches!(
                 self.probe.security_tier,
                 SecurityTier::L1Stock515 | SecurityTier::L2LandlockFs
@@ -1503,6 +1637,7 @@ impl ContainerRuntime {
                 leader_pid,
                 lane_a_uid,
                 lane_b,
+                pid_ns_active,
                 &prepared,
                 stdio_fds,
                 set_ctty,
@@ -1631,6 +1766,7 @@ fn run_container_leader_child(
     params: &StartInstanceParams,
     effective_gpu_mode: GpuMode,
     lane_a_uid: u32,
+    use_pid_ns: bool,
     ready_fd: RawFd,
     l3_anchor_ctrl: Option<RawFd>,
     ov_fd_send: Option<RawFd>,
@@ -1919,7 +2055,29 @@ fn run_container_leader_child(
         return Ok(());
     }
 
-    // 9B. L1/L2 (GKI 5.15-6.6): drop directly into unprivileged Lane A aegis-init (zero elevated anchor in container!)
+    // 9B. Tier 2 (PID_NS active + opt-in systemd): boot native /sbin/init (systemd) as PID 1 when installed!
+    if use_pid_ns && params.enable_systemd {
+        let systemd_bin = if Path::new("/lib/systemd/systemd").exists() {
+            Some("/lib/systemd/systemd")
+        } else if Path::new("/sbin/init").exists() {
+            Some("/sbin/init")
+        } else {
+            None
+        };
+        if let Some(sb) = systemd_bin {
+            close_fds_from(3);
+            drop_to_lane_b()?;
+            if probe.landlock_abi >= 1 {
+                let _ = apply_container_landlock(probe.landlock_abi, probe.landlock_abi >= 6);
+            }
+            let _ = install_seccomp(SeccompProfile::LaneBL3Static);
+            let prog = CString::new(sb).unwrap();
+            let argv = [prog.as_ptr(), std::ptr::null()];
+            unsafe { libc::execv(prog.as_ptr(), argv.as_ptr()); }
+        }
+    }
+
+    // 9C. L1/L2 (GKI 5.15-6.6): drop directly into unprivileged Lane A aegis-init (zero elevated anchor in container!)
     close_fds_from(3);
     exec_lane_a_init(lane_a_uid)
 }
@@ -2126,6 +2284,7 @@ fn exec_child_in_container(
     leader_pid: i32,
     lane_a_uid: u32,
     lane_b: bool,
+    pid_ns_active: bool,
     prepared: &PreparedExec,
     stdio_fds: [RawFd; 3],
     set_ctty: bool,
@@ -2133,14 +2292,34 @@ fn exec_child_in_container(
     notif_send_fd: Option<RawFd>,
 ) -> String {
     if let Err(e) = (|| -> Result<(), String> {
-        // 1. Enter container Mount NS (+ UTS NS if supported)
+        // 1. Enter container Mount NS (+ UTS NS / Tier 2 PID NS if supported)
         enter_ns(leader_pid, "mnt", libc::CLONE_NEWNS)?;
         if probe.has_uts_ns {
             let _ = enter_ns(leader_pid, "uts", libc::CLONE_NEWUTS);
         }
+        if pid_ns_active {
+            enter_ns(leader_pid, "pid", libc::CLONE_NEWPID)?;
+            // Per pid_namespaces(7), setns(CLONE_NEWPID) applies to children -> fork once & forward exit code!
+            let gp = unsafe { libc::fork() };
+            if gp < 0 {
+                return Err("Tier 2 PID_NS inner fork failed".into());
+            }
+            if gp > 0 {
+                let mut st: libc::c_int = 0;
+                let _ = unsafe { libc::waitpid(gp, &mut st, 0) };
+                let code = if libc::WIFEXITED(st) {
+                    libc::WEXITSTATUS(st)
+                } else if libc::WIFSIGNALED(st) {
+                    128 + libc::WTERMSIG(st)
+                } else {
+                    1
+                };
+                unsafe { libc::_exit(code); }
+            }
+        }
 
         // 2. L1 (GKI 5.15) Lane B: fail-closed sub-Mount-NS RO procfs + static host UID 0 PID bind-masks!
-        if lane_b && probe.security_tier == SecurityTier::L1Stock515 {
+        if !pid_ns_active && lane_b && probe.security_tier == SecurityTier::L1Stock515 {
             if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
                 return Err(format!(
                     "fail-closed: L1 Lane B unshare(CLONE_NEWNS) failed: {}",

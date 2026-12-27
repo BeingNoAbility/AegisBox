@@ -8,7 +8,9 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.OutputStream
 import java.io.OutputStreamWriter
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -38,6 +40,8 @@ data class LiveInstanceStatus(
     val xloriePid: Int? = null,
     val gpuModeActive: String = "auto",
     val virglPid: Int? = null,
+    val powerProfile: String = "balanced",
+    val pidNsActive: Boolean = false,
 )
 
 class PtySession(
@@ -93,6 +97,7 @@ class DaemonClient(
 ) {
     private val executor = Executors.newCachedThreadPool()
     private val ptySeq = AtomicInteger(1)
+    private val backupSeq = AtomicInteger(1)
     private val rpcLock = Any()
     private val acceptLoopRunning = AtomicBoolean(false)
     private val loopGen = AtomicLong(0L)
@@ -355,6 +360,8 @@ class DaemonClient(
                 xloriePid = if (o.isNull("xlorie_pid")) null else o.optInt("xlorie_pid"),
                 gpuModeActive = o.optString("gpu_mode_active", "auto"),
                 virglPid = if (o.isNull("virgl_pid")) null else o.optInt("virgl_pid"),
+                powerProfile = o.optString("power_profile", "balanced"),
+                pidNsActive = o.optBoolean("pid_ns_active", false),
             )
         }
     }
@@ -403,6 +410,8 @@ class DaemonClient(
             .put("enable_gpu_passthrough", enableGpu)
             .put("gpu_mode", cfg.gpuMode)
             .put("sudo_policy", cfg.sudoPolicy)
+            .put("power_profile", cfg.powerProfile)
+            .put("enable_systemd", cfg.enableSystemd)
             .put("app_dns_port", dnsPort)
             .put("helper_bin_dir", context.applicationInfo.nativeLibraryDir)
         if (cfg.hasCheckpoint) {
@@ -438,6 +447,141 @@ class DaemonClient(
         val resp = sendRpc(req)
         if (resp.optString("status") != "ok") {
             throw IOException(resp.optString("message", "update_proxy_url failed"))
+        }
+    }
+
+    fun setPowerProfile(id: Int, profile: String) {
+        val resp = sendRpc(
+            JSONObject()
+                .put("op", "set_power_profile")
+                .put("id", id)
+                .put("profile", profile)
+        )
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "set_power_profile failed"))
+        }
+    }
+
+    /**
+     * Stream a stopped instance's sparse ext4 `rootfs.img` directly from `aegisd` into an Android SAF
+     * `OutputStream` as a `.abox` (`tar.zst` + `AGSP` sparse extents + SHA-256) with ZERO `/data` temp file!
+     */
+    fun exportBackupToStream(
+        cfg: InstanceConfig,
+        output: OutputStream,
+        onBytes: (Long) -> Unit = {},
+    ): JSONObject {
+        val sockPath = vault.newBackupSocketPath(backupSeq.getAndIncrement())
+        val token = vault.newSessionToken64()
+        val tokenBytes = token.toByteArray(Charsets.UTF_8)
+        val srv = UnixServerSocket(sockPath, 0b110_000_000 /* 0600 */)
+        val pumpFuture = executor.submit<Long> {
+            srv.accept(expectedPeerUid = 0).use { client ->
+                val peerTok = ByteArray(64)
+                client.readExact(peerTok)
+                if (!MessageDigest.isEqual(peerTok, tokenBytes)) {
+                    throw IOException("backup export mutual token mismatch")
+                }
+                client.outputStream.write(tokenBytes)
+                val buf = ByteArray(65536)
+                var total = 0L
+                var lastReport = 0L
+                while (true) {
+                    val n = client.inputStream.read(buf)
+                    if (n <= 0) break
+                    output.write(buf, 0, n)
+                    total += n
+                    val now = System.currentTimeMillis()
+                    if (now - lastReport >= 350L) {
+                        lastReport = now
+                        onBytes(total)
+                    }
+                }
+                output.flush()
+                onBytes(total)
+                total
+            }
+        }
+        try {
+            val req = JSONObject()
+                .put("op", "export_backup")
+                .put("id", cfg.id)
+                .put("image_path", cfg.imagePath)
+                .put("backup_sock_path", sockPath)
+                .put("token", token)
+                .put("name", cfg.name)
+                .put("distro", cfg.distro)
+                .put("size_gb", cfg.sizeGb)
+                .put("gpu_mode", cfg.gpuMode)
+                .put("sudo_policy", cfg.sudoPolicy)
+            val resp = sendRpc(req)
+            if (resp.optString("status") != "ok") {
+                pumpFuture.cancel(true)
+                throw IOException(resp.optString("message", "export_backup failed"))
+            }
+            pumpFuture.get(30, TimeUnit.SECONDS)
+            return resp.getJSONObject("backup_manifest")
+        } finally {
+            runCatching { srv.close() }
+            runCatching { File(sockPath).delete() }
+        }
+    }
+
+    /**
+     * Stream-restore a `.abox` archive directly from an Android SAF `InputStream` into an App-preallocated
+     * sparse `rootfs.img` (preserving App UID + `app_data_file` MCS label & F2FS holes).
+     */
+    fun importBackupFromStream(
+        imagePath: String,
+        input: InputStream,
+        onBytes: (Long) -> Unit = {},
+    ): JSONObject {
+        val sockPath = vault.newBackupSocketPath(backupSeq.getAndIncrement())
+        val token = vault.newSessionToken64()
+        val tokenBytes = token.toByteArray(Charsets.UTF_8)
+        val srv = UnixServerSocket(sockPath, 0b110_000_000 /* 0600 */)
+        val pumpFuture = executor.submit<Long> {
+            srv.accept(expectedPeerUid = 0).use { client ->
+                val peerTok = ByteArray(64)
+                client.readExact(peerTok)
+                if (!MessageDigest.isEqual(peerTok, tokenBytes)) {
+                    throw IOException("backup import mutual token mismatch")
+                }
+                client.outputStream.write(tokenBytes)
+                val buf = ByteArray(65536)
+                var total = 0L
+                var lastReport = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    client.outputStream.write(buf, 0, n)
+                    total += n
+                    val now = System.currentTimeMillis()
+                    if (now - lastReport >= 350L) {
+                        lastReport = now
+                        onBytes(total)
+                    }
+                }
+                onBytes(total)
+                total
+            }
+        }
+        try {
+            val req = JSONObject()
+                .put("op", "import_backup")
+                .put("image_path", imagePath)
+                .put("backup_sock_path", sockPath)
+                .put("token", token)
+            val resp = sendRpc(req)
+            if (resp.optString("status") != "ok") {
+                pumpFuture.cancel(true)
+                throw IOException(resp.optString("message", "import_backup failed"))
+            }
+            runCatching { pumpFuture.get(30, TimeUnit.SECONDS) }
+            return resp.getJSONObject("backup_manifest")
+        } finally {
+            runCatching { srv.close() }
+            runCatching { File(sockPath).delete() }
         }
     }
 

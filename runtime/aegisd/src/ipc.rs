@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use crate::backup::{export_abox_backup, import_abox_backup};
 use crate::container::{verify_peer_uid, ContainerRuntime};
 use crate::dns_fwd::DnsForwarder;
 use crate::storage::{
@@ -59,6 +60,16 @@ pub fn run_reverse_connect_loop(
     }
 }
 
+fn ok_msg(message: impl Into<String>) -> ControlResponse {
+    ControlResponse::Ok {
+        message: message.into(),
+        probe: None,
+        instances: None,
+        exec: None,
+        backup_manifest: None,
+    }
+}
+
 fn serve_connection(
     mut writer: UnixStream,
     expected_token: &str,
@@ -101,15 +112,7 @@ fn serve_connection(
                     match req {
                         ControlRequest::Auth { token } if constant_time_eq(&token, expected_token) => {
                             authenticated = true;
-                            let _ = send_resp(
-                                &mut writer,
-                                &ControlResponse::Ok {
-                                    message: "authenticated".into(),
-                                    probe: None,
-                                    instances: None,
-                                    exec: None,
-                                },
-                            );
+                            let _ = send_resp(&mut writer, &ok_msg("authenticated"));
                             continue;
                         }
                         _ => {
@@ -148,49 +151,31 @@ pub fn handle_request(
     shutdown: &Arc<AtomicBool>,
 ) -> ControlResponse {
     match req {
-        ControlRequest::Auth { .. } => ControlResponse::Ok {
-            message: "already authenticated".into(),
-            probe: None,
-            instances: None,
-            exec: None,
-        },
-        ControlRequest::Ping => ControlResponse::Ok {
-            message: "pong".into(),
-            probe: None,
-            instances: None,
-            exec: None,
-        },
+        ControlRequest::Auth { .. } => ok_msg("already authenticated"),
+        ControlRequest::Ping => ok_msg("pong"),
         ControlRequest::Probe => ControlResponse::Ok {
             message: "ok".into(),
             probe: Some(runtime.probe.clone()),
             instances: None,
             exec: None,
+            backup_manifest: None,
         },
         ControlRequest::ListInstances => ControlResponse::Ok {
             message: "ok".into(),
             probe: None,
             instances: Some(runtime.list_instances()),
             exec: None,
+            backup_manifest: None,
         },
         ControlRequest::UpdateDnsPort { port } => {
             if let Some(d) = dns {
                 d.update_app_port(port);
             }
-            ControlResponse::Ok {
-                message: format!("dns port updated to {port}"),
-                probe: None,
-                instances: None,
-                exec: None,
-            }
+            ok_msg(format!("dns port updated to {port}"))
         }
         ControlRequest::FormatExt4 { image_path, label } => {
             match format_ext4_image(&image_path, &label) {
-                Ok(()) => ControlResponse::Ok {
-                    message: "formatted ext4 -b 4096".into(),
-                    probe: None,
-                    instances: None,
-                    exec: None,
-                },
+                Ok(()) => ok_msg("formatted ext4 -b 4096"),
                 Err(e) => ControlResponse::Err {
                     code: "FORMAT_ERR".into(),
                     message: e,
@@ -203,12 +188,7 @@ pub fn handle_request(
             inst_id,
             username,
         } => match extract_rootfs_into_image(&image_path, &tar_path, inst_id, &username) {
-            Ok(()) => ControlResponse::Ok {
-                message: "extracted rootfs".into(),
-                probe: None,
-                instances: None,
-                exec: None,
-            },
+            Ok(()) => ok_msg("extracted rootfs"),
             Err(e) => ControlResponse::Err {
                 code: "EXTRACT_ERR".into(),
                 message: e,
@@ -237,6 +217,7 @@ pub fn handle_request(
                     probe: None,
                     instances: Some(vec![summary]),
                     exec: None,
+                    backup_manifest: None,
                 },
                 Err(e) => ControlResponse::Err {
                     code: "START_ERR".into(),
@@ -245,48 +226,28 @@ pub fn handle_request(
             }
         }
         ControlRequest::StopInstance { id } => match runtime.stop_instance(id, 2500) {
-            Ok(()) => ControlResponse::Ok {
-                message: "stopped".into(),
-                probe: None,
-                instances: None,
-                exec: None,
-            },
+            Ok(()) => ok_msg("stopped"),
             Err(e) => ControlResponse::Err {
                 code: "STOP_ERR".into(),
                 message: e,
             },
         },
         ControlRequest::FreezeInstance { id } => match runtime.freeze_instance(id) {
-            Ok(()) => ControlResponse::Ok {
-                message: "frozen".into(),
-                probe: None,
-                instances: None,
-                exec: None,
-            },
+            Ok(()) => ok_msg("frozen"),
             Err(e) => ControlResponse::Err {
                 code: "FREEZE_ERR".into(),
                 message: e,
             },
         },
         ControlRequest::ThawInstance { id } => match runtime.thaw_instance(id) {
-            Ok(()) => ControlResponse::Ok {
-                message: "thawed".into(),
-                probe: None,
-                instances: None,
-                exec: None,
-            },
+            Ok(()) => ok_msg("thawed"),
             Err(e) => ControlResponse::Err {
                 code: "THAW_ERR".into(),
                 message: e,
             },
         },
         ControlRequest::TrimInstance { id } => match runtime.trim_instance(id) {
-            Ok(trimmed) => ControlResponse::Ok {
-                message: format!("trimmed {trimmed} bytes"),
-                probe: None,
-                instances: None,
-                exec: None,
-            },
+            Ok(trimmed) => ok_msg(format!("trimmed {trimmed} bytes")),
             Err(e) => ControlResponse::Err {
                 code: "TRIM_ERR".into(),
                 message: e,
@@ -303,6 +264,7 @@ pub fn handle_request(
                 probe: None,
                 instances: None,
                 exec: Some(exec),
+                backup_manifest: None,
             },
             Err(e) => ControlResponse::Err {
                 code: "EXEC_ERR".into(),
@@ -316,12 +278,7 @@ pub fn handle_request(
             rows,
             shell,
         } => match runtime.open_pty(id, pty_socket_path, cols, rows, shell) {
-            Ok(()) => ControlResponse::Ok {
-                message: "pty attached".into(),
-                probe: None,
-                instances: None,
-                exec: None,
-            },
+            Ok(()) => ok_msg("pty attached"),
             Err(e) => ControlResponse::Err {
                 code: "PTY_ERR".into(),
                 message: e,
@@ -329,12 +286,7 @@ pub fn handle_request(
         },
         ControlRequest::CreateCheckpoint { delta_path, label } => {
             match prepare_overlay_delta(&delta_path, &label) {
-                Ok(()) => ControlResponse::Ok {
-                    message: "checkpoint delta.img initialized".into(),
-                    probe: None,
-                    instances: None,
-                    exec: None,
-                },
+                Ok(()) => ok_msg("checkpoint delta.img initialized"),
                 Err(e) => ControlResponse::Err {
                     code: "CHECKPOINT_ERR".into(),
                     message: e,
@@ -350,12 +302,7 @@ pub fn handle_request(
                 let _ = runtime.stop_instance(id, 2500);
             }
             match commit_overlay_delta(&image_path, &delta_path) {
-                Ok(()) => ControlResponse::Ok {
-                    message: "checkpoint committed cleanly to base.img".into(),
-                    probe: None,
-                    instances: None,
-                    exec: None,
-                },
+                Ok(()) => ok_msg("checkpoint committed cleanly to base.img"),
                 Err(e) => ControlResponse::Err {
                     code: "COMMIT_ERR".into(),
                     message: e,
@@ -367,12 +314,7 @@ pub fn handle_request(
             host_src_path,
             guest_filename,
         } => match runtime.copy_exchange_file(id, &host_src_path, &guest_filename) {
-            Ok(guest_path) => ControlResponse::Ok {
-                message: format!("copied to {guest_path}"),
-                probe: None,
-                instances: None,
-                exec: None,
-            },
+            Ok(guest_path) => ok_msg(format!("copied to {guest_path}")),
             Err(e) => ControlResponse::Err {
                 code: "EXCHANGE_ERR".into(),
                 message: e,
@@ -407,25 +349,15 @@ pub fn handle_request(
                 test_pattern,
                 refresh_hz.unwrap_or(60),
             ) {
-            Ok(pid) => ControlResponse::Ok {
-                message: format!("presenter started (pid={pid})"),
-                probe: None,
-                instances: None,
-                exec: None,
-            },
-            Err(e) => ControlResponse::Err {
-                code: "PRESENTER_ERR".into(),
-                message: e,
-            },
+                Ok(pid) => ok_msg(format!("presenter started (pid={pid})")),
+                Err(e) => ControlResponse::Err {
+                    code: "PRESENTER_ERR".into(),
+                    message: e,
+                },
             }
         }
         ControlRequest::StopPresenter { id } => match runtime.stop_presenter(id) {
-            Ok(()) => ControlResponse::Ok {
-                message: "presenter stopped".into(),
-                probe: None,
-                instances: None,
-                exec: None,
-            },
+            Ok(()) => ok_msg("presenter stopped"),
             Err(e) => ControlResponse::Err {
                 code: "PRESENTER_ERR".into(),
                 message: e,
@@ -433,14 +365,97 @@ pub fn handle_request(
         },
         ControlRequest::UpdateProxyUrl { id, proxy_url } => {
             match runtime.update_proxy_url(id, proxy_url) {
-                Ok(()) => ControlResponse::Ok {
-                    message: "proxy updated".into(),
+                Ok(()) => ok_msg("proxy updated"),
+                Err(e) => ControlResponse::Err {
+                    code: "PROXY_ERR".into(),
+                    message: e,
+                },
+            }
+        }
+        ControlRequest::SetPowerProfile { id, profile } => {
+            match runtime.set_power_profile(id, profile) {
+                Ok(()) => ok_msg(format!("power profile set to {profile:?}")),
+                Err(e) => ControlResponse::Err {
+                    code: "POWER_ERR".into(),
+                    message: e,
+                },
+            }
+        }
+        ControlRequest::ExportBackup {
+            id,
+            image_path,
+            backup_sock_path,
+            token,
+            name,
+            distro,
+            size_gb,
+            gpu_mode,
+            sudo_policy,
+        } => {
+            if runtime.is_running(id) || runtime.is_image_in_use(&image_path) {
+                return ControlResponse::Err {
+                    code: "BACKUP_ERR".into(),
+                    message: format!("instance {id} / image must be stopped before .abox backup export"),
+                };
+            }
+            match export_abox_backup(
+                &runtime.app_data_dir,
+                runtime.expected_app_uid,
+                &runtime.probe.arch,
+                runtime.probe.page_size,
+                &image_path,
+                &backup_sock_path,
+                &token,
+                &name,
+                &distro,
+                size_gb,
+                gpu_mode,
+                sudo_policy,
+            ) {
+                Ok(manifest) => ControlResponse::Ok {
+                    message: format!(
+                        "exported .abox backup (sha256={}...)",
+                        &manifest.rootfs_sha256[..manifest.rootfs_sha256.len().min(12)]
+                    ),
                     probe: None,
                     instances: None,
                     exec: None,
+                    backup_manifest: Some(manifest),
                 },
                 Err(e) => ControlResponse::Err {
-                    code: "PROXY_ERR".into(),
+                    code: "BACKUP_ERR".into(),
+                    message: e,
+                },
+            }
+        }
+        ControlRequest::ImportBackup {
+            image_path,
+            backup_sock_path,
+            token,
+        } => {
+            if runtime.is_image_in_use(&image_path) {
+                return ControlResponse::Err {
+                    code: "BACKUP_ERR".into(),
+                    message: "cannot import .abox over an actively mounted instance image".into(),
+                };
+            }
+            match import_abox_backup(
+                &runtime.app_data_dir,
+                runtime.expected_app_uid,
+                &runtime.probe.arch,
+                &image_path,
+                &backup_sock_path,
+                &token,
+            ) {
+                Ok(manifest) => ControlResponse::Ok {
+                    message: format!("imported .abox backup '{}'", manifest.name),
+                    probe: None,
+                    instances: None,
+                    exec: None,
+                    backup_manifest: Some(manifest),
+                },
+                Err(e) => ControlResponse::Err {
+                    code: "BACKUP_ERR".into(),
                     message: e,
                 },
             }
@@ -449,12 +464,7 @@ pub fn handle_request(
             runtime.stop_all(2500);
             runtime.cgroups.cleanup_all_root_slices();
             shutdown.store(true, Ordering::SeqCst);
-            ControlResponse::Ok {
-                message: "daemon shutting down cleanly".into(),
-                probe: None,
-                instances: None,
-                exec: None,
-            }
+            ok_msg("daemon shutting down cleanly")
         }
     }
 }

@@ -15,6 +15,15 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.zip.ZipInputStream
 
+data class DistroSpec(
+    val id: String,
+    val displayName: String,
+    val defaultInstanceName: String,
+    val approxSizeMb: Int,
+    val page16kReady: Boolean,
+    val description: String,
+)
+
 data class InstanceConfig(
     val id: Int,
     val name: String,
@@ -27,6 +36,9 @@ data class InstanceConfig(
     val gpuMode: String = "auto",
     val driverProfile: String = "",
     val sudoPolicy: String = "passwordless",
+    val powerProfile: String = "balanced",
+    val autoStart: Boolean = false,
+    val enableSystemd: Boolean = false,
 )
 
 /**
@@ -38,11 +50,61 @@ class VaultManager(private val context: Context) {
     companion object {
         private const val MAX_DRIVER_ZIP_ENTRIES = 32
         private const val MAX_DRIVER_ZIP_BYTES = 64L * 1024L * 1024L // 64 MiB uncompressed cap
+        private const val LXC_SIMPLESTREAMS_URL = "https://images.linuxcontainers.org/streams/v1/images.json"
+
+        val DISTRO_CATALOG: List<DistroSpec> = listOf(
+            DistroSpec(
+                id = "alpine_3_21",
+                displayName = "Alpine Linux 3.21.3",
+                defaultInstanceName = "alpine-host",
+                approxSizeMb = 4,
+                page16kReady = false,
+                description = "Ultra-lightweight musl base (~3.5 MB, apk, fastest bring-up)",
+            ),
+            DistroSpec(
+                id = "ubuntu_24_04",
+                displayName = "Ubuntu 24.04.5 LTS",
+                defaultInstanceName = "ubuntu-2404",
+                approxSizeMb = 30,
+                page16kReady = true,
+                description = "Official Canonical Noble Base (glibc 2.39, apt, 16KB-ready)",
+            ),
+            DistroSpec(
+                id = "debian_13_trixie",
+                displayName = "Debian 13 Trixie",
+                defaultInstanceName = "debian-trixie",
+                approxSizeMb = 86,
+                page16kReady = true,
+                description = "Official LinuxContainers Debian 13 (glibc 2.41, apt, 16KB-ready)",
+            ),
+            DistroSpec(
+                id = "debian_12_bookworm",
+                displayName = "Debian 12 Bookworm",
+                defaultInstanceName = "debian-bookworm",
+                approxSizeMb = 90,
+                page16kReady = false,
+                description = "Stable Debian 12 LTS rootfs (glibc 2.36, apt)",
+            ),
+            DistroSpec(
+                id = "arch_linux",
+                displayName = "Arch Linux",
+                defaultInstanceName = "arch-host",
+                approxSizeMb = 171,
+                page16kReady = true,
+                description = "Rolling Arch Linux rootfs (pacman, latest Mesa/Turnip, 16KB-ready)",
+            ),
+        )
 
         // Official Alpine Linux 3.21.3 minirootfs SHA-256 digests (verified live from dl-cdn.alpinelinux.org)
         private val ALPINE_3_21_3_SHA256 = mapOf(
             "aarch64" to "ead8a4b37867bd19e7417dd078748e2312c0aea364403d96758d63ea8ff261ea",
             "x86_64" to "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239",
+        )
+
+        // Official Ubuntu 24.04.5 LTS Base SHA-256 digests (verified live from cdimage.ubuntu.com SHA256SUMS)
+        private val UBUNTU_24_04_5_SHA256 = mapOf(
+            "aarch64" to "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2",
+            "x86_64" to "e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86",
         )
     }
 
@@ -52,12 +114,16 @@ class VaultManager(private val context: Context) {
     val cacheRoot: File = File(vaultRoot, "cache").apply { mkdirs() }
     val runRoot: File = File(context.cacheDir, "run").apply { mkdirs() }
     private val manifestFile: File = File(vaultRoot, "instances.json")
+    private val settingsFile: File = File(vaultRoot, "settings.json")
+    private val bootGuardFile: File = File(vaultRoot, "boot_guard.json")
 
     fun controlSocketPath(): String = File(runRoot, "ctrl.sock").absolutePath
 
     fun instanceSocketDir(id: Int): File = File(runRoot, "ct_$id").apply { mkdirs() }
 
     fun newPtySocketPath(seq: Int): String = File(runRoot, "pty_$seq.sock").absolutePath
+
+    fun newBackupSocketPath(seq: Int): String = File(runRoot, "backup_$seq.sock").absolutePath
 
     fun displaySocketPath(id: Int): String = File(instanceSocketDir(id), "display.sock").absolutePath
 
@@ -89,6 +155,94 @@ class VaultManager(private val context: Context) {
         }
     }
 
+    private fun atomicWriteText(target: File, text: String) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        FileOutputStream(tmp).use { fos ->
+            fos.write(text.toByteArray(Charsets.UTF_8))
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    /* ==================== Global Settings & 2-Strike Boot Circuit Breaker ==================== */
+
+    @Synchronized
+    private fun loadSettingsJson(): JSONObject {
+        if (!settingsFile.exists()) return JSONObject()
+        return runCatching { JSONObject(settingsFile.readText()) }.getOrElse { JSONObject() }
+    }
+
+    @Synchronized
+    private fun saveSettingsJson(obj: JSONObject) {
+        atomicWriteText(settingsFile, obj.toString(2))
+    }
+
+    fun getScreenOffFreezeDelaySec(): Int = loadSettingsJson().optInt("screenOffFreezeDelaySec", 60)
+
+    fun setScreenOffFreezeDelaySec(sec: Int) {
+        val obj = loadSettingsJson()
+        obj.put("screenOffFreezeDelaySec", sec)
+        saveSettingsJson(obj)
+    }
+
+    fun isBootAutoStartGlobalEnabled(): Boolean = loadSettingsJson().optBoolean("bootAutoStartEnabled", false)
+
+    fun setBootAutoStartGlobalEnabled(enabled: Boolean) {
+        val obj = loadSettingsJson()
+        obj.put("bootAutoStartEnabled", enabled)
+        saveSettingsJson(obj)
+    }
+
+    @Synchronized
+    private fun loadBootGuardJson(): JSONObject {
+        if (!bootGuardFile.exists()) return JSONObject()
+        return runCatching { JSONObject(bootGuardFile.readText()) }.getOrElse { JSONObject() }
+    }
+
+    /**
+     * Records a boot auto-start attempt. If 2 consecutive attempts occur without `markBootHealthy()`,
+     * the 2-strike circuit breaker trips and disables boot auto-start automatically to prevent crash loops.
+     */
+    @Synchronized
+    fun recordBootAttempt(): Int {
+        val obj = loadBootGuardJson()
+        val attempts = obj.optInt("consecutiveUnconfirmed", 0) + 1
+        obj.put("consecutiveUnconfirmed", attempts)
+        obj.put("lastAttemptMs", System.currentTimeMillis())
+        if (attempts >= 2) {
+            obj.put("tripped", true)
+            setBootAutoStartGlobalEnabled(false)
+        }
+        atomicWriteText(bootGuardFile, obj.toString(2))
+        return attempts
+    }
+
+    @Synchronized
+    fun markBootHealthy() {
+        val obj = loadBootGuardJson()
+        obj.put("consecutiveUnconfirmed", 0)
+        obj.put("tripped", false)
+        obj.put("lastHealthyMs", System.currentTimeMillis())
+        atomicWriteText(bootGuardFile, obj.toString(2))
+    }
+
+    fun isBootCircuitBreakerTripped(): Boolean = loadBootGuardJson().optBoolean("tripped", false)
+
+    @Synchronized
+    fun resetBootCircuitBreaker() {
+        val obj = JSONObject()
+            .put("consecutiveUnconfirmed", 0)
+            .put("tripped", false)
+        atomicWriteText(bootGuardFile, obj.toString(2))
+    }
+
+    /* ==================== Instance Manifest Management ==================== */
+
     fun listConfigs(): List<InstanceConfig> {
         if (!manifestFile.exists()) return emptyList()
         return try {
@@ -109,6 +263,9 @@ class VaultManager(private val context: Context) {
                     gpuMode = o.optString("gpuMode", "auto"),
                     driverProfile = o.optString("driverProfile", ""),
                     sudoPolicy = o.optString("sudoPolicy", "passwordless"),
+                    powerProfile = o.optString("powerProfile", "balanced"),
+                    autoStart = o.optBoolean("autoStart", false),
+                    enableSystemd = o.optBoolean("enableSystemd", false),
                 )
             }
         } catch (_: Exception) {
@@ -129,20 +286,14 @@ class VaultManager(private val context: Context) {
                     put("gpuMode", c.gpuMode)
                     put("driverProfile", c.driverProfile)
                     put("sudoPolicy", c.sudoPolicy)
+                    put("powerProfile", c.powerProfile)
+                    put("autoStart", c.autoStart)
+                    put("enableSystemd", c.enableSystemd)
                 }
             )
         }
         // Atomic write: temp file -> fsync -> rename so mid-crash power loss never truncates instances.json!
-        val tmp = File(vaultRoot, "instances.json.tmp")
-        FileOutputStream(tmp).use { fos ->
-            fos.write(arr.toString(2).toByteArray(Charsets.UTF_8))
-            fos.flush()
-            runCatching { fos.fd.sync() }
-        }
-        if (!tmp.renameTo(manifestFile)) {
-            tmp.copyTo(manifestFile, overwrite = true)
-            tmp.delete()
-        }
+        atomicWriteText(manifestFile, arr.toString(2))
     }
 
     fun updateInstanceGpu(id: Int, gpuMode: String, driverProfile: String) {
@@ -158,6 +309,29 @@ class VaultManager(private val context: Context) {
         }
         saveConfigs(updated)
     }
+
+    fun updateInstancePowerProfile(id: Int, powerProfile: String) {
+        val updated = listConfigs().map { cfg ->
+            if (cfg.id == id) cfg.copy(powerProfile = powerProfile) else cfg
+        }
+        saveConfigs(updated)
+    }
+
+    fun updateInstanceAutoStart(id: Int, autoStart: Boolean) {
+        val updated = listConfigs().map { cfg ->
+            if (cfg.id == id) cfg.copy(autoStart = autoStart) else cfg
+        }
+        saveConfigs(updated)
+    }
+
+    fun updateInstanceSystemd(id: Int, enableSystemd: Boolean) {
+        val updated = listConfigs().map { cfg ->
+            if (cfg.id == id) cfg.copy(enableSystemd = enableSystemd) else cfg
+        }
+        saveConfigs(updated)
+    }
+
+    /* ==================== External GPU Driver Profiles ==================== */
 
     fun listDriverProfiles(): List<String> =
         driversRoot.listFiles()
@@ -276,9 +450,12 @@ class VaultManager(private val context: Context) {
         saveConfigs(updated)
     }
 
+    /* ==================== Sparse Image Allocation & Restore Staging ==================== */
+
     /**
      * Create a new instance entry and sparsely pre-size `rootfs.img` from the unprivileged App process!
      */
+    @Synchronized
     fun allocateSparseInstance(name: String, distro: String, sizeGb: Int): InstanceConfig {
         val existing = listConfigs()
         val nextId = (existing.maxOfOrNull { it.id } ?: 0) + 1
@@ -302,6 +479,54 @@ class VaultManager(private val context: Context) {
         )
         saveConfigs(existing + cfg)
         return cfg
+    }
+
+    /**
+     * Pre-allocates an App-owned sparse `rootfs.img` slot for streaming `.abox` restore WITHOUT adding
+     * it to `instances.json` yet — call `commitRestoredSlot` on success or `discardRestoreSlot` on error!
+     */
+    @Synchronized
+    fun prepareRestoreSlot(): Pair<Int, File> {
+        val existing = listConfigs()
+        var nextId = (existing.maxOfOrNull { it.id } ?: 0) + 1
+        while (File(instancesRoot, "inst_$nextId").exists()) {
+            nextId++
+        }
+        val instDir = File(instancesRoot, "inst_$nextId").apply { mkdirs() }
+        val imgFile = File(instDir, "rootfs.img")
+        RandomAccessFile(imgFile, "rw").use { raf ->
+            raf.setLength(4096L)
+        }
+        return nextId to imgFile
+    }
+
+    @Synchronized
+    fun commitRestoredSlot(id: Int, manifest: JSONObject): InstanceConfig {
+        val existing = listConfigs()
+        val imgFile = File(instancesRoot, "inst_$id/rootfs.img")
+        val logicalGb = ((manifest.optLong("rootfs_logical_bytes", 4L * 1024L * 1024L * 1024L) +
+            (1024L * 1024L * 1024L - 1)) / (1024L * 1024L * 1024L)).toInt().coerceAtLeast(1)
+        val rawName = manifest.optString("name", "restored-$id").ifBlank { "restored-$id" }
+        val uniqueName = if (existing.any { it.name == rawName }) "${rawName}-restored-$id" else rawName
+        val cfg = InstanceConfig(
+            id = id,
+            name = uniqueName,
+            distro = manifest.optString("distro", "Restored Linux"),
+            sizeGb = manifest.optInt("size_gb", logicalGb).coerceAtLeast(1),
+            imagePath = imgFile.absolutePath,
+            deltaImagePath = deltaImageFile(id).absolutePath,
+            hasCheckpoint = false,
+            hostSocketDir = instanceSocketDir(id).absolutePath,
+            gpuMode = manifest.optString("gpu_mode", "auto"),
+            sudoPolicy = manifest.optString("sudo_policy", "passwordless"),
+        )
+        saveConfigs(existing + cfg)
+        return cfg
+    }
+
+    fun discardRestoreSlot(id: Int) {
+        File(instancesRoot, "inst_$id").deleteRecursively()
+        File(runRoot, "ct_$id").deleteRecursively()
     }
 
     /** Allocate App-owned sparse OverlayFS delta.img (native App UID + app_data_file MCS label). */
@@ -336,9 +561,11 @@ class VaultManager(private val context: Context) {
         runRoot.mkdirs()
     }
 
+    /* ==================== Multi-Distro Verified HTTPS Downloads ==================== */
+
     private fun sha256Hex(file: File): String {
         val md = MessageDigest.getInstance("SHA-256")
-        val buf = ByteArray(16384)
+        val buf = ByteArray(32768)
         file.inputStream().use { inp ->
             while (true) {
                 val n = inp.read(buf)
@@ -349,56 +576,174 @@ class VaultManager(private val context: Context) {
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
-    /**
-     * Download & SHA-256-verify official Alpine Linux 3.21.3 minirootfs for the native kernel ABI (aarch64/x86_64).
-     */
-    fun ensureAlpineMiniRootfs(onProgress: (String) -> Unit): File {
-        val arch = deviceArch()
-        val fileName = "alpine-minirootfs-3.21.3-$arch.tar.gz"
-        val expectedSha = ALPINE_3_21_3_SHA256[arch]
-            ?: throw IllegalStateException("Unsupported arch for Alpine 3.21.3: $arch")
+    private fun downloadVerifiedFile(
+        urlStr: String,
+        fileName: String,
+        expectedSha256: String,
+        label: String,
+        onProgress: (String) -> Unit,
+    ): File {
         val outFile = File(cacheRoot, fileName)
         if (outFile.exists() && outFile.length() > 1_000_000L) {
-            if (sha256Hex(outFile).equals(expectedSha, ignoreCase = true)) {
+            if (sha256Hex(outFile).equals(expectedSha256, ignoreCase = true)) {
                 onProgress("Using SHA-256 verified cached $fileName")
                 return outFile
             }
             outFile.delete()
         }
-        val urlStr = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/$arch/$fileName"
-        onProgress("Downloading $fileName ($arch)...")
+
         val tmpFile = File(cacheRoot, "$fileName.part")
+        onProgress("Downloading $label...")
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 30_000
+            connectTimeout = 20_000
+            readTimeout = 60_000
             instanceFollowRedirects = true
         }
         try {
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("HTTP ${conn.responseCode} downloading $urlStr")
             }
+            val contentLength = conn.contentLengthLong
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(65536)
+            var downloaded = 0L
+            var lastReportMs = 0L
             conn.inputStream.use { inp ->
                 tmpFile.outputStream().use { out ->
-                    inp.copyTo(out)
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        md.update(buf, 0, n)
+                        downloaded += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastReportMs >= 400L) {
+                            lastReportMs = now
+                            val mb = downloaded / (1024.0 * 1024.0)
+                            if (contentLength > 0L) {
+                                val pct = ((downloaded * 100L) / contentLength).coerceIn(0, 100)
+                                val totMb = contentLength / (1024.0 * 1024.0)
+                                onProgress(
+                                    String.format(
+                                        java.util.Locale.US,
+                                        "Downloading %s: %d%% (%.1f / %.1f MB)",
+                                        label,
+                                        pct,
+                                        mb,
+                                        totMb
+                                    )
+                                )
+                            } else {
+                                onProgress(
+                                    String.format(java.util.Locale.US, "Downloading %s: %.1f MB", label, mb)
+                                )
+                            }
+                        }
+                    }
                 }
             }
-            val actualSha = sha256Hex(tmpFile)
-            if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+            val actualSha = md.digest().joinToString("") { "%02x".format(it) }
+            if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
                 tmpFile.delete()
                 throw SecurityException(
-                    "SHA-256 verification failed for $fileName (expected=$expectedSha, got=$actualSha)"
+                    "SHA-256 verification failed for $fileName (expected=$expectedSha256, got=$actualSha)"
                 )
             }
             if (!tmpFile.renameTo(outFile)) {
                 tmpFile.copyTo(outFile, overwrite = true)
                 tmpFile.delete()
             }
-            onProgress("Verified SHA-256 for $fileName (${outFile.length() / 1024} KB)")
+            onProgress("Verified SHA-256 for $label (${outFile.length() / (1024 * 1024)} MB)")
             return outFile
         } finally {
             conn.disconnect()
         }
     }
+
+    /**
+     * Resolve latest official LinuxContainers SimpleStreams `.tar.xz` URL & SHA-256 over HTTPS
+     * for Debian 13 Trixie, Debian 12 Bookworm, or Arch Linux.
+     */
+    private fun resolveLxcSimpleStreams(
+        productKey: String,
+        onProgress: (String) -> Unit,
+    ): Triple<String, String, String> {
+        onProgress("Querying official LinuxContainers SimpleStreams index...")
+        val conn = (URL(LXC_SIMPLESTREAMS_URL).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 20_000
+            readTimeout = 30_000
+            instanceFollowRedirects = true
+        }
+        val body = try {
+            if (conn.responseCode !in 200..299) {
+                throw IllegalStateException("HTTP ${conn.responseCode} fetching SimpleStreams index")
+            }
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+
+        val root = JSONObject(body)
+        val products = root.getJSONObject("products")
+        val prod = products.optJSONObject(productKey)
+            ?: throw IllegalStateException("Product '$productKey' not found in LinuxContainers index")
+        val versions = prod.getJSONObject("versions")
+        val latestVer = versions.keys().asSequence().sorted().lastOrNull()
+            ?: throw IllegalStateException("No builds available for $productKey")
+        val items = versions.getJSONObject(latestVer).getJSONObject("items")
+        val rootfsItem = items.optJSONObject("root.tar.xz")
+            ?: throw IllegalStateException("root.tar.xz missing for $productKey/$latestVer")
+        val relPath = rootfsItem.getString("path")
+        val sha256 = rootfsItem.getString("sha256")
+        val url = "https://images.linuxcontainers.org/$relPath"
+        val safeName = "${productKey.replace(':', '_')}_${latestVer.replace(':', '_')}_rootfs.tar.xz"
+        return Triple(url, safeName, sha256)
+    }
+
+    /**
+     * Download & SHA-256-verify any supported official distro in [DISTRO_CATALOG] for the native kernel ABI.
+     */
+    fun downloadAndVerifyDistro(distroId: String, onProgress: (String) -> Unit): Pair<DistroSpec, File> {
+        val spec = DISTRO_CATALOG.firstOrNull { it.id == distroId }
+            ?: throw IllegalArgumentException("Unknown distro id: $distroId")
+        val arch = deviceArch()
+        val debArch = if (arch == "aarch64") "arm64" else "amd64"
+
+        val file = when (distroId) {
+            "alpine_3_21" -> {
+                val fileName = "alpine-minirootfs-3.21.3-$arch.tar.gz"
+                val sha = ALPINE_3_21_3_SHA256[arch]
+                    ?: throw IllegalStateException("Unsupported arch for Alpine: $arch")
+                val url = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/$arch/$fileName"
+                downloadVerifiedFile(url, fileName, sha, spec.displayName, onProgress)
+            }
+            "ubuntu_24_04" -> {
+                val fileName = "ubuntu-base-24.04.5-base-$debArch.tar.gz"
+                val sha = UBUNTU_24_04_5_SHA256[arch]
+                    ?: throw IllegalStateException("Unsupported arch for Ubuntu 24.04: $arch")
+                val url = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/$fileName"
+                downloadVerifiedFile(url, fileName, sha, spec.displayName, onProgress)
+            }
+            "debian_13_trixie" -> {
+                val (url, fileName, sha) = resolveLxcSimpleStreams("debian:trixie:$debArch:default", onProgress)
+                downloadVerifiedFile(url, fileName, sha, spec.displayName, onProgress)
+            }
+            "debian_12_bookworm" -> {
+                val (url, fileName, sha) = resolveLxcSimpleStreams("debian:bookworm:$debArch:default", onProgress)
+                downloadVerifiedFile(url, fileName, sha, spec.displayName, onProgress)
+            }
+            "arch_linux" -> {
+                val (url, fileName, sha) = resolveLxcSimpleStreams("archlinux:current:$debArch:default", onProgress)
+                downloadVerifiedFile(url, fileName, sha, spec.displayName, onProgress)
+            }
+            else -> throw IllegalArgumentException("Unsupported distro: $distroId")
+        }
+        return spec to file
+    }
+
+    /** Backwards-compatible helper for Quick Alpine button & UI automation. */
+    fun ensureAlpineMiniRootfs(onProgress: (String) -> Unit): File =
+        downloadAndVerifyDistro("alpine_3_21", onProgress).second
 
     fun copySafTarballToCache(input: InputStream, nameHint: String): File {
         val safe = nameHint.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "imported_rootfs.tar.gz" }

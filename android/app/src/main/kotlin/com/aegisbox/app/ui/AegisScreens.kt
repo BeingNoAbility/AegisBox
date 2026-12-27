@@ -39,6 +39,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -51,8 +52,10 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.darkColorScheme
@@ -61,6 +64,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -79,6 +83,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.aegisbox.app.core.InstanceConfig
 import com.aegisbox.app.core.LiveInstanceStatus
 import com.aegisbox.app.core.NativeDisplayBridge
+import com.aegisbox.app.core.VaultManager
 
 private val BgDark = Color(0xFF0B0F14)
 private val CardDark = Color(0xFF131A24)
@@ -107,6 +112,8 @@ fun AegisBoxRoot(vm: AegisViewModel) {
     val state by vm.state.collectAsState()
     val context = LocalContext.current
     var exchangeTargetInstId by remember { mutableStateOf<Int?>(null) }
+    var backupExportTarget by remember { mutableStateOf<InstanceConfig?>(null) }
+    var showDeployDialog by remember { mutableStateOf(false) }
 
     val safTarPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -127,6 +134,29 @@ fun AegisBoxRoot(vm: AegisViewModel) {
         if (uri != null) vm.importDriverOverlayViaSaf(uri)
     }
 
+    val safExportAboxPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val cfg = backupExportTarget
+        if (uri != null && cfg != null) vm.exportBackupViaSaf(cfg, uri)
+    }
+
+    val safImportAboxPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) vm.importBackupViaSaf(uri)
+    }
+
+    if (showDeployDialog) {
+        DeployDistroDialog(
+            onDismiss = { showDeployDialog = false },
+            onDeploy = { distroId, name, sizeGb ->
+                showDeployDialog = false
+                vm.deployDistro(distroId, name, sizeGb)
+            },
+        )
+    }
+
     MaterialTheme(colorScheme = AegisColorScheme) {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
@@ -143,7 +173,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                                 fontSize = 19.sp
                             )
                             Text(
-                                "Zero-Kernel-Invasion Hardened Linux Host · M2.5",
+                                "Zero-Kernel-Invasion Hardened Linux Host · v1.0 GA",
                                 color = TextSecondary,
                                 fontSize = 11.sp
                             )
@@ -206,7 +236,9 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         onConnect = { vm.connectDaemon() },
                         onRefresh = { vm.refreshDaemonState() },
                         onCycleVpnProxy = { vm.cycleVpnProxyMode() },
+                        onOpenDeployDistro = { showDeployDialog = true },
                         onQuickAlpine = { vm.quickDeployAlpine() },
+                        onImportAbox = { safImportAboxPicker.launch(arrayOf("*/*")) },
                         onSafImport = { safTarPicker.launch(arrayOf("*/*")) },
                         onStart = { vm.startInstance(it) },
                         onStop = { vm.stopInstance(it) },
@@ -221,6 +253,12 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         onCycleGpuMode = { vm.cycleInstanceGpuMode(it) },
                         onCycleDriverProfile = { vm.cycleInstanceDriverProfile(it) },
                         onCycleSudoPolicy = { vm.cycleInstanceSudoPolicy(it) },
+                        onCyclePowerProfile = { vm.cycleInstancePowerProfile(it) },
+                        onToggleAutoStart = { vm.toggleInstanceAutoStart(it) },
+                        onExportAbox = { cfg ->
+                            backupExportTarget = cfg
+                            safExportAboxPicker.launch("${cfg.name}.abox")
+                        },
                         onCopySudoToken = { id -> vm.copySudoTokenToClipboard(context, id) },
                         onSendSafFile = { id ->
                             exchangeTargetInstId = id
@@ -238,6 +276,9 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         onRunSelfTest = { id -> vm.runIsolationSelfCheck(id) },
                         onImportDriver = { safDriverPicker.launch(arrayOf("*/*")) },
                         onDeleteDriver = { vm.deleteDriverProfile(it) },
+                        onCycleScreenOffFreeze = { vm.cycleScreenOffFreezeDelay() },
+                        onToggleBootAutoStart = { vm.toggleBootAutoStartGlobal() },
+                        onResetBootBreaker = { vm.resetBootCircuitBreaker() },
                         onTracelessUninstall = {
                             vm.prepareTracelessUninstall { delIntent ->
                                 context.startActivity(delIntent)
@@ -251,12 +292,119 @@ fun AegisBoxRoot(vm: AegisViewModel) {
 }
 
 @Composable
+private fun DeployDistroDialog(
+    onDismiss: () -> Unit,
+    onDeploy: (String, String, Int) -> Unit,
+) {
+    var selectedDistroId by remember { mutableStateOf("ubuntu_24_04") }
+    val selectedSpec = VaultManager.DISTRO_CATALOG.first { it.id == selectedDistroId }
+    var customName by remember(selectedDistroId) { mutableStateOf(selectedSpec.defaultInstanceName) }
+    var sizeGb by remember { mutableIntStateOf(8) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardDark,
+        title = { Text("Deploy Official Linux Distro", color = TextPrimary, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "All official rootfs tarballs are downloaded over HTTPS, SHA-256 verified, and extracted in-process into cross-4KB/16KB ext4 -b 4096.",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                )
+                VaultManager.DISTRO_CATALOG.forEach { spec ->
+                    val active = spec.id == selectedDistroId
+                    OutlinedButton(
+                        onClick = { selectedDistroId = spec.id },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = if (active) ButtonDefaults.outlinedButtonColors(containerColor = Emerald.copy(alpha = 0.16f))
+                        else ButtonDefaults.outlinedButtonColors(),
+                    ) {
+                        Column(Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    spec.displayName,
+                                    color = if (active) Emerald else TextPrimary,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                )
+                                Text(
+                                    if (spec.page16kReady) "~${spec.approxSizeMb}MB · 16KB" else "~${spec.approxSizeMb}MB",
+                                    color = if (spec.page16kReady) CyanAccent else TextSecondary,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            Text(spec.description, color = TextSecondary, fontSize = 11.sp)
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = customName,
+                    onValueChange = { customName = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Instance Name", fontSize = 12.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                        focusedLabelColor = Emerald,
+                        unfocusedLabelColor = TextSecondary,
+                        focusedBorderColor = Emerald,
+                        unfocusedBorderColor = Color(0xFF334155),
+                        cursorColor = Emerald,
+                    ),
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Sparse Disk:", color = TextSecondary, fontSize = 12.sp)
+                    listOf(4, 8, 16, 32).forEach { gb ->
+                        OutlinedButton(
+                            onClick = { sizeGb = gb },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            colors = if (sizeGb == gb) ButtonDefaults.outlinedButtonColors(containerColor = CyanAccent.copy(alpha = 0.18f))
+                            else ButtonDefaults.outlinedButtonColors(),
+                        ) {
+                            Text("${gb}GB", fontSize = 11.sp, color = if (sizeGb == gb) CyanAccent else TextSecondary)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onDeploy(selectedDistroId, customName, sizeGb) },
+                colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
+            ) {
+                Text("Deploy", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = TextSecondary)
+            }
+        },
+    )
+}
+
+@Composable
 private fun DashboardTab(
     state: AegisUiState,
     onConnect: () -> Unit,
     onRefresh: () -> Unit,
     onCycleVpnProxy: () -> Unit,
+    onOpenDeployDistro: () -> Unit,
     onQuickAlpine: () -> Unit,
+    onImportAbox: () -> Unit,
     onSafImport: () -> Unit,
     onStart: (InstanceConfig) -> Unit,
     onStop: (Int) -> Unit,
@@ -271,6 +419,9 @@ private fun DashboardTab(
     onCycleGpuMode: (InstanceConfig) -> Unit,
     onCycleDriverProfile: (InstanceConfig) -> Unit,
     onCycleSudoPolicy: (InstanceConfig) -> Unit,
+    onCyclePowerProfile: (InstanceConfig) -> Unit,
+    onToggleAutoStart: (InstanceConfig) -> Unit,
+    onExportAbox: (InstanceConfig) -> Unit,
     onCopySudoToken: (Int) -> Unit,
     onSendSafFile: (Int) -> Unit,
 ) {
@@ -326,11 +477,21 @@ private fun DashboardTab(
                         ) {
                             Text(if (state.daemonConnected) "Refresh" else "Connect Daemon", fontWeight = FontWeight.Bold)
                         }
+                        Button(
+                            onClick = onOpenDeployDistro,
+                            enabled = state.daemonConnected && !state.busy,
+                            colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgDark)
+                        ) {
+                            Text("Deploy Distro", fontWeight = FontWeight.Bold)
+                        }
                         OutlinedButton(onClick = onQuickAlpine, enabled = state.daemonConnected && !state.busy) {
                             Text("Quick Alpine")
                         }
+                        OutlinedButton(onClick = onImportAbox, enabled = state.daemonConnected && !state.busy) {
+                            Text("Import .abox")
+                        }
                         OutlinedButton(onClick = onSafImport, enabled = state.daemonConnected && !state.busy) {
-                            Text("SAF Import")
+                            Text("SAF Tarball")
                         }
                         OutlinedButton(onClick = onCycleVpnProxy, enabled = state.daemonConnected && !state.busy) {
                             Text("VPN: ${state.vpnProxyMode.uppercase()}")
@@ -375,6 +536,9 @@ private fun DashboardTab(
                 onCycleGpuMode = { onCycleGpuMode(cfg) },
                 onCycleDriverProfile = { onCycleDriverProfile(cfg) },
                 onCycleSudoPolicy = { onCycleSudoPolicy(cfg) },
+                onCyclePowerProfile = { onCyclePowerProfile(cfg) },
+                onToggleAutoStart = { onToggleAutoStart(cfg) },
+                onExportAbox = { onExportAbox(cfg) },
                 onCopySudoToken = { onCopySudoToken(cfg.id) },
                 onSendSafFile = { onSendSafFile(cfg.id) },
             )
@@ -401,6 +565,9 @@ private fun InstanceCard(
     onCycleGpuMode: () -> Unit,
     onCycleDriverProfile: () -> Unit,
     onCycleSudoPolicy: () -> Unit,
+    onCyclePowerProfile: () -> Unit,
+    onToggleAutoStart: () -> Unit,
+    onExportAbox: () -> Unit,
     onCopySudoToken: () -> Unit,
     onSendSafFile: () -> Unit,
 ) {
@@ -426,6 +593,9 @@ private fun InstanceCard(
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (live?.pidNsActive == true) {
+                        StatusPill("PID_NS", CyanAccent)
+                    }
                     if (cfg.hasCheckpoint) {
                         StatusPill("OVERLAY SNAPSHOT", Amber)
                     }
@@ -468,6 +638,9 @@ private fun InstanceCard(
                         colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark)
                     ) {
                         Text("Start", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(onClick = onExportAbox, enabled = daemonConnected && !busy) {
+                        Text("Export .abox", color = CyanAccent)
                     }
                     OutlinedButton(onClick = onDelete, enabled = !busy) {
                         Text("Delete", color = Crimson)
@@ -552,6 +725,37 @@ private fun InstanceCard(
                     ) {
                         Text("Copy Sudo Token", fontSize = 11.sp, color = Emerald)
                     }
+                }
+                val powerChip = when (cfg.powerProfile) {
+                    "performance" -> "Power: Performance"
+                    "server" -> "Power: Server"
+                    else -> "Power: Balanced"
+                }
+                OutlinedButton(
+                    onClick = onCyclePowerProfile,
+                    enabled = !busy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        powerChip,
+                        fontSize = 11.sp,
+                        color = when (cfg.powerProfile) {
+                            "performance" -> Amber
+                            "server" -> CyanAccent
+                            else -> Emerald
+                        }
+                    )
+                }
+                OutlinedButton(
+                    onClick = onToggleAutoStart,
+                    enabled = !busy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        if (cfg.autoStart) "AutoStart: ON" else "AutoStart: OFF",
+                        fontSize = 11.sp,
+                        color = if (cfg.autoStart) Emerald else TextSecondary
+                    )
                 }
                 if (!cfg.hasCheckpoint) {
                     OutlinedButton(
@@ -1041,6 +1245,9 @@ private fun DiagnosticsTab(
     onRunSelfTest: (Int) -> Unit,
     onImportDriver: () -> Unit,
     onDeleteDriver: (String) -> Unit,
+    onCycleScreenOffFreeze: () -> Unit,
+    onToggleBootAutoStart: () -> Unit,
+    onResetBootBreaker: () -> Unit,
     onTracelessUninstall: () -> Unit,
 ) {
     val runningId = state.liveStatuses.keys.firstOrNull()
@@ -1051,6 +1258,44 @@ private fun DiagnosticsTab(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        Card(colors = CardDefaults.cardColors(containerColor = CardDark)) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Power, Screen-Off Auto-Freeze & Safe Boot (v1.0 GA)", fontWeight = FontWeight.Bold, color = TextPrimary)
+                Text(
+                    "Balanced containers automatically freeze via cgroup.freeze after screen-off and thaw instantaneously on screen-on. Performance & Server profiles stay awake. Boot auto-start runs strictly in App space (zero /data/adb scripts) with a 2-strike crash-loop circuit breaker.",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(onClick = onCycleScreenOffFreeze) {
+                        val label = if (state.screenOffFreezeDelaySec == 0) "Screen-Off Freeze: OFF"
+                        else "Screen-Off Freeze: ${state.screenOffFreezeDelaySec}s"
+                        Text(label, fontSize = 12.sp, color = CyanAccent)
+                    }
+                    OutlinedButton(onClick = onToggleBootAutoStart) {
+                        Text(
+                            if (state.bootAutoStartEnabled) "Boot Auto-Start: ON" else "Boot Auto-Start: OFF",
+                            fontSize = 12.sp,
+                            color = if (state.bootAutoStartEnabled) Emerald else TextSecondary
+                        )
+                    }
+                    if (state.bootCircuitTripped) {
+                        OutlinedButton(onClick = onResetBootBreaker) {
+                            Text("Reset Tripped Breaker", fontSize = 12.sp, color = Crimson)
+                        }
+                    }
+                }
+                Text(
+                    "16KB Page Size & OpenCL Note: Ubuntu 24.04, Debian 13 & Arch are 16KB-ready. For OpenCL inside Linux guests, install distro mesa-opencl-icd and run with RUSTICL_ENABLE=zink (stock KGSL does not support Gallium freedreno).",
+                    color = TextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+        }
+
         Card(colors = CardDefaults.cardColors(containerColor = CardDark)) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("External GPU Driver Overlay Slot (Track 1 Turnip / Vulkan)", fontWeight = FontWeight.Bold, color = TextPrimary)
@@ -1089,7 +1334,7 @@ private fun DiagnosticsTab(
 
         Card(colors = CardDefaults.cardColors(containerColor = CardDark)) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Red-Line Security & M2.5 Self-Check", fontWeight = FontWeight.Bold, color = TextPrimary)
+                Text("Red-Line Security & v1.0 GA Self-Check", fontWeight = FontWeight.Bold, color = TextPrimary)
                 Button(
                     onClick = { runningId?.let(onRunSelfTest) },
                     enabled = runningId != null,

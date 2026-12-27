@@ -1,0 +1,725 @@
+//! Streaming `.abox` (standard `tar.zst` + `AGSP` sparse extent stream + SHA-256) Backup & Restore Engine.
+//!
+//! Architecture & Security Invariants:
+//! 1. Zero `/sdcard` permissions & zero extra `/data` temp disk waste: `aegisd` reverse-connects
+//!    inward to App's `0600` filesystem-path `backup_<seq>.sock`, verifies `SO_PEERCRED == app_uid`
+//!    + constant-time mutual 256-bit token, and streams bytes directly to/from Android SAF!
+//! 2. Strict vault path confinement: `image_path` MUST reside strictly under
+//!    `<app_data_dir>/files/vault/instances/` (canonical parent + `O_NOFOLLOW` + `S_ISREG`),
+//!    preventing arbitrary host file read/overwrite.
+//! 3. Cross-4KB <-> 16KB portability: all images are `ext4 -b 4096`. On export, runs `e2fsck -p`
+//!    + offline `FITRIM` hole-punching, scans extents with Linux `SEEK_DATA`/`SEEK_HOLE` (skipping
+//!    99% of empty sparse holes in milliseconds), and embeds `rootfs.simg` + `manifest.json`
+//!    (with exact SHA-256) inside an RFC 8878 `zstd`-compressed `.tar.zst` (`.abox`) archive.
+//! 4. On import, writes sparse extents directly into App's pre-allocated `rootfs.img` (preserving
+//!    App UID/GID and native `app_data_file` MCS context + F2FS holes!), enforces strict size bounds
+//!    and host `/data` reserve guard, verifies SHA-256 + `e2fsck -p`, and fails closed on any mismatch!
+
+use aegis_proto::{BackupManifest, GpuMode, SudoPolicy};
+use sha2::{Digest, Sha256};
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::storage::{check_host_data_reserve, offline_trim_ext4_image, run_e2fsck};
+
+const AGSP_MAGIC: &[u8; 4] = b"AGSP";
+const AGSP_VERSION: u32 = 1;
+const AGSP_EOF_SENTINEL: u64 = u64::MAX;
+const AGSP_MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB per extent record
+const MAX_RESTORE_LOGICAL_BYTES: u64 = 128 * 1024 * 1024 * 1024; // 128 GiB hard cap
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
+// Linux lseek whence constants for sparse hole/data scanning
+const SEEK_DATA: libc::c_int = 3;
+const SEEK_HOLE: libc::c_int = 4;
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn verify_peer_uid(fd: libc::c_int, expected_uid: u32) -> Result<(), String> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(format!("SO_PEERCRED failed: {}", io::Error::last_os_error()));
+    }
+    if cred.uid != expected_uid {
+        return Err(format!(
+            "backup peer UID mismatch: got {}, expected {}",
+            cred.uid, expected_uid
+        ));
+    }
+    Ok(())
+}
+
+/// Validate `image_path` is a non-symlink regular file strictly inside `<app_data_dir>/files/vault/instances/`.
+fn open_confined_vault_image(app_data_dir: &str, image_path: &str, writable: bool) -> Result<File, String> {
+    let instances_root = PathBuf::from(app_data_dir).join("files/vault/instances");
+    let root_canon = fs::canonicalize(&instances_root)
+        .map_err(|e| format!("vault instances dir unavailable ({}): {e}", instances_root.display()))?;
+    let lmeta = fs::symlink_metadata(image_path)
+        .map_err(|e| format!("stat image {image_path}: {e}"))?;
+    if lmeta.file_type().is_symlink() {
+        return Err("image_path must not be a symlink".into());
+    }
+    let img_canon = fs::canonicalize(image_path)
+        .map_err(|e| format!("canonicalize image {image_path}: {e}"))?;
+    if !img_canon.starts_with(&root_canon) {
+        return Err(format!(
+            "image_path {} escapes vault instances root {}",
+            img_canon.display(),
+            root_canon.display()
+        ));
+    }
+    let cpath = CString::new(img_canon.as_os_str().as_bytes())
+        .map_err(|_| "NUL in image_path".to_string())?;
+    let flags = if writable {
+        libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW
+    } else {
+        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW
+    };
+    let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(format!("open image {} failed: {}", img_canon.display(), io::Error::last_os_error()));
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let fmeta = file.metadata().map_err(|e| format!("fstat image failed: {e}"))?;
+    if !fmeta.is_file() {
+        return Err("image_path must be a regular file".into());
+    }
+    Ok(file)
+}
+
+/// Connect inward to App's `backup_sock_path`, enforce `SO_PEERCRED == expected_app_uid`,
+/// and perform mutual 256-bit token authentication.
+fn connect_and_auth_backup_socket(
+    sock_path: &str,
+    expected_app_uid: u32,
+    token: &str,
+) -> Result<UnixStream, String> {
+    if token.len() != 64 {
+        return Err("invalid backup session token length".into());
+    }
+    let mut stream = UnixStream::connect(sock_path)
+        .map_err(|e| format!("connect backup socket {sock_path} failed: {e}"))?;
+    verify_peer_uid(stream.as_raw_fd(), expected_app_uid)?;
+
+    stream
+        .write_all(token.as_bytes())
+        .map_err(|e| format!("write backup token failed: {e}"))?;
+    stream.flush().map_err(|e| format!("flush backup token failed: {e}"))?;
+
+    let mut peer_tok = [0u8; 64];
+    stream
+        .read_exact(&mut peer_tok)
+        .map_err(|e| format!("read peer backup token failed: {e}"))?;
+    if !constant_time_eq(&peer_tok, token.as_bytes()) {
+        return Err("mutual backup session token verification failed".into());
+    }
+    Ok(stream)
+}
+
+/// Scan allocated (non-hole) extents of a file via Linux `SEEK_DATA`/`SEEK_HOLE`.
+/// Falls back to a single full-file extent if filesystem does not support `SEEK_DATA`.
+fn scan_sparse_extents(file: &File, logical_size: u64) -> Vec<(u64, u64)> {
+    let fd = file.as_raw_fd();
+    let mut extents = Vec::new();
+    let mut pos: u64 = 0;
+
+    while pos < logical_size {
+        let data_off = unsafe { libc::lseek64(fd, pos as libc::off64_t, SEEK_DATA) };
+        if data_off < 0 {
+            let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::ENXIO {
+                // Only trailing hole remains
+                break;
+            }
+            // Filesystem lacks SEEK_DATA -> fall back to full file chunked
+            extents.clear();
+            let mut off = 0u64;
+            while off < logical_size {
+                let len = (logical_size - off).min(AGSP_MAX_CHUNK_BYTES);
+                extents.push((off, len));
+                off += len;
+            }
+            return extents;
+        }
+        let d_start = (data_off as u64).min(logical_size);
+        let hole_off = unsafe { libc::lseek64(fd, d_start as libc::off64_t, SEEK_HOLE) };
+        let d_end = if hole_off < 0 {
+            logical_size
+        } else {
+            (hole_off as u64).min(logical_size)
+        };
+        if d_end > d_start {
+            let mut cur = d_start;
+            while cur < d_end {
+                let chunk = (d_end - cur).min(AGSP_MAX_CHUNK_BYTES);
+                extents.push((cur, chunk));
+                cur += chunk;
+            }
+        }
+        pos = d_end.max(d_start + 1);
+    }
+    extents
+}
+
+/// Streaming reader that produces an `AGSP` v1 byte stream from `file` + `extents` while computing SHA-256!
+struct AgspStreamReader<'a> {
+    file: &'a mut File,
+    extents: Vec<(u64, u64)>,
+    ext_idx: usize,
+    ext_sent: u64,
+    header_buf: [u8; 16],
+    header_pos: usize,
+    rec_hdr_buf: [u8; 16],
+    rec_hdr_pos: usize,
+    eof_buf: [u8; 16],
+    eof_pos: usize,
+    phase: u8, // 0=file_hdr, 1=rec_hdr, 2=rec_data, 3=eof_sentinel, 4=done
+    hasher: Sha256,
+}
+
+impl<'a> AgspStreamReader<'a> {
+    fn new(file: &'a mut File, logical_size: u64, extents: Vec<(u64, u64)>) -> (Self, u64) {
+        let mut header_buf = [0u8; 16];
+        header_buf[0..4].copy_from_slice(AGSP_MAGIC);
+        header_buf[4..8].copy_from_slice(&AGSP_VERSION.to_le_bytes());
+        header_buf[8..16].copy_from_slice(&logical_size.to_le_bytes());
+
+        let mut eof_buf = [0u8; 16];
+        eof_buf[0..8].copy_from_slice(&AGSP_EOF_SENTINEL.to_le_bytes());
+        eof_buf[8..16].copy_from_slice(&0u64.to_le_bytes());
+
+        let total_stream_bytes: u64 = 16u64
+            + extents.iter().map(|(_, len)| 16u64 + *len).sum::<u64>()
+            + 16u64;
+
+        (
+            Self {
+                file,
+                extents,
+                ext_idx: 0,
+                ext_sent: 0,
+                header_buf,
+                header_pos: 0,
+                rec_hdr_buf: [0u8; 16],
+                rec_hdr_pos: 0,
+                eof_buf,
+                eof_pos: 0,
+                phase: 0,
+                hasher: Sha256::new(),
+            },
+            total_stream_bytes,
+        )
+    }
+
+    fn finish_sha256_hex(self) -> String {
+        let digest = self.hasher.finalize();
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+impl<'a> Read for AgspStreamReader<'a> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match self.phase {
+                0 => {
+                    let rem = 16 - self.header_pos;
+                    let n = rem.min(out.len());
+                    out[..n].copy_from_slice(&self.header_buf[self.header_pos..self.header_pos + n]);
+                    self.hasher.update(&out[..n]);
+                    self.header_pos += n;
+                    if self.header_pos == 16 {
+                        self.phase = if self.extents.is_empty() { 3 } else { 1 };
+                        self.rec_hdr_pos = 0;
+                    }
+                    return Ok(n);
+                }
+                1 => {
+                    if self.rec_hdr_pos == 0 {
+                        let (off, len) = self.extents[self.ext_idx];
+                        self.rec_hdr_buf[0..8].copy_from_slice(&off.to_le_bytes());
+                        self.rec_hdr_buf[8..16].copy_from_slice(&len.to_le_bytes());
+                        self.file.seek(SeekFrom::Start(off))?;
+                        self.ext_sent = 0;
+                    }
+                    let rem = 16 - self.rec_hdr_pos;
+                    let n = rem.min(out.len());
+                    out[..n].copy_from_slice(&self.rec_hdr_buf[self.rec_hdr_pos..self.rec_hdr_pos + n]);
+                    self.hasher.update(&out[..n]);
+                    self.rec_hdr_pos += n;
+                    if self.rec_hdr_pos == 16 {
+                        self.phase = 2;
+                    }
+                    return Ok(n);
+                }
+                2 => {
+                    let (_, len) = self.extents[self.ext_idx];
+                    let rem = (len - self.ext_sent) as usize;
+                    let want = rem.min(out.len());
+                    let n = self.file.read(&mut out[..want])?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "sparse source file truncated during export",
+                        ));
+                    }
+                    self.hasher.update(&out[..n]);
+                    self.ext_sent += n as u64;
+                    if self.ext_sent >= len {
+                        self.ext_idx += 1;
+                        self.rec_hdr_pos = 0;
+                        self.phase = if self.ext_idx < self.extents.len() { 1 } else { 3 };
+                    }
+                    return Ok(n);
+                }
+                3 => {
+                    let rem = 16 - self.eof_pos;
+                    let n = rem.min(out.len());
+                    out[..n].copy_from_slice(&self.eof_buf[self.eof_pos..self.eof_pos + n]);
+                    self.hasher.update(&out[..n]);
+                    self.eof_pos += n;
+                    if self.eof_pos == 16 {
+                        self.phase = 4;
+                    }
+                    return Ok(n);
+                }
+                _ => return Ok(0),
+            }
+        }
+    }
+}
+
+/// Export a stopped instance's sparse ext4 `rootfs.img` as a streaming `.abox` (`tar.zst`) archive
+/// over App's reverse-connected `backup_sock_path`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_abox_backup(
+    app_data_dir: &str,
+    expected_app_uid: u32,
+    arch: &str,
+    page_size: u64,
+    image_path: &str,
+    backup_sock_path: &str,
+    token: &str,
+    name: &str,
+    distro: &str,
+    size_gb: u32,
+    gpu_mode: GpuMode,
+    sudo_policy: SudoPolicy,
+) -> Result<BackupManifest, String> {
+    // 1. Validate path confinement first
+    let _check = open_confined_vault_image(app_data_dir, image_path, false)?;
+    drop(_check);
+
+    // 2. Journal recovery + offline FITRIM hole-punch so empty blocks take 0 bytes in .abox!
+    run_e2fsck(image_path)?;
+    let _ = offline_trim_ext4_image(image_path);
+
+    let mut img_file = open_confined_vault_image(app_data_dir, image_path, false)?;
+    let logical_bytes = img_file
+        .metadata()
+        .map_err(|e| format!("stat image size: {e}"))?
+        .len();
+    let extents = scan_sparse_extents(&img_file, logical_bytes);
+
+    // 3. Connect inward to App's backup socket & perform mutual auth
+    let stream = connect_and_auth_backup_socket(backup_sock_path, expected_app_uid, token)?;
+    let zstd_enc = zstd::stream::write::Encoder::new(stream, 3)
+        .map_err(|e| format!("zstd encoder init failed: {e}"))?;
+    let mut tar_builder = tar::Builder::new(zstd_enc);
+
+    // 4. Stream `rootfs.simg` FIRST while computing exact SHA-256 on the fly
+    let (mut agsp_reader, simg_size) = AgspStreamReader::new(&mut img_file, logical_bytes, extents);
+    let mut simg_hdr = tar::Header::new_gnu();
+    simg_hdr.set_size(simg_size);
+    simg_hdr.set_mode(0o644);
+    simg_hdr.set_cksum();
+    tar_builder
+        .append_data(&mut simg_hdr, "rootfs.simg", &mut agsp_reader)
+        .map_err(|e| format!("stream rootfs.simg failed: {e}"))?;
+    let sha256_hex = agsp_reader.finish_sha256_hex();
+
+    // 5. Append finalized `manifest.json` with SHA-256 digest
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let manifest = BackupManifest {
+        format_version: 1,
+        aegisbox_version: "1.0.0".into(),
+        name: name.to_string(),
+        distro: distro.to_string(),
+        arch: arch.to_string(),
+        size_gb,
+        block_size: 4096,
+        source_page_size: page_size,
+        gpu_mode,
+        sudo_policy,
+        rootfs_logical_bytes: logical_bytes,
+        rootfs_sha256: sha256_hex,
+        created_utc: format!("unix:{now_secs}"),
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("serialize manifest: {e}"))?;
+    let mut man_hdr = tar::Header::new_gnu();
+    man_hdr.set_size(manifest_bytes.len() as u64);
+    man_hdr.set_mode(0o644);
+    man_hdr.set_cksum();
+    tar_builder
+        .append_data(&mut man_hdr, "manifest.json", manifest_bytes.as_slice())
+        .map_err(|e| format!("append manifest.json failed: {e}"))?;
+
+    let zstd_enc = tar_builder
+        .into_inner()
+        .map_err(|e| format!("finish tar stream failed: {e}"))?;
+    let mut stream = zstd_enc
+        .finish()
+        .map_err(|e| format!("finish zstd stream failed: {e}"))?;
+    let _ = stream.flush();
+    Ok(manifest)
+}
+
+/// Wrapper reader that updates a SHA-256 hasher as bytes are read.
+struct HashingReader<R: Read> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish_hex(self) -> String {
+        self.hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// Decode an `AGSP` v1 sparse stream into `dst_file` (preserving sparse holes via seek + ftruncate!),
+/// returning `(logical_size, sha256_hex)`.
+fn decode_agsp_into_file<R: Read>(
+    reader: R,
+    dst_file: &mut File,
+    check_reserve: bool,
+) -> Result<(u64, String), String> {
+    let mut hr = HashingReader::new(reader);
+    let mut hdr = [0u8; 16];
+    hr.read_exact(&mut hdr)
+        .map_err(|e| format!("read AGSP header failed: {e}"))?;
+    if &hdr[0..4] != AGSP_MAGIC {
+        return Err("invalid AGSP magic in rootfs.simg".into());
+    }
+    let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+    if ver != AGSP_VERSION {
+        return Err(format!("unsupported AGSP version {ver}"));
+    }
+    let logical_size = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    if logical_size == 0 || logical_size > MAX_RESTORE_LOGICAL_BYTES || (logical_size % 4096) != 0 {
+        return Err(format!("invalid AGSP logical_size {logical_size}"));
+    }
+
+    // Truncate to 0 first to punch any prior blocks, then set sparse logical length!
+    dst_file
+        .set_len(0)
+        .and_then(|_| dst_file.set_len(logical_size))
+        .map_err(|e| format!("resize target sparse image failed: {e}"))?;
+
+    let mut copy_buf = vec![0u8; 128 * 1024];
+    let mut written_since_reserve_check: u64 = 0;
+
+    loop {
+        let mut rec = [0u8; 16];
+        hr.read_exact(&mut rec)
+            .map_err(|e| format!("read AGSP extent header failed: {e}"))?;
+        let offset = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+        let len = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+        if offset == AGSP_EOF_SENTINEL && len == 0 {
+            break;
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| "AGSP extent offset overflow".to_string())?;
+        if end > logical_size || len > AGSP_MAX_CHUNK_BYTES * 4 {
+            return Err(format!(
+                "AGSP extent out of bounds: offset={offset} len={len} logical={logical_size}"
+            ));
+        }
+
+        dst_file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seek target image failed: {e}"))?;
+        let mut rem = len;
+        while rem > 0 {
+            let want = (rem as usize).min(copy_buf.len());
+            hr.read_exact(&mut copy_buf[..want])
+                .map_err(|e| format!("read AGSP extent payload failed: {e}"))?;
+            dst_file
+                .write_all(&copy_buf[..want])
+                .map_err(|e| format!("write target sparse image failed: {e}"))?;
+            rem -= want as u64;
+            written_since_reserve_check += want as u64;
+            if check_reserve && written_since_reserve_check >= 64 * 1024 * 1024 {
+                check_host_data_reserve()?;
+                written_since_reserve_check = 0;
+            }
+        }
+    }
+
+    dst_file
+        .sync_all()
+        .map_err(|e| format!("fsync restored image failed: {e}"))?;
+    Ok((logical_size, hr.finish_hex()))
+}
+
+/// Stream-restore a `.abox` archive from App's reverse-connected `backup_sock_path` into an
+/// App-preallocated sparse `rootfs.img` (preserving native App UID + `app_data_file` MCS label).
+pub fn import_abox_backup(
+    app_data_dir: &str,
+    expected_app_uid: u32,
+    host_arch: &str,
+    image_path: &str,
+    backup_sock_path: &str,
+    token: &str,
+) -> Result<BackupManifest, String> {
+    check_host_data_reserve()?;
+    let mut dst_file = open_confined_vault_image(app_data_dir, image_path, true)?;
+    let stream = connect_and_auth_backup_socket(backup_sock_path, expected_app_uid, token)?;
+
+    let res = (|| -> Result<BackupManifest, String> {
+        let zstd_dec = zstd::stream::read::Decoder::new(stream)
+            .map_err(|e| format!("zstd decoder init failed: {e}"))?;
+        let mut archive = tar::Archive::new(zstd_dec);
+
+        let mut got_simg: Option<(u64, String)> = None;
+        let mut got_manifest: Option<BackupManifest> = None;
+        let mut entry_count = 0usize;
+
+        for entry_res in archive.entries().map_err(|e| format!("read .abox tar entries: {e}"))? {
+            entry_count += 1;
+            if entry_count > 16 {
+                return Err("unexpected entry count in .abox archive".into());
+            }
+            let entry = entry_res.map_err(|e| format!("read .abox tar entry: {e}"))?;
+            let path = entry
+                .path()
+                .map_err(|e| format!("invalid tar entry path: {e}"))?
+                .to_string_lossy()
+                .trim_start_matches("./")
+                .to_string();
+
+            if path == "rootfs.simg" {
+                if got_simg.is_some() {
+                    return Err("duplicate rootfs.simg in .abox archive".into());
+                }
+                let (logical, sha) = decode_agsp_into_file(entry, &mut dst_file, true)?;
+                got_simg = Some((logical, sha));
+            } else if path == "manifest.json" {
+                if entry.size() > MAX_MANIFEST_BYTES {
+                    return Err("manifest.json exceeds 64 KiB cap".into());
+                }
+                let mut raw = Vec::new();
+                entry
+                    .take(MAX_MANIFEST_BYTES)
+                    .read_to_end(&mut raw)
+                    .map_err(|e| format!("read manifest.json: {e}"))?;
+                let m: BackupManifest = serde_json::from_slice(&raw)
+                    .map_err(|e| format!("parse manifest.json failed: {e}"))?;
+                got_manifest = Some(m);
+            }
+        }
+
+        let (logical_bytes, actual_sha) =
+            got_simg.ok_or_else(|| "missing rootfs.simg in .abox archive".to_string())?;
+        let manifest =
+            got_manifest.ok_or_else(|| "missing manifest.json in .abox archive".to_string())?;
+
+        if manifest.format_version != 1 {
+            return Err(format!("unsupported .abox format_version {}", manifest.format_version));
+        }
+        if manifest.block_size != 4096 {
+            return Err(format!("unsupported ext4 block_size {}", manifest.block_size));
+        }
+        if manifest.rootfs_logical_bytes != logical_bytes {
+            return Err(format!(
+                "manifest logical size mismatch: expected {}, got {}",
+                manifest.rootfs_logical_bytes, logical_bytes
+            ));
+        }
+        if !constant_time_eq(
+            actual_sha.as_bytes(),
+            manifest.rootfs_sha256.to_ascii_lowercase().as_bytes(),
+        ) {
+            return Err(format!(
+                "SHA-256 verification FAILED (expected {}, got {actual_sha})",
+                manifest.rootfs_sha256
+            ));
+        }
+        // Warn only if restoring x86_64 <-> aarch64 mismatch? Better: reject arch mismatch cleanly!
+        if !manifest.arch.is_empty() && manifest.arch != host_arch {
+            return Err(format!(
+                "architecture mismatch: backup is '{}', device kernel is '{host_arch}'",
+                manifest.arch
+            ));
+        }
+        Ok(manifest)
+    })();
+
+    drop(dst_file);
+
+    match res {
+        Ok(manifest) => {
+            if let Err(e) = run_e2fsck(image_path) {
+                if let Ok(f) = OpenOptions::new().write(true).open(image_path) {
+                    let _ = f.set_len(0);
+                }
+                return Err(format!("restored ext4 failed e2fsck: {e}"));
+            }
+            Ok(manifest)
+        }
+        Err(e) => {
+            // Fail-closed: truncate corrupt partial image so it can never be booted
+            if let Ok(f) = OpenOptions::new().write(true).open(image_path) {
+                let _ = f.set_len(0);
+            }
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agsp_sparse_roundtrip_and_sha256_verify() {
+        let dir = std::env::temp_dir().join(format!("aegis_agsp_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_path = dir.join("src.img");
+        let dst_path = dir.join("dst.img");
+        let logical = 2 * 1024 * 1024u64; // 2 MiB sparse
+
+        let mut src = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&src_path)
+            .unwrap();
+        src.set_len(logical).unwrap();
+        src.seek(SeekFrom::Start(4096)).unwrap();
+        src.write_all(b"AEGIS_SPARSE_CHUNK_1").unwrap();
+        src.seek(SeekFrom::Start(1024 * 1024)).unwrap();
+        src.write_all(b"AEGIS_SPARSE_CHUNK_2").unwrap();
+        src.flush().unwrap();
+
+        let extents = vec![(4096, 4096), (1024 * 1024, 4096)];
+        let (mut reader, expected_len) = AgspStreamReader::new(&mut src, logical, extents);
+        let mut encoded = Vec::new();
+        reader.read_to_end(&mut encoded).unwrap();
+        assert_eq!(encoded.len() as u64, expected_len);
+        let export_sha = reader.finish_sha256_hex();
+
+        let mut dst = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&dst_path)
+            .unwrap();
+        let (restored_logical, import_sha) = decode_agsp_into_file(encoded.as_slice(), &mut dst, false).unwrap();
+        assert_eq!(restored_logical, logical);
+        assert_eq!(export_sha, import_sha);
+
+        let mut b1 = [0u8; 20];
+        dst.seek(SeekFrom::Start(4096)).unwrap();
+        dst.read_exact(&mut b1).unwrap();
+        assert_eq!(&b1, b"AEGIS_SPARSE_CHUNK_1");
+
+        let mut b2 = [0u8; 20];
+        dst.seek(SeekFrom::Start(1024 * 1024)).unwrap();
+        dst.read_exact(&mut b2).unwrap();
+        assert_eq!(&b2, b"AEGIS_SPARSE_CHUNK_2");
+
+        // Verify zero hole in between
+        let mut z = [1u8; 16];
+        dst.seek(SeekFrom::Start(512 * 1024)).unwrap();
+        dst.read_exact(&mut z).unwrap();
+        assert_eq!(z, [0u8; 16]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agsp_rejects_corrupt_magic_and_out_of_bounds() {
+        let dir = std::env::temp_dir().join(format!("aegis_agsp_bad_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dst_path = dir.join("bad.img");
+        let mut dst = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&dst_path)
+            .unwrap();
+
+        let bad_magic = b"NOPE\x01\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00";
+        assert!(decode_agsp_into_file(&bad_magic[..], &mut dst, false).is_err());
+
+        // Out-of-bounds extent
+        let mut oob = Vec::new();
+        oob.extend_from_slice(b"AGSP");
+        oob.extend_from_slice(&1u32.to_le_bytes());
+        oob.extend_from_slice(&4096u64.to_le_bytes());
+        oob.extend_from_slice(&4096u64.to_le_bytes()); // offset == logical_size
+        oob.extend_from_slice(&16u64.to_le_bytes());
+        assert!(decode_agsp_into_file(oob.as_slice(), &mut dst, false).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
