@@ -13,7 +13,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
 mod bionic_props {
@@ -127,6 +127,26 @@ pub fn is_package_installed(pkg: &str) -> bool {
     false
 }
 
+/// Detect both true `ENOENT` and unlinked bind-mounted directories (`st_nlink == 0`,
+/// which happens inside Android Zygote's per-app `IsolateAppData` Mount Namespace).
+fn is_app_dir_gone(path: &str) -> bool {
+    let Ok(cpath) = CString::new(path) else {
+        return true;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::lstat(cpath.as_ptr(), &mut st) };
+    if rc != 0 {
+        return true;
+    }
+    st.st_nlink == 0
+}
+
+fn is_self_exe_deleted() -> bool {
+    fs::read_link("/proc/self/exe")
+        .map(|p| p.to_string_lossy().ends_with(" (deleted)"))
+        .unwrap_or(false)
+}
+
 /// Dual-AND Uninstall Self-Destruct Watchdog.
 /// Never triggers solely on control socket disconnect (so APK upgrade keeps containers running!).
 pub fn spawn_uninstall_watchdog<F>(
@@ -155,6 +175,9 @@ pub fn spawn_uninstall_watchdog<F>(
             }
 
             let mut ev_buf = [0u8; 512];
+            let mut last_exe_pkg_check = Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now);
             while !stop.load(Ordering::Relaxed) {
                 let mut dir_deleted_event = false;
                 if inotify_fd >= 0 && wd >= 0 {
@@ -170,21 +193,29 @@ pub fn spawn_uninstall_watchdog<F>(
                     }
                 }
 
-                let dir_gone = !Path::new(&app_data_dir).exists();
-                if dir_deleted_event || dir_gone {
+                let dir_gone = is_app_dir_gone(&app_data_dir);
+                let exe_deleted = is_self_exe_deleted();
+                let should_verify = dir_deleted_event
+                    || dir_gone
+                    || (exe_deleted && last_exe_pkg_check.elapsed() >= Duration::from_secs(3));
+                if should_verify {
+                    if !dir_deleted_event && !dir_gone {
+                        last_exe_pkg_check = Instant::now();
+                    }
                     // Brief grace window (300ms) for installd atomicity, then verify DUAL-AND condition!
                     thread::sleep(Duration::from_millis(300));
-                    let still_gone = !Path::new(&app_data_dir).exists();
-                    if still_gone && !is_package_installed(&pkg) {
+                    let still_gone = is_app_dir_gone(&app_data_dir);
+                    let still_exe_deleted = is_self_exe_deleted();
+                    if (still_gone || still_exe_deleted) && !is_package_installed(&pkg) {
                         eprintln!(
-                            "[aegisd] DUAL-AND uninstall confirmed for {pkg} (dir gone & pkg removed). Executing emergency traceless teardown!"
+                            "[aegisd] DUAL-AND uninstall confirmed for {pkg} (dir_gone={still_gone}, exe_deleted={still_exe_deleted}, pkg removed). Executing emergency traceless teardown!"
                         );
                         if inotify_fd >= 0 {
                             unsafe { libc::close(inotify_fd); }
                         }
                         on_uninstall();
                         return;
-                    } else if !still_gone && inotify_fd >= 0 {
+                    } else if !still_gone && inotify_fd >= 0 && dir_deleted_event {
                         // Directory recreated (e.g., clear-data or reinstall): re-arm watch
                         if let Ok(cpath) = CString::new(app_data_dir.as_str()) {
                             wd = unsafe {

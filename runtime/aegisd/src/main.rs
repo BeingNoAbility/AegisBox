@@ -14,13 +14,104 @@ mod storage;
 mod watchdog;
 
 use std::env;
+use std::fs;
 use std::io::BufRead;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use crate::cgroup::HybridCgroupManager;
 use crate::container::ContainerRuntime;
 use crate::dns_fwd::DnsForwarder;
+
+/// Break out of Android Zygote's per-app `IsolateAppData` Mount Namespace into PID 1's
+/// Global Mount Namespace (equivalent to `su --mount-master` without hardcoding any root
+/// manager CLI flag). Must run while single-threaded, before spawning any worker thread.
+/// Containers still create private `unshare(CLONE_NEWNS) + MS_PRIVATE` namespaces.
+fn enter_global_mount_namespace() {
+    let ns_path = std::ffi::CString::new("/proc/1/ns/mnt").unwrap();
+    let fd = unsafe { libc::open(ns_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd >= 0 {
+        let rc = unsafe { libc::setns(fd, libc::CLONE_NEWNS) };
+        unsafe { libc::close(fd); }
+        if rc == 0 {
+            let root = std::ffi::CString::new("/").unwrap();
+            unsafe { libc::chdir(root.as_ptr()); }
+        }
+    }
+}
+
+/// Clean up any stale orphaned `libaegisd.so` from a PREVIOUS uninstalled installation
+/// (strictly different `--app-uid`, deleted `/proc/<pid>/exe`, and zero running containers).
+/// Never touches a live daemon from an `adb install -r` APK upgrade (which keeps the same `app_uid`).
+fn reap_stale_uninstalled_daemons(my_app_uid: u32) {
+    let aegis_root = Path::new("/sys/fs/cgroup/aegis");
+    // Abort cleanup if any container slice still holds live processes
+    if let Ok(entries) = fs::read_dir(aegis_root) {
+        for ent in entries.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with("inst_") {
+                if let Ok(procs) = fs::read_to_string(ent.path().join("cgroup.procs")) {
+                    if procs.lines().any(|l| !l.trim().is_empty()) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let my_pid = std::process::id() as i32;
+    let Ok(procs) = fs::read_to_string(aegis_root.join("supervisor/cgroup.procs")) else {
+        return;
+    };
+    let mut targets = Vec::new();
+    for line in procs.lines() {
+        let Ok(pid) = line.trim().parse::<i32>() else { continue };
+        if pid <= 1 || pid == my_pid {
+            continue;
+        }
+        let exe_deleted = fs::read_link(format!("/proc/{pid}/exe"))
+            .map(|p| p.to_string_lossy().ends_with(" (deleted)"))
+            .unwrap_or(false);
+        if !exe_deleted {
+            continue;
+        }
+        let Ok(raw_cmd) = fs::read(format!("/proc/{pid}/cmdline")) else { continue };
+        let argv: Vec<String> = raw_cmd
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).to_string())
+            .collect();
+        if !argv.first().map(|s| s.contains("libaegisd.so")).unwrap_or(false) {
+            continue;
+        }
+        let mut old_uid: Option<u32> = None;
+        for w in argv.windows(2) {
+            if w[0] == "--app-uid" {
+                old_uid = w[1].parse().ok();
+                break;
+            }
+        }
+        if let Some(u) = old_uid {
+            if u != my_app_uid {
+                targets.push(pid);
+            }
+        }
+    }
+    for &pid in &targets {
+        unsafe { libc::kill(pid, libc::SIGTERM); }
+    }
+    if !targets.is_empty() {
+        thread::sleep(Duration::from_millis(350));
+        for &pid in &targets {
+            if Path::new(&format!("/proc/{pid}")).exists() {
+                unsafe { libc::kill(pid, libc::SIGKILL); }
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
 
 fn daemonize() -> Result<(), String> {
     unsafe {
@@ -136,6 +227,11 @@ fn main() {
         // Re-assert non-dumpable after double fork
         caps::set_non_dumpable();
     }
+
+    // 0. Exit Zygote's IsolateAppData Mount NS so uninstall watchdog sees true global ENOENT
+    //    and aegisd never pins a zombie bind-mount on /data/user/0/<pkg> on KernelSU!
+    enter_global_mount_namespace();
+    reap_stale_uninstalled_daemons(app_uid);
 
     // 1. Dynamic runtime kernel/hardware probe (never infers kernel features from Android SDK!)
     let sys_probe = probe::probe_system();
