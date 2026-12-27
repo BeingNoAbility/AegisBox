@@ -528,10 +528,11 @@ pub fn serve_seccomp_notif(
                 }
             } else if target_pid == -1 {
                 // Broadcast ONLY to this container's cgroup.procs via pidfd (never Android host!)
-                let caller = req.pid as i32;
+                // Resolve caller's TGID so a multithreaded Lane B caller never signals its own process!
+                let caller_tgid = read_pid_tgid(req.pid as i32).unwrap_or(req.pid as i32);
                 let mut sent = false;
                 for &p in &pids {
-                    if p != caller && p > 1 && safe_signal_container_pid(&cgroups, inst_id, p, sig, None) {
+                    if p != caller_tgid && p > 1 && safe_signal_container_pid(&cgroups, inst_id, p, sig, None) {
                         sent = true;
                     }
                 }

@@ -431,6 +431,32 @@ pub fn prepare_overlay_delta(delta_path: &str, label: &str) -> Result<(), String
     read_child_pipe_result(pid, pipe_fds[0], pipe_fds[1])
 }
 
+fn estimate_upper_bytes(dir: &Path) -> u64 {
+    let mut sum = 0u64;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if let Ok(m) = fs::symlink_metadata(&p) {
+                if m.is_dir() {
+                    sum = sum.saturating_add(estimate_upper_bytes(&p));
+                } else if m.is_file() {
+                    sum = sum.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    sum
+}
+
+fn free_bytes_at_mount(mount_path: &str) -> Option<u64> {
+    let c = CString::new(mount_path).ok()?;
+    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut sv) } != 0 {
+        return None;
+    }
+    Some((sv.f_bavail as u64).saturating_mul(sv.f_frsize as u64))
+}
+
 /// Cold-merge a single-layer OverlayFS `delta.img` (`upper/`) into `base.img` inside a private Mount NS,
 /// replaying ext4 journals first via `e2fsck -p`, honoring OverlayFS whiteouts & opaque dirs,
 /// and preserving FIFOs, hardlinks, ownership, permissions, timestamps (utimensat), and xattrs (`security.capability`).
@@ -482,7 +508,21 @@ pub fn commit_overlay_delta(base_image_path: &str, delta_path: &str) -> Result<(
             let upper_root = Path::new(delta_mnt).join("upper");
             let mut hardlinks: HashMap<(u64, u64), PathBuf> = HashMap::new();
             let merge_res = if upper_root.is_dir() {
-                merge_overlay_dir(&upper_root, Path::new(base_mnt), &mut hardlinks)
+                // Pre-check free space on base.img before mutating it so ENOSPC aborts cleanly!
+                let need_bytes = estimate_upper_bytes(&upper_root);
+                if let Some(avail_bytes) = free_bytes_at_mount(base_mnt) {
+                    if need_bytes > avail_bytes {
+                        Err(format!(
+                            "base.img has insufficient free space for cold merge (need ~{} MiB, avail {} MiB)",
+                            need_bytes / (1024 * 1024),
+                            avail_bytes / (1024 * 1024)
+                        ))
+                    } else {
+                        merge_overlay_dir(&upper_root, Path::new(base_mnt), &mut hardlinks)
+                    }
+                } else {
+                    merge_overlay_dir(&upper_root, Path::new(base_mnt), &mut hardlinks)
+                }
             } else {
                 Ok(())
             };

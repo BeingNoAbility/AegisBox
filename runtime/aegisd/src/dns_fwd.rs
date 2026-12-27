@@ -6,6 +6,7 @@
 use aegis_proto::DNS_FORWARD_BIND_ADDR;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -188,7 +189,17 @@ fn serve_tcp(
     inflight: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let raw_fd = listener.as_raw_fd();
     while !shutdown.load(Ordering::Relaxed) {
+        let mut pfd = libc::pollfd {
+            fd: raw_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, 500) };
+        if prc <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+            continue;
+        }
         match listener.accept() {
             Ok((mut client, _)) => {
                 let port = app_port.load(Ordering::Relaxed);
@@ -231,12 +242,7 @@ fn serve_tcp(
                     }
                 });
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(100));
-            }
-            Err(_) => {
-                thread::sleep(Duration::from_millis(200));
-            }
+            Err(_) => {}
         }
     }
 }

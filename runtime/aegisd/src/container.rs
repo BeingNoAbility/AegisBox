@@ -74,8 +74,14 @@ fn prepare_exec(
         "LANG=C.UTF-8".into(),
     ];
     for e in extra_env {
-        if !e.is_empty() && e.contains('=') {
-            env_list.push(e.clone());
+        if let Some((k, _)) = e.split_once('=') {
+            // Protect hardcoded Lane B secure_path & identity vars from override!
+            if lane_b && matches!(k, "PATH" | "HOME" | "USER" | "AEGIS_LANE" | "AEGIS_UID") {
+                continue;
+            }
+            if !e.is_empty() {
+                env_list.push(e.clone());
+            }
         }
     }
 
@@ -2320,6 +2326,7 @@ fn enter_ns(pid: i32, ns_name: &str, nstype: libc::c_int) -> Result<(), String> 
 }
 
 /// Serve container-internal `/run/aegis/sudo.sock` (authenticates SO_PEERCRED == 60000+inst_id).
+/// Enforces bounded concurrency BEFORE `thread::spawn` so connection storms cannot spawn unbounded OS threads!
 fn serve_sudo_socket(
     rt: Arc<ContainerRuntime>,
     inst_id: u32,
@@ -2327,12 +2334,38 @@ fn serve_sudo_socket(
     listener: UnixListener,
     stop: Arc<AtomicBool>,
 ) {
+    let inflight_counter = {
+        let guard = rt.instances.lock().unwrap();
+        guard
+            .get(&inst_id)
+            .map(|i| Arc::clone(&i.sudo_inflight))
+            .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)))
+    };
+
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
+                let Some(slot) = try_acquire_sudo_slot(&inflight_counter) else {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                    send_sudo_resp(
+                        &mut stream,
+                        &SudoProxyResponse {
+                            ok: false,
+                            exit_code: 1,
+                            error: Some("too many concurrent sudo requests".into()),
+                        },
+                    );
+                    continue;
+                };
                 let rt_c = Arc::clone(&rt);
-                thread::spawn(move || handle_sudo_client(rt_c, inst_id, expected_uid, stream));
+                if thread::Builder::new()
+                    .name(format!("sudo-w-{inst_id}"))
+                    .spawn(move || handle_sudo_client(rt_c, inst_id, expected_uid, stream, slot))
+                    .is_err()
+                {
+                    // slot drops automatically on spawn failure
+                }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
@@ -2378,8 +2411,7 @@ fn sudo_constant_time_eq(a: &str, b: &str) -> bool {
 }
 
 /// Strictly allowlist environment variables passed over `/run/aegis/sudo.sock` on the SERVER side.
-/// Prevents a malicious Lane A client bypassing `aegis-sudo` from injecting `LD_PRELOAD`,
-/// `LD_LIBRARY_PATH`, `BASH_ENV`, `ENV`, `IFS`, `PYTHON*`, or `AEGIS_*` into Lane B UID 0!
+/// Explicitly excludes `PATH` (enforces hardcoded Lane B `secure_path`!), `LD_*`, `BASH_ENV`, `ENV`, `IFS`, `PYTHON*`, `AEGIS_*`.
 fn sanitize_sudo_env(raw_env: &[String]) -> Vec<String> {
     raw_env
         .iter()
@@ -2394,7 +2426,6 @@ fn sanitize_sudo_env(raw_env: &[String]) -> Vec<String> {
                     | "COLORTERM"
                     | "LANG"
                     | "LC_ALL"
-                    | "PATH"
                     | "TZ"
                     | "HTTP_PROXY"
                     | "HTTPS_PROXY"
@@ -2425,32 +2456,17 @@ fn handle_sudo_client(
     inst_id: u32,
     expected_uid: u32,
     mut stream: UnixStream,
+    _slot: SudoSlotGuard,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let (sudo_policy, sudo_token, inflight_counter) = {
+    let (sudo_policy, sudo_token) = {
         let guard = rt.instances.lock().unwrap();
         let Some(inst) = guard.get(&inst_id) else {
             return;
         };
-        (
-            inst.sudo_policy,
-            inst.sudo_token.clone(),
-            Arc::clone(&inst.sudo_inflight),
-        )
-    };
-
-    let Some(_slot) = try_acquire_sudo_slot(&inflight_counter) else {
-        send_sudo_resp(
-            &mut stream,
-            &SudoProxyResponse {
-                ok: false,
-                exit_code: 1,
-                error: Some("too many concurrent sudo requests".into()),
-            },
-        );
-        return;
+        (inst.sudo_policy, inst.sudo_token.clone())
     };
 
     let peer = match get_peer_cred(stream.as_raw_fd()) {

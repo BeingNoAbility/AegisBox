@@ -12,6 +12,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -26,6 +27,8 @@ class AegisDnsServer(private val context: Context) {
     private val running = AtomicBoolean(false)
     private val listenerExecutor = Executors.newFixedThreadPool(2)
     private val workerExecutor = Executors.newFixedThreadPool(16)
+    // Non-blocking inline executor for DnsResolver callbacks so future.complete() NEVER deadlocks workerExecutor!
+    private val callbackExecutor = Executor { it.run() }
     private var udpSocket: DatagramSocket? = null
     private var tcpSocket: ServerSocket? = null
 
@@ -122,7 +125,7 @@ class AegisDnsServer(private val context: Context) {
                 network,
                 query,
                 DnsResolver.FLAG_EMPTY,
-                workerExecutor,
+                callbackExecutor,
                 cancel,
                 object : DnsResolver.Callback<ByteArray> {
                     override fun onAnswer(answer: ByteArray, rcode: Int) {

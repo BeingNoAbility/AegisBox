@@ -485,15 +485,11 @@ Java_com_aegisbox_app_core_NativeAudioBridge_nativeStopServer(JNIEnv *env, jclas
     pthread_mutex_unlock(&g_audio_mtx);
     if (!b) return;
 
-    /* 1. Signal stop + wake poll() + interrupt active client read() immediately (zero deadlock/ANR!) */
+    /* 1. Signal stop + wake poll() via wake_pipe (avoids any unlocked shutdown(active_cfd) FD-reuse race!) */
     atomic_store(&b->running, 0);
     if (b->wake_pipe[1] >= 0) {
         uint8_t one = 1;
         (void)write(b->wake_pipe[1], &one, 1);
-    }
-    int cur_cfd = atomic_load(&b->active_cfd);
-    if (cur_cfd >= 0) {
-        shutdown(cur_cfd, SHUT_RDWR);
     }
     if (b->server_fd >= 0) {
         shutdown(b->server_fd, SHUT_RDWR);

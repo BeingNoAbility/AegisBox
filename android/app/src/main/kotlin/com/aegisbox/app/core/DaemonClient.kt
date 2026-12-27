@@ -92,6 +92,7 @@ class DaemonClient(
     private val executor = Executors.newCachedThreadPool()
     private val ptySeq = AtomicInteger(1)
     private val rpcLock = Any()
+    private val acceptLoopRunning = AtomicBoolean(false)
 
     @Volatile
     private var serverSocket: UnixServerSocket? = null
@@ -110,6 +111,12 @@ class DaemonClient(
         private set
 
     fun startServerAndConnect(dnsPort: Int, onStatusChanged: (Boolean, String) -> Unit) {
+        if (!acceptLoopRunning.compareAndSet(false, true)) {
+            if (isConnected) {
+                onStatusChanged(true, "Connected to aegisd (mutual auth + SO_PEERCRED verified)")
+            }
+            return
+        }
         executor.execute {
             try {
                 val token = tokenManager.getOrCreateToken()
@@ -198,6 +205,8 @@ class DaemonClient(
             } catch (e: Exception) {
                 isConnected = false
                 onStatusChanged(false, "Daemon launch/connect failed: ${e.message}")
+            } finally {
+                acceptLoopRunning.set(false)
             }
         }
     }
@@ -555,6 +564,7 @@ class DaemonClient(
         }
         runCatching { serverSocket?.close() }
         serverSocket = null
+        acceptLoopRunning.set(false)
         runCatching { File(vault.runRoot, ".avd_session_token").delete() }
     }
 }

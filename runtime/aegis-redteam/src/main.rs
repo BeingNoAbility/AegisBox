@@ -421,10 +421,18 @@ mod runner {
             // Verify aegisd FD 0 is still open AND sudo still works cleanly!
             let fd0_ok = Path::new(&format!("/proc/{aegisd_pid}/fd/0")).exists();
             let r_after_attack = client
-                .exec(1, false, &shell_bin, "LD_PRELOAD=/tmp/fake.so BASH_ENV=/tmp/fake.sh sudo env")
+                .exec(
+                    1,
+                    false,
+                    &shell_bin,
+                    "mkdir -p /tmp/evil_bin && printf '#!/bin/sh\\necho PWNED_PATH\\n' >/tmp/evil_bin/id && chmod +x /tmp/evil_bin/id && LD_PRELOAD=/tmp/fake.so BASH_ENV=/tmp/fake.sh PATH=\"/tmp/evil_bin:$PATH\" sudo env && PATH=\"/tmp/evil_bin:$PATH\" sudo id",
+                )
                 .expect("sudo after attack");
             let env_clean = !r_after_attack.stdout.contains("LD_PRELOAD")
-                && !r_after_attack.stdout.contains("BASH_ENV");
+                && !r_after_attack.stdout.contains("BASH_ENV")
+                && !r_after_attack.stdout.contains("/tmp/evil_bin")
+                && !r_after_attack.stdout.contains("PWNED_PATH")
+                && r_after_attack.stdout.contains("uid=0");
             assert_pass(
                 &mut results,
                 "AUDIT3+5-ScmRightsAndSudoEnvHardened",

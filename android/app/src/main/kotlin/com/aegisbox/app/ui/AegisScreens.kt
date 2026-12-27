@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -69,6 +70,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -218,6 +220,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         onCycleGpuMode = { vm.cycleInstanceGpuMode(it) },
                         onCycleDriverProfile = { vm.cycleInstanceDriverProfile(it) },
                         onCycleSudoPolicy = { vm.cycleInstanceSudoPolicy(it) },
+                        onCopySudoToken = { id -> vm.copySudoTokenToClipboard(context, id) },
                         onSendSafFile = { id ->
                             exchangeTargetInstId = id
                             safExchangePicker.launch(arrayOf("*/*"))
@@ -266,6 +269,7 @@ private fun DashboardTab(
     onCycleGpuMode: (InstanceConfig) -> Unit,
     onCycleDriverProfile: (InstanceConfig) -> Unit,
     onCycleSudoPolicy: (InstanceConfig) -> Unit,
+    onCopySudoToken: (Int) -> Unit,
     onSendSafFile: (Int) -> Unit,
 ) {
     LazyColumn(
@@ -356,6 +360,7 @@ private fun DashboardTab(
                 onCycleGpuMode = { onCycleGpuMode(cfg) },
                 onCycleDriverProfile = { onCycleDriverProfile(cfg) },
                 onCycleSudoPolicy = { onCycleSudoPolicy(cfg) },
+                onCopySudoToken = { onCopySudoToken(cfg.id) },
                 onSendSafFile = { onSendSafFile(cfg.id) },
             )
         }
@@ -381,6 +386,7 @@ private fun InstanceCard(
     onCycleGpuMode: () -> Unit,
     onCycleDriverProfile: () -> Unit,
     onCycleSudoPolicy: () -> Unit,
+    onCopySudoToken: () -> Unit,
     onSendSafFile: () -> Unit,
 ) {
     val running = live != null
@@ -524,6 +530,14 @@ private fun InstanceCard(
                         color = if (cfg.sudoPolicy == "disabled") Crimson else Amber
                     )
                 }
+                if (cfg.sudoPolicy == "require_token") {
+                    OutlinedButton(
+                        onClick = onCopySudoToken,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Copy Sudo Token", fontSize = 11.sp, color = Emerald)
+                    }
+                }
                 if (!cfg.hasCheckpoint) {
                     OutlinedButton(
                         onClick = onCreateCheckpoint,
@@ -558,11 +572,13 @@ private fun DesktopTab(vm: AegisViewModel, state: AegisUiState) {
     val context = LocalContext.current
     val config = LocalConfiguration.current
     val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val instId = state.desktopInstanceId ?: state.liveStatuses.keys.firstOrNull()
     var imeInput by remember { mutableStateOf("") }
-    // Auto-collapse HUD in landscape so SurfaceView NEVER squashes to 0px when rotating or opening IME!
+    // Auto-collapse HUD in landscape & while soft keyboard is open so SurfaceView stays spacious!
     var hudExpanded by remember(isLandscape) { mutableStateOf(!isLandscape) }
     var shortcutBarVisible by remember(isLandscape) { mutableStateOf(!isLandscape) }
+    val showHudBody = hudExpanded && !isImeVisible
 
     DisposableEffect(Unit) {
         onDispose {
@@ -624,7 +640,7 @@ private fun DesktopTab(vm: AegisViewModel, state: AegisUiState) {
                         }
                     }
                 }
-                if (hudExpanded) {
+                if (showHudBody) {
                     Text(
                         text = state.desktopStatus,
                         color = TextPrimary,
@@ -755,20 +771,25 @@ private fun DesktopTab(vm: AegisViewModel, state: AegisUiState) {
                         SurfaceView(ctx).apply {
                             isFocusable = true
                             isFocusableInTouchMode = true
+                            var surfaceAttached = false
                             holder.addCallback(object : SurfaceHolder.Callback {
                                 override fun surfaceCreated(holder: SurfaceHolder) {
-                                    val vw = width.takeIf { it > 0 } ?: 1280
-                                    val vh = height.takeIf { it > 0 } ?: 720
-                                    vm.attachDesktopSurface(instId, holder.surface, 1280, 720, vw, vh, testPattern = false)
+                                    // Wait for authoritative surfaceChanged(w, h) so initial ASurfaceTransaction_setGeometry has real dims!
+                                    surfaceAttached = false
                                 }
 
                                 override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
-                                    if (w > 0 && h > 0) {
+                                    if (w <= 0 || h <= 0) return
+                                    if (!surfaceAttached) {
+                                        surfaceAttached = true
+                                        vm.attachDesktopSurface(instId, holder.surface, 1280, 720, w, h, testPattern = false)
+                                    } else {
                                         vm.updateDesktopSurfaceSize(w, h)
                                     }
                                 }
 
                                 override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                    surfaceAttached = false
                                     vm.detachDesktopSurface()
                                 }
                             })

@@ -275,6 +275,25 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(statusBanner = "Sudo policy for '${cfg.name}' -> $next (takes effect on next Start)") }
     }
 
+    fun getSudoTokenExportCommand(instId: Int): String =
+        "export AEGIS_SUDO_TOKEN=${deriveSudoToken(instId)}"
+
+    fun copySudoTokenToClipboard(context: Context, instId: Int) {
+        val exportCmd = getSudoTokenExportCommand(instId)
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+        if (cm != null) {
+            val clip = android.content.ClipData.newPlainText("AegisBox Sudo Token", exportCmd).apply {
+                description.extras = android.os.PersistableBundle().apply {
+                    putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
+            cm.setPrimaryClip(clip)
+            _state.update {
+                it.copy(statusBanner = "Copied `export AEGIS_SUDO_TOKEN=...` for instance #$instId (sensitive clipboard)")
+            }
+        }
+    }
+
     private fun deriveSudoToken(instId: Int): String {
         val base = AegisRuntimeHolder.tokenManager.getOrCreateToken()
         val digest = MessageDigest.getInstance("SHA-256")
@@ -478,9 +497,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val inp = cr.openInputStream(uri) ?: throw IllegalStateException("Cannot open SAF URI")
                 val staged = AegisRuntimeHolder.vault.copySafTarballToCache(inp, "xchg_$displayName")
-                val msg = AegisRuntimeHolder.daemon.copyExchangeFile(instId, staged.absolutePath, displayName)
-                staged.delete()
-                _state.update { it.copy(busy = false, statusBanner = "SAF Exchange #$instId: $msg") }
+                try {
+                    val msg = AegisRuntimeHolder.daemon.copyExchangeFile(instId, staged.absolutePath, displayName)
+                    _state.update { it.copy(busy = false, statusBanner = "SAF Exchange #$instId: $msg") }
+                } finally {
+                    staged.delete()
+                }
             } catch (e: Exception) {
                 _state.update { it.copy(busy = false, statusBanner = "SAF Exchange failed: ${e.message}") }
             }
@@ -645,8 +667,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             token,
             targetW,
             targetH,
-            viewWidth.coerceAtLeast(1),
-            viewHeight.coerceAtLeast(1),
+            lastSurfaceViewW.coerceAtLeast(1),
+            lastSurfaceViewH.coerceAtLeast(1),
             allowCpuFallback,
             cb,
         )

@@ -1,7 +1,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
+#include <pthread.h>
 #include <stdint.h>
+
+static pthread_mutex_t g_ipc_umask_mtx = PTHREAD_MUTEX_INITIALIZER;
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -56,11 +59,13 @@ Java_com_aegisbox_app_core_NativeUnixSocket_nativeBindListen(
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
 
-    /* Restrict creation umask to 0177 so socket is NEVER created world-readable before chmod */
+    /* Serialize process-wide umask(0177) around bind() across App threads */
+    pthread_mutex_lock(&g_ipc_umask_mtx);
     mode_t old_mask = umask(0177);
     int rc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
     int bind_err = errno;
     umask(old_mask);
+    pthread_mutex_unlock(&g_ipc_umask_mtx);
     if (rc != 0) {
         close(fd);
         (*env)->ReleaseStringUTFChars(env, jpath, path);

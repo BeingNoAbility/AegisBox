@@ -563,9 +563,11 @@ public:
     }
 
     /* Hardened memfd / DMA-BUF CPU fallback:
-     * - 64-bit overflow & bounds checks (<= 8192x8192, row_bytes >= src_w*4, S_ISREG, st_size >= 0)
-     * - Zero SIGBUS risk: mmap() ONLY when F_SEAL_SHRINK is set; otherwise safe pread() into RAM!
-     * - Calls DMA_BUF_IOCTL_SYNC around CPU read when fd is a DMA-BUF!
+     * - 64-bit overflow & bounds checks (<= 8192x8192, row_bytes >= src_w*4, st_size >= 0)
+     * - Probes kernel DMA_BUF_IOCTL_SYNC BEFORE trusting `kind` or calling mmap()!
+     * - Zero SIGBUS risk: mmap() ONLY when F_SEAL_SHRINK is set OR kernel DMA_BUF_IOCTL_SYNC succeeded
+     *   (genuine immutable-size dma_buf); untrusted/unsealed memfds ALWAYS use safe pread()!
+     * - RAII guard guarantees DMA_BUF_SYNC_END on every return path.
      * - Always scales/swizzles into cached RAM scratch FIRST, then single sequential memcpy into Vulkan staging! */
     bool present_memfd_fd(uint32_t idx, int mem_fd, uint32_t kind, uint32_t src_w, uint32_t src_h,
                           uint32_t src_stride, uint32_t src_format, uint32_t src_offset,
@@ -581,20 +583,33 @@ public:
         uint64_t need = static_cast<uint64_t>(src_offset) + img_bytes;
         if (need < img_bytes || need > 256ULL * 1024ULL * 1024ULL) return false;
 
-        struct stat st{};
-        if (fstat(mem_fd, &st) != 0 || st.st_size < 0) return false;
-        // For memfd require regular file; for DMA-BUF fd inode is anon_inode (also passes S_ISREG on Android, or allow kind==DMABUF)
-        if (kind != AEGIS_DMABUF_KIND_DMABUF && !S_ISREG(st.st_mode)) return false;
-        if (static_cast<uint64_t>(st.st_size) < need) return false;
+        /* Kernel-verified DMA-BUF check BEFORE S_ISREG / mmap: DMA_BUF_IOCTL_SYNC only succeeds on genuine dma_buf FDs! */
+        struct DmaBufSyncGuard {
+            int fd = -1;
+            bool active = false;
+            ~DmaBufSyncGuard() {
+                if (active && fd >= 0) {
+                    struct dma_buf_sync sync_end{};
+                    sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+                    (void)ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync_end);
+                }
+            }
+        } dmabuf_guard;
 
-        bool did_dmabuf_sync = false;
         if (kind == AEGIS_DMABUF_KIND_DMABUF) {
             struct dma_buf_sync sync_start{};
             sync_start.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
             if (ioctl(mem_fd, DMA_BUF_IOCTL_SYNC, &sync_start) == 0) {
-                did_dmabuf_sync = true;
+                dmabuf_guard.fd = mem_fd;
+                dmabuf_guard.active = true;
             }
         }
+        const bool is_verified_dmabuf = dmabuf_guard.active;
+
+        struct stat st{};
+        if (fstat(mem_fd, &st) != 0 || st.st_size < 0) return false;
+        if (!is_verified_dmabuf && !S_ISREG(st.st_mode)) return false;
+        if (static_cast<uint64_t>(st.st_size) < need) return false;
 
         const uint8_t *src = nullptr;
         void *mapped = MAP_FAILED;
@@ -602,7 +617,7 @@ public:
 
         int seals = fcntl(mem_fd, F_GET_SEALS);
         bool sealed_no_shrink = (seals >= 0) && ((seals & F_SEAL_SHRINK) != 0);
-        if (sealed_no_shrink || kind == AEGIS_DMABUF_KIND_DMABUF) {
+        if (sealed_no_shrink || is_verified_dmabuf) {
             map_len = static_cast<size_t>(need);
             mapped = mmap(nullptr, map_len, PROT_READ, MAP_SHARED, mem_fd, 0);
             if (mapped != MAP_FAILED) {
@@ -625,11 +640,6 @@ public:
                 got += static_cast<size_t>(r);
             }
             if (got < static_cast<size_t>(img_bytes)) {
-                if (did_dmabuf_sync) {
-                    struct dma_buf_sync sync_end{};
-                    sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
-                    (void)ioctl(mem_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
-                }
                 return false;
             }
             src = io_buf.data();
@@ -664,11 +674,6 @@ public:
 
         if (mapped != MAP_FAILED) {
             munmap(mapped, map_len);
-        }
-        if (did_dmabuf_sync) {
-            struct dma_buf_sync sync_end{};
-            sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
-            (void)ioctl(mem_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
         }
         return present_rgba(idx, dst);
     }
@@ -753,6 +758,7 @@ private:
         bool has_drm_modifier = false;
         bool has_bind_mem2 = false;
         bool has_sampler_ycbcr = false;
+        bool has_img_fmt_list = false;
         for (const auto &e : exts) {
             if (strcmp(e.extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0) has_ahb = true;
             if (strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0) has_dmabuf = true;
@@ -763,6 +769,7 @@ private:
             if (strcmp(e.extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0) has_drm_modifier = true;
             if (strcmp(e.extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0) has_bind_mem2 = true;
             if (strcmp(e.extensionName, VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME) == 0) has_sampler_ycbcr = true;
+            if (strcmp(e.extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME) == 0) has_img_fmt_list = true;
         }
         status.has_dmabuf_ext = (has_dmabuf && has_ext_mem_fd) ? 1u : 0u;
         if (!has_ahb) {
@@ -807,9 +814,13 @@ private:
         if (has_dmabuf && has_ext_mem_fd) dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
         if (has_dedicated) dev_exts.push_back(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
         if (has_queue_foreign) dev_exts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
-        if (has_drm_modifier && has_bind_mem2 && has_sampler_ycbcr) {
+        // Per Khronos Vulkan 1.1 spec (VUID-vkCreateDevice-ppEnabledExtensionNames-01387),
+        // VK_EXT_image_drm_format_modifier requires VK_KHR_image_format_list under VK_API_VERSION_1_1!
+        const bool can_enable_drm_mod = has_drm_modifier && has_bind_mem2 && has_sampler_ycbcr && has_img_fmt_list;
+        if (can_enable_drm_mod) {
             dev_exts.push_back(VK_KHR_BIND_MEMORY_2_EXTENSION_NAME);
             dev_exts.push_back(VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME);
+            dev_exts.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
             dev_exts.push_back(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
         }
 
@@ -824,7 +835,7 @@ private:
         }
         vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
         has_queue_foreign_ = has_queue_foreign;
-        has_drm_modifier_ = (has_drm_modifier && has_bind_mem2 && has_sampler_ycbcr);
+        has_drm_modifier_ = can_enable_drm_mod;
 
         if (has_dmabuf && has_ext_mem_fd) {
             pfnGetMemFdProps_ = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
@@ -1616,8 +1627,8 @@ int main(int argc, char **argv) {
                         last_dmabuf_ms.store(pre_ms, std::memory_order_relaxed);
                     }
 
-                    uint32_t slot = acquire_free_slot();
                     std::lock_guard<std::mutex> plk(present_mtx);
+                    uint32_t slot = acquire_free_slot();
                     if (fmsg.kind == AEGIS_DMABUF_KIND_DMABUF && presenter.has_dmabuf_import()) {
                         presented = presenter.present_dmabuf_fd(
                             slot, recv_fd, fmsg.width, fmsg.height, fmsg.stride, fmsg.format, fmsg.offset);
@@ -1684,8 +1695,8 @@ int main(int argc, char **argv) {
             }
 
             if (should_present) {
-                uint32_t slot = acquire_free_slot();
                 std::lock_guard<std::mutex> plk(present_mtx);
+                uint32_t slot = acquire_free_slot();
                 if (presenter.present_rgba(slot, dst_buf)) {
                     inflight_mask.fetch_or(1u << slot, std::memory_order_release);
                     AegisFrameToken tok{slot, seq.fetch_add(1)};

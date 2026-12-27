@@ -87,7 +87,7 @@ mod unix_impl {
             .filter(|(k, _)| {
                 matches!(
                     k.as_str(),
-                    "TERM" | "LANG" | "LC_ALL" | "PATH" | "HTTP_PROXY" | "HTTPS_PROXY" | "http_proxy" | "https_proxy" | "NO_PROXY" | "no_proxy" | "DEBIAN_FRONTEND"
+                    "TERM" | "COLORTERM" | "LANG" | "LC_ALL" | "TZ" | "HTTP_PROXY" | "HTTPS_PROXY" | "http_proxy" | "https_proxy" | "NO_PROXY" | "no_proxy" | "DEBIAN_FRONTEND"
                 )
             })
             .map(|(k, v)| format!("{k}={v}"))

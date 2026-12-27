@@ -72,6 +72,7 @@ typedef struct {
 } DisplayHandleSlot;
 
 static pthread_mutex_t g_disp_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_disp_umask_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_disp_cond = PTHREAD_COND_INITIALIZER;
 static DisplayHandleSlot g_disp_slots[MAX_DISP_SESSIONS];
 static uint64_t g_next_disp_id = 1;
@@ -493,9 +494,11 @@ Java_com_aegisbox_app_core_NativeDisplayBridge_nativeCreateSession(
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, s->sock_path, sizeof(addr.sun_path) - 1);
+    pthread_mutex_lock(&g_disp_umask_mtx);
     mode_t old_mask = umask(0177);
     int bind_rc = bind(s->server_fd, (struct sockaddr *)&addr, sizeof(addr));
     umask(old_mask);
+    pthread_mutex_unlock(&g_disp_umask_mtx);
     if (bind_rc != 0) {
         DLOGE("bind(%s) failed: %s", s->sock_path, strerror(errno));
         goto fail;
