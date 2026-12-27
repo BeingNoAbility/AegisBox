@@ -79,7 +79,7 @@ build_16k_tree() {
   for lib in libcrypto.so liblog.so libselinux.so libz.so libpcre2.so libpackagelistparser.so libc++.so; do
     [ -f "/system/lib64/$lib" ] && cp "/system/lib64/$lib" "$S/system/lib64/" || true
   done
-  for cmd in id ls dd rm cat wc kill sleep mknod mount reboot insmod test echo grep mkdir touch head tail true false env ln stat; do
+  for cmd in id ls dd rm cat wc kill sleep mknod mount reboot insmod test echo grep mkdir touch head tail true false env ln stat chmod printf; do
     ln -sf toybox "$S/$BDIR/$cmd"
   done
 }

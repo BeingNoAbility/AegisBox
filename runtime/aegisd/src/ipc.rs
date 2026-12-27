@@ -381,6 +381,7 @@ pub fn handle_request(
             height,
             token,
             test_pattern,
+            refresh_hz,
         } => {
             if let Err(e) = runtime.validate_presenter_bin(&presenter_bin) {
                 return ControlResponse::Err {
@@ -396,6 +397,7 @@ pub fn handle_request(
                 height,
                 &token,
                 test_pattern,
+                refresh_hz.unwrap_or(60),
             ) {
             Ok(pid) => ControlResponse::Ok {
                 message: format!("presenter started (pid={pid})"),
@@ -421,6 +423,20 @@ pub fn handle_request(
                 message: e,
             },
         },
+        ControlRequest::UpdateProxyUrl { id, proxy_url } => {
+            match runtime.update_proxy_url(id, proxy_url) {
+                Ok(()) => ControlResponse::Ok {
+                    message: "proxy updated".into(),
+                    probe: None,
+                    instances: None,
+                    exec: None,
+                },
+                Err(e) => ControlResponse::Err {
+                    code: "PROXY_ERR".into(),
+                    message: e,
+                },
+            }
+        }
         ControlRequest::ShutdownDaemon => {
             runtime.stop_all(2500);
             runtime.cgroups.cleanup_all_root_slices();

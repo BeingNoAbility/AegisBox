@@ -654,6 +654,13 @@ public:
             uint8_t *drow = dst + static_cast<size_t>(y) * width_ * 4u;
             if (src_w == width_ && src_format == 0u) {
                 memcpy(drow, srow, static_cast<size_t>(width_) * 4u);
+            } else if (src_w == width_ && src_format == 1u) {
+                const uint32_t *srow32 = reinterpret_cast<const uint32_t *>(srow);
+                uint32_t *drow32 = reinterpret_cast<uint32_t *>(drow);
+                for (uint32_t x = 0; x < width_; x++) {
+                    uint32_t px = srow32[x];
+                    drow32[x] = 0xFF000000u | ((px & 0x000000FFu) << 16) | (px & 0x0000FF00u) | ((px & 0x00FF0000u) >> 16);
+                }
             } else {
                 for (uint32_t x = 0; x < width_; x++) {
                     uint32_t sx = (src_w == width_) ? x : static_cast<uint32_t>((static_cast<uint64_t>(x) * src_w) / width_);
@@ -1351,6 +1358,7 @@ int main(int argc, char **argv) {
     uint32_t lane_a_uid = 0;
     uint32_t req_w = 1280;
     uint32_t req_h = 720;
+    uint32_t req_hz = 60;
     bool token_stdin = false;
     bool test_pattern = false;
 
@@ -1361,6 +1369,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--lane-a-uid") == 0 && i + 1 < argc) lane_a_uid = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) req_w = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) req_h = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--refresh-hz") == 0 && i + 1 < argc) {
+            uint32_t v = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+            if (v >= 30 && v <= 240) req_hz = v;
+        }
         else if (strcmp(argv[i], "--token-stdin") == 0) token_stdin = true;
         else if (strcmp(argv[i], "--test-pattern") == 0) test_pattern = true;
     }
@@ -1517,11 +1529,12 @@ int main(int argc, char **argv) {
         }
     });
 
-    /* 6. Main 60Hz render / presentation loop + hardened zero-copy DMA-BUF/memfd receiver thread */
+    /* 6. Main dynamic-Hz render / presentation loop + hardened zero-copy DMA-BUF/memfd receiver thread */
     std::mutex present_mtx;
     std::atomic<uint32_t> next_slot{0};
     std::atomic<uint32_t> seq{1};
     std::atomic<int64_t> last_dmabuf_ms{0};
+    std::atomic<bool> dmabuf_client_active{false};
 
     /* Acquire a free swapchain buffer slot respecting SurfaceFlinger OnComplete inflight_mask backpressure! */
     auto acquire_free_slot = [&]() -> uint32_t {
@@ -1583,6 +1596,16 @@ int main(int argc, char **argv) {
             setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
             while (!g_stop.load(std::memory_order_relaxed)) {
+                /* Wait cleanly with poll() so idle connected Xlorie clients NEVER time out! */
+                struct pollfd cpfd{cfd, POLLIN, 0};
+                int pr = poll(&cpfd, 1, 200);
+                if (pr == 0) continue;
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if ((cpfd.revents & (POLLERR | POLLNVAL)) != 0) break;
+
                 AegisDmabufFrameMsg fmsg{};
                 struct iovec iov{&fmsg, sizeof(fmsg)};
                 alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 4)];
@@ -1648,12 +1671,14 @@ int main(int argc, char **argv) {
                         auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
                         last_dmabuf_ms.store(now_ms, std::memory_order_relaxed);
+                        dmabuf_client_active.store(true, std::memory_order_relaxed);
                     }
                 }
                 close(recv_fd);
                 uint32_t ack = presented ? out_seq : 0u;
                 (void)write_exact(cfd, &ack, sizeof(ack));
             }
+            dmabuf_client_active.store(false, std::memory_order_relaxed);
             close(cfd);
         }
         close(srv);
@@ -1669,9 +1694,12 @@ int main(int argc, char **argv) {
         auto frame_start = std::chrono::steady_clock::now();
         auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             frame_start.time_since_epoch()).count();
-        bool dmabuf_active = (now_ms - last_dmabuf_ms.load(std::memory_order_relaxed)) < 2000;
+        bool dmabuf_active = dmabuf_client_active.load(std::memory_order_relaxed) ||
+                             (now_ms - last_dmabuf_ms.load(std::memory_order_relaxed)) < 2000;
 
-        if (!dmabuf_active) {
+        if (dmabuf_active) {
+            x11.ensure_connected();
+        } else {
             bool has_xvfb = !test_pattern && xvfb.refresh_mapping();
             // Compose into cached RAM buffer OUTSIDE present_mtx so dmabuf_thread is NEVER starved!
             uint8_t *dst_buf = cpu_scratch.data();
@@ -1709,7 +1737,7 @@ int main(int argc, char **argv) {
         }
 
         auto elapsed = std::chrono::steady_clock::now() - frame_start;
-        auto target = std::chrono::milliseconds(16); // ~60 Hz pacing
+        auto target = std::chrono::microseconds(1000000u / req_hz); // Dynamic 60 / 90 / 120 / 144 Hz pacing
         if (elapsed < target) {
             std::this_thread::sleep_for(target - elapsed);
         }

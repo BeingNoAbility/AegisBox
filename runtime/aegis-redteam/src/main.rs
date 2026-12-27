@@ -258,6 +258,7 @@ mod runner {
                 audio_token: None,
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
+                proxy_url: None,
             }))
             .expect("start_instance");
         assert!(matches!(start_r, ControlResponse::Ok { .. }), "start failed: {start_r:?}");
@@ -622,6 +623,7 @@ mod runner {
                 audio_token: None,
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
+                proxy_url: None,
             }))
             .expect("start ov prep");
         let _ = client.exec(
@@ -657,6 +659,7 @@ mod runner {
                 audio_token: None,
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
+                proxy_url: None,
             }))
             .expect("start overlay 1");
         let ov1_active = matches!(
@@ -691,6 +694,7 @@ mod runner {
                 audio_token: None,
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
+                proxy_url: None,
             }))
             .expect("start post rollback");
         let r_rb = client
@@ -737,6 +741,7 @@ mod runner {
                 audio_token: None,
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
+                proxy_url: None,
             }))
             .expect("start ov commit");
         // Audit #11: Test commit of regular file, copy-up, whiteout, opaque dir, FIFO, and hardlinks!
@@ -771,6 +776,7 @@ mod runner {
                 audio_token: None,
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
+                proxy_url: None,
             }))
             .expect("start post commit");
         let r_cm_chk = client
@@ -819,6 +825,7 @@ mod runner {
                 audio_token: None,
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
+                proxy_url: None,
             }))
             .expect("start m2b virgl");
         let (gpu_active_ok, virgl_pid) = match &s_gpu {
@@ -890,6 +897,7 @@ mod runner {
                 audio_token: None,
                 sudo_policy: SudoPolicy::Passwordless,
                 sudo_token: None,
+                proxy_url: None,
             }))
             .expect("start inst 2");
         assert!(matches!(s2, ControlResponse::Ok { .. }), "start 2 failed: {s2:?}");

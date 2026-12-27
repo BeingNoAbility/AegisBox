@@ -105,6 +105,8 @@ pub struct InstanceSummary {
     #[serde(default)]
     pub presenter_pid: Option<i32>,
     #[serde(default)]
+    pub xlorie_pid: Option<i32>,
+    #[serde(default)]
     pub gpu_mode_active: GpuMode,
     #[serde(default)]
     pub virgl_pid: Option<i32>,
@@ -155,6 +157,9 @@ pub struct StartInstanceParams {
     /// Optional authorization token required when `sudo_policy == SudoPolicy::RequireToken`
     #[serde(default)]
     pub sudo_token: Option<String>,
+    /// Optional App-UID VPN proxy URL (`http://aegis:<token>@127.0.0.1:<port>`)
+    #[serde(default)]
+    pub proxy_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,7 +229,7 @@ pub enum ControlRequest {
         host_src_path: String,
         guest_filename: String,
     },
-    /// Launch crash-isolated `aegis-presenter` (libaegis_presenter.so) reverse-connecting to App display.sock
+    /// Launch crash-isolated `aegis-presenter` (libaegis_presenter.so) + headless `Xlorie` (libaegis_xlorie.so)
     LaunchPresenter {
         id: u32,
         display_sock_path: String,
@@ -234,10 +239,18 @@ pub enum ControlRequest {
         token: String,
         #[serde(default)]
         test_pattern: bool,
+        #[serde(default)]
+        refresh_hz: Option<u32>,
     },
-    /// Stop attached `aegis-presenter` for instance `id`
+    /// Stop attached `aegis-presenter` & `Xlorie` for instance `id`
     StopPresenter {
         id: u32,
+    },
+    /// Update App-UID VPN proxy URL for a running instance (applied to newly spawned commands/PTYs)
+    UpdateProxyUrl {
+        id: u32,
+        #[serde(default)]
+        proxy_url: Option<String>,
     },
     ShutdownDaemon,
 }

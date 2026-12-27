@@ -143,7 +143,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                                 fontSize = 19.sp
                             )
                             Text(
-                                "Zero-Kernel-Invasion Hardened Linux Host · M2b",
+                                "Zero-Kernel-Invasion Hardened Linux Host · M2.5",
                                 color = TextSecondary,
                                 fontSize = 11.sp
                             )
@@ -205,6 +205,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         state = state,
                         onConnect = { vm.connectDaemon() },
                         onRefresh = { vm.refreshDaemonState() },
+                        onCycleVpnProxy = { vm.cycleVpnProxyMode() },
                         onQuickAlpine = { vm.quickDeployAlpine() },
                         onSafImport = { safTarPicker.launch(arrayOf("*/*")) },
                         onStart = { vm.startInstance(it) },
@@ -254,6 +255,7 @@ private fun DashboardTab(
     state: AegisUiState,
     onConnect: () -> Unit,
     onRefresh: () -> Unit,
+    onCycleVpnProxy: () -> Unit,
     onQuickAlpine: () -> Unit,
     onSafImport: () -> Unit,
     onStart: (InstanceConfig) -> Unit,
@@ -302,6 +304,16 @@ private fun DashboardTab(
                             )
                             StatusPill("Page ${probe.optLong("page_size", 4096) / 1024}KB", CyanAccent)
                             StatusPill("DNS 127.0.53.1 -> :${state.dnsPort}", Emerald)
+                            val vpnLabel = when {
+                                state.vpnProxyMode == "off" -> "VPN Proxy: OFF"
+                                state.vpnProxyMode == "on" -> "VPN Proxy: ON :${state.vpnProxyPort}"
+                                state.vpnActive -> "VPN Proxy: AUTO (VPN :${state.vpnProxyPort})"
+                                else -> "VPN Proxy: AUTO (Direct)"
+                            }
+                            StatusPill(
+                                vpnLabel,
+                                if (state.vpnProxyMode == "on" || (state.vpnProxyMode == "auto" && state.vpnActive)) Emerald else TextSecondary
+                            )
                         }
                     }
                     Row(
@@ -319,6 +331,9 @@ private fun DashboardTab(
                         }
                         OutlinedButton(onClick = onSafImport, enabled = state.daemonConnected && !state.busy) {
                             Text("SAF Import")
+                        }
+                        OutlinedButton(onClick = onCycleVpnProxy, enabled = state.daemonConnected && !state.busy) {
+                            Text("VPN: ${state.vpnProxyMode.uppercase()}")
                         }
                     }
                 }
@@ -611,7 +626,7 @@ private fun DesktopTab(vm: AegisViewModel, state: AegisUiState) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         StatusPill(state.gpuTrackLabel, if (state.desktopConnected) Emerald else Amber)
-                        StatusPill("${state.desktopFps} FPS · ${state.desktopTotalFrames}f", CyanAccent)
+                        StatusPill("${state.desktopFps}/${state.displayRefreshHz}Hz · ${state.desktopTotalFrames}f", CyanAccent)
                         StatusPill(if (state.touchpadMode) "TRACKPAD" else "TOUCH", CyanAccent)
                         if (state.audioBytesPlayed > 0) {
                             StatusPill("AAudio ${state.audioBytesPlayed / 1024}KB", Emerald)

@@ -80,6 +80,22 @@ if (-not (Test-Path "$armDir\libaegis_virgl.so") -or -not (Test-Path "$x64Dir\li
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
+# 5. Ensure standalone headless GPLv3 Xlorie (libaegis_xlorie.so) 16KB binaries exist and are up to date
+$xlorieSrc = Join-Path $cppDir 'aegis_xlorie_main.c'
+$needXlorie = (-not (Test-Path "$armDir\libaegis_xlorie.so")) -or (-not (Test-Path "$x64Dir\libaegis_xlorie.so"))
+if (-not $needXlorie -and (Test-Path $xlorieSrc)) {
+    $srcTime = (Get-Item $xlorieSrc).LastWriteTimeUtc
+    if ((Get-Item "$armDir\libaegis_xlorie.so").LastWriteTimeUtc -lt $srcTime -or
+        (Get-Item "$x64Dir\libaegis_xlorie.so").LastWriteTimeUtc -lt $srcTime) {
+        $needXlorie = $true
+    }
+}
+if ($needXlorie) {
+    Write-Host ">>> Building standalone headless Xlorie (libaegis_xlorie.so) for arm64-v8a & x86_64..." -ForegroundColor Cyan
+    & (Join-Path $PSScriptRoot 'build_xlorie.ps1')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
 Write-Host ">>> Building Android Debug APK..." -ForegroundColor Cyan
 if (-not $env:JAVA_HOME) {
     $jdk = Get-ChildItem 'C:\Program Files\Eclipse Adoptium' -Directory | Sort-Object Name -Descending | Select-Object -First 1
@@ -114,7 +130,7 @@ if ($Verify16KB) {
             if ($globalUnd.Count -gt 0) { throw "libaegis_sysvshm.so has unresolved GLOBAL UND symbols: $($globalUnd -join '; ')" }
             if ($badWeakUnd.Count -gt 0) { throw "libaegis_sysvshm.so has unexpected WEAK UND symbols: $($badWeakUnd -join '; ')" }
         }
-        if ($_.Name -eq 'libaegis_presenter.so' -or $_.Name -eq 'libaegis_virgl.so') {
+        if ($_.Name -eq 'libaegis_presenter.so' -or $_.Name -eq 'libaegis_virgl.so' -or $_.Name -eq 'libaegis_xlorie.so') {
             $interp = & $readelf -l $_.FullName | Select-String 'INTERP'
             Write-Host ("    PIE executable check: {0}/{1} -> INTERP={2}" -f $_.Directory.Name, $_.Name, $interp.Count)
             if ($interp.Count -eq 0) { throw "$($_.Name) MUST be an executable PIE with PT_INTERP!" }

@@ -3,9 +3,12 @@ package com.aegisbox.app.ui
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.view.Display
 import android.view.Surface
+import kotlin.math.roundToInt
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.aegisbox.app.core.AegisForegroundService
@@ -35,6 +38,10 @@ data class AegisUiState(
     val statusBanner: String = "Tap Connect to launch aegisd via KernelSU su",
     val busy: Boolean = false,
     val dnsPort: Int = 0,
+    val vpnProxyMode: String = "auto", // "auto" (inject when VPN active), "on" (always inject), "off"
+    val vpnActive: Boolean = false,
+    val vpnProxyPort: Int = 0,
+    val displayRefreshHz: Int = 60,
     val probeJson: JSONObject? = null,
     val configs: List<InstanceConfig> = emptyList(),
     val driverProfiles: List<String> = emptyList(),
@@ -98,10 +105,57 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     init {
         AegisRuntimeHolder.init(application)
         refreshConfigs()
+        _state.update { it.copy(displayRefreshHz = detectDeviceRefreshHz()) }
         externalDisplayMgr.startWatching()
         viewModelScope.launch {
             externalDisplayMgr.monitors.collect { mons ->
                 _state.update { it.copy(externalMonitors = mons) }
+            }
+        }
+    }
+
+    private fun detectDeviceRefreshHz(): Int {
+        val dm = getApplication<Application>().getSystemService(DisplayManager::class.java)
+        val disp = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        val hz = disp?.mode?.refreshRate?.roundToInt() ?: 60
+        return hz.coerceIn(60, 144)
+    }
+
+    private fun effectiveProxyUrl(): String? {
+        val mode = _state.value.vpnProxyMode
+        val proxy = AegisRuntimeHolder.vpnProxy
+        val active = proxy.isAndroidVpnActive()
+        val enabled = when (mode) {
+            "on" -> true
+            "auto" -> active
+            else -> false
+        }
+        if (!enabled) return null
+        if (proxy.boundPort <= 0) proxy.start()
+        return proxy.httpProxyUrl().takeIf { it.isNotBlank() }
+    }
+
+    fun cycleVpnProxyMode() {
+        val order = listOf("auto", "on", "off")
+        val next = order[(order.indexOf(_state.value.vpnProxyMode) + 1) % order.size]
+        _state.update { it.copy(vpnProxyMode = next) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val proxy = AegisRuntimeHolder.vpnProxy
+            if (next != "off" && proxy.boundPort <= 0) {
+                proxy.start()
+            }
+            val url = effectiveProxyUrl()
+            val liveIds = _state.value.liveStatuses.keys.toList()
+            for (id in liveIds) {
+                runCatching { AegisRuntimeHolder.daemon.updateProxyUrl(id, url) }
+            }
+            _state.update {
+                it.copy(
+                    vpnActive = proxy.isAndroidVpnActive(),
+                    vpnProxyPort = proxy.boundPort,
+                    statusBanner = "VPN Proxy mode -> ${next.uppercase()}" +
+                        if (url != null) " (active on 127.0.0.1:${proxy.boundPort})" else " (direct)"
+                )
             }
         }
     }
@@ -118,10 +172,19 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connectDaemon() {
         val ctx = getApplication<Application>()
-        _state.update { it.copy(busy = true, statusBanner = "Starting local DNS bridge & aegisd via su...") }
+        _state.update { it.copy(busy = true, statusBanner = "Starting local DNS/VPN bridges & aegisd via su...") }
         viewModelScope.launch(Dispatchers.IO) {
             val port = AegisRuntimeHolder.dnsServer.start()
-            _state.update { it.copy(dnsPort = port) }
+            val proxyPort = AegisRuntimeHolder.vpnProxy.start()
+            val vpnUp = AegisRuntimeHolder.vpnProxy.isAndroidVpnActive()
+            _state.update {
+                it.copy(
+                    dnsPort = port,
+                    vpnProxyPort = proxyPort,
+                    vpnActive = vpnUp,
+                    displayRefreshHz = detectDeviceRefreshHz(),
+                )
+            }
             runCatching { AegisForegroundService.start(ctx, "DNS :$port · Connecting aegisd...") }
 
             AegisRuntimeHolder.daemon.startServerAndConnect(port) { connected, msg ->
@@ -159,6 +222,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                         "Tier ${probe.optString("security_tier")} · $runningCount running · DNS :${AegisRuntimeHolder.dnsServer.boundPort}"
                     )
                 }
+                val vpnUp = AegisRuntimeHolder.vpnProxy.isAndroidVpnActive()
+                val proxyPort = AegisRuntimeHolder.vpnProxy.boundPort
+                val hz = detectDeviceRefreshHz()
                 _state.update {
                     it.copy(
                         daemonConnected = true,
@@ -166,6 +232,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                         configs = cfgs,
                         driverProfiles = drvs,
                         liveStatuses = live,
+                        vpnActive = vpnUp,
+                        vpnProxyPort = proxyPort,
+                        displayRefreshHz = hz,
                         busy = false
                     )
                 }
@@ -232,6 +301,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 val enableGpu = cfg.gpuMode != "track3_software"
                 val drvDir = AegisRuntimeHolder.vault.driverProfileDir(cfg.driverProfile)?.absolutePath
                 val sudoTok = if (cfg.sudoPolicy == "require_token") deriveSudoToken(cfg.id) else null
+                val proxyUrl = effectiveProxyUrl()
                 AegisRuntimeHolder.daemon.startInstance(
                     cfg = cfg,
                     dnsPort = AegisRuntimeHolder.dnsServer.boundPort,
@@ -239,6 +309,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     audioToken = audioToken,
                     driverOverlayDir = drvDir,
                     sudoToken = sudoTok,
+                    proxyUrl = proxyUrl,
                 )
                 _state.update { it.copy(statusBanner = "Instance '${cfg.name}' running (UID ${60000 + cfg.id})") }
                 refreshDaemonState()
@@ -680,7 +751,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         displayInstId = instId
 
         try {
-            AegisRuntimeHolder.daemon.launchPresenter(instId, sockPath, targetW, targetH, token, testPattern)
+            val hz = detectDeviceRefreshHz()
+            _state.update { it.copy(displayRefreshHz = hz) }
+            AegisRuntimeHolder.daemon.launchPresenter(instId, sockPath, targetW, targetH, token, testPattern, hz)
         } catch (e: Exception) {
             detachDesktopSurfaceLocked()
             _state.update { it.copy(desktopStatus = "Presenter launch failed: ${e.message}") }
@@ -828,20 +901,21 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * One-click bootstrap & start of a real Linux X11 desktop (Xvfb + openbox + xclock + xterm)
-     * rendering into /run/aegis/host/Xvfb_screen0 & /tmp/.X11-unix/X0 (zero-copy mmap to aegis-presenter!).
+     * One-click bootstrap & start of a real Linux X11 desktop (`openbox + xclock + xterm`).
+     * Uses standalone headless `libaegis_xlorie.so` (DRI3 + Present + XShm + dynamic 60/120Hz)
+     * whenever `/tmp/.X11-unix/X0` is already live, falling back cleanly to `Xvfb` only if absent!
      */
     fun launchRealX11Desktop(instId: Int) {
         viewModelScope.launch(Dispatchers.IO) {
             val w = _state.value.desktopWidth
             val h = _state.value.desktopHeight
-            _state.update { it.copy(x11Booting = true, desktopStatus = "Installing/starting real X11 desktop (Xvfb + openbox + xterm)...") }
+            _state.update { it.copy(x11Booting = true, desktopStatus = "Installing/starting real X11 desktop (Xlorie + openbox + xterm)...") }
             try {
-                // Install Alpine X11 packages via Lane B if Xvfb is not yet installed
+                // Install Alpine X11 apps + xkeyboard-config (+ xvfb fallback) via Lane B if missing
                 val installScript = """
                     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-                    if ! command -v Xvfb >/dev/null 2>&1 || [ ! -f /usr/lib/xorg/modules/dri/swrast_dri.so ]; then
-                      apk update && apk add --no-cache xvfb openbox xterm xclock xsetroot font-misc-misc mesa-dri-gallium mesa-gl mesa-gles
+                    if ! command -v openbox >/dev/null 2>&1 || [ ! -d /usr/share/X11/xkb ] || [ ! -f /usr/lib/xorg/modules/dri/swrast_dri.so ]; then
+                      apk update && apk add --no-cache openbox xterm xclock xsetroot font-misc-misc xkeyboard-config xvfb mesa-dri-gallium mesa-gl mesa-gles
                     fi
                 """.trimIndent()
                 val ins = AegisRuntimeHolder.daemon.execCommand(instId, true, listOf("/bin/sh", "-c", installScript))
@@ -855,35 +929,43 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                // Launch Xvfb + openbox + xclock + xterm in Lane A (UID 60000+id)
+                // Launch openbox + xclock + xterm in Lane A (UID 60000+id); preserve live Xlorie :0!
                 val startScript = """
                     export PATH=/usr/local/bin:/usr/bin:/bin
-                    killall Xvfb openbox xclock xterm 2>/dev/null || true
-                    rm -f /tmp/.X11-unix/X0 /run/aegis/host/fb/Xvfb_screen0
+                    killall openbox xclock xterm 2>/dev/null || true
                     export DISPLAY=:0
                     export HOME=/home/aegis
                     if [ -f /run/aegis/bin/libaegis-sysvshm.so ]; then
                       export LD_PRELOAD=/run/aegis/bin/libaegis-sysvshm.so
                     fi
-                    nohup Xvfb :0 -screen 0 ${w}x${h}x24 +extension GLX +render -noreset -fbdir /run/aegis/host/fb -ac -nolisten tcp </dev/null >/tmp/xvfb.log 2>&1 &
-                    i=0; while [ ! -S /tmp/.X11-unix/X0 ] && [ ${'$'}i -lt 40 ]; do sleep 0.2; i=${'$'}((i+1)); done
-                    if [ ! -S /tmp/.X11-unix/X0 ]; then
-                      cat /tmp/xvfb.log
-                      exit 1
+                    X_BACKEND="Xlorie"
+                    if ! xsetroot -solid '#101d2e' 2>/dev/null; then
+                      X_BACKEND="Xvfb"
+                      killall Xvfb 2>/dev/null || true
+                      rm -f /tmp/.X11-unix/X0 /run/aegis/host/fb/Xvfb_screen0
+                      nohup Xvfb :0 -screen 0 ${w}x${h}x24 +extension GLX +render -noreset -fbdir /run/aegis/host/fb -ac -nolisten tcp </dev/null >/tmp/xvfb.log 2>&1 &
+                      i=0; while [ ! -S /tmp/.X11-unix/X0 ] && [ ${'$'}i -lt 40 ]; do sleep 0.2; i=${'$'}((i+1)); done
+                      if [ ! -S /tmp/.X11-unix/X0 ]; then
+                        cat /tmp/xvfb.log
+                        exit 1
+                      fi
+                      xsetroot -solid '#101d2e' 2>/dev/null || true
                     fi
-                    xsetroot -solid '#101d2e' 2>/dev/null || true
                     nohup openbox </dev/null >/tmp/openbox.log 2>&1 &
                     sleep 0.5
                     nohup xclock -geometry 260x260+36+48 -bg '#0f172a' -fg '#38bdf8' -hd '#10b981' -hl '#10b981' </dev/null >/dev/null 2>&1 &
-                    nohup xterm -geometry 74x22+330+48 -bg '#06090d' -fg '#d1fae5' -fn 10x20 -title 'AegisBox Native X11 Terminal' -e /bin/sh -c 'echo "=== AegisBox M2a Real Linux X11 Desktop ==="; id; uname -a; exec /bin/sh' </dev/null >/dev/null 2>&1 &
+                    nohup xterm -geometry 74x22+330+48 -bg '#06090d' -fg '#d1fae5' -fn 10x20 -title "AegisBox ${'$'}X_BACKEND Native Terminal" -e /bin/sh -c 'echo "=== AegisBox M2.5 Real Linux X11 Desktop ==="; id; uname -a; exec /bin/sh' </dev/null >/dev/null 2>&1 &
+                    echo "X11_BACKEND=${'$'}X_BACKEND"
                     echo X11_DESKTOP_LAUNCHED
                 """.trimIndent()
                 val res = AegisRuntimeHolder.daemon.execCommand(instId, false, listOf("/bin/sh", "-c", startScript))
+                val backend = res.stdout.lines().firstOrNull { it.startsWith("X11_BACKEND=") }
+                    ?.removePrefix("X11_BACKEND=")?.trim() ?: "X11"
                 _state.update {
                     it.copy(
                         x11Booting = false,
                         desktopStatus = if (res.stdout.contains("X11_DESKTOP_LAUNCHED"))
-                            "Live Linux X11 Desktop active (${w}x${h} · ${_state.value.gpuTrackLabel})"
+                            "Live $backend Desktop (${w}x${h} @ ${_state.value.displayRefreshHz}Hz · ${_state.value.gpuTrackLabel})"
                         else "X11 launch output: ${(res.stdout + res.stderr).take(120)}"
                     )
                 }
@@ -1055,7 +1137,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun runIsolationSelfCheck(instId: Int) {
         viewModelScope.launch(Dispatchers.IO) {
             val sb = StringBuilder()
-            sb.appendLine("=== AegisBox M2a On-Device Security & Subsystem Self-Check (#$instId) ===")
+            sb.appendLine("=== AegisBox M2.5 On-Device Security & Subsystem Self-Check (#$instId) ===")
             fun check(title: String, laneB: Boolean, cmd: String) {
                 try {
                     val r = AegisRuntimeHolder.daemon.execCommand(instId, laneB, listOf("/bin/sh", "-c", cmd))
@@ -1068,8 +1150,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             check("Lane A UID 60000+", false, "id")
             check("Lane B sudo proxy", false, "sudo id")
             check("DNS 127.0.53.1", false, "cat /etc/resolv.conf")
+            check("VPN Proxy env", false, "if [ -n \"\$HTTP_PROXY\" ]; then echo ACTIVE_127_PROXY; else echo DIRECT_NO_PROXY; fi")
+            check("GPU / Vulkan Compute env", false, "echo track=\$AEGIS_GPU_TRACK vk_compute=\$AEGIS_VULKAN_COMPUTE icd=\$VK_ICD_FILENAMES")
             check("SysV SHM shim ready", false, "ls -la /run/aegis/bin/libaegis-sysvshm.so")
-            check("X11 socket dir ready", false, "ls -ld /tmp/.X11-unix /run/aegis/host/X11-unix")
+            check("X11 socket dir ready", false, "ls -la /tmp/.X11-unix /run/aegis/host/X11-unix")
             check("AAudio socket ready", false, "ls -l /run/aegis/host/pulse.sock")
             check("No /sdcard visible", true, "ls /sdcard /data/media 2>&1 || true")
             check("No /dev/block visible", true, "ls /dev/block 2>&1 || true")
@@ -1098,6 +1182,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { externalDisplayMgr.stopWatching() }
             }
             audioHandles.keys.toList().forEach { runCatching { stopAudioBridgeForInstance(it) } }
+            runCatching { AegisRuntimeHolder.vpnProxy.stop() }
             runCatching { AegisRuntimeHolder.dnsServer.stop() }
             runCatching { AegisForegroundService.stop(getApplication()) }
             runCatching { AegisRuntimeHolder.vault.wipeAllVaultData() }

@@ -123,6 +123,8 @@ object AegisRuntimeHolder {
         private set
     lateinit var dnsServer: AegisDnsServer
         private set
+    lateinit var vpnProxy: AegisVpnProxy
+        private set
     lateinit var daemon: DaemonClient
         private set
 
@@ -133,6 +135,7 @@ object AegisRuntimeHolder {
         vault = VaultManager(appCtx)
         tokenManager = KeystoreTokenManager(appCtx)
         dnsServer = AegisDnsServer(appCtx)
+        vpnProxy = AegisVpnProxy(appCtx)
         daemon = DaemonClient(appCtx, vault, tokenManager)
         initialized = true
     }
@@ -141,5 +144,6 @@ object AegisRuntimeHolder {
         if (!initialized) return
         runCatching { daemon.shutdownDaemon() }
         runCatching { dnsServer.stop() }
+        runCatching { vpnProxy.stop() }
     }
 }

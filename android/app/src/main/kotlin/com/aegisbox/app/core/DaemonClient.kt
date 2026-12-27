@@ -34,6 +34,7 @@ data class LiveInstanceStatus(
     val memoryBytes: Long,
     val overlayActive: Boolean = false,
     val presenterPid: Int? = null,
+    val xloriePid: Int? = null,
     val gpuModeActive: String = "auto",
     val virglPid: Int? = null,
 )
@@ -306,6 +307,7 @@ class DaemonClient(
                 memoryBytes = o.getLong("memory_bytes"),
                 overlayActive = o.optBoolean("overlay_active", false),
                 presenterPid = if (o.isNull("presenter_pid")) null else o.optInt("presenter_pid"),
+                xloriePid = if (o.isNull("xlorie_pid")) null else o.optInt("xlorie_pid"),
                 gpuModeActive = o.optString("gpu_mode_active", "auto"),
                 virglPid = if (o.isNull("virgl_pid")) null else o.optInt("virgl_pid"),
             )
@@ -345,6 +347,7 @@ class DaemonClient(
         audioToken: String? = null,
         driverOverlayDir: String? = null,
         sudoToken: String? = null,
+        proxyUrl: String? = null,
     ) {
         val req = JSONObject()
             .put("op", "start_instance")
@@ -369,9 +372,27 @@ class DaemonClient(
         if (!sudoToken.isNullOrBlank()) {
             req.put("sudo_token", sudoToken)
         }
+        if (!proxyUrl.isNullOrBlank()) {
+            req.put("proxy_url", proxyUrl)
+        }
         val resp = sendRpc(req)
         if (resp.optString("status") != "ok") {
             throw IOException(resp.optString("message", "start_instance failed"))
+        }
+    }
+
+    fun updateProxyUrl(id: Int, proxyUrl: String?) {
+        val req = JSONObject()
+            .put("op", "update_proxy_url")
+            .put("id", id)
+        if (!proxyUrl.isNullOrBlank()) {
+            req.put("proxy_url", proxyUrl)
+        } else {
+            req.put("proxy_url", JSONObject.NULL)
+        }
+        val resp = sendRpc(req)
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "update_proxy_url failed"))
         }
     }
 
@@ -421,6 +442,7 @@ class DaemonClient(
         height: Int,
         token: String,
         testPattern: Boolean = false,
+        refreshHz: Int = 60,
     ): String {
         val presenterBin = File(context.applicationInfo.nativeLibraryDir, "libaegis_presenter.so").absolutePath
         val resp = sendRpc(
@@ -433,6 +455,7 @@ class DaemonClient(
                 .put("height", height)
                 .put("token", token)
                 .put("test_pattern", testPattern)
+                .put("refresh_hz", refreshHz)
         )
         if (resp.optString("status") != "ok") {
             throw IOException(resp.optString("message", "launch_presenter failed"))

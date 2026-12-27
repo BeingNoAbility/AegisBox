@@ -133,12 +133,14 @@ pub struct RunningInstance {
     pub host_socket_dir: String,
     pub audio_token: Option<String>,
     pub presenter_pid: Option<i32>,
+    pub xlorie_pid: Option<i32>,
     pub gpu_mode_active: GpuMode,
     pub virgl_pid: Option<i32>,
     pub driver_icd_in_container: Option<String>,
     pub driver_has_dri_so: bool,
     pub sudo_policy: SudoPolicy,
     pub sudo_token: Option<String>,
+    pub proxy_url: Option<String>,
     pub sudo_inflight: Arc<AtomicUsize>,
     pub sudo_stop: Arc<AtomicBool>,
     /// Daemon-only directory FD to mounted `/mnt/ov_upper` ext4 (closed inside container; used by FITRIM on OverlayFS!)
@@ -275,6 +277,7 @@ impl ContainerRuntime {
                     memory_bytes: mem,
                     overlay_active: inst.overlay_delta_path.is_some(),
                     presenter_pid: inst.presenter_pid,
+                    xlorie_pid: inst.xlorie_pid,
                     gpu_mode_active: inst.gpu_mode_active,
                     virgl_pid: inst.virgl_pid,
                 }
@@ -592,12 +595,14 @@ impl ContainerRuntime {
             host_socket_dir: params.host_socket_dir.clone(),
             audio_token: params.audio_token.clone(),
             presenter_pid: None,
+            xlorie_pid: None,
             gpu_mode_active: effective_gpu_mode,
             virgl_pid,
             driver_icd_in_container,
             driver_has_dri_so,
             sudo_policy: params.sudo_policy,
             sudo_token: params.sudo_token.clone(),
+            proxy_url: params.proxy_url.clone().filter(|s| !s.trim().is_empty()),
             sudo_inflight: Arc::clone(&sudo_inflight),
             sudo_stop: Arc::clone(&sudo_stop),
             ov_upper_fd,
@@ -633,6 +638,7 @@ impl ContainerRuntime {
             memory_bytes: self.cgroups.memory_usage_bytes(params.id),
             overlay_active,
             presenter_pid: None,
+            xlorie_pid: None,
             gpu_mode_active: effective_gpu_mode,
             virgl_pid,
         })
@@ -655,6 +661,15 @@ impl ContainerRuntime {
                     let _ = libc::kill(ppid, libc::SIGKILL);
                 }
             }
+            if let Some(xpid) = inst.xlorie_pid {
+                unsafe {
+                    let _ = libc::kill(xpid, libc::SIGTERM);
+                }
+                thread::sleep(Duration::from_millis(80));
+                unsafe {
+                    let _ = libc::kill(xpid, libc::SIGKILL);
+                }
+            }
             if let Some(vpid) = inst.virgl_pid {
                 kill_process_group(vpid);
             }
@@ -670,6 +685,8 @@ impl ContainerRuntime {
             let _ = fs::remove_file(format!("{}/sudo.sock", inst.host_socket_dir));
             let _ = fs::remove_file(format!("{}/virgl.sock", inst.host_socket_dir));
             let _ = fs::remove_file(format!("{}/dmabuf.sock", inst.host_socket_dir));
+            let _ = fs::remove_file(format!("{}/X11-unix/X0", inst.host_socket_dir));
+            let _ = fs::remove_file(format!("{}/.X0-lock", inst.host_socket_dir));
         }
         self.cgroups.atomic_kill_and_cleanup(id, graceful_ms)?;
         // Reap any direct child leader/presenter zombie
@@ -870,8 +887,10 @@ impl ContainerRuntime {
         height: u32,
         token: &str,
         test_pattern: bool,
+        refresh_hz: u32,
     ) -> Result<i32, String> {
-        let (host_socket_dir, lane_a_uid) = {
+        let hz = refresh_hz.clamp(30, 240);
+        let (host_socket_dir, lane_a_uid, leader_pid, existing_xlorie) = {
             let mut guard = self.instances.lock().unwrap();
             let inst = guard
                 .get_mut(&id)
@@ -881,7 +900,12 @@ impl ContainerRuntime {
                     let _ = libc::kill(old_pid, libc::SIGTERM);
                 }
             }
-            (inst.host_socket_dir.clone(), inst.lane_a_uid)
+            (
+                inst.host_socket_dir.clone(),
+                inst.lane_a_uid,
+                inst.leader_pid,
+                inst.xlorie_pid,
+            )
         };
 
         if !Path::new(presenter_bin).exists() {
@@ -902,6 +926,8 @@ impl ContainerRuntime {
             &width.to_string(),
             "--height",
             &height.to_string(),
+            "--refresh-hz",
+            &hz.to_string(),
             "--token-stdin",
         ]);
         if test_pattern {
@@ -938,7 +964,76 @@ impl ContainerRuntime {
                     }
                 }
             });
+
+        // Ensure standalone headless GPLv3 Xlorie (`libaegis_xlorie.so`) is running for this instance!
+        // Kept alive across SurfaceView detach/rotation/presenter reconnects; atomically reaped on stop_instance!
+        let xlorie_alive = existing_xlorie
+            .map(|p| p > 1 && Path::new(&format!("/proc/{p}")).exists())
+            .unwrap_or(false);
+        if !xlorie_alive && !test_pattern {
+            if let Some(ref own_dir) = self.native_lib_dir {
+                let xlorie_bin = own_dir.join("libaegis_xlorie.so");
+                if xlorie_bin.exists() {
+                    let mut xcmd = std::process::Command::new(&xlorie_bin);
+                    xcmd.args([
+                        "--host-dir",
+                        &host_socket_dir,
+                        "--display",
+                        ":0",
+                        "--width",
+                        &width.to_string(),
+                        "--height",
+                        &height.to_string(),
+                        "--refresh-hz",
+                        &hz.to_string(),
+                    ]);
+                    let guest_xkb = [
+                        format!("/proc/{leader_pid}/root/usr/share/X11/xkb"),
+                        format!("/proc/{leader_pid}/root/usr/share/xkeyboard-config-2"),
+                    ]
+                    .into_iter()
+                    .find(|p| Path::new(p).is_dir());
+                    if let Some(ref xkb) = guest_xkb {
+                        xcmd.args(["--xkb-dir", xkb]);
+                    }
+                    if let Ok(mut xchild) = xcmd
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::inherit())
+                        .spawn()
+                    {
+                        let xpid = xchild.id() as i32;
+                        let _ = self.cgroups.attach_helper_pid(id, xpid);
+                        if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
+                            inst.xlorie_pid = Some(xpid);
+                        }
+                        let rt_x = Arc::clone(self);
+                        let _ = thread::Builder::new()
+                            .name(format!("reap-xlorie-{id}"))
+                            .spawn(move || {
+                                let _ = xchild.wait();
+                                if let Ok(mut guard) = rt_x.instances.lock() {
+                                    if let Some(inst) = guard.get_mut(&id) {
+                                        if inst.xlorie_pid == Some(xpid) {
+                                            inst.xlorie_pid = None;
+                                        }
+                                    }
+                                }
+                            });
+                    }
+                }
+            }
+        }
         Ok(ppid)
+    }
+
+    pub fn update_proxy_url(&self, id: u32, proxy_url: Option<String>) -> Result<(), String> {
+        let mut guard = self.instances.lock().unwrap();
+        let inst = guard
+            .get_mut(&id)
+            .ok_or_else(|| format!("instance {id} is not running"))?;
+        inst.proxy_url = proxy_url.filter(|s| !s.trim().is_empty());
+        Ok(())
     }
 
     pub fn stop_presenter(&self, id: u32) -> Result<(), String> {
@@ -1135,6 +1230,7 @@ impl ContainerRuntime {
             gpu_mode,
             driver_icd,
             driver_has_dri_so,
+            proxy_url,
         ) = {
             let guard = self.instances.lock().unwrap();
             let inst = guard
@@ -1149,6 +1245,7 @@ impl ContainerRuntime {
                 inst.gpu_mode_active,
                 inst.driver_icd_in_container.clone(),
                 inst.driver_has_dri_so,
+                inst.proxy_url.clone(),
             )
         };
 
@@ -1160,18 +1257,38 @@ impl ContainerRuntime {
         if let Some(ref atok) = audio_token {
             merged_env.push(format!("AEGIS_AUDIO_TOKEN={atok}"));
         }
+        if let Some(ref purl) = proxy_url {
+            merged_env.push(format!("HTTP_PROXY={purl}"));
+            merged_env.push(format!("HTTPS_PROXY={purl}"));
+            merged_env.push(format!("ALL_PROXY={purl}"));
+            merged_env.push(format!("http_proxy={purl}"));
+            merged_env.push(format!("https_proxy={purl}"));
+            merged_env.push(format!("all_proxy={purl}"));
+            merged_env.push("NO_PROXY=localhost,127.0.0.1,127.0.53.1,::1".into());
+            merged_env.push("no_proxy=localhost,127.0.0.1,127.0.53.1,::1".into());
+        }
         if !self.probe.has_sysvipc {
             merged_env.push("AEGIS_SYSVSHM_SHIM=/run/aegis/bin/libaegis-sysvshm.so".into());
         }
         match gpu_mode {
             GpuMode::Track1AdrenoTurnip => {
                 merged_env.push("AEGIS_GPU_TRACK=track1_adreno".into());
+                merged_env.push("AEGIS_VULKAN_COMPUTE=1".into());
                 // Export BOTH Mesa loader & Gallium Zink variables (never LIBGL_ALWAYS_SOFTWARE on Track 1!)
                 merged_env.push("MESA_LOADER_DRIVER_OVERRIDE=zink".into());
                 merged_env.push("GALLIUM_DRIVER=zink".into());
                 merged_env.push("TU_DEBUG=noconform".into());
                 if let Some(ref icd) = driver_icd {
                     merged_env.push(format!("VK_ICD_FILENAMES={icd}"));
+                } else {
+                    let distro_turnip = format!(
+                        "/proc/{leader_pid}/root/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+                    );
+                    if Path::new(&distro_turnip).exists() {
+                        merged_env.push(
+                            "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json".into(),
+                        );
+                    }
                 }
                 // ONLY override LIBGL_DRIVERS_PATH when /run/aegis/drivers actually contains *_dri.so;
                 // otherwise leave system zink_dri.so discoverable!
