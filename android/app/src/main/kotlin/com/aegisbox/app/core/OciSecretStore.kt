@@ -148,9 +148,11 @@ class OciSecretStore(private val vault: VaultManager) {
                 runCatching { Os.fsync(rawFd) }
             }
         } catch (t: Throwable) {
-            runCatching { Os.close(rawFd) }
             runCatching { tmp.delete() }
             throw t
+        } finally {
+            // Android libcore FileOutputStream(FileDescriptor) sets isFdOwner=false, so ALWAYS close rawFd here!
+            runCatching { Os.close(rawFd) }
         }
         if (!tmp.renameTo(secretFile)) {
             tmp.delete()
