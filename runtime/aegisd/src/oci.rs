@@ -782,12 +782,13 @@ pub fn resolve_oci_user_in_dir(
         });
     remapper.uid_base = uid_base;
     remapper.uid_max = uid_max;
+    // Reject poisoned mappings including non-zero keys remapped back to UID/GID 0 (M4 #90 memo!)
     remapper
         .uids
-        .retain(|_, &mut v| is_allowed_oci_uid(v, uid_base, uid_max));
+        .retain(|&k, &mut v| k != 0 && v != 0 && is_allowed_oci_uid(v, uid_base, uid_max));
     remapper
         .gids
-        .retain(|_, &mut v| is_allowed_oci_gid(v, uid_base, uid_max));
+        .retain(|&k, &mut v| k != 0 && v != 0 && is_allowed_oci_gid(v, uid_base, uid_max));
 
     let (user_part, group_part) = match trimmed.split_once(':') {
         Some((u, g)) => (u.trim(), Some(g.trim())),
@@ -1295,10 +1296,11 @@ mod tests {
         let tmp = PathBuf::from(format!("/data/local/tmp/aegis_idmap_ut_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("etc")).unwrap();
-        // Simulate attacker poisoning /etc/aegis-oci-idmap.json inside container to target AID_SYSTEM (1000) & hidepid (65533)!
+        // Simulate attacker poisoning /etc/aegis-oci-idmap.json inside container to target AID_SYSTEM (1000),
+        // hidepid (65533), AND escalating non-zero UID 2000 back to root (0) (#90 memo)!
         fs::write(
             tmp.join("etc/aegis-oci-idmap.json"),
-            r#"{"uid_base":1000,"uid_max":1099,"uids":{"1000":1000},"gids":{"1000":65533}}"#,
+            r#"{"uid_base":1000,"uid_max":1099,"uids":{"1000":1000,"2000":0},"gids":{"1000":65533,"2000":0}}"#,
         )
         .unwrap();
         fs::write(
@@ -1310,6 +1312,10 @@ mod tests {
         let (u, g) = resolve_oci_user_in_dir(&tmp, "1000:1000", 61200, 61299).unwrap();
         assert!(u >= 61200 && u <= 61299, "poisoned UID 1000 escaped: {u}");
         assert!(g >= 61200 && g <= 61299, "poisoned GID 65533 escaped: {g}");
+
+        let (u_esc, g_esc) = resolve_oci_user_in_dir(&tmp, "2000:2000", 61200, 61299).unwrap();
+        assert!(u_esc >= 61200 && u_esc <= 61299 && u_esc != 0, "poisoned UID 2000->0 escalated: {u_esc}");
+        assert!(g_esc >= 61200 && g_esc <= 61299 && g_esc != 0, "poisoned GID 2000->0 escalated: {g_esc}");
 
         let (u2, g2) = resolve_oci_user_in_dir(&tmp, "appuser", 61200, 61299).unwrap();
         assert!(u2 >= 61200 && u2 <= 61299, "passwd UID 1000 escaped: {u2}");

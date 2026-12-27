@@ -65,6 +65,8 @@ data class OciVolumeConfig(
 data class OciPortConfig(
     val hostPort: Int,
     val containerPort: Int,
+    val protocol: String = "tcp", // "tcp" | "udp"
+    val bindLan: Boolean = false, // false -> 127.0.0.1, true -> 0.0.0.0 (opt-in warning)
 )
 
 data class OciVolumeMountConfig(
@@ -89,6 +91,11 @@ data class OciContainerConfig(
     val networkMode: String = "isolated_net_ns", // "isolated_net_ns" | "host_with_warning"
     val ports: List<OciPortConfig> = emptyList(),
     val volumes: List<OciVolumeMountConfig> = emptyList(),
+    val memoryLimitMb: Int = 512, // 0 = auto (65% RAM)
+    val powerProfile: String = "server", // "server" | "balanced" | "performance"
+    val restartPolicy: String = "no", // "no" | "on_failure" | "unless_stopped"
+    val secretEnvKeys: List<String> = emptyList(), // values stored strictly in Keystore OciSecretStore!
+    val manuallyStopped: Boolean = false, // Docker `unless-stopped` semantics across reboot
 )
 
 /**
@@ -170,6 +177,7 @@ class VaultManager(private val context: Context) {
     private val ociImagesFile: File = File(vaultRoot, "oci_images.json")
     private val ociVolumesFile: File = File(vaultRoot, "oci_volumes.json")
     private val ociContainersFile: File = File(vaultRoot, "oci_containers.json")
+    private val ociMirrorsFile: File = File(vaultRoot, "oci_mirrors.json")
     private val settingsFile: File = File(vaultRoot, "settings.json")
     private val bootGuardFile: File = File(vaultRoot, "boot_guard.json")
 
@@ -794,7 +802,12 @@ class VaultManager(private val context: Context) {
                 val portsArr = o.optJSONArray("ports") ?: JSONArray()
                 val ports = (0 until portsArr.length()).map { pi ->
                     val po = portsArr.getJSONObject(pi)
-                    OciPortConfig(po.getInt("hostPort"), po.getInt("containerPort"))
+                    OciPortConfig(
+                        hostPort = po.getInt("hostPort"),
+                        containerPort = po.getInt("containerPort"),
+                        protocol = po.optString("protocol", "tcp").lowercase().takeIf { it == "udp" } ?: "tcp",
+                        bindLan = po.optBoolean("bindLan", false),
+                    )
                 }
                 val volsArr = o.optJSONArray("volumes") ?: JSONArray()
                 val vols = (0 until volsArr.length()).map { vi ->
@@ -821,6 +834,11 @@ class VaultManager(private val context: Context) {
                     networkMode = o.optString("networkMode", "isolated_net_ns"),
                     ports = ports,
                     volumes = vols,
+                    memoryLimitMb = o.optInt("memoryLimitMb", 512),
+                    powerProfile = o.optString("powerProfile", "server"),
+                    restartPolicy = o.optString("restartPolicy", "no"),
+                    secretEnvKeys = jsonArrayToStrings(o.optJSONArray("secretEnvKeys")),
+                    manuallyStopped = o.optBoolean("manuallyStopped", false),
                 )
             }
         }.getOrElse { emptyList() }
@@ -832,7 +850,13 @@ class VaultManager(private val context: Context) {
         for (c in list) {
             val portsArr = JSONArray()
             for (p in c.ports) {
-                portsArr.put(JSONObject().put("hostPort", p.hostPort).put("containerPort", p.containerPort))
+                portsArr.put(
+                    JSONObject()
+                        .put("hostPort", p.hostPort)
+                        .put("containerPort", p.containerPort)
+                        .put("protocol", p.protocol)
+                        .put("bindLan", p.bindLan)
+                )
             }
             val volsArr = JSONArray()
             for (v in c.volumes) {
@@ -858,6 +882,11 @@ class VaultManager(private val context: Context) {
                     put("networkMode", c.networkMode)
                     put("ports", portsArr)
                     put("volumes", volsArr)
+                    put("memoryLimitMb", c.memoryLimitMb)
+                    put("powerProfile", c.powerProfile)
+                    put("restartPolicy", c.restartPolicy)
+                    put("secretEnvKeys", JSONArray(c.secretEnvKeys))
+                    put("manuallyStopped", c.manuallyStopped)
                 }
             )
         }
@@ -873,6 +902,14 @@ class VaultManager(private val context: Context) {
         ports: List<OciPortConfig>,
         volumes: List<OciVolumeMountConfig>,
         overrideCmd: List<String> = emptyList(),
+        overrideEntrypoint: List<String>? = null,
+        customEnv: List<String>? = null,
+        secretEnvKeys: List<String> = emptyList(),
+        workingDir: String? = null,
+        user: String? = null,
+        memoryLimitMb: Int = 512,
+        powerProfile: String = "server",
+        restartPolicy: String = "no",
     ): OciContainerConfig {
         val existing = listOciContainers()
         var nextId = maxOf(100, (existing.maxOfOrNull { it.id } ?: 99) + 1)
@@ -889,7 +926,13 @@ class VaultManager(private val context: Context) {
             image.reference.substringBefore(':').substringAfterLast('/').replace(Regex("[^a-zA-Z0-9._-]"), "-") + "-$nextId"
         }
         val effectiveCmd = if (overrideCmd.isNotEmpty()) overrideCmd else image.cmd
-        val effectiveEntrypoint = if (overrideCmd.isNotEmpty()) emptyList() else image.entrypoint
+        val effectiveEntrypoint = when {
+            overrideEntrypoint != null -> overrideEntrypoint
+            overrideCmd.isNotEmpty() -> emptyList()
+            else -> image.entrypoint
+        }
+        val safePower = if (powerProfile in setOf("server", "balanced", "performance")) powerProfile else "server"
+        val safeRestart = if (restartPolicy in setOf("no", "on_failure", "unless_stopped")) restartPolicy else "no"
         val cfg = OciContainerConfig(
             id = nextId,
             name = safeName,
@@ -900,15 +943,73 @@ class VaultManager(private val context: Context) {
             ociUidBase = allocateOciUidBase(nextId),
             entrypoint = effectiveEntrypoint,
             cmd = effectiveCmd,
-            env = image.env,
-            workingDir = image.workingDir,
-            user = image.user,
+            env = customEnv ?: image.env,
+            workingDir = workingDir ?: image.workingDir,
+            user = user ?: image.user,
             networkMode = networkMode,
             ports = ports,
             volumes = volumes,
+            memoryLimitMb = memoryLimitMb.coerceIn(0, 16384),
+            powerProfile = safePower,
+            restartPolicy = safeRestart,
+            secretEnvKeys = secretEnvKeys.distinct(),
         )
         saveOciContainers(existing + cfg)
         return cfg
+    }
+
+    @Synchronized
+    fun updateOciContainerConfig(updated: OciContainerConfig) {
+        val list = listOciContainers().map { if (it.id == updated.id) updated else it }
+        saveOciContainers(list)
+    }
+
+    @Synchronized
+    fun setOciContainerManuallyStopped(id: Int, stopped: Boolean) {
+        val list = listOciContainers().map { if (it.id == id) it.copy(manuallyStopped = stopped) else it }
+        saveOciContainers(list)
+    }
+
+    /** Re-allocate a fresh sparse rootfs.img for upgrading/recreating an OCI container while keeping Named Volumes intact! */
+    @Synchronized
+    fun reallocateOciRootfs(id: Int, sizeGb: Int): File {
+        val instDir = File(instancesRoot, "inst_$id").apply { mkdirs() }
+        val imgFile = File(instDir, "rootfs.img")
+        if (imgFile.exists()) imgFile.delete()
+        val safeGb = sizeGb.coerceIn(1, 32)
+        RandomAccessFile(imgFile, "rw").use { raf ->
+            raf.setLength(safeGb.toLong() * 1024L * 1024L * 1024L)
+        }
+        return imgFile
+    }
+
+    fun listOciMirrors(): List<String> {
+        if (!ociMirrorsFile.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(ociMirrorsFile.readText())
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optString(i, "").trim().takeIf { it.isNotEmpty() }
+            }
+        }.getOrElse { emptyList() }
+    }
+
+    @Synchronized
+    fun saveOciMirrors(rawMirrors: List<String>) {
+        val cleaned = rawMirrors.mapNotNull { raw ->
+            val h = raw.trim()
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .trimEnd('/')
+                .lowercase()
+            if (h.isEmpty() || h.contains('/') || h.contains('?') || h.contains('#') || h.contains('@') || h.any { it <= ' ' }) {
+                null
+            } else {
+                h
+            }
+        }.distinct().take(8)
+        val arr = JSONArray()
+        cleaned.forEach { arr.put(it) }
+        atomicWriteText(ociMirrorsFile, arr.toString(2))
     }
 
     @Synchronized

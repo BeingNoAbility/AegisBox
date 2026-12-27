@@ -295,7 +295,9 @@ class AegisForegroundService : Service() {
     private fun runBootAutoStart() {
         val vault = AegisRuntimeHolder.vault
         val targets = vault.listConfigs().filter { it.autoStart }
-        if (targets.isEmpty()) {
+        val ociTargets = vault.listOciContainers()
+            .filter { it.restartPolicy == "unless_stopped" && !it.manuallyStopped }
+        if (targets.isEmpty() && ociTargets.isEmpty()) {
             vault.markBootHealthy()
             return
         }
@@ -316,6 +318,7 @@ class AegisForegroundService : Service() {
             return
         }
         val proxyUrl = if (proxy.isAndroidVpnActive()) proxy.httpProxyUrl().takeIf { it.isNotBlank() } else null
+        val ociAlwaysProxyUrl = proxy.httpProxyUrl().takeIf { it.isNotBlank() }
         var started = 0
         for (cfg in targets) {
             runCatching {
@@ -338,7 +341,24 @@ class AegisForegroundService : Service() {
                 started++
             }
         }
-        updateNotification("Boot auto-start: $started/${targets.size} container(s) online")
+        // Start opted-in `unless_stopped` OCI containers (Keystore unlocked post-BOOT_COMPLETED)
+        for (oct in ociTargets) {
+            runCatching {
+                val secretMap = AegisRuntimeHolder.ociSecrets.getContainerSecrets(oct.id)
+                val mergedEnv = oct.env + secretMap.map { (k, v) -> "$k=$v" }
+                val effProxy = if (oct.networkMode == "isolated_net_ns") ociAlwaysProxyUrl else proxyUrl
+                AegisRuntimeHolder.daemon.startOciContainer(
+                    cfg = oct,
+                    dnsPort = dnsPort,
+                    proxyUrl = effProxy,
+                    vaultMgr = vault,
+                    resolvedEnv = mergedEnv,
+                )
+                started++
+            }
+        }
+        val totalTargets = targets.size + ociTargets.size
+        updateNotification("Boot auto-start: $started/$totalTargets container(s) online")
         AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
         // ONLY confirm boot health after 15s if at least one target actually started AND remains alive!
         if (started > 0) {
@@ -415,6 +435,8 @@ object AegisRuntimeHolder {
         private set
     lateinit var tokenManager: KeystoreTokenManager
         private set
+    lateinit var ociSecrets: OciSecretStore
+        private set
     lateinit var dnsServer: AegisDnsServer
         private set
     lateinit var vpnProxy: AegisVpnProxy
@@ -428,6 +450,7 @@ object AegisRuntimeHolder {
         val appCtx = context.applicationContext
         vault = VaultManager(appCtx)
         tokenManager = KeystoreTokenManager(appCtx)
+        ociSecrets = OciSecretStore(vault)
         dnsServer = AegisDnsServer(appCtx)
         vpnProxy = AegisVpnProxy(appCtx, tokenManager)
         daemon = DaemonClient(appCtx, vault, tokenManager)

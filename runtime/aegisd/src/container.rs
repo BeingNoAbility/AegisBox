@@ -11,12 +11,12 @@
 
 use aegis_proto::{
     instance_uid, is_allowed_oci_gid, is_allowed_oci_uid, is_valid_oci_uid_block, ExecResult,
-    GpuMode, InstanceState, InstanceSummary, OciNetworkMode, OciPortMapping, OciVolumeMount,
-    PowerProfile, ProbeReport, SecurityTier, StartInstanceParams, SudoPolicy, SudoProxyRequest,
-    SudoProxyResponse, AID_INET_GID, OCI_UID_BLOCK_SIZE, PROCFS_HIDEPID_GID, PTY_MSG_DATA,
-    PTY_MSG_EXIT, PTY_MSG_RESIZE,
+    GpuMode, InstanceState, InstanceSummary, OciNetworkMode, OciPortMapping, OciRestartPolicy,
+    OciVolumeMount, PowerProfile, ProbeReport, SecurityTier, StartInstanceParams, SudoPolicy,
+    SudoProxyRequest, SudoProxyResponse, AID_INET_GID, OCI_UID_BLOCK_SIZE, PROCFS_HIDEPID_GID,
+    PTY_MSG_DATA, PTY_MSG_EXIT, PTY_MSG_RESIZE,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::caps::{
     close_fds_from, drop_to_l3_anchor, drop_to_lane_a, drop_to_lane_b, drop_to_lane_b_oci,
@@ -51,6 +51,109 @@ use crate::storage::{
 const RLIMIT_NPROC_DEFAULT: u64 = 4096;
 const MAX_CONCURRENT_SUDO: usize = 16;
 const MAX_SUDO_REQ_BYTES: u64 = 65536;
+const MAX_OCI_ENV_VARS: usize = 128;
+const MAX_OCI_ENV_TOTAL_BYTES: usize = 64 * 1024;
+const OCI_CRASH_LOOP_WINDOW_SECS: u64 = 60;
+const OCI_CRASH_LOOP_MAX_CRASHES: usize = 5;
+const OCI_SHORT_RUN_SECS: u64 = 15;
+
+/// Volatile-overwrite every byte of a secret string in RAM before drop (`PR_SET_DUMPABLE=0` defense-in-depth).
+fn zeroize_string(s: &mut String) {
+    // SAFETY: Overwriting UTF-8 bytes with 0x00 leaves valid UTF-8 (all NULs) before clear().
+    let bytes = unsafe { s.as_bytes_mut() };
+    for b in bytes.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0u8); }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    s.clear();
+}
+
+fn zeroize_start_params(params: &mut StartInstanceParams) {
+    if let Some(ref mut s) = params.audio_token {
+        zeroize_string(s);
+    }
+    if let Some(ref mut s) = params.sudo_token {
+        zeroize_string(s);
+    }
+    if let Some(ref mut s) = params.proxy_url {
+        zeroize_string(s);
+    }
+    if let Some(ref mut oci) = params.oci {
+        for kv in &mut oci.env {
+            zeroize_string(kv);
+        }
+        oci.env.clear();
+    }
+}
+
+/// Validate & sanitize custom OCI `-e KEY=VALUE` entries (never logging secret values!).
+/// - Max 128 variables, max 64 KiB total bytes
+/// - Key strictly matches `^[A-Za-z_][A-Za-z0-9_]*$`, zero NUL bytes
+/// - Strips reserved keys `AEGIS_OCI` / `AEGIS_PAGE_SIZE`, plus proxy keys when `strip_proxy == true`
+/// - Deduplicates by key preserving the LAST value (so user `-e` overrides image `Config.Env`).
+pub(crate) fn sanitize_oci_env(raw_env: &[String], strip_proxy: bool) -> Result<Vec<String>, String> {
+    if raw_env.len() > MAX_OCI_ENV_VARS {
+        return Err(format!(
+            "too many OCI env vars (max {MAX_OCI_ENV_VARS}, got {})",
+            raw_env.len()
+        ));
+    }
+    let mut total_bytes: usize = 0;
+    let mut order: Vec<String> = Vec::with_capacity(raw_env.len());
+    let mut values: HashMap<String, String> = HashMap::with_capacity(raw_env.len());
+
+    for entry in raw_env {
+        total_bytes = total_bytes.saturating_add(entry.len());
+        if total_bytes > MAX_OCI_ENV_TOTAL_BYTES {
+            return Err(format!(
+                "OCI env exceeds {MAX_OCI_ENV_TOTAL_BYTES} byte limit"
+            ));
+        }
+        if entry.as_bytes().contains(&0) {
+            return Err("OCI env entry contains illegal NUL byte".into());
+        }
+        let Some((k, v)) = entry.split_once('=') else {
+            return Err("OCI env entry must be formatted as KEY=VALUE".into());
+        };
+        if k.is_empty() || k.len() > 128 {
+            return Err(format!("invalid OCI env key length: {}", k.len()));
+        }
+        let kb = k.as_bytes();
+        let first_ok = kb[0].is_ascii_alphabetic() || kb[0] == b'_';
+        let rest_ok = kb[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if !first_ok || !rest_ok {
+            return Err(format!("invalid OCI env key name '{k}'"));
+        }
+        if matches!(k, "AEGIS_OCI" | "AEGIS_PAGE_SIZE") {
+            continue;
+        }
+        if strip_proxy
+            && matches!(
+                k.to_ascii_uppercase().as_str(),
+                "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+            )
+        {
+            continue;
+        }
+        if !values.contains_key(k) {
+            order.push(k.to_string());
+        }
+        values.insert(k.to_string(), v.to_string());
+    }
+
+    Ok(order
+        .into_iter()
+        .filter_map(|k| values.remove(&k).map(|v| format!("{k}={v}")))
+        .collect())
+}
+
+#[derive(Default)]
+struct OciRestartTracker {
+    restart_count: u32,
+    backoff_step: u32,
+    recent_crashes: VecDeque<Instant>,
+    crash_loop: bool,
+}
 
 /// Pre-allocated CStrings constructed BEFORE `fork()` to avoid post-fork heap allocation risk in multi-threaded aegisd.
 struct PreparedExec {
@@ -74,14 +177,22 @@ fn prepare_exec(
     let cwd_c = CString::new(cwd).unwrap_or_else(|_| CString::new("/").unwrap());
     let root_c = CString::new("/").unwrap();
 
-    let mut env_list: Vec<String> = vec![
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/aegis/bin".into(),
-        format!("HOME={}", if lane_b { "/root" } else { "/home/aegis" }),
-        format!("USER={}", if lane_b { "root" } else { "aegis" }),
-        format!("AEGIS_LANE={}", if lane_b { "B" } else { "A" }),
-        format!("AEGIS_UID={}", if lane_b { 0 } else { lane_a_uid }),
-        "LANG=C.UTF-8".into(),
-    ];
+    let mut env_order: Vec<String> = Vec::new();
+    let mut env_map: HashMap<String, String> = HashMap::new();
+    let mut insert_env = |entry: String| {
+        if let Some((k, v)) = entry.split_once('=') {
+            if !env_map.contains_key(k) {
+                env_order.push(k.to_string());
+            }
+            env_map.insert(k.to_string(), v.to_string());
+        }
+    };
+    insert_env("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/aegis/bin".into());
+    insert_env(format!("HOME={}", if lane_b { "/root" } else { "/home/aegis" }));
+    insert_env(format!("USER={}", if lane_b { "root" } else { "aegis" }));
+    insert_env(format!("AEGIS_LANE={}", if lane_b { "B" } else { "A" }));
+    insert_env(format!("AEGIS_UID={}", if lane_b { 0 } else { lane_a_uid }));
+    insert_env("LANG=C.UTF-8".into());
     for e in extra_env {
         if let Some((k, _)) = e.split_once('=') {
             // Protect hardcoded Lane B secure_path & identity vars from override!
@@ -89,10 +200,14 @@ fn prepare_exec(
                 continue;
             }
             if !e.is_empty() {
-                env_list.push(e.clone());
+                insert_env(e.clone());
             }
         }
     }
+    let env_list: Vec<String> = env_order
+        .into_iter()
+        .filter_map(|k| env_map.remove(&k).map(|v| format!("{k}={v}")))
+        .collect();
 
     let c_args: Vec<CString> = argv
         .iter()
@@ -159,12 +274,39 @@ pub struct RunningInstance {
     pub ov_upper_fd: Option<RawFd>,
     /// On L3 (Landlock ABI >= 6), holds serialized socketpair fd to aegis-anchor for spawning inside shared Landlock domain.
     pub anchor_ctrl_fd: Option<Arc<Mutex<RawFd>>>,
-    /// M4 (v1.1) OCI container runtime state
+    /// M4 / M4.5 (v1.1.x) OCI container runtime state
     pub is_oci: bool,
     pub oci_uid_range: Option<(u32, u32)>,
     pub oci_network_mode: Option<OciNetworkMode>,
     pub oci_ports: Vec<OciPortMapping>,
     pub oci_net_bridge: Option<Arc<OciNetBridge>>,
+    pub oci_restart_policy: OciRestartPolicy,
+    pub oci_restart_count: u32,
+    pub started_at: Instant,
+    pub cancel_restart: Arc<AtomicBool>,
+    oci_env: Vec<String>,
+    oci_restart_params: Option<Box<StartInstanceParams>>,
+}
+
+impl Drop for RunningInstance {
+    fn drop(&mut self) {
+        if let Some(ref mut p) = self.oci_restart_params {
+            zeroize_start_params(p);
+        }
+        for kv in &mut self.oci_env {
+            zeroize_string(kv);
+        }
+        self.oci_env.clear();
+        if let Some(ref mut s) = self.proxy_url {
+            zeroize_string(s);
+        }
+        if let Some(ref mut s) = self.sudo_token {
+            zeroize_string(s);
+        }
+        if let Some(ref mut s) = self.audio_token {
+            zeroize_string(s);
+        }
+    }
 }
 
 struct ExitedOciRecord {
@@ -174,6 +316,8 @@ struct ExitedOciRecord {
     oci_network_mode: Option<OciNetworkMode>,
     oci_ports: Vec<OciPortMapping>,
     exit_code: i32,
+    restart_count: u32,
+    crash_loop: bool,
 }
 
 struct OciVolumeRollbackGuard<'a> {
@@ -249,6 +393,8 @@ pub struct ContainerRuntime {
     pub instances: Mutex<HashMap<u32, RunningInstance>>,
     /// Exit codes of recently exited OCI containers (no leader_pid retained!).
     exited_oci_codes: Mutex<HashMap<u32, ExitedOciRecord>>,
+    /// Active backoff sleepers for OCI `--restart` so `stop_instance` / `stop_all` cancel immediately.
+    pending_restarts: Mutex<HashMap<u32, Arc<AtomicBool>>>,
     /// Single-writer / single-mount Named Volume locks (`canonical_path -> (owner_inst_id, owner_gen, flock File)`).
     pub mounted_volumes: Mutex<HashMap<PathBuf, (u32, u64, fs::File)>>,
 }
@@ -276,6 +422,7 @@ impl ContainerRuntime {
             lifecycle_locks: Mutex::new(HashMap::new()),
             instances: Mutex::new(HashMap::new()),
             exited_oci_codes: Mutex::new(HashMap::new()),
+            pending_restarts: Mutex::new(HashMap::new()),
             mounted_volumes: Mutex::new(HashMap::new()),
         }
     }
@@ -583,6 +730,8 @@ impl ContainerRuntime {
                         oci_ports: inst.oci_ports.clone(),
                         oci_uid_base: inst.oci_uid_range.map(|(b, _)| b),
                         oci_exit_code: None,
+                        oci_restart_count: inst.oci_restart_count,
+                        oci_crash_loop: false,
                     }
                 })
                 .collect()
@@ -614,6 +763,8 @@ impl ContainerRuntime {
                 oci_ports: rec.oci_ports.clone(),
                 oci_uid_base: rec.oci_uid_base,
                 oci_exit_code: Some(rec.exit_code),
+                oci_restart_count: rec.restart_count,
+                oci_crash_loop: rec.crash_loop,
             });
         }
         out
@@ -640,6 +791,28 @@ impl ContainerRuntime {
     }
 
     pub fn start_instance(self: &Arc<Self>, params: StartInstanceParams) -> Result<InstanceSummary, String> {
+        // Cancel any previous pending automatic restart sleeper for this instance ID
+        if let Some(flag) = self.pending_restarts.lock().unwrap().remove(&params.id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.start_instance_with_restart(params, OciRestartTracker::default())
+    }
+
+    fn start_instance_with_restart(
+        self: &Arc<Self>,
+        mut params: StartInstanceParams,
+        restart_tracker: OciRestartTracker,
+    ) -> Result<InstanceSummary, String> {
+        let res = self.start_instance_inner(&mut params, restart_tracker);
+        zeroize_start_params(&mut params);
+        res
+    }
+
+    fn start_instance_inner(
+        self: &Arc<Self>,
+        params: &mut StartInstanceParams,
+        restart_tracker: OciRestartTracker,
+    ) -> Result<InstanceSummary, String> {
         let lc_mu = self.lifecycle_mutex(params.id);
         let _lc_guard = lc_mu.lock().unwrap();
 
@@ -710,12 +883,14 @@ impl ContainerRuntime {
             inst_gen,
             armed: false,
         };
-        if let Some(ref oci) = params.oci {
+        if let Some(ref mut oci) = params.oci {
             let uid_base = oci.oci_uid_base;
             let uid_max = uid_base.saturating_add(OCI_UID_BLOCK_SIZE - 1);
             if !is_valid_oci_uid_block(uid_base, uid_max) {
                 return Err(format!("invalid OCI UID block {uid_base}..={uid_max}"));
             }
+            // Validate & sanitize custom `-e` env BEFORE fork (never logs secret values!)
+            oci.env = sanitize_oci_env(&oci.env, false)?;
             oci_cmd_argv.extend(oci.entrypoint.iter().cloned());
             oci_cmd_argv.extend(oci.cmd.iter().cloned());
             if oci_cmd_argv.is_empty() || oci_cmd_argv[0].is_empty() {
@@ -727,7 +902,7 @@ impl ContainerRuntime {
                 }
                 oci_isolated_net = true;
             }
-            // Validate published port ranges up front before spawning
+            // Validate published port ranges up front before spawning (allow same port on TCP + UDP!)
             if oci.ports.len() > 32 {
                 return Err("too many published OCI ports (max 32)".into());
             }
@@ -739,8 +914,11 @@ impl ContainerRuntime {
                 if p.container_port == 0 {
                     return Err("OCI container_port must be >= 1".into());
                 }
-                if !seen_hp.insert(p.host_port) {
-                    return Err(format!("duplicate published host port {}", p.host_port));
+                if !seen_hp.insert((p.host_port, p.protocol)) {
+                    return Err(format!(
+                        "duplicate published host port {}/{:?}",
+                        p.host_port, p.protocol
+                    ));
                 }
             }
             oci_vol_specs = self.acquire_oci_volumes(params.id, inst_gen, &oci.volumes)?;
@@ -748,15 +926,24 @@ impl ContainerRuntime {
             oci_uid_range = Some((uid_base, uid_max));
 
             // Pre-create App-readable oci.log inside ct_<id>/ with native App UID + app_data_file MCS label!
+            // On automatic `--restart` (restart_count > 0), preserve existing log inode so crash history remains visible!
             let oci_log_host = format!("{}/oci.log", params.host_socket_dir);
-            let _ = fs::write(&oci_log_host, b"");
-            if let Ok(lc) = CString::new(oci_log_host.as_str()) {
-                unsafe {
-                    let _ = libc::chown(lc.as_ptr(), self.expected_app_uid, self.expected_app_uid);
-                    let _ = libc::chmod(lc.as_ptr(), 0o666);
+            if restart_tracker.restart_count == 0 || !Path::new(&oci_log_host).exists() {
+                if Path::new(&oci_log_host).exists() {
+                    if let Ok(f) = fs::OpenOptions::new().write(true).open(&oci_log_host) {
+                        let _ = f.set_len(0);
+                    }
+                } else {
+                    let _ = fs::write(&oci_log_host, b"");
                 }
+                if let Ok(lc) = CString::new(oci_log_host.as_str()) {
+                    unsafe {
+                        let _ = libc::chown(lc.as_ptr(), self.expected_app_uid, self.expected_app_uid);
+                        let _ = libc::chmod(lc.as_ptr(), 0o666);
+                    }
+                }
+                restore_parent_selinux_context(&oci_log_host);
             }
-            restore_parent_selinux_context(&oci_log_host);
         }
 
         // Re-validate canonical helper_bin_dir & libaegis_virgl.so right before execution (zero TOCTOU!)
@@ -1323,6 +1510,23 @@ impl ContainerRuntime {
             .as_ref()
             .map(|o| o.ports.clone())
             .unwrap_or_default();
+        let oci_restart_policy = params
+            .oci
+            .as_ref()
+            .map(|o| o.restart_policy)
+            .unwrap_or(OciRestartPolicy::No);
+        let oci_env_sanitized = params
+            .oci
+            .as_ref()
+            .map(|o| o.env.clone())
+            .unwrap_or_default();
+        let oci_restart_params = if is_oci && oci_restart_policy != OciRestartPolicy::No {
+            Some(Box::new(params.clone()))
+        } else {
+            None
+        };
+        let cancel_restart = Arc::new(AtomicBool::new(false));
+        let oci_restart_count = restart_tracker.restart_count;
 
         let sudo_stop = Arc::new(AtomicBool::new(false));
         let sudo_inflight = Arc::new(AtomicUsize::new(0));
@@ -1362,18 +1566,29 @@ impl ContainerRuntime {
             oci_network_mode,
             oci_ports: oci_ports.clone(),
             oci_net_bridge,
+            oci_restart_policy,
+            oci_restart_count,
+            started_at: Instant::now(),
+            cancel_restart: Arc::clone(&cancel_restart),
+            oci_env: oci_env_sanitized,
+            oci_restart_params,
         };
+
+        // Local params copy is guaranteed volatile-zeroized by start_instance_with_restart() on all exit paths!
+        let summary_id = params.id;
+        let summary_name = params.name.clone();
+        let summary_power = params.power_profile;
 
         {
             let mut guard = self.instances.lock().unwrap();
-            guard.insert(params.id, inst);
+            guard.insert(summary_id, inst);
         }
         vol_guard.armed = false;
 
         // Spawn sudo proxy listener thread ONLY for desktop instances (never OCI containers!)
         if let Some(listener) = sudo_listener {
             let rt_clone = Arc::clone(self);
-            let inst_id = params.id;
+            let inst_id = summary_id;
             let _ = thread::Builder::new()
                 .name(format!("sudo-ct-{inst_id}"))
                 .spawn(move || {
@@ -1383,10 +1598,12 @@ impl ContainerRuntime {
 
         // For OCI containers, spawn a background reaper/watcher so if the workload exits cleanly or crashes,
         // its exit code is recorded, its stale leader_pid is REMOVED from self.instances, published ports are
-        // synchronously released, Named Volume flocks are released, and rootfs SELinux MCS label is restored!
+        // synchronously released, Named Volume flocks are released, rootfs SELinux MCS label is restored,
+        // and `--restart` policy (with exponential backoff 1s..60s + 5-crash/60s CrashLoopBackOff breaker) runs!
         if is_oci {
             let rt_reap = Arc::clone(self);
-            let inst_id = params.id;
+            let inst_id = summary_id;
+            let mut tracker = restart_tracker;
             let _ = thread::Builder::new()
                 .name(format!("reap-oci-{inst_id}"))
                 .spawn(move || {
@@ -1414,71 +1631,205 @@ impl ContainerRuntime {
                     };
 
                     // Serialize cleanup strictly against stop_instance() and start_instance() for this inst_id!
-                    let lc = rt_reap.lifecycle_mutex(inst_id);
-                    let _lc_guard = lc.lock().unwrap();
+                    let pending_restart: Option<(u64, Box<StartInstanceParams>, Arc<AtomicBool>)> = {
+                        let lc = rt_reap.lifecycle_mutex(inst_id);
+                        let _lc_guard = lc.lock().unwrap();
 
-                    let removed = {
-                        let mut guard = rt_reap.instances.lock().unwrap();
-                        if guard
-                            .get(&inst_id)
-                            .map(|i| i.gen == inst_gen && i.leader_pid == leader_pid)
-                            .unwrap_or(false)
-                        {
-                            guard.remove(&inst_id)
+                        let removed = {
+                            let mut guard = rt_reap.instances.lock().unwrap();
+                            if guard
+                                .get(&inst_id)
+                                .map(|i| i.gen == inst_gen && i.leader_pid == leader_pid)
+                                .unwrap_or(false)
+                            {
+                                guard.remove(&inst_id)
+                            } else {
+                                None
+                            }
+                        };
+
+                        if let Some(mut inst) = removed {
+                            if let Some(br) = inst.oci_net_bridge.take() {
+                                br.stop();
+                            }
+                            let _ = rt_reap.cgroups.atomic_kill_and_cleanup(inst_id, 200);
+                            rt_reap.release_oci_volumes_for_gen(inst_id, inst_gen);
+                            restore_parent_selinux_context(&inst.image_path);
+
+                            let cancelled = inst.cancel_restart.load(Ordering::SeqCst);
+                            let policy_wants_restart = match inst.oci_restart_policy {
+                                OciRestartPolicy::No => false,
+                                OciRestartPolicy::OnFailure => code != 0,
+                                OciRestartPolicy::UnlessStopped => true,
+                            };
+
+                            if !cancelled && policy_wants_restart {
+                                if let Some(mut saved_params) = inst.oci_restart_params.take() {
+                                    let now = Instant::now();
+                                    let uptime = inst.started_at.elapsed();
+                                    while let Some(&front) = tracker.recent_crashes.front() {
+                                        if now.duration_since(front)
+                                            > Duration::from_secs(OCI_CRASH_LOOP_WINDOW_SECS)
+                                        {
+                                            tracker.recent_crashes.pop_front();
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    if uptime >= Duration::from_secs(OCI_CRASH_LOOP_WINDOW_SECS)
+                                        && code == 0
+                                    {
+                                        tracker.backoff_step = 0;
+                                    }
+                                    if code != 0 || uptime < Duration::from_secs(OCI_SHORT_RUN_SECS) {
+                                        tracker.recent_crashes.push_back(now);
+                                    }
+                                    if tracker.recent_crashes.len() >= OCI_CRASH_LOOP_MAX_CRASHES {
+                                        tracker.crash_loop = true;
+                                        zeroize_start_params(&mut saved_params);
+                                        rt_reap.exited_oci_codes.lock().unwrap().insert(
+                                            inst_id,
+                                            ExitedOciRecord {
+                                                name: inst.name.clone(),
+                                                lane_a_uid: inst.lane_a_uid,
+                                                oci_uid_base: inst.oci_uid_range.map(|(b, _)| b),
+                                                oci_network_mode: inst.oci_network_mode,
+                                                oci_ports: inst.oci_ports.clone(),
+                                                exit_code: code,
+                                                restart_count: tracker.restart_count,
+                                                crash_loop: true,
+                                            },
+                                        );
+                                        None
+                                    } else {
+                                        let delay_secs =
+                                            (1u64 << tracker.backoff_step.min(6)).min(60);
+                                        tracker.restart_count =
+                                            tracker.restart_count.saturating_add(1);
+                                        tracker.backoff_step =
+                                            tracker.backoff_step.saturating_add(1);
+                                        rt_reap.exited_oci_codes.lock().unwrap().insert(
+                                            inst_id,
+                                            ExitedOciRecord {
+                                                name: inst.name.clone(),
+                                                lane_a_uid: inst.lane_a_uid,
+                                                oci_uid_base: inst.oci_uid_range.map(|(b, _)| b),
+                                                oci_network_mode: inst.oci_network_mode,
+                                                oci_ports: inst.oci_ports.clone(),
+                                                exit_code: code,
+                                                restart_count: tracker.restart_count,
+                                                crash_loop: false,
+                                            },
+                                        );
+                                        let cflag = Arc::clone(&inst.cancel_restart);
+                                        rt_reap
+                                            .pending_restarts
+                                            .lock()
+                                            .unwrap()
+                                            .insert(inst_id, Arc::clone(&cflag));
+                                        Some((delay_secs, saved_params, cflag))
+                                    }
+                                } else {
+                                    rt_reap.exited_oci_codes.lock().unwrap().insert(
+                                        inst_id,
+                                        ExitedOciRecord {
+                                            name: inst.name.clone(),
+                                            lane_a_uid: inst.lane_a_uid,
+                                            oci_uid_base: inst.oci_uid_range.map(|(b, _)| b),
+                                            oci_network_mode: inst.oci_network_mode,
+                                            oci_ports: inst.oci_ports.clone(),
+                                            exit_code: code,
+                                            restart_count: tracker.restart_count,
+                                            crash_loop: false,
+                                        },
+                                    );
+                                    None
+                                }
+                            } else {
+                                rt_reap.exited_oci_codes.lock().unwrap().insert(
+                                    inst_id,
+                                    ExitedOciRecord {
+                                        name: inst.name.clone(),
+                                        lane_a_uid: inst.lane_a_uid,
+                                        oci_uid_base: inst.oci_uid_range.map(|(b, _)| b),
+                                        oci_network_mode: inst.oci_network_mode,
+                                        oci_ports: inst.oci_ports.clone(),
+                                        exit_code: code,
+                                        restart_count: tracker.restart_count,
+                                        crash_loop: false,
+                                    },
+                                );
+                                None
+                            }
                         } else {
                             None
                         }
                     };
-                    if let Some(inst) = removed {
-                        rt_reap.exited_oci_codes.lock().unwrap().insert(
-                            inst_id,
-                            ExitedOciRecord {
-                                name: inst.name,
-                                lane_a_uid: inst.lane_a_uid,
-                                oci_uid_base: inst.oci_uid_range.map(|(b, _)| b),
-                                oci_network_mode: inst.oci_network_mode,
-                                oci_ports: inst.oci_ports,
-                                exit_code: code,
-                            },
-                        );
-                        if let Some(br) = inst.oci_net_bridge {
-                            br.stop();
+
+                    if let Some((delay_secs, mut saved_params, cflag)) = pending_restart {
+                        let ticks = delay_secs * 10;
+                        for _ in 0..ticks {
+                            if cflag.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(100));
                         }
-                        // Terminate any remaining child processes inside the OCI cgroup so its
-                        // private Mount NS and AUTOCLEAR loop devices tear down cleanly before
-                        // releasing Named Volumes and restoring SELinux MCS labels!
-                        let _ = rt_reap.cgroups.atomic_kill_and_cleanup(inst_id, 200);
-                        rt_reap.release_oci_volumes_for_gen(inst_id, inst_gen);
-                        restore_parent_selinux_context(&inst.image_path);
+                        {
+                            let mut pr = rt_reap.pending_restarts.lock().unwrap();
+                            if pr.get(&inst_id).map(|f| Arc::ptr_eq(f, &cflag)).unwrap_or(false) {
+                                pr.remove(&inst_id);
+                            }
+                        }
+                        if cflag.load(Ordering::SeqCst) {
+                            zeroize_start_params(&mut saved_params);
+                            return;
+                        }
+                        let restart_res =
+                            rt_reap.start_instance_with_restart(*saved_params, tracker);
+                        if restart_res.is_err() {
+                            if let Some(rec) = rt_reap.exited_oci_codes.lock().unwrap().get_mut(&inst_id) {
+                                rec.crash_loop = true;
+                            }
+                        }
                     }
                 });
         }
 
         Ok(InstanceSummary {
-            id: params.id,
-            name: params.name,
+            id: summary_id,
+            name: summary_name,
             state: InstanceState::Running,
             lane_a_uid,
             security_tier: self.probe.security_tier,
             leader_pid: Some(leader_pid),
-            task_count: self.cgroups.list_pids(params.id).len(),
-            memory_bytes: self.cgroups.memory_usage_bytes(params.id),
+            task_count: self.cgroups.list_pids(summary_id).len(),
+            memory_bytes: self.cgroups.memory_usage_bytes(summary_id),
             overlay_active,
             presenter_pid: None,
             xlorie_pid: None,
             gpu_mode_active: effective_gpu_mode,
             virgl_pid,
-            power_profile: params.power_profile,
+            power_profile: summary_power,
             pid_ns_active: use_pid_ns,
             is_oci,
             oci_network_mode,
             oci_ports,
             oci_uid_base: oci_uid_range.map(|(b, _)| b),
             oci_exit_code: None,
+            oci_restart_count,
+            oci_crash_loop: false,
         })
     }
 
     pub fn stop_instance(&self, id: u32, graceful_ms: u64) -> Result<(), String> {
+        // Cancel any pending `--restart` sleeper or armed restart flag BEFORE acquiring lifecycle lock!
+        if let Some(flag) = self.pending_restarts.lock().unwrap().remove(&id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(inst) = self.instances.lock().unwrap().get(&id) {
+            inst.cancel_restart.store(true, Ordering::SeqCst);
+        }
+
         let lc_mu = self.lifecycle_mutex(id);
         let _lc_guard = lc_mu.lock().unwrap();
 
@@ -1487,8 +1838,12 @@ impl ContainerRuntime {
             let mut guard = self.instances.lock().unwrap();
             guard.remove(&id)
         };
-        if let Some(inst) = removed {
-            if let Some(br) = inst.oci_net_bridge {
+        if let Some(mut inst) = removed {
+            inst.cancel_restart.store(true, Ordering::SeqCst);
+            if let Some(ref mut p) = inst.oci_restart_params {
+                zeroize_start_params(p);
+            }
+            if let Some(br) = inst.oci_net_bridge.take() {
                 br.stop();
             }
             if let Some(ppid) = inst.presenter_pid {
@@ -1504,7 +1859,7 @@ impl ContainerRuntime {
                 unsafe { libc::close(ov_fd); }
             }
             inst.sudo_stop.store(true, Ordering::SeqCst);
-            if let Some(fd_lock) = inst.anchor_ctrl_fd {
+            if let Some(ref fd_lock) = inst.anchor_ctrl_fd {
                 if let Ok(fd) = fd_lock.lock() {
                     unsafe { libc::close(*fd); }
                 }
@@ -1886,6 +2241,9 @@ impl ContainerRuntime {
             let host_port = extract_proxy_port(validated.as_deref()).unwrap_or(0);
             br.update_host_proxy_port(host_port);
         }
+        if let Some(ref mut rp) = inst.oci_restart_params {
+            rp.proxy_url = validated.clone();
+        }
         inst.proxy_url = validated;
         Ok(())
     }
@@ -1913,6 +2271,13 @@ impl ContainerRuntime {
     }
 
     pub fn stop_all(&self, graceful_ms: u64) {
+        // Cancel ALL pending automatic restarts first so none fire during shutdown/uninstall!
+        {
+            let mut pr = self.pending_restarts.lock().unwrap();
+            for (_, flag) in pr.drain() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
         let ids: Vec<u32> = {
             let guard = self.instances.lock().unwrap();
             guard.keys().copied().collect()
@@ -2089,9 +2454,11 @@ impl ContainerRuntime {
             driver_has_dri_so,
             proxy_url,
             pid_ns_active,
+            is_oci,
             oci_uid_range,
             oci_net_isolated,
             oci_egress_port,
+            mut oci_env,
         ) = {
             let guard = self.instances.lock().unwrap();
             let inst = guard
@@ -2108,26 +2475,51 @@ impl ContainerRuntime {
                 inst.driver_has_dri_so,
                 inst.proxy_url.clone(),
                 inst.pid_ns_active,
+                inst.is_oci,
                 inst.oci_uid_range,
                 inst.oci_network_mode == Some(OciNetworkMode::IsolatedNetNs),
                 inst.oci_net_bridge.as_ref().map(|b| b.egress_port),
+                inst.oci_env.clone(),
             )
         };
 
-        let mut merged_env: Vec<String> = extra_env.to_vec();
-        merged_env.push("DISPLAY=:0".into());
-        merged_env.push(format!("AEGIS_PAGE_SIZE={}", self.probe.page_size));
-        merged_env.push("AEGIS_AUDIO_SOCK=/run/aegis/host/pulse.sock".into());
-        merged_env.push("AEGIS_DMABUF_SOCK=/run/aegis/host/dmabuf.sock".into());
-        merged_env.push("MOZ_DISABLE_VAAPI=1".into());
-        if let Some(ref atok) = audio_token {
-            merged_env.push(format!("AEGIS_AUDIO_TOKEN={atok}"));
-        }
+        let mut merged_env: Vec<String> = Vec::new();
         let effective_proxy = match (proxy_url.as_deref(), oci_net_isolated, oci_egress_port) {
             (Some(u), true, Some(eport)) => rewrite_proxy_url_for_netns(u, eport),
             (Some(u), false, _) => Some(u.to_string()),
             _ => None,
         };
+        if is_oci {
+            for kv in &oci_env {
+                if effective_proxy.is_some() {
+                    if let Some((k, _)) = kv.split_once('=') {
+                        if matches!(
+                            k.to_ascii_uppercase().as_str(),
+                            "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+                        ) {
+                            continue;
+                        }
+                    }
+                }
+                merged_env.push(kv.clone());
+            }
+            for kv in &mut oci_env {
+                zeroize_string(kv);
+            }
+            oci_env.clear();
+            merged_env.push("AEGIS_OCI=1".into());
+        }
+        merged_env.extend(extra_env.iter().cloned());
+        if !is_oci {
+            merged_env.push("DISPLAY=:0".into());
+            merged_env.push("AEGIS_AUDIO_SOCK=/run/aegis/host/pulse.sock".into());
+            merged_env.push("AEGIS_DMABUF_SOCK=/run/aegis/host/dmabuf.sock".into());
+            merged_env.push("MOZ_DISABLE_VAAPI=1".into());
+        }
+        merged_env.push(format!("AEGIS_PAGE_SIZE={}", self.probe.page_size));
+        if let Some(ref atok) = audio_token {
+            merged_env.push(format!("AEGIS_AUDIO_TOKEN={atok}"));
+        }
         if let Some(ref purl) = effective_proxy {
             merged_env.push(format!("HTTP_PROXY={purl}"));
             merged_env.push(format!("HTTPS_PROXY={purl}"));
@@ -2188,7 +2580,14 @@ impl ContainerRuntime {
         // On L3 (Landlock ABI >= 6), delegate spawn to container's shared-domain aegis-anchor!
         if let Some(ctrl_lock) = anchor_fd {
             let ctrl_fd = *ctrl_lock.lock().unwrap();
-            return spawn_via_l3_anchor(ctrl_fd, lane_b, argv, cwd, &merged_env, stdio_fds, set_ctty);
+            let res = spawn_via_l3_anchor(ctrl_fd, lane_b, argv, cwd, &merged_env, stdio_fds, set_ctty);
+            for kv in &mut merged_env {
+                zeroize_string(kv);
+            }
+            return res;
+        }
+        for kv in &mut merged_env {
+            zeroize_string(kv);
         }
 
         // Snapshot existing host UID 0 PIDs BEFORE setns (for L1 static procfs PID bind-mask; skipped under Tier 2 PID_NS!)
@@ -4661,4 +5060,43 @@ fn synthesize_driver_icd_json(host_driver_dir: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oci_env_sanitizer_validates_dedups_and_protects_reserved_keys() {
+        let raw = vec![
+            "FOO=old".into(),
+            "FOO=new".into(),
+            "POSTGRES_PASSWORD=s3cr3t=with=eq".into(),
+            "AEGIS_OCI=0".into(),
+            "AEGIS_PAGE_SIZE=123".into(),
+            "http_proxy=http://evil:1234".into(),
+            "_VALID_9=ok".into(),
+        ];
+        let clean = sanitize_oci_env(&raw, true).unwrap();
+        assert_eq!(
+            clean,
+            vec![
+                "FOO=new".to_string(),
+                "POSTGRES_PASSWORD=s3cr3t=with=eq".to_string(),
+                "_VALID_9=ok".to_string(),
+            ]
+        );
+        // Without active proxy, user HTTP_PROXY is preserved
+        let clean_no_proxy = sanitize_oci_env(&raw, false).unwrap();
+        assert!(clean_no_proxy.iter().any(|s| s == "http_proxy=http://evil:1234"));
+        assert!(!clean_no_proxy.iter().any(|s| s.starts_with("AEGIS_OCI=")));
+
+        // Invalid key names, missing '=', NUL byte, and excessive count MUST fail closed
+        assert!(sanitize_oci_env(&["BAD-KEY=1".into()], false).is_err());
+        assert!(sanitize_oci_env(&["1STARTS_DIGIT=1".into()], false).is_err());
+        assert!(sanitize_oci_env(&["NO_EQUALS".into()], false).is_err());
+        assert!(sanitize_oci_env(&["OK=bad\0val".into()], false).is_err());
+        let too_many: Vec<String> = (0..129).map(|i| format!("K_{i}=v")).collect();
+        assert!(sanitize_oci_env(&too_many, false).is_err());
+    }
 }

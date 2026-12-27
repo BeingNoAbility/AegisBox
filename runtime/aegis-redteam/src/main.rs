@@ -8,13 +8,13 @@
 mod runner {
     use aegis_proto::{
         oci_uid_block_for_instance, ControlRequest, ControlResponse, ExecResult, GpuMode,
-        OciLayerSpec, OciNetworkMode, OciPortMapping, OciRunSpec, OciVolumeMount, PowerProfile,
-        ProbeReport, StartInstanceParams, SudoPolicy,
+        OciLayerSpec, OciNetworkMode, OciPortMapping, OciPortProtocol, OciRestartPolicy,
+        OciRunSpec, OciVolumeMount, PowerProfile, ProbeReport, StartInstanceParams, SudoPolicy,
     };
     use std::env;
     use std::fs::{self, OpenOptions};
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpStream;
+    use std::net::{TcpStream, UdpSocket};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
@@ -1306,6 +1306,14 @@ mod runner {
             inst_id: 2,
             username: "aegis".into(),
         });
+        if let Some(ref ov_tar) = overlay_tar {
+            let _ = client.rpc(&ControlRequest::ExtractRootfs {
+                image_path: img2.clone(),
+                tar_path: ov_tar.clone(),
+                inst_id: 2,
+                username: "aegis".into(),
+            });
+        }
         let s2 = client
             .rpc(&ControlRequest::StartInstance(StartInstanceParams {
                 id: 2,
@@ -1335,7 +1343,7 @@ mod runner {
             .exec(
                 2,
                 true,
-                "/bin/sh",
+                &shell_bin,
                 "dd if=/dev/zero of=/dev/null bs=1K count=1 && dd if=/dev/zero of=/tmp/fill.bin bs=1M count=200 2>&1 || true; rm -f /tmp/fill.bin",
             )
             .expect("enospc test");
@@ -1348,8 +1356,8 @@ mod runner {
         );
 
         // RT1: `rm -rf /* --no-preserve-root` inside Lane B UID 0!
-        let _ = client.exec(2, true, "/bin/sh", "rm -rf /etc /usr /home /var /tmp/* 2>/dev/null || true");
-        let r_post_rm = client.exec(2, true, "/bin/sh", "test -f /etc/passwd && echo STILL_THERE || echo CONTAINER_WIPED").expect("post rm");
+        let _ = client.exec(2, true, &shell_bin, "rm -rf /etc /usr /home /var /tmp/* 2>/dev/null || true");
+        let r_post_rm = client.exec(2, true, &shell_bin, "test -f /etc/passwd && echo STILL_THERE || echo CONTAINER_WIPED").expect("post rm");
         let host_intact = Path::new("/system/build.prop").exists() && Path::new("/data/user/0").exists();
         assert_pass(
             &mut results,
@@ -1639,6 +1647,8 @@ mod runner {
                         ports: vec![OciPortMapping {
                             host_port: 18088,
                             container_port: 8080,
+                            protocol: OciPortProtocol::Tcp,
+                            bind_lan: false,
                         }],
                         volumes: vec![OciVolumeMount {
                             volume_name: "m4_vol".into(),
@@ -1647,6 +1657,7 @@ mod runner {
                             read_only: false,
                         }],
                         oci_uid_base,
+                        restart_policy: OciRestartPolicy::No,
                     }),
                 }))
                 .expect("start oci 101");
@@ -1823,6 +1834,7 @@ mod runner {
                             read_only: false,
                         }],
                         oci_uid_base: oci_uid_block_for_instance(102).0,
+                        restart_policy: OciRestartPolicy::No,
                     }),
                 }))
                 .expect("start busy vol");
@@ -1861,6 +1873,8 @@ mod runner {
                         ports: vec![OciPortMapping {
                             host_port: 18088,
                             container_port: 8080,
+                            protocol: OciPortProtocol::Tcp,
+                            bind_lan: false,
                         }],
                         volumes: vec![OciVolumeMount {
                             volume_name: "m4_vol".into(),
@@ -1869,6 +1883,7 @@ mod runner {
                             read_only: false,
                         }],
                         oci_uid_base: oci_uid_block_for_instance(102).0,
+                        restart_policy: OciRestartPolicy::No,
                     }),
                 }))
                 .expect("start oci 102 remount");
@@ -1947,6 +1962,7 @@ mod runner {
                         })
                         .unwrap_or_default(),
                     oci_uid_base: oci102_base,
+                    restart_policy: OciRestartPolicy::No,
                 }),
             };
 
@@ -2038,14 +2054,6 @@ mod runner {
             let restart_ok = matches!(r_restart, ControlResponse::Ok { .. });
             let _ = client.rpc(&ControlRequest::StopInstance { id: 102 });
 
-            let _ = fs::remove_file(&vol_path);
-            let _ = fs::remove_file(&base_blob);
-            let _ = fs::remove_file(&l1_tar);
-            let _ = fs::remove_file(&l2_tar);
-            if let Some(ob) = ov_blob_cleanup {
-                let _ = fs::remove_file(ob);
-            }
-
             assert_pass(
                 &mut results,
                 "M4-AuditHardeningRegression",
@@ -2058,6 +2066,202 @@ mod runner {
                     && restart_ok,
                 format!(
                     "sym_vol_blk={sym_vol_blocked} unk_user_blk={unknown_user_blocked} poison_uid={parsed_uid}:{parsed_gid} (safe={poison_safe}) exec_exited_blk={exec_rejected_after_exit} exit42={exit_42_recorded} restart_ok={restart_ok}"
+                ),
+            );
+
+            // Test 6 (M4.5 v1.1.1): Custom -e validation + Multi-Volume RW+RO + UDP -p NAT + --restart CrashLoopBackOff!
+            let vol_ro_path = format!("{oci_vol_dir}/m4_vol_ro.img");
+            make_sparse_file(&vol_ro_path, 32 * 1024 * 1024).expect("make m4_vol_ro.img");
+            let r_fmt_ro = client
+                .rpc(&ControlRequest::FormatVolume {
+                    volume_name: "m4_vol_ro".into(),
+                    volume_image_path: vol_ro_path.clone(),
+                })
+                .expect("format m4_vol_ro");
+
+            // 6a. Invalid env key MUST fail closed
+            let mut bad_env_params = make_oci102_params(
+                "0",
+                vec![shell_bin.clone(), "-c".into(), "sleep 5".into()],
+                None,
+            );
+            bad_env_params.oci.as_mut().unwrap().env = vec!["BAD-ENV-KEY=1".into()];
+            let r_bad_env = client
+                .rpc(&ControlRequest::StartInstance(bad_env_params))
+                .expect("bad env test");
+            let bad_env_rejected = matches!(r_bad_env, ControlResponse::Err { .. });
+
+            // 6b. Multi-volume (RW + RO), custom -e + reserved AEGIS_OCI override ignored, TCP+UDP same port 18089!
+            let mut m45_params = make_oci102_params(
+                "0",
+                vec![shell_bin.clone(), "-c".into(), "sleep 30".into()],
+                None,
+            );
+            m45_params.power_profile = PowerProfile::Server;
+            {
+                let o = m45_params.oci.as_mut().unwrap();
+                o.env = vec![
+                    "CUSTOM_M45=hello_v111".into(),
+                    "AEGIS_OCI=0".into(),
+                ];
+                o.ports = vec![
+                    OciPortMapping {
+                        host_port: 18089,
+                        container_port: 8089,
+                        protocol: OciPortProtocol::Tcp,
+                        bind_lan: false,
+                    },
+                    OciPortMapping {
+                        host_port: 18089,
+                        container_port: 8089,
+                        protocol: OciPortProtocol::Udp,
+                        bind_lan: false,
+                    },
+                ];
+                o.volumes = vec![
+                    OciVolumeMount {
+                        volume_name: "m4_vol".into(),
+                        volume_image_path: vol_path.clone(),
+                        target_path: "/data".into(),
+                        read_only: false,
+                    },
+                    OciVolumeMount {
+                        volume_name: "m4_vol_ro".into(),
+                        volume_image_path: vol_ro_path.clone(),
+                        target_path: "/cfg".into(),
+                        read_only: true,
+                    },
+                ];
+            }
+            let r_m45_start = client
+                .rpc(&ControlRequest::StartInstance(m45_params.clone()))
+                .expect("start m45");
+            let leader_102 = match &r_m45_start {
+                ControlResponse::Ok { instances: Some(v), .. } => v.first().and_then(|i| i.leader_pid),
+                _ => None,
+            };
+            let r_m45_chk = client
+                .exec(
+                    102,
+                    true,
+                    &shell_bin,
+                    "echo ENV=$CUSTOM_M45 RES=$AEGIS_OCI; \
+                     cat /data/hello.txt; \
+                     (touch /cfg/ro_should_fail 2>&1 || echo RO_BLOCKED)",
+                )
+                .unwrap_or(ExecResult {
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            let r_oci_trim = client
+                .rpc(&ControlRequest::TrimInstance { id: 102 })
+                .expect("trim oci 102");
+
+            // Spawn a tiny pure-Rust UDP echo listener inside container #102's CLONE_NEWNET to verify
+            // OciNetBridge's bounded single-thread UDP NAT end-to-end (host 127.0.0.1:18089 <-> ct :8089)!
+            let mut udp_echo_ok = false;
+            if let Some(lpid) = leader_102 {
+                let cpid = unsafe { libc::fork() };
+                if cpid == 0 {
+                    let ns_c = std::ffi::CString::new(format!("/proc/{lpid}/ns/net")).unwrap();
+                    let nfd = unsafe { libc::open(ns_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                    if nfd >= 0 && unsafe { libc::setns(nfd, libc::CLONE_NEWNET) } == 0 {
+                        unsafe { libc::close(nfd); }
+                        if let Ok(srv) = UdpSocket::bind("127.0.0.1:8089") {
+                            let _ = srv.set_read_timeout(Some(Duration::from_secs(3)));
+                            let mut b = [0u8; 256];
+                            if let Ok((n, peer)) = srv.recv_from(&mut b) {
+                                if &b[..n] == b"PING_UDP_M45" {
+                                    let _ = srv.send_to(b"PONG_UDP_M45", peer);
+                                }
+                            }
+                        }
+                    }
+                    unsafe { libc::_exit(0); }
+                }
+                if cpid > 0 {
+                    thread::sleep(Duration::from_millis(150));
+                    if let Ok(cli) = UdpSocket::bind("127.0.0.1:0") {
+                        let _ = cli.set_read_timeout(Some(Duration::from_secs(2)));
+                        if cli.send_to(b"PING_UDP_M45", "127.0.0.1:18089").is_ok() {
+                            let mut rbuf = [0u8; 64];
+                            if let Ok((rn, _)) = cli.recv_from(&mut rbuf) {
+                                udp_echo_ok = &rbuf[..rn] == b"PONG_UDP_M45";
+                            }
+                        }
+                    }
+                    let mut st: libc::c_int = 0;
+                    unsafe { let _ = libc::waitpid(cpid, &mut st, 0); }
+                }
+            }
+
+            // Immediate Stop -> Start reusing SAME UDP+TCP port 18089 (zero sleep, zero EADDRINUSE!)
+            let _ = client.rpc(&ControlRequest::StopInstance { id: 102 });
+            let r_udp_rebind = client
+                .rpc(&ControlRequest::StartInstance(m45_params))
+                .expect("udp rebind start");
+            let udp_rebind_ok = matches!(r_udp_rebind, ControlResponse::Ok { .. });
+            let _ = client.rpc(&ControlRequest::StopInstance { id: 102 });
+
+            // 6c. --restart=on-failure exponential backoff (1s+2s+4s+8s = 15s) + 5-crash/60s CrashLoopBackOff breaker!
+            let mut crash_params = make_oci102_params(
+                "0",
+                vec![shell_bin.clone(), "-c".into(), "exit 9".into()],
+                None,
+            );
+            crash_params.oci.as_mut().unwrap().restart_policy = OciRestartPolicy::OnFailure;
+            let r_crash_start = client
+                .rpc(&ControlRequest::StartInstance(crash_params))
+                .expect("start crash loop");
+            let mut crash_loop_tripped = false;
+            let mut observed_restarts: u32 = 0;
+            for _ in 0..44 {
+                thread::sleep(Duration::from_millis(500));
+                if let Ok(ControlResponse::Ok { instances: Some(v), .. }) =
+                    client.rpc(&ControlRequest::ListInstances)
+                {
+                    if let Some(inst) = v.iter().find(|i| i.id == 102) {
+                        observed_restarts = inst.oci_restart_count;
+                        if inst.oci_crash_loop && inst.state == aegis_proto::InstanceState::Stopped {
+                            crash_loop_tripped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = client.rpc(&ControlRequest::StopInstance { id: 102 });
+
+            let _ = fs::remove_file(&vol_ro_path);
+            let _ = fs::remove_file(&vol_path);
+            let _ = fs::remove_file(&base_blob);
+            let _ = fs::remove_file(&l1_tar);
+            let _ = fs::remove_file(&l2_tar);
+            if let Some(ob) = ov_blob_cleanup {
+                let _ = fs::remove_file(ob);
+            }
+
+            let m45_ok = matches!(r_fmt_ro, ControlResponse::Ok { .. })
+                && bad_env_rejected
+                && matches!(r_m45_start, ControlResponse::Ok { .. })
+                && r_m45_chk.stdout.contains("ENV=hello_v111")
+                && r_m45_chk.stdout.contains("RES=1")
+                && r_m45_chk.stdout.contains("PERSIST_VOL_OK")
+                && (r_m45_chk.stdout.contains("Read-only") || r_m45_chk.stdout.contains("RO_BLOCKED"))
+                && matches!(r_oci_trim, ControlResponse::Ok { .. })
+                && udp_echo_ok
+                && udp_rebind_ok
+                && matches!(r_crash_start, ControlResponse::Ok { .. })
+                && crash_loop_tripped
+                && observed_restarts == 4;
+            assert_pass(
+                &mut results,
+                "M45-UdpMultiVolRoEnvAndRestartBreaker",
+                m45_ok,
+                format!(
+                    "bad_env_blk={bad_env_rejected} udp_echo={udp_echo_ok} udp_rebind={udp_rebind_ok} trim_ok={} crash_loop={crash_loop_tripped} restarts={observed_restarts} | {}",
+                    matches!(r_oci_trim, ControlResponse::Ok { .. }),
+                    r_m45_chk.stdout.trim().replace('\n', " ")
                 ),
             );
         }

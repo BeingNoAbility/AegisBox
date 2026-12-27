@@ -22,7 +22,9 @@ class BootCompletedReceiver : BroadcastReceiver() {
         if (vault.isBootCircuitBreakerTripped()) return
         if (AegisRuntimeHolder.daemon.isConnected) return
         val autoStartTargets = vault.listConfigs().filter { it.autoStart }
-        if (autoStartTargets.isEmpty()) return
+        val ociAutoStartTargets = vault.listOciContainers()
+            .filter { it.restartPolicy == "unless_stopped" && !it.manuallyStopped }
+        if (autoStartTargets.isEmpty() && ociAutoStartTargets.isEmpty()) return
 
         // True 2-strike circuit breaker check before touching su/aegisd!
         if (!vault.recordBootAttempt()) {

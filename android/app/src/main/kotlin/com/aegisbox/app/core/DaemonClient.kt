@@ -47,6 +47,8 @@ data class LiveInstanceStatus(
     val ociNetworkMode: String? = null,
     val ociUidBase: Int? = null,
     val ociExitCode: Int? = null,
+    val ociRestartCount: Int = 0,
+    val ociCrashLoop: Boolean = false,
 )
 
 class PtySession(
@@ -379,6 +381,8 @@ class DaemonClient(
                 ociNetworkMode = if (o.isNull("oci_network_mode")) null else o.optString("oci_network_mode"),
                 ociUidBase = if (o.isNull("oci_uid_base")) null else o.optInt("oci_uid_base"),
                 ociExitCode = if (o.isNull("oci_exit_code")) null else o.optInt("oci_exit_code"),
+                ociRestartCount = o.optInt("oci_restart_count", 0),
+                ociCrashLoop = o.optBoolean("oci_crash_loop", false),
             )
         }
     }
@@ -449,6 +453,7 @@ class DaemonClient(
         dnsPort: Int,
         proxyUrl: String?,
         vaultMgr: VaultManager,
+        resolvedEnv: List<String> = cfg.env,
     ) {
         val portsArr = JSONArray()
         for (p in cfg.ports) {
@@ -456,6 +461,8 @@ class DaemonClient(
                 JSONObject()
                     .put("host_port", p.hostPort)
                     .put("container_port", p.containerPort)
+                    .put("protocol", p.protocol)
+                    .put("bind_lan", p.bindLan)
             )
         }
         val volsArr = JSONArray()
@@ -471,13 +478,14 @@ class DaemonClient(
         val ociObj = JSONObject()
             .put("entrypoint", JSONArray(cfg.entrypoint))
             .put("cmd", JSONArray(cfg.cmd))
-            .put("env", JSONArray(cfg.env))
+            .put("env", JSONArray(resolvedEnv))
             .put("working_dir", cfg.workingDir)
             .put("user", cfg.user)
             .put("network_mode", cfg.networkMode)
             .put("ports", portsArr)
             .put("volumes", volsArr)
             .put("oci_uid_base", cfg.ociUidBase)
+            .put("restart_policy", cfg.restartPolicy)
 
         val req = JSONObject()
             .put("op", "start_instance")
@@ -488,11 +496,14 @@ class DaemonClient(
             .put("enable_gpu_passthrough", false)
             .put("gpu_mode", "track3_software")
             .put("sudo_policy", "disabled")
-            .put("power_profile", "balanced")
+            .put("power_profile", cfg.powerProfile)
             .put("enable_systemd", false)
             .put("app_dns_port", dnsPort)
             .put("helper_bin_dir", context.applicationInfo.nativeLibraryDir)
             .put("oci", ociObj)
+        if (cfg.memoryLimitMb > 0) {
+            req.put("memory_limit_mb", cfg.memoryLimitMb)
+        }
         if (!proxyUrl.isNullOrBlank()) {
             req.put("proxy_url", proxyUrl)
         }

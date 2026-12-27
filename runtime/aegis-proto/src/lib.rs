@@ -71,12 +71,38 @@ pub enum OciNetworkMode {
     HostWithWarning,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OciPortProtocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OciPortMapping {
-    /// Loopback port on Android host (`127.0.0.1:<host_port>`, must be >= 1024).
+    /// Host port (`127.0.0.1:<host_port>` by default, or `0.0.0.0:<host_port>` if `bind_lan == true`; must be >= 1024).
     pub host_port: u16,
-    /// Target TCP port inside container (`127.0.0.1:<container_port>`, must be >= 1).
+    /// Target port inside container (`127.0.0.1:<container_port>`, must be >= 1).
     pub container_port: u16,
+    /// Transport protocol (`tcp` default, or `udp`).
+    #[serde(default)]
+    pub protocol: OciPortProtocol,
+    /// Explicit per-port opt-in LAN bind (`0.0.0.0`); defaults to `false` (strictly `127.0.0.1`).
+    #[serde(default)]
+    pub bind_lan: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OciRestartPolicy {
+    /// Never automatically restart when the workload exits.
+    #[default]
+    No,
+    /// Automatically restart on non-zero exit code with exponential backoff (1s..60s) & 5-crash/60s circuit breaker.
+    OnFailure,
+    /// Automatically restart on any exit until explicitly stopped via `StopInstance` (same backoff & circuit breaker).
+    UnlessStopped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +146,9 @@ pub struct OciRunSpec {
     pub volumes: Vec<OciVolumeMount>,
     /// Base of this container's dedicated 100-ID Android-safe UID/GID block (`61000..=88900`, skipping `65533`).
     pub oci_uid_base: u32,
+    /// M4.5 (v1.1.x): automatic restart policy enforced inside `aegisd` with backoff + circuit breaker.
+    #[serde(default)]
+    pub restart_policy: OciRestartPolicy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -262,6 +291,10 @@ pub struct InstanceSummary {
     pub oci_uid_base: Option<u32>,
     #[serde(default)]
     pub oci_exit_code: Option<i32>,
+    #[serde(default)]
+    pub oci_restart_count: u32,
+    #[serde(default)]
+    pub oci_crash_loop: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -563,5 +596,30 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn oci_m45_port_and_restart_policy_serde_backwards_compatible() {
+        // v1.1.0 legacy JSON omitting protocol, bind_lan, and restart_policy MUST deserialize cleanly!
+        let legacy = r#"{"host_port":18080,"container_port":80}"#;
+        let pm: OciPortMapping = serde_json::from_str(legacy).unwrap();
+        assert_eq!(pm.host_port, 18080);
+        assert_eq!(pm.container_port, 80);
+        assert_eq!(pm.protocol, OciPortProtocol::Tcp);
+        assert!(!pm.bind_lan);
+
+        let full = OciPortMapping {
+            host_port: 15353,
+            container_port: 53,
+            protocol: OciPortProtocol::Udp,
+            bind_lan: true,
+        };
+        let enc = serde_json::to_string(&full).unwrap();
+        let dec: OciPortMapping = serde_json::from_str(&enc).unwrap();
+        assert_eq!(dec, full);
+
+        let spec_json = r#"{"oci_uid_base":61000}"#;
+        let spec: OciRunSpec = serde_json::from_str(spec_json).unwrap();
+        assert_eq!(spec.restart_policy, OciRestartPolicy::No);
     }
 }

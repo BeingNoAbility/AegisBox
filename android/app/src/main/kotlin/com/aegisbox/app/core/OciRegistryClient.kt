@@ -1,5 +1,6 @@
 package com.aegisbox.app.core
 
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -7,6 +8,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -32,7 +35,10 @@ data class ParsedOciRef(
  * 4. Pure-Kotlin streaming POSIX/USTAR/PAX tar reader for `docker save` (`manifest.json`) and
  *    `oci-archive` (`index.json`) SAF imports with tar-slip rejection and size caps.
  */
-class OciRegistryClient(private val vault: VaultManager) {
+class OciRegistryClient(
+    private val vault: VaultManager,
+    private val secretStore: OciSecretStore? = null,
+) {
     companion object {
         private const val ACCEPT_MANIFESTS =
             "application/vnd.oci.image.index.v1+json, " +
@@ -121,6 +127,57 @@ class OciRegistryClient(private val vault: VaultManager) {
             else -> 443
         }
 
+        private fun registryHostAndPort(registry: String): Pair<String, Int> {
+            val trimmed = registry.trim().lowercase()
+            val colon = trimmed.lastIndexOf(':')
+            return if (colon > 0 && !trimmed.endsWith("]")) {
+                val h = trimmed.substring(0, colon)
+                val p = trimmed.substring(colon + 1).toIntOrNull() ?: 443
+                h to p
+            } else {
+                trimmed to 443
+            }
+        }
+
+        /**
+         * CVE-2020-15157 & anti-SSRF guard for `WWW-Authenticate: Bearer realm="..."`:
+         * - Always blocks loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0`, `::`),
+         *   link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), multicast, and host NIC IPs.
+         * - Blocks RFC1918 / IPv6 ULA (`fc00::/7`) / CGNAT (`100.64.0.0/10`) UNLESS `realmHost`
+         *   exactly matches `targetRegistryHost` (prevents an external registry or mirror from
+         *   bouncing auth/SSRF onto LAN devices while permitting self-hosted LAN registries).
+         */
+        private fun isDisallowedAuthRealmHost(realmHost: String, targetRegistryHost: String): Boolean {
+            val cleanRealm = realmHost.trim().lowercase().trim('[', ']')
+            val cleanTarget = targetRegistryHost.trim().lowercase().trim('[', ']')
+            if (cleanRealm.isEmpty() || cleanRealm == "localhost" ||
+                cleanRealm.endsWith(".localhost") || cleanRealm.endsWith(".local")
+            ) {
+                return true
+            }
+            val sameHost = cleanRealm == cleanTarget
+            val addrs = runCatching { InetAddress.getAllByName(cleanRealm) }.getOrNull() ?: return true
+            if (addrs.isEmpty()) return true
+            for (addr in addrs) {
+                if (addr.isLoopbackAddress || addr.isAnyLocalAddress ||
+                    addr.isLinkLocalAddress || addr.isMulticastAddress
+                ) {
+                    return true
+                }
+                if (runCatching { NetworkInterface.getByInetAddress(addr) != null }.getOrDefault(false)) {
+                    return true
+                }
+                val raw = addr.address
+                val isPrivateRange = addr.isSiteLocalAddress ||
+                    (raw.size == 4 && (raw[0].toInt() and 0xFF) == 100 && ((raw[1].toInt() and 0xC0) == 64)) ||
+                    (raw.size == 16 && ((raw[0].toInt() and 0xFE) == 0xFC))
+                if (isPrivateRange && !sameHost) {
+                    return true
+                }
+            }
+            return false
+        }
+
         private fun readBoundedUtf8(inp: InputStream, maxBytes: Int = MAX_JSON_RESPONSE_BYTES): String {
             val baos = ByteArrayOutputStream()
             val buf = ByteArray(8192)
@@ -152,13 +209,17 @@ class OciRegistryClient(private val vault: VaultManager) {
     }
 
     /**
-     * Open an HTTPS URL following up to [MAX_REDIRECTS] redirects while stripping the `Authorization`
-     * header on cross-host redirects (required by Docker Hub S3/Cloudflare R2 presigned blob URLs!).
+     * Open an HTTPS URL following up to [MAX_REDIRECTS] redirects while enforcing CVE-2020-15157:
+     * - `Authorization: Basic` is sent ONLY on `hop == 0` (exact `(origHost, origPort)`, NEVER across redirects).
+     * - `Authorization: Bearer` is stripped on any cross-host or cross-port redirect (S3/R2 blob URLs).
+     * - Every redirect hop must remain strictly HTTPS.
      */
     private fun openHttpsWithAuth(
         urlStr: String,
         bearerToken: String?,
         accept: String? = null,
+        basicAuth: Pair<String, String>? = null,
+        connectTimeoutMs: Int = 20_000,
     ): HttpURLConnection {
         var currentUrl = URL(urlStr)
         if (!currentUrl.protocol.equals("https", ignoreCase = true)) {
@@ -169,15 +230,19 @@ class OciRegistryClient(private val vault: VaultManager) {
 
         for (hop in 0..MAX_REDIRECTS) {
             val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 20_000
+                connectTimeout = connectTimeoutMs
                 readTimeout = 60_000
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "AegisBox-OCI/1.1")
+                setRequestProperty("User-Agent", "AegisBox-OCI/1.1.1")
                 if (accept != null) setRequestProperty("Accept", accept)
-                if (!bearerToken.isNullOrBlank() &&
-                    currentUrl.host.lowercase() == origHost &&
-                    effectivePort(currentUrl) == origPort
-                ) {
+                val sameOrigin = currentUrl.host.lowercase() == origHost && effectivePort(currentUrl) == origPort
+                if (hop == 0 && basicAuth != null && sameOrigin) {
+                    val encoded = Base64.encodeToString(
+                        "${basicAuth.first}:${basicAuth.second}".toByteArray(Charsets.UTF_8),
+                        Base64.NO_WRAP,
+                    )
+                    setRequestProperty("Authorization", "Basic $encoded")
+                } else if (!bearerToken.isNullOrBlank() && sameOrigin) {
                     setRequestProperty("Authorization", "Bearer $bearerToken")
                 }
             }
@@ -198,22 +263,38 @@ class OciRegistryClient(private val vault: VaultManager) {
         throw IllegalStateException("Too many redirects fetching $urlStr")
     }
 
-    private fun fetchBearerToken(wwwAuthHeader: String): String {
+    private fun fetchBearerToken(
+        wwwAuthHeader: String,
+        targetRegistryHost: String,
+        basicCreds: Pair<String, String>?,
+        connectTimeoutMs: Int,
+    ): String {
         val params = mutableMapOf<String, String>()
         val matcher = Regex("""([a-zA-Z0-9_-]+)="([^"]*)"""").findAll(wwwAuthHeader)
         for (m in matcher) {
             params[m.groupValues[1].lowercase()] = m.groupValues[2]
         }
         val realm = params["realm"] ?: throw IllegalStateException("Missing Bearer realm in WWW-Authenticate")
-        if (!realm.startsWith("https://", ignoreCase = true)) {
+        val realmUrl = runCatching { URL(realm) }.getOrNull()
+            ?: throw SecurityException("Malformed auth realm URL: $realm")
+        if (!realmUrl.protocol.equals("https", ignoreCase = true)) {
             throw SecurityException("Refusing non-HTTPS auth realm: $realm")
+        }
+        if (isDisallowedAuthRealmHost(realmUrl.host, targetRegistryHost)) {
+            throw SecurityException("Blocked disallowed/SSRF auth realm host: ${realmUrl.host}")
         }
         val qs = buildList {
             params["service"]?.let { add("service=${URLEncoder.encode(it, "UTF-8")}") }
             params["scope"]?.let { add("scope=${URLEncoder.encode(it, "UTF-8")}") }
         }.joinToString("&")
         val authUrl = if (qs.isEmpty()) realm else if (realm.contains('?')) "$realm&$qs" else "$realm?$qs"
-        val conn = openHttpsWithAuth(authUrl, null, "application/json")
+        val conn = openHttpsWithAuth(
+            urlStr = authUrl,
+            bearerToken = null,
+            accept = "application/json",
+            basicAuth = basicCreds,
+            connectTimeoutMs = connectTimeoutMs,
+        )
         try {
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("Registry token auth failed: HTTP ${conn.responseCode}")
@@ -231,21 +312,33 @@ class OciRegistryClient(private val vault: VaultManager) {
         parsed: ParsedOciRef,
         refOrDigest: String,
         tokenHolder: MutableList<String?>,
+        basicCreds: Pair<String, String>?,
+        connectTimeoutMs: Int,
     ): JSONObject {
         val url = "https://${parsed.registry}/v2/${parsed.repository}/manifests/$refOrDigest"
-        var conn = openHttpsWithAuth(url, tokenHolder.firstOrNull(), ACCEPT_MANIFESTS)
+        val (regHost, _) = registryHostAndPort(parsed.registry)
+        var conn = openHttpsWithAuth(url, tokenHolder.firstOrNull(), ACCEPT_MANIFESTS, null, connectTimeoutMs)
         if (conn.responseCode == 401) {
             val wwwAuth = conn.getHeaderField("WWW-Authenticate")
                 ?: conn.getHeaderField("www-authenticate")
                 ?: ""
             conn.disconnect()
-            if (!wwwAuth.startsWith("Bearer ", ignoreCase = true)) {
-                throw IllegalStateException("Registry requires unsupported auth scheme: $wwwAuth")
+            conn = when {
+                wwwAuth.startsWith("Bearer ", ignoreCase = true) -> {
+                    val newTok = fetchBearerToken(wwwAuth, regHost, basicCreds, connectTimeoutMs)
+                    tokenHolder.clear()
+                    tokenHolder.add(newTok)
+                    openHttpsWithAuth(url, newTok, ACCEPT_MANIFESTS, null, connectTimeoutMs)
+                }
+                wwwAuth.startsWith("Basic ", ignoreCase = true) && basicCreds != null -> {
+                    openHttpsWithAuth(url, null, ACCEPT_MANIFESTS, basicCreds, connectTimeoutMs)
+                }
+                else -> throw IllegalStateException(
+                    if (basicCreds == null && wwwAuth.startsWith("Basic ", ignoreCase = true))
+                        "Registry '${parsed.registry}' requires login (add credentials in Mirrors & Logins)"
+                    else "Registry requires unsupported auth scheme: $wwwAuth"
+                )
             }
-            val newTok = fetchBearerToken(wwwAuth)
-            tokenHolder.clear()
-            tokenHolder.add(newTok)
-            conn = openHttpsWithAuth(url, newTok, ACCEPT_MANIFESTS)
         }
         try {
             if (conn.responseCode !in 200..299) {
@@ -276,6 +369,8 @@ class OciRegistryClient(private val vault: VaultManager) {
         parsed: ParsedOciRef,
         digest: String,
         tokenHolder: MutableList<String?>,
+        basicCreds: Pair<String, String>?,
+        connectTimeoutMs: Int,
         label: String,
         onProgress: (String) -> Unit,
     ): File {
@@ -294,19 +389,25 @@ class OciRegistryClient(private val vault: VaultManager) {
         }
 
         val url = "https://${parsed.registry}/v2/${parsed.repository}/blobs/sha256:$hex"
-        var conn = openHttpsWithAuth(url, tokenHolder.firstOrNull(), null)
+        val (regHost, _) = registryHostAndPort(parsed.registry)
+        var conn = openHttpsWithAuth(url, tokenHolder.firstOrNull(), null, null, connectTimeoutMs)
         if (conn.responseCode == 401) {
             val wwwAuth = conn.getHeaderField("WWW-Authenticate")
                 ?: conn.getHeaderField("www-authenticate")
                 ?: ""
             conn.disconnect()
-            if (!wwwAuth.startsWith("Bearer ", ignoreCase = true)) {
-                throw IllegalStateException("Registry requires unsupported auth scheme for blob: $wwwAuth")
+            conn = when {
+                wwwAuth.startsWith("Bearer ", ignoreCase = true) -> {
+                    val newTok = fetchBearerToken(wwwAuth, regHost, basicCreds, connectTimeoutMs)
+                    tokenHolder.clear()
+                    tokenHolder.add(newTok)
+                    openHttpsWithAuth(url, newTok, null, null, connectTimeoutMs)
+                }
+                wwwAuth.startsWith("Basic ", ignoreCase = true) && basicCreds != null -> {
+                    openHttpsWithAuth(url, null, null, basicCreds, connectTimeoutMs)
+                }
+                else -> throw IllegalStateException("Registry requires unsupported auth scheme for blob: $wwwAuth")
             }
-            val newTok = fetchBearerToken(wwwAuth)
-            tokenHolder.clear()
-            tokenHolder.add(newTok)
-            conn = openHttpsWithAuth(url, newTok, null)
         }
 
         val tmpFile = File(vault.ociBlobsDir, "$hex.part")
@@ -417,14 +518,74 @@ class OciRegistryClient(private val vault: VaultManager) {
 
     /**
      * Pull an OCI / Docker v2 image over HTTPS into the deduplicated `vault/oci_cache/` store.
+     * Supports:
+     * 1. Ordered HTTPS Docker Hub Registry Mirrors (8s connect timeout failover, canonical name preserved,
+     *    NEVER receives private registry credentials).
+     * 2. Hardware Keystore private registry credentials scoped strictly to `(host, effectivePort)` with
+     *    CVE-2020-15157 redirect & auth-realm SSRF protection.
      */
     fun pullImage(rawRef: String, onProgress: (String) -> Unit): OciImageRecord {
         val parsed = parseImageRef(rawRef)
         val targetArch = ociArch()
+        val (origHost, origPort) = registryHostAndPort(parsed.registry)
+        val directCreds = secretStore?.getRegistryCredential(origHost, origPort)
+
+        data class PullEndpoint(
+            val registry: String,
+            val creds: Pair<String, String>?,
+            val connectTimeoutMs: Int,
+            val label: String,
+        )
+
+        val mirrors = if (parsed.registry == "registry-1.docker.io" && directCreds == null) {
+            vault.listOciMirrors()
+        } else {
+            emptyList()
+        }
+        val endpoints = buildList {
+            for (m in mirrors) {
+                // Mirrors NEVER receive Basic credentials!
+                add(PullEndpoint(m, null, 8_000, "mirror $m"))
+            }
+            add(PullEndpoint(parsed.registry, directCreds, 20_000, parsed.registry))
+        }
+
+        var lastError: Throwable? = null
+        for ((idx, ep) in endpoints.withIndex()) {
+            try {
+                val effRef = parsed.copy(registry = ep.registry)
+                return pullImageFromEndpoint(
+                    canonicalRef = parsed.canonicalName,
+                    effRef = effRef,
+                    targetArch = targetArch,
+                    basicCreds = ep.creds,
+                    connectTimeoutMs = ep.connectTimeoutMs,
+                    endpointLabel = ep.label,
+                    onProgress = onProgress,
+                )
+            } catch (t: Throwable) {
+                lastError = t
+                if (idx < endpoints.lastIndex) {
+                    onProgress("${ep.label} failed (${t.message?.take(60)}), trying next endpoint...")
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("OCI pull failed for ${parsed.canonicalName}")
+    }
+
+    private fun pullImageFromEndpoint(
+        canonicalRef: String,
+        effRef: ParsedOciRef,
+        targetArch: String,
+        basicCreds: Pair<String, String>?,
+        connectTimeoutMs: Int,
+        endpointLabel: String,
+        onProgress: (String) -> Unit,
+    ): OciImageRecord {
         val tokenHolder = mutableListOf<String?>(null)
 
-        onProgress("Resolving ${parsed.canonicalName} ($targetArch)...")
-        var manifest = fetchManifestJson(parsed, parsed.reference, tokenHolder)
+        onProgress("Resolving $canonicalRef ($targetArch) via $endpointLabel...")
+        var manifest = fetchManifestJson(effRef, effRef.reference, tokenHolder, basicCreds, connectTimeoutMs)
 
         // Handle Multi-Arch Image Index / Docker Manifest List
         if (manifest.has("manifests")) {
@@ -447,18 +608,26 @@ class OciRegistryClient(private val vault: VaultManager) {
                 }
             }
             val digest = chosenDigest
-                ?: throw IllegalStateException("Image '${parsed.canonicalName}' has no linux/$targetArch manifest")
+                ?: throw IllegalStateException("Image '$canonicalRef' has no linux/$targetArch manifest")
             onProgress("Selected linux/$targetArch manifest (${digest.take(19)})...")
-            manifest = fetchManifestJson(parsed, digest, tokenHolder)
+            manifest = fetchManifestJson(effRef, digest, tokenHolder, basicCreds, connectTimeoutMs)
         }
 
         val configDigest = manifest.getJSONObject("config").getString("digest")
-        val configFile = downloadVerifiedBlob(parsed, configDigest, tokenHolder, "config", onProgress)
+        val configFile = downloadVerifiedBlob(
+            effRef,
+            configDigest,
+            tokenHolder,
+            basicCreds,
+            connectTimeoutMs,
+            "config",
+            onProgress,
+        )
         if (configFile.length() > MAX_JSON_RESPONSE_BYTES) {
             throw IllegalStateException("OCI config blob exceeds 4 MiB safety cap")
         }
         val configRoot = JSONObject(configFile.readText(Charsets.UTF_8))
-        val verifiedArch = validateConfigOsArch(configRoot, targetArch, parsed.canonicalName)
+        val verifiedArch = validateConfigOsArch(configRoot, targetArch, canonicalRef)
         val cfgObj = configRoot.optJSONObject("config")
 
         val layersArr = manifest.getJSONArray("layers")
@@ -471,9 +640,11 @@ class OciRegistryClient(private val vault: VaultManager) {
             val lObj = layersArr.getJSONObject(i)
             val lDigest = lObj.getString("digest")
             val blob = downloadVerifiedBlob(
-                parsed,
+                effRef,
                 lDigest,
                 tokenHolder,
+                basicCreds,
+                connectTimeoutMs,
                 "layer ${i + 1}/${layersArr.length()}",
                 onProgress,
             )
@@ -483,7 +654,7 @@ class OciRegistryClient(private val vault: VaultManager) {
 
         val record = OciImageRecord(
             id = "img_${System.currentTimeMillis()}_${normalizeSha256(configDigest).take(8)}",
-            reference = parsed.canonicalName,
+            reference = canonicalRef,
             arch = verifiedArch,
             configDigest = "sha256:${normalizeSha256(configDigest)}",
             layerDigests = layerDigests,
@@ -545,7 +716,18 @@ class OciRegistryClient(private val vault: VaultManager) {
         }
     }
 
-    private fun ingestFileAsBlob(src: File, expectedHex: String? = null): Pair<String, Long> {
+    private fun ingestFileAsBlob(
+        src: File,
+        expectedHex: String? = null,
+        ingestedByCanon: MutableMap<String, Pair<String, Long>>? = null,
+    ): Pair<String, Long> {
+        val canonPath = src.canonicalPath
+        ingestedByCanon?.get(canonPath)?.let { cached ->
+            if (expectedHex != null && !cached.first.removePrefix("sha256:").equals(expectedHex, ignoreCase = true)) {
+                throw SecurityException("Duplicate archive blob digest mismatch for $canonPath")
+            }
+            return cached
+        }
         val actualHex = sha256File(src)
         if (expectedHex != null && !actualHex.equals(expectedHex, ignoreCase = true)) {
             throw SecurityException("Archive blob SHA-256 mismatch (expected=$expectedHex, got=$actualHex)")
@@ -567,7 +749,9 @@ class OciRegistryClient(private val vault: VaultManager) {
                 }
             }
         }
-        return "sha256:$actualHex" to dst.length()
+        val res = "sha256:$actualHex" to dst.length()
+        ingestedByCanon?.put(canonPath, res)
+        return res
     }
 
     private fun safeResolveChild(root: File, rel: String): File {
@@ -604,7 +788,8 @@ class OciRegistryClient(private val vault: VaultManager) {
         val cfgRoot = JSONObject(cfgFile.readText(Charsets.UTF_8))
         val verifiedArch = validateConfigOsArch(cfgRoot, ociArch(), repoTag)
         val cfgObj = cfgRoot.optJSONObject("config")
-        val (cfgDigest, cfgSize) = ingestFileAsBlob(cfgFile)
+        val ingestedByCanon = HashMap<String, Pair<String, Long>>()
+        val (cfgDigest, cfgSize) = ingestFileAsBlob(cfgFile, null, ingestedByCanon)
 
         val layersArr = item.getJSONArray("Layers")
         val layerDigests = mutableListOf<String>()
@@ -613,7 +798,7 @@ class OciRegistryClient(private val vault: VaultManager) {
             val relLayer = layersArr.getString(i)
             onProgress("Verifying docker-save layer ${i + 1}/${layersArr.length()}...")
             val lf = safeResolveChild(stageDir, relLayer)
-            val (dig, sz) = ingestFileAsBlob(lf)
+            val (dig, sz) = ingestFileAsBlob(lf, null, ingestedByCanon)
             layerDigests.add(dig)
             totalBytes += sz
         }
@@ -703,7 +888,8 @@ class OciRegistryClient(private val vault: VaultManager) {
         val cfgRoot = JSONObject(cfgFile.readText(Charsets.UTF_8))
         val verifiedArch = validateConfigOsArch(cfgRoot, targetArch, refName)
         val cfgObj = cfgRoot.optJSONObject("config")
-        val (cfgDigest, cfgSize) = ingestFileAsBlob(cfgFile, cfgHex)
+        val ingestedByCanon = HashMap<String, Pair<String, Long>>()
+        val (cfgDigest, cfgSize) = ingestFileAsBlob(cfgFile, cfgHex, ingestedByCanon)
 
         val layersArr = manifestJson.getJSONArray("layers")
         val layerDigests = mutableListOf<String>()
@@ -712,7 +898,7 @@ class OciRegistryClient(private val vault: VaultManager) {
             val lHex = normalizeSha256(layersArr.getJSONObject(i).getString("digest"))
             onProgress("Verifying oci-archive layer ${i + 1}/${layersArr.length()}...")
             val lf = safeResolveChild(stageDir, "blobs/sha256/$lHex")
-            val (dig, sz) = ingestFileAsBlob(lf, lHex)
+            val (dig, sz) = ingestFileAsBlob(lf, lHex, ingestedByCanon)
             layerDigests.add(dig)
             totalBytes += sz
         }

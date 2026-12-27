@@ -77,6 +77,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -86,9 +88,12 @@ import com.aegisbox.app.core.NativeDisplayBridge
 import com.aegisbox.app.core.OciContainerConfig
 import com.aegisbox.app.core.OciImageRecord
 import com.aegisbox.app.core.OciPortConfig
+import com.aegisbox.app.core.OciSecretStore
 import com.aegisbox.app.core.OciVolumeConfig
 import com.aegisbox.app.core.OciVolumeMountConfig
+import com.aegisbox.app.core.RegistryCredSummary
 import com.aegisbox.app.core.VaultManager
+import kotlinx.coroutines.delay
 
 private val BgDark = Color(0xFF0B0F14)
 private val CardDark = Color(0xFF131A24)
@@ -120,8 +125,11 @@ fun AegisBoxRoot(vm: AegisViewModel) {
     var backupExportTarget by remember { mutableStateOf<InstanceConfig?>(null) }
     var showDeployDialog by remember { mutableStateOf(false) }
     var showPullOciDialog by remember { mutableStateOf(false) }
+    var showRegistrySettingsDialog by remember { mutableStateOf(false) }
     var showCreateVolDialog by remember { mutableStateOf(false) }
     var runOciImageTarget by remember { mutableStateOf<OciImageRecord?>(null) }
+    var editOciContainerTarget by remember { mutableStateOf<OciContainerConfig?>(null) }
+    var logExportContainerId by remember { mutableStateOf<Int?>(null) }
 
     val safTarPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -161,6 +169,13 @@ fun AegisBoxRoot(vm: AegisViewModel) {
         if (uri != null) vm.importOciArchiveViaSaf(uri)
     }
 
+    val safExportOciLogPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        val id = logExportContainerId
+        if (uri != null && id != null) vm.exportOciLogsViaSaf(id, uri)
+    }
+
     MaterialTheme(colorScheme = AegisColorScheme) {
     if (showDeployDialog) {
         DeployDistroDialog(
@@ -192,39 +207,163 @@ fun AegisBoxRoot(vm: AegisViewModel) {
         )
     }
 
+    if (showRegistrySettingsDialog) {
+        OciRegistrySettingsDialog(
+            mirrors = state.ociMirrors,
+            creds = state.ociRegistryCreds,
+            onDismiss = { showRegistrySettingsDialog = false },
+            onSaveMirrors = { vm.saveOciMirrors(it) },
+            onSaveCred = { h, u, p -> vm.saveRegistryCred(h, u, p) },
+            onDeleteCred = { vm.deleteRegistryCred(it) },
+        )
+    }
+
     runOciImageTarget?.let { targetImg ->
-        RunOciContainerDialog(
+        OciContainerFormDialog(
             image = targetImg,
+            existing = null,
+            existingSecrets = emptyMap(),
             volumes = state.ociVolumes,
+            allImages = state.ociImages,
+            daemonConnected = state.daemonConnected,
             onDismiss = { runOciImageTarget = null },
-            onRun = { name, netMode, ports, vols, customCmd, sizeGb ->
+            onCreateAndRun = { form ->
                 runOciImageTarget = null
-                vm.createAndRunOciContainer(targetImg, name, netMode, ports, vols, customCmd, sizeGb)
+                vm.createAndRunOciContainer(
+                    image = targetImg,
+                    name = form.name,
+                    networkMode = form.networkMode,
+                    ports = form.ports,
+                    volumes = form.volumes,
+                    plainEnv = form.plainEnv,
+                    secretEnv = form.secretEnv,
+                    workingDir = form.workingDir,
+                    user = form.user,
+                    entrypointOverride = form.entrypointOverride,
+                    cmdOverride = form.cmdOverride,
+                    memoryLimitMb = form.memoryLimitMb,
+                    powerProfile = form.powerProfile,
+                    restartPolicy = form.restartPolicy,
+                    sizeGb = form.sizeGb,
+                )
+            },
+            onSaveEdit = { _, _, _ -> },
+            onRecreateRootfs = { _, _ -> },
+        )
+    }
+
+    editOciContainerTarget?.let { targetCt ->
+        val loadedSecrets = remember(targetCt.id) { vm.getOciContainerSecrets(targetCt.id) }
+        OciContainerFormDialog(
+            image = null,
+            existing = targetCt,
+            existingSecrets = loadedSecrets,
+            volumes = state.ociVolumes,
+            allImages = state.ociImages,
+            daemonConnected = state.daemonConnected,
+            onDismiss = { editOciContainerTarget = null },
+            onCreateAndRun = { },
+            onSaveEdit = { updated, secretEnv, restartNow ->
+                editOciContainerTarget = null
+                vm.updateOciContainer(updated, secretEnv, restartNow)
+            },
+            onRecreateRootfs = { cfg, newImg ->
+                editOciContainerTarget = null
+                vm.recreateOciContainerRootfs(cfg, newImg, restartAfter = true)
             },
         )
     }
 
     state.ociLogContainerId?.let { logId ->
+        var autoRefresh by remember(logId) { mutableStateOf(true) }
+        var filterQuery by remember(logId) { mutableStateOf("") }
+        LaunchedEffect(logId, autoRefresh) {
+            while (autoRefresh) {
+                delay(2000L)
+                vm.openOciLogs(logId)
+            }
+        }
+        val displayedLogs = remember(state.ociLogText, filterQuery) {
+            if (filterQuery.isBlank()) {
+                state.ociLogText
+            } else {
+                state.ociLogText.lines()
+                    .filter { it.contains(filterQuery, ignoreCase = true) }
+                    .joinToString("\n")
+                    .ifBlank { "(no lines matching '$filterQuery')" }
+            }
+        }
         AlertDialog(
             onDismissRequest = { vm.closeOciLogs() },
             containerColor = CardDark,
-            title = { Text("OCI Container #$logId Logs", color = TextPrimary, fontWeight = FontWeight.Bold) },
-            text = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 160.dp, max = 380.dp)
-                        .background(TerminalBg, RoundedCornerShape(8.dp))
-                        .padding(10.dp)
-                        .verticalScroll(rememberScrollState())
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = state.ociLogText,
-                        color = Color(0xFFD1FAE5),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp,
+                    Text("OCI #$logId Logs", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    OutlinedButton(
+                        onClick = { autoRefresh = !autoRefresh },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            if (autoRefresh) "Auto 2s: ON" else "Auto 2s: OFF",
+                            fontSize = 10.sp,
+                            color = if (autoRefresh) Emerald else TextSecondary,
+                        )
+                    }
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = filterQuery,
+                        onValueChange = { filterQuery = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Filter keyword", fontSize = 11.sp) },
+                        colors = aegisTextFieldColors(),
                     )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 160.dp, max = 340.dp)
+                            .background(TerminalBg, RoundedCornerShape(8.dp))
+                            .padding(10.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            text = displayedLogs,
+                            color = Color(0xFFD1FAE5),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(android.content.ClipData.newPlainText("OCI Logs", displayedLogs))
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        ) {
+                            Text("Copy", fontSize = 11.sp, color = CyanAccent)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                logExportContainerId = logId
+                                safExportOciLogPicker.launch("oci_${logId}.log")
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        ) {
+                            Text("Export .log", fontSize = 11.sp, color = Emerald)
+                        }
+                    }
                 }
             },
             confirmButton = {
@@ -258,7 +397,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                                 fontSize = 19.sp
                             )
                             Text(
-                                "Zero-Kernel-Invasion Hardened Linux & OCI Host · v1.1",
+                                "Zero-Kernel-Invasion Hardened Linux & OCI Host · v1.1.1",
                                 color = TextSecondary,
                                 fontSize = 11.sp
                             )
@@ -365,6 +504,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                     3 -> OciTab(
                         state = state,
                         onOpenPullDialog = { showPullOciDialog = true },
+                        onOpenRegistrySettings = { showRegistrySettingsDialog = true },
                         onImportDockerSave = { safImportOciTarPicker.launch(arrayOf("*/*")) },
                         onOpenCreateVolume = { showCreateVolDialog = true },
                         onRunImage = { img -> runOciImageTarget = img },
@@ -372,6 +512,8 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         onDeleteVolume = { vm.deleteNamedVolume(it) },
                         onStartContainer = { vm.startOciContainer(it) },
                         onStopContainer = { vm.stopOciContainer(it) },
+                        onEditContainer = { ct -> editOciContainerTarget = ct },
+                        onTrimContainer = { vm.trimOciContainer(it) },
                         onViewLogs = { vm.openOciLogs(it) },
                         onShell = { vm.attachTerminal(it) },
                         onDeleteContainer = { vm.deleteOciContainer(it) },
@@ -1509,6 +1651,7 @@ private fun DiagnosticsTab(
 private fun OciTab(
     state: AegisUiState,
     onOpenPullDialog: () -> Unit,
+    onOpenRegistrySettings: () -> Unit,
     onImportDockerSave: () -> Unit,
     onOpenCreateVolume: () -> Unit,
     onRunImage: (OciImageRecord) -> Unit,
@@ -1516,6 +1659,8 @@ private fun OciTab(
     onDeleteVolume: (String) -> Unit,
     onStartContainer: (OciContainerConfig) -> Unit,
     onStopContainer: (Int) -> Unit,
+    onEditContainer: (OciContainerConfig) -> Unit,
+    onTrimContainer: (Int) -> Unit,
     onViewLogs: (Int) -> Unit,
     onShell: (Int) -> Unit,
     onDeleteContainer: (Int) -> Unit,
@@ -1528,7 +1673,7 @@ private fun OciTab(
         item {
             Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(14.dp)) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Hardened Native No-dockerd OCI Runner (v1.1)", fontWeight = FontWeight.Bold, color = TextPrimary)
+                    Text("Hardened Native No-dockerd OCI Runner (v1.1.1)", fontWeight = FontWeight.Bold, color = TextPrimary)
                     Text(
                         state.statusBanner,
                         color = CyanAccent,
@@ -1536,10 +1681,23 @@ private fun OciTab(
                         fontSize = 12.sp,
                     )
                     Text(
-                        "Default CLONE_NEWNET (abstract Unix sockets isolated even on GKI 5.15), LaneBOciService Seccomp UID/GID fence (1..59999 & 65533 hard-blocked), zero SUID/SGID, single-writer Named Volumes.",
+                        "CLONE_NEWNET TCP+UDP -p, Hardware Keystore secrets & logins, HTTPS Mirrors, --restart circuit breaker, multi-volume :ro, and LaneBOciService UID fence.",
                         color = TextSecondary,
                         fontSize = 11.sp,
                     )
+                    if (state.ociMirrors.isNotEmpty() || state.ociRegistryCreds.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (state.ociMirrors.isNotEmpty()) {
+                                StatusPill("Mirrors: ${state.ociMirrors.size}", CyanAccent)
+                            }
+                            if (state.ociRegistryCreds.isNotEmpty()) {
+                                StatusPill("Keystore Logins: ${state.ociRegistryCreds.size}", Emerald)
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1550,6 +1708,9 @@ private fun OciTab(
                             colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
                         ) {
                             Text("Pull OCI Image", fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(onClick = onOpenRegistrySettings, enabled = !state.busy) {
+                            Text("Mirrors & Logins", color = CyanAccent)
                         }
                         OutlinedButton(onClick = onImportDockerSave, enabled = !state.busy) {
                             Text("Import docker save")
@@ -1578,7 +1739,7 @@ private fun OciTab(
             item {
                 Card(colors = CardDefaults.cardColors(containerColor = CardDark)) {
                     Text(
-                        "No OCI containers yet. Pull nginx:alpine, redis:7-alpine, or busybox below and tap Run.",
+                        "No OCI containers yet. Pull nginx:alpine, redis:7-alpine, postgres:16-alpine, or busybox below and tap Run.",
                         modifier = Modifier.padding(14.dp),
                         color = TextSecondary,
                         fontSize = 12.sp,
@@ -1589,6 +1750,8 @@ private fun OciTab(
             items(state.ociContainers, key = { "oci_ct_${it.id}" }) { ct ->
                 val live = state.liveStatuses[ct.id]
                 val running = live != null && live.state == "Running"
+                val crashLoop = live?.ociCrashLoop == true
+                val hasLanPort = ct.ports.any { it.bindLan }
                 Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(14.dp)) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
@@ -1599,42 +1762,94 @@ private fun OciTab(
                             Column(Modifier.weight(1f)) {
                                 Text(ct.name, fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 15.sp)
                                 Text(
-                                    "${ct.imageRef} · UID ${ct.ociUidBase}..${ct.ociUidBase + 99}",
+                                    "${ct.imageRef} · UID ${ct.ociUidBase}..${ct.ociUidBase + 99} · ${ct.sizeGb}GB",
                                     color = TextSecondary,
                                     fontSize = 11.sp,
                                     fontFamily = FontFamily.Monospace,
                                 )
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
                                 StatusPill(
-                                    text = if (ct.networkMode == "isolated_net_ns") "CLONE_NEWNET" else "HOST NET ⚠",
+                                    text = if (ct.networkMode == "isolated_net_ns") "NETNS" else "HOST ⚠",
                                     color = if (ct.networkMode == "isolated_net_ns") Emerald else Amber,
                                 )
+                                if (ct.restartPolicy != "no") {
+                                    val rc = live?.ociRestartCount ?: 0
+                                    val lbl = if (ct.restartPolicy == "unless_stopped") "UNLESS-STOP" else "ON-FAIL"
+                                    StatusPill(
+                                        text = if (rc > 0) "$lbl #$rc" else lbl,
+                                        color = CyanAccent,
+                                    )
+                                }
                                 val stText = when {
+                                    crashLoop -> "CRASH-LOOP"
                                     running -> "RUNNING"
                                     live?.ociExitCode != null -> "EXIT(${live.ociExitCode})"
                                     else -> "STOPPED"
                                 }
                                 StatusPill(
                                     text = stText,
-                                    color = if (running) Emerald else TextSecondary,
+                                    color = when {
+                                        crashLoop -> Crimson
+                                        running -> Emerald
+                                        else -> TextSecondary
+                                    },
                                 )
                             }
                         }
+                        if (live != null) {
+                            val memMb = live.memoryBytes / (1024 * 1024)
+                            val limStr = if (ct.memoryLimitMb > 0) "${ct.memoryLimitMb} MiB" else "Auto"
+                            Text(
+                                "Tasks: ${live.taskCount} · RAM: ${memMb} / $limStr · ${ct.powerProfile} · ${live.securityTier}",
+                                color = CyanAccent,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                            )
+                        } else {
+                            val limStr = if (ct.memoryLimitMb > 0) "${ct.memoryLimitMb} MiB" else "Auto"
+                            Text(
+                                "Limits: RAM $limStr · Power: ${ct.powerProfile} · Restart: ${ct.restartPolicy}",
+                                color = TextSecondary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                            )
+                        }
                         if (ct.ports.isNotEmpty()) {
                             Text(
-                                "Ports: " + ct.ports.joinToString(", ") { "127.0.0.1:${it.hostPort} -> :${it.containerPort}" },
-                                color = CyanAccent,
+                                "Ports: " + ct.ports.joinToString(", ") { p ->
+                                    val bind = if (p.bindLan) "0.0.0.0" else "127.0.0.1"
+                                    "$bind:${p.hostPort}->:${p.containerPort}/${p.protocol}"
+                                } + if (hasLanPort) " ⚠ LAN" else "",
+                                color = if (hasLanPort) Amber else CyanAccent,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.sp,
                             )
                         }
                         if (ct.volumes.isNotEmpty()) {
                             Text(
-                                "Volumes: " + ct.volumes.joinToString(", ") { "${it.volumeName}:${it.targetPath}" },
+                                "Volumes: " + ct.volumes.joinToString(", ") { v ->
+                                    "${v.volumeName}:${v.targetPath}${if (v.readOnly) ":ro" else ""}"
+                                },
                                 color = Amber,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.sp,
+                            )
+                        }
+                        if (ct.env.isNotEmpty() || ct.secretEnvKeys.isNotEmpty()) {
+                            Text(
+                                buildString {
+                                    append("Env: ${ct.env.size} var(s)")
+                                    if (ct.secretEnvKeys.isNotEmpty()) {
+                                        append(" · Keystore Secrets: ${ct.secretEnvKeys.size} (${ct.secretEnvKeys.joinToString(",")})")
+                                    }
+                                },
+                                color = if (ct.secretEnvKeys.isNotEmpty()) Emerald else TextSecondary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
                             )
                         }
                         Row(
@@ -1659,6 +1874,12 @@ private fun OciTab(
                                 ) {
                                     Text("Shell", fontWeight = FontWeight.Bold)
                                 }
+                                OutlinedButton(onClick = { onTrimContainer(ct.id) }, enabled = !state.busy) {
+                                    Text("fstrim")
+                                }
+                            }
+                            OutlinedButton(onClick = { onEditContainer(ct) }, enabled = !state.busy) {
+                                Text("Edit", color = CyanAccent)
                             }
                             OutlinedButton(onClick = { onViewLogs(ct.id) }) {
                                 Text("Logs")
@@ -1907,42 +2128,452 @@ private fun CreateVolumeDialog(
 }
 
 @Composable
-private fun RunOciContainerDialog(
-    image: OciImageRecord,
-    volumes: List<OciVolumeConfig>,
+private fun aegisTextFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = TextPrimary,
+    unfocusedTextColor = TextPrimary,
+    focusedLabelColor = Emerald,
+    unfocusedLabelColor = TextSecondary,
+    focusedBorderColor = Emerald,
+    unfocusedBorderColor = Color(0xFF334155),
+    cursorColor = Emerald,
+)
+
+@Composable
+private fun OciRegistrySettingsDialog(
+    mirrors: List<String>,
+    creds: List<RegistryCredSummary>,
     onDismiss: () -> Unit,
-    onRun: (String, String, List<OciPortConfig>, List<OciVolumeMountConfig>, String, Int) -> Unit,
+    onSaveMirrors: (List<String>) -> Unit,
+    onSaveCred: (String, String, String) -> Unit,
+    onDeleteCred: (String) -> Unit,
 ) {
-    val defaultName = remember(image.id) {
-        image.reference.substringBefore(':').substringAfterLast('/').replace(Regex("[^a-zA-Z0-9._-]"), "-")
-    }
-    val defaultPortStr = remember(image.id) {
-        image.exposedPorts.firstOrNull()?.let { p -> "${if (p < 1024) 18000 + p else p}:$p" } ?: ""
-    }
-    var name by remember { mutableStateOf(defaultName) }
-    var networkMode by remember { mutableStateOf("isolated_net_ns") }
-    var portSpec by remember { mutableStateOf(defaultPortStr) }
-    var selectedVol by remember { mutableStateOf("") }
-    var volTarget by remember { mutableStateOf("/data") }
-    var customCmd by remember { mutableStateOf("") }
-    var validationError by remember { mutableStateOf<String?>(null) }
+    var mirrorList by remember(mirrors) { mutableStateOf(mirrors) }
+    var mirrorInput by remember { mutableStateOf("") }
+    var credHost by remember { mutableStateOf("") }
+    var credUser by remember { mutableStateOf("") }
+    var credPass by remember { mutableStateOf("") }
+    var credError by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = CardDark,
-        title = { Text("Run ${image.reference}", color = TextPrimary, fontWeight = FontWeight.Bold) },
+        title = { Text("OCI Mirrors & Private Logins", color = TextPrimary, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("1. Docker Hub HTTPS Mirrors (failover order)", fontWeight = FontWeight.Bold, color = CyanAccent, fontSize = 13.sp)
+                Text(
+                    "Used for public Docker Hub pulls (8s failover, canonical name preserved). Mirrors NEVER receive private credentials.",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf("docker.1ms.run", "docker.m.daocloud.io").forEach { preset ->
+                        OutlinedButton(
+                            onClick = {
+                                if (preset !in mirrorList) {
+                                    val next = mirrorList + preset
+                                    mirrorList = next
+                                    onSaveMirrors(next)
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text("+ $preset", fontSize = 11.sp, color = CyanAccent)
+                        }
+                    }
+                }
+                if (mirrorList.isEmpty()) {
+                    Text("No mirrors configured (direct registry-1.docker.io).", color = TextSecondary, fontSize = 11.sp)
+                } else {
+                    mirrorList.forEach { m ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("https://$m", color = TextPrimary, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                            OutlinedButton(
+                                onClick = {
+                                    val next = mirrorList.filterNot { it == m }
+                                    mirrorList = next
+                                    onSaveMirrors(next)
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text("Rm", color = Crimson, fontSize = 10.sp)
+                            }
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = mirrorInput,
+                        onValueChange = { mirrorInput = it },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        label = { Text("Add mirror host", fontSize = 11.sp) },
+                        colors = aegisTextFieldColors(),
+                    )
+                    Button(
+                        onClick = {
+                            val clean = mirrorInput.trim().removePrefix("https://").removePrefix("http://").trimEnd('/')
+                            if (clean.isNotEmpty() && clean !in mirrorList) {
+                                val next = mirrorList + clean
+                                mirrorList = next
+                                mirrorInput = ""
+                                onSaveMirrors(next)
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgDark),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text("Add", fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                    }
+                }
+
+                HorizontalDivider(color = Color(0xFF1E293B))
+
+                Text("2. Private Registry Logins (Keystore AES-256-GCM)", fontWeight = FontWeight.Bold, color = Emerald, fontSize = 13.sp)
+                Text(
+                    "Encrypted strictly in AndroidKeyStore (0600). Scoped by exact host:port; NEVER leaked across redirects or to mirrors.",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                )
+                if (creds.isEmpty()) {
+                    Text("No saved private registry logins.", color = TextSecondary, fontSize = 11.sp)
+                } else {
+                    creds.forEach { c ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(c.hostPort, color = TextPrimary, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                                Text("user: ${c.username}", color = Emerald, fontSize = 11.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { onDeleteCred(c.hostPort) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text("Remove", color = Crimson, fontSize = 10.sp)
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = credHost,
+                    onValueChange = { credHost = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Registry Host (e.g. ghcr.io, harbor.corp.com:8443)", fontSize = 11.sp) },
+                    colors = aegisTextFieldColors(),
+                )
+                OutlinedTextField(
+                    value = credUser,
+                    onValueChange = { credUser = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Username", fontSize = 11.sp) },
+                    colors = aegisTextFieldColors(),
+                )
+                OutlinedTextField(
+                    value = credPass,
+                    onValueChange = { credPass = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    label = { Text("PAT / Password", fontSize = 11.sp) },
+                    colors = aegisTextFieldColors(),
+                )
+                credError?.let { err ->
+                    Text(err, color = Crimson, fontSize = 11.sp)
+                }
+                Button(
+                    onClick = {
+                        if (credHost.isBlank() || credUser.isBlank() || credPass.isEmpty()) {
+                            credError = "Host, username, and password/PAT are required"
+                        } else {
+                            credError = null
+                            onSaveCred(credHost.trim(), credUser.trim(), credPass)
+                            credHost = ""
+                            credUser = ""
+                            credPass = ""
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
+                ) {
+                    Text("Save Encrypted Login", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done", color = CyanAccent, fontWeight = FontWeight.Bold) }
+        },
+    )
+}
+
+private data class OciContainerFormResult(
+    val name: String,
+    val networkMode: String,
+    val ports: List<OciPortConfig>,
+    val volumes: List<OciVolumeMountConfig>,
+    val plainEnv: List<String>,
+    val secretEnv: Map<String, String>,
+    val workingDir: String,
+    val user: String,
+    val entrypointOverride: List<String>?,
+    val cmdOverride: List<String>,
+    val memoryLimitMb: Int,
+    val powerProfile: String,
+    val restartPolicy: String,
+    val sizeGb: Int,
+)
+
+private data class PortRowDraft(
+    val hostPort: String,
+    val containerPort: String,
+    val protocol: String = "tcp",
+    val bindLan: Boolean = false,
+)
+
+private data class EnvRowDraft(
+    val key: String,
+    val value: String,
+    val isSecret: Boolean,
+)
+
+@Composable
+private fun OciContainerFormDialog(
+    image: OciImageRecord?,
+    existing: OciContainerConfig?,
+    existingSecrets: Map<String, String>,
+    volumes: List<OciVolumeConfig>,
+    allImages: List<OciImageRecord>,
+    daemonConnected: Boolean,
+    onDismiss: () -> Unit,
+    onCreateAndRun: (OciContainerFormResult) -> Unit,
+    onSaveEdit: (OciContainerConfig, Map<String, String>, Boolean) -> Unit,
+    onRecreateRootfs: (OciContainerConfig, OciImageRecord) -> Unit,
+) {
+    val isEdit = existing != null
+    val initialName = remember(image?.id, existing?.id) {
+        existing?.name ?: image!!.reference.substringBefore(':').substringAfterLast('/').replace(Regex("[^a-zA-Z0-9._-]"), "-")
+    }
+    val initialPorts = remember(image?.id, existing?.id) {
+        if (existing != null) {
+            existing.ports.map { PortRowDraft(it.hostPort.toString(), it.containerPort.toString(), it.protocol, it.bindLan) }
+        } else {
+            image!!.exposedPorts.take(2).map { p ->
+                PortRowDraft((if (p < 1024) 18000 + p else p).toString(), p.toString(), "tcp", false)
+            }
+        }
+    }
+    val initialEnvRows = remember(image?.id, existing?.id) {
+        val basePlain = existing?.env ?: image?.env.orEmpty()
+        val rows = mutableListOf<EnvRowDraft>()
+        for (entry in basePlain) {
+            val eq = entry.indexOf('=')
+            if (eq > 0) {
+                val k = entry.substring(0, eq)
+                val v = entry.substring(eq + 1)
+                if (k !in existingSecrets) {
+                    rows.add(EnvRowDraft(k, v, false))
+                }
+            }
+        }
+        for ((sk, sv) in existingSecrets) {
+            rows.add(EnvRowDraft(sk, sv, true))
+        }
+        rows.toList()
+    }
+
+    var name by remember { mutableStateOf(initialName) }
+    var networkMode by remember { mutableStateOf(existing?.networkMode ?: "isolated_net_ns") }
+    var portRows by remember { mutableStateOf(initialPorts) }
+    var volMounts by remember { mutableStateOf(existing?.volumes ?: emptyList()) }
+    var envRows by remember { mutableStateOf(initialEnvRows) }
+    var newEnvKey by remember { mutableStateOf("") }
+    var newEnvVal by remember { mutableStateOf("") }
+    var newEnvSecret by remember { mutableStateOf(false) }
+    var sizeGb by remember { mutableIntStateOf(existing?.sizeGb ?: 2) }
+    var memoryLimitMb by remember { mutableIntStateOf(existing?.memoryLimitMb ?: 512) }
+    var powerProfile by remember { mutableStateOf(existing?.powerProfile ?: "server") }
+    var restartPolicy by remember { mutableStateOf(existing?.restartPolicy ?: "no") }
+    var showAdvanced by remember { mutableStateOf(false) }
+    var workingDir by remember { mutableStateOf(existing?.workingDir ?: image?.workingDir.orEmpty()) }
+    var userStr by remember { mutableStateOf(existing?.user ?: image?.user.orEmpty()) }
+    var entrypointStr by remember {
+        mutableStateOf((existing?.entrypoint ?: image?.entrypoint.orEmpty()).joinToString(" "))
+    }
+    var cmdStr by remember {
+        mutableStateOf(if (existing != null) existing.cmd.joinToString(" ") else "")
+    }
+    var showRecreatePicker by remember { mutableStateOf(false) }
+    var validationError by remember { mutableStateOf<String?>(null) }
+
+    fun validateAndBuild(): OciContainerFormResult? {
+        val ports = mutableListOf<OciPortConfig>()
+        if (networkMode == "isolated_net_ns") {
+            val seen = HashSet<Pair<Int, String>>()
+            for (r in portRows) {
+                if (r.hostPort.isBlank() && r.containerPort.isBlank()) continue
+                val hp = r.hostPort.trim().toIntOrNull()
+                val cp = r.containerPort.trim().toIntOrNull()
+                if (hp == null || cp == null || hp !in 1024..65535 || cp !in 1..65535) {
+                    validationError = "Invalid port '${r.hostPort}:${r.containerPort}' (host 1024..65535, container 1..65535)"
+                    return null
+                }
+                if (!seen.add(hp to r.protocol)) {
+                    validationError = "Duplicate host port $hp/${r.protocol}"
+                    return null
+                }
+                ports.add(OciPortConfig(hp, cp, r.protocol, r.bindLan))
+            }
+        }
+        val cleanVols = mutableListOf<OciVolumeMountConfig>()
+        val seenVolNames = HashSet<String>()
+        val seenTargets = HashSet<String>()
+        for (vm in volMounts) {
+            val t = vm.targetPath.trim()
+            if (vm.volumeName.isBlank()) continue
+            if (!t.startsWith("/") || t == "/" || t.split('/').any { it == ".." }) {
+                validationError = "Invalid volume mount target '$t' (must be absolute path like /data)"
+                return null
+            }
+            if (!seenVolNames.add(vm.volumeName)) {
+                validationError = "Duplicate volume '${vm.volumeName}'"
+                return null
+            }
+            if (!seenTargets.add(t)) {
+                validationError = "Duplicate mount target '$t'"
+                return null
+            }
+            cleanVols.add(vm.copy(targetPath = t))
+        }
+        val keyRegex = Regex("^[A-Za-z_][A-Za-z0-9_]*$")
+        val plainEnv = mutableListOf<String>()
+        val secretEnv = LinkedHashMap<String, String>()
+        for (er in envRows) {
+            val k = er.key.trim()
+            if (k.isEmpty()) continue
+            if (!keyRegex.matches(k)) {
+                validationError = "Invalid env key '$k' (must match [A-Za-z_][A-Za-z0-9_]*)"
+                return null
+            }
+            if (er.isSecret) {
+                secretEnv[k] = er.value
+            } else {
+                plainEnv.add("$k=${er.value}")
+            }
+        }
+        val epTokens = entrypointStr.trim().takeIf { it.isNotEmpty() }?.split(Regex("\\s+"))
+        val cmdTokens = if (isEdit) {
+            cmdStr.trim().takeIf { it.isNotEmpty() }?.split(Regex("\\s+")) ?: emptyList()
+        } else {
+            cmdStr.trim().takeIf { it.isNotEmpty() }?.let { listOf("/bin/sh", "-c", it) } ?: emptyList()
+        }
+        validationError = null
+        return OciContainerFormResult(
+            name = name.trim().ifBlank { initialName },
+            networkMode = networkMode,
+            ports = ports,
+            volumes = cleanVols,
+            plainEnv = plainEnv,
+            secretEnv = secretEnv,
+            workingDir = workingDir.trim(),
+            user = userStr.trim(),
+            entrypointOverride = if (isEdit) (epTokens ?: emptyList()) else epTokens,
+            cmdOverride = cmdTokens,
+            memoryLimitMb = memoryLimitMb,
+            powerProfile = powerProfile,
+            restartPolicy = restartPolicy,
+            sizeGb = sizeGb,
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardDark,
+        title = {
+            Text(
+                if (existing != null) "Edit ${existing.name}" else "Run ${image!!.reference}",
+                color = TextPrimary,
+                fontWeight = FontWeight.Bold,
+            )
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (!isEdit) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Presets:", color = TextSecondary, fontSize = 11.sp)
+                        OutlinedButton(
+                            onClick = {
+                                portRows = listOf(PortRowDraft("15432", "5432", "tcp", false))
+                                if (envRows.none { it.key == "POSTGRES_PASSWORD" }) {
+                                    envRows = envRows + EnvRowDraft("POSTGRES_PASSWORD", "aegis_pg_pass", true)
+                                }
+                                memoryLimitMb = 1024
+                                restartPolicy = "unless_stopped"
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) { Text("Postgres", fontSize = 10.sp, color = CyanAccent) }
+                        OutlinedButton(
+                            onClick = {
+                                portRows = listOf(PortRowDraft("16379", "6379", "tcp", false))
+                                memoryLimitMb = 512
+                                restartPolicy = "unless_stopped"
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) { Text("Redis", fontSize = 10.sp, color = CyanAccent) }
+                        OutlinedButton(
+                            onClick = {
+                                portRows = listOf(PortRowDraft("18080", "80", "tcp", false))
+                                memoryLimitMb = 256
+                                restartPolicy = "on_failure"
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) { Text("Nginx", fontSize = 10.sp, color = CyanAccent) }
+                        OutlinedButton(
+                            onClick = {
+                                portRows = listOf(
+                                    PortRowDraft("19000", "9000", "tcp", false),
+                                    PortRowDraft("19001", "9001", "tcp", false),
+                                )
+                                if (envRows.none { it.key == "MINIO_ROOT_PASSWORD" }) {
+                                    envRows = envRows + EnvRowDraft("MINIO_ROOT_USER", "aegisadmin", false) +
+                                        EnvRowDraft("MINIO_ROOT_PASSWORD", "aegis_minio_secret", true)
+                                }
+                                memoryLimitMb = 1024
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) { Text("MinIO", fontSize = 10.sp, color = CyanAccent) }
+                    }
+                }
+
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     label = { Text("Container Name", fontSize = 11.sp) },
+                    colors = aegisTextFieldColors(),
                 )
+
+                // Network mode
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(
                         onClick = { networkMode = "isolated_net_ns" },
@@ -1961,102 +2592,440 @@ private fun RunOciContainerDialog(
                         Text("Host Net ⚠", fontSize = 11.sp, color = if (networkMode == "host_with_warning") Amber else TextSecondary)
                     }
                 }
+
+                // Ports (TCP + UDP + Opt-in LAN 0.0.0.0)
                 if (networkMode == "host_with_warning") {
                     Text(
-                        "Warning: Host Network shares Android loopback & abstract Unix sockets on GKI 5.15–6.6. Use Isolated NetNS unless required.",
+                        "Warning: Host Network shares Android loopback & abstract Unix sockets on GKI 5.15–6.6.",
                         color = Amber,
                         fontSize = 11.sp,
                     )
                 } else {
-                    OutlinedTextField(
-                        value = portSpec,
-                        onValueChange = { portSpec = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        label = { Text("Publish Ports (e.g. 18080:80, 16379:6379)", fontSize = 11.sp) },
-                    )
-                }
-                if (volumes.isNotEmpty()) {
                     Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Volume:", color = TextSecondary, fontSize = 11.sp)
+                        Text("Publish Ports (-p TCP/UDP)", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                         OutlinedButton(
-                            onClick = { selectedVol = "" },
+                            onClick = { portRows = portRows + PortRowDraft("18080", "80", "tcp", false) },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) { Text("+ Port", fontSize = 10.sp, color = CyanAccent) }
+                    }
+                    if (portRows.any { it.bindLan }) {
+                        Text(
+                            "SECURITY WARNING: LAN 0.0.0.0 exposes this container port to all devices on your Wi-Fi/hotspot!",
+                            color = Crimson,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    portRows.forEachIndexed { idx, pr ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(TerminalBg, RoundedCornerShape(8.dp))
+                                .padding(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Text("None", fontSize = 11.sp, color = if (selectedVol.isEmpty()) CyanAccent else TextSecondary)
-                        }
-                        volumes.forEach { v ->
-                            OutlinedButton(
-                                onClick = { selectedVol = v.name },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            ) {
-                                Text(v.name, fontSize = 11.sp, color = if (selectedVol == v.name) Emerald else TextSecondary)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = pr.hostPort,
+                                    onValueChange = { v ->
+                                        portRows = portRows.toMutableList().also { it[idx] = pr.copy(hostPort = v) }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true,
+                                    label = { Text("Host", fontSize = 10.sp) },
+                                    colors = aegisTextFieldColors(),
+                                )
+                                OutlinedTextField(
+                                    value = pr.containerPort,
+                                    onValueChange = { v ->
+                                        portRows = portRows.toMutableList().also { it[idx] = pr.copy(containerPort = v) }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true,
+                                    label = { Text("Ctr", fontSize = 10.sp) },
+                                    colors = aegisTextFieldColors(),
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val nextProto = if (pr.protocol == "tcp") "udp" else "tcp"
+                                        portRows = portRows.toMutableList().also { it[idx] = pr.copy(protocol = nextProto) }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text(pr.protocol.uppercase(), fontSize = 10.sp, color = CyanAccent)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        portRows = portRows.toMutableList().also { it[idx] = pr.copy(bindLan = !pr.bindLan) }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        if (pr.bindLan) "LAN 0.0.0.0 ⚠" else "127.0.0.1",
+                                        fontSize = 10.sp,
+                                        color = if (pr.bindLan) Amber else Emerald,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { portRows = portRows.filterIndexed { i, _ -> i != idx } },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) { Text("Rm", fontSize = 10.sp, color = Crimson) }
                             }
                         }
                     }
-                    if (selectedVol.isNotEmpty()) {
-                        OutlinedTextField(
-                            value = volTarget,
-                            onValueChange = { volTarget = it },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                            label = { Text("Volume Mount Target (e.g. /data)", fontSize = 11.sp) },
-                        )
+                }
+
+                // Multi-volume mounts + :ro
+                if (volumes.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Named Volumes (-v, :ro)", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                        OutlinedButton(
+                            onClick = {
+                                val nextVol = volumes.firstOrNull { v -> volMounts.none { it.volumeName == v.name } }
+                                    ?: volumes.first()
+                                volMounts = volMounts + OciVolumeMountConfig(nextVol.name, "/data", false)
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) { Text("+ Volume", fontSize = 10.sp, color = Amber) }
+                    }
+                    volMounts.forEachIndexed { idx, vmItem ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(TerminalBg, RoundedCornerShape(8.dp))
+                                .padding(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                volumes.forEach { v ->
+                                    OutlinedButton(
+                                        onClick = {
+                                            volMounts = volMounts.toMutableList().also { it[idx] = vmItem.copy(volumeName = v.name) }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(v.name, fontSize = 10.sp, color = if (vmItem.volumeName == v.name) Emerald else TextSecondary)
+                                    }
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = vmItem.targetPath,
+                                    onValueChange = { t ->
+                                        volMounts = volMounts.toMutableList().also { it[idx] = vmItem.copy(targetPath = t) }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true,
+                                    label = { Text("Target (e.g. /data)", fontSize = 10.sp) },
+                                    colors = aegisTextFieldColors(),
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        volMounts = volMounts.toMutableList().also { it[idx] = vmItem.copy(readOnly = !vmItem.readOnly) }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text(if (vmItem.readOnly) "RO" else "RW", fontSize = 10.sp, color = if (vmItem.readOnly) Amber else Emerald)
+                                }
+                                OutlinedButton(
+                                    onClick = { volMounts = volMounts.filterIndexed { i, _ -> i != idx } },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) { Text("Rm", fontSize = 10.sp, color = Crimson) }
+                            }
+                        }
                     }
                 }
-                OutlinedTextField(
-                    value = customCmd,
-                    onValueChange = { customCmd = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    label = { Text("Optional Command Override (leave blank for image default)", fontSize = 11.sp) },
-                )
+
+                // Environment Variables (-e) & Keystore Secrets
+                Text("Environment (-e) & Keystore Secrets", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                envRows.forEachIndexed { idx, er ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(TerminalBg, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (er.isSecret) "🔒 ${er.key}=••••••••" else "${er.key}=${er.value.take(26)}",
+                            color = if (er.isSecret) Emerald else TextPrimary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                envRows = envRows.toMutableList().also { it[idx] = er.copy(isSecret = !er.isSecret) }
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 1.dp),
+                        ) { Text(if (er.isSecret) "Sec" else "Clr", fontSize = 9.sp, color = if (er.isSecret) Emerald else TextSecondary) }
+                        Spacer(Modifier.width(4.dp))
+                        OutlinedButton(
+                            onClick = { envRows = envRows.filterIndexed { i, _ -> i != idx } },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 1.dp),
+                        ) { Text("x", fontSize = 9.sp, color = Crimson) }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = newEnvKey,
+                        onValueChange = { k ->
+                            newEnvKey = k
+                            if (OciSecretStore.isLikelySecretEnvKey(k)) newEnvSecret = true
+                        },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        label = { Text("KEY", fontSize = 10.sp) },
+                        colors = aegisTextFieldColors(),
+                    )
+                    OutlinedTextField(
+                        value = newEnvVal,
+                        onValueChange = { newEnvVal = it },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        visualTransformation = if (newEnvSecret) PasswordVisualTransformation() else VisualTransformation.None,
+                        label = { Text("VALUE", fontSize = 10.sp) },
+                        colors = aegisTextFieldColors(),
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = { newEnvSecret = !newEnvSecret },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            if (newEnvSecret) "🔒 Keystore Secret" else "Plain Env",
+                            fontSize = 10.sp,
+                            color = if (newEnvSecret) Emerald else TextSecondary,
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            val k = newEnvKey.trim()
+                            if (k.isNotEmpty()) {
+                                envRows = envRows.filterNot { it.key == k } + EnvRowDraft(k, newEnvVal, newEnvSecret)
+                                newEnvKey = ""
+                                newEnvVal = ""
+                                newEnvSecret = false
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgDark),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    ) { Text("+ Add -e", fontSize = 10.sp, fontWeight = FontWeight.Bold) }
+                }
+
+                // Resources & Restart Policy
+                if (!isEdit) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Disk:", color = TextSecondary, fontSize = 11.sp)
+                        listOf(1, 2, 4, 8, 16).forEach { gb ->
+                            OutlinedButton(
+                                onClick = { sizeGb = gb },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) { Text("${gb}G", fontSize = 10.sp, color = if (sizeGb == gb) Emerald else TextSecondary) }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("RAM -m:", color = TextSecondary, fontSize = 11.sp)
+                    listOf(256 to "256M", 512 to "512M", 1024 to "1G", 2048 to "2G", 4096 to "4G", 0 to "Auto").forEach { (mb, lbl) ->
+                        OutlinedButton(
+                            onClick = { memoryLimitMb = mb },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) { Text(lbl, fontSize = 10.sp, color = if (memoryLimitMb == mb) CyanAccent else TextSecondary) }
+                    }
+                }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Power:", color = TextSecondary, fontSize = 11.sp)
+                    listOf("server" to "Server", "balanced" to "Balanced", "performance" to "Perf").forEach { (p, lbl) ->
+                        OutlinedButton(
+                            onClick = { powerProfile = p },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) { Text(lbl, fontSize = 10.sp, color = if (powerProfile == p) Emerald else TextSecondary) }
+                    }
+                }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("--restart:", color = TextSecondary, fontSize = 11.sp)
+                    listOf("no" to "No", "on_failure" to "On-Failure", "unless_stopped" to "Unless-Stopped").forEach { (rp, lbl) ->
+                        OutlinedButton(
+                            onClick = { restartPolicy = rp },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) { Text(lbl, fontSize = 10.sp, color = if (restartPolicy == rp) Amber else TextSecondary) }
+                    }
+                }
+
+                // Collapsible Advanced
+                OutlinedButton(
+                    onClick = { showAdvanced = !showAdvanced },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                ) {
+                    Text(if (showAdvanced) "Advanced ▴" else "Advanced (Workdir/User/Cmd) ▾", fontSize = 11.sp, color = TextSecondary)
+                }
+                if (showAdvanced) {
+                    OutlinedTextField(
+                        value = workingDir,
+                        onValueChange = { workingDir = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("WorkingDir (e.g. /app)", fontSize = 11.sp) },
+                        colors = aegisTextFieldColors(),
+                    )
+                    OutlinedTextField(
+                        value = userStr,
+                        onValueChange = { userStr = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("User (e.g. nginx or 1000:1000)", fontSize = 11.sp) },
+                        colors = aegisTextFieldColors(),
+                    )
+                    OutlinedTextField(
+                        value = entrypointStr,
+                        onValueChange = { entrypointStr = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Entrypoint (space-separated, optional)", fontSize = 11.sp) },
+                        colors = aegisTextFieldColors(),
+                    )
+                    OutlinedTextField(
+                        value = cmdStr,
+                        onValueChange = { cmdStr = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Command Override (optional)", fontSize = 11.sp) },
+                        colors = aegisTextFieldColors(),
+                    )
+                }
+
+                // Edit mode: Upgrade / Recreate Rootfs preserving Named Volumes
+                if (existing != null && allImages.isNotEmpty()) {
+                    HorizontalDivider(color = Color(0xFF1E293B))
+                    OutlinedButton(
+                        onClick = { showRecreatePicker = !showRecreatePicker },
+                        enabled = daemonConnected,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            if (showRecreatePicker) "Hide Upgrade / Recreate Rootfs ▴" else "Upgrade / Recreate Rootfs (Keep Volumes) ▾",
+                            fontSize = 11.sp,
+                            color = Amber,
+                        )
+                    }
+                    if (showRecreatePicker) {
+                        Text(
+                            "Rebuilds rootfs.img & idmap from selected image while preserving 100% of Named Volumes and secrets:",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                        )
+                        allImages.forEach { img ->
+                            OutlinedButton(
+                                onClick = { onRecreateRootfs(existing, img) },
+                                modifier = Modifier.fillMaxWidth(),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("Rebuild from ${img.reference}", fontSize = 11.sp, color = CyanAccent)
+                            }
+                        }
+                    }
+                }
+
                 validationError?.let { err ->
                     Text(err, color = Crimson, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                 }
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    val ports = mutableListOf<OciPortConfig>()
-                    if (networkMode == "isolated_net_ns" && portSpec.isNotBlank()) {
-                        val seenHostPorts = HashSet<Int>()
-                        for (rawSeg in portSpec.split(',')) {
-                            val seg = rawSeg.trim()
-                            if (seg.isEmpty()) continue
-                            val parts = seg.split(':')
-                            val hp = parts.getOrNull(0)?.trim()?.toIntOrNull()
-                            val cp = parts.getOrNull(1)?.trim()?.toIntOrNull()
-                            if (parts.size != 2 || hp == null || cp == null || hp !in 1024..65535 || cp !in 1..65535) {
-                                validationError = "Invalid port mapping '$seg' (use hostPort:containerPort with host 1024..65535, container 1..65535)"
-                                return@Button
+            if (existing == null) {
+                Button(
+                    onClick = { validateAndBuild()?.let(onCreateAndRun) },
+                    colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
+                ) {
+                    Text("Create & Run", fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            validateAndBuild()?.let { f ->
+                                onSaveEdit(
+                                    existing.copy(
+                                        name = f.name,
+                                        networkMode = f.networkMode,
+                                        ports = f.ports,
+                                        volumes = f.volumes,
+                                        env = f.plainEnv,
+                                        workingDir = f.workingDir,
+                                        user = f.user,
+                                        entrypoint = f.entrypointOverride ?: existing.entrypoint,
+                                        cmd = f.cmdOverride,
+                                        memoryLimitMb = f.memoryLimitMb,
+                                        powerProfile = f.powerProfile,
+                                        restartPolicy = f.restartPolicy,
+                                        secretEnvKeys = f.secretEnv.keys.toList(),
+                                    ),
+                                    f.secretEnv,
+                                    false,
+                                )
                             }
-                            if (!seenHostPorts.add(hp)) {
-                                validationError = "Duplicate host port $hp"
-                                return@Button
+                        },
+                    ) { Text("Save", color = CyanAccent) }
+                    Button(
+                        onClick = {
+                            validateAndBuild()?.let { f ->
+                                onSaveEdit(
+                                    existing.copy(
+                                        name = f.name,
+                                        networkMode = f.networkMode,
+                                        ports = f.ports,
+                                        volumes = f.volumes,
+                                        env = f.plainEnv,
+                                        workingDir = f.workingDir,
+                                        user = f.user,
+                                        entrypoint = f.entrypointOverride ?: existing.entrypoint,
+                                        cmd = f.cmdOverride,
+                                        memoryLimitMb = f.memoryLimitMb,
+                                        powerProfile = f.powerProfile,
+                                        restartPolicy = f.restartPolicy,
+                                        secretEnvKeys = f.secretEnv.keys.toList(),
+                                    ),
+                                    f.secretEnv,
+                                    true,
+                                )
                             }
-                            ports.add(OciPortConfig(hp, cp))
-                        }
-                    }
-                    val vols = if (selectedVol.isNotEmpty()) {
-                        val t = volTarget.trim()
-                        if (!t.startsWith("/") || t == "/" || t.split('/').any { it == ".." }) {
-                            validationError = "Invalid volume mount target '$t' (must be absolute path like /data)"
-                            return@Button
-                        }
-                        listOf(OciVolumeMountConfig(selectedVol, t, false))
-                    } else emptyList()
-                    validationError = null
-                    onRun(name, networkMode, ports, vols, customCmd, 2)
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
-            ) {
-                Text("Create & Run", fontWeight = FontWeight.Bold)
+                        },
+                        enabled = daemonConnected,
+                        colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
+                    ) { Text("Save & Restart", fontWeight = FontWeight.Bold) }
+                }
             }
         },
         dismissButton = {

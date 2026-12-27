@@ -12,7 +12,7 @@
 //!    host published-port listener threads before returning so immediate container restart NEVER
 //!    hits `EADDRINUSE`!
 
-use aegis_proto::{OciPortMapping, DNS_FORWARD_BIND_ADDR};
+use aegis_proto::{OciPortMapping, OciPortProtocol, DNS_FORWARD_BIND_ADDR};
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::File;
@@ -29,6 +29,8 @@ use crate::dns_fwd::build_servfail;
 const MAX_PUBLISHED_PORTS: usize = 32;
 const MAX_INFLIGHT_DNS_PER_CT: usize = 32;
 const MAX_CONNS_PER_PORT: usize = 64;
+const MAX_UDP_SESSIONS_PER_PORT: usize = 64;
+const UDP_SESSION_IDLE_SECS: u64 = 60;
 const RELAY_POLL_TIMEOUT_SECS: u64 = 5;
 const RELAY_IDLE_TIMEOUT_SECS: u64 = 120;
 
@@ -123,6 +125,10 @@ enum NetNsCmd {
         port: u16,
         reply: mpsc::SyncSender<Result<TcpStream, String>>,
     },
+    OpenUdpSession {
+        port: u16,
+        reply: mpsc::SyncSender<Result<UdpSocket, String>>,
+    },
     Shutdown,
 }
 
@@ -189,8 +195,11 @@ impl OciNetBridge {
             if p.container_port == 0 {
                 return Err("container_port must be >= 1".into());
             }
-            if !seen_host_ports.insert(p.host_port) {
-                return Err(format!("duplicate published host port {}", p.host_port));
+            if !seen_host_ports.insert((p.host_port, p.protocol)) {
+                return Err(format!(
+                    "duplicate published host port {}/{:?}",
+                    p.host_port, p.protocol
+                ));
             }
         }
 
@@ -216,18 +225,31 @@ impl OciNetBridge {
         let wake_rd = Arc::new(WakeReadEnd(unsafe { File::from_raw_fd(wake_fds[0]) }));
         let wake_wr = unsafe { File::from_raw_fd(wake_fds[1]) };
 
-        // Bind ALL host-side published port listeners FIRST so port conflicts fail fast & cleanly!
-        let mut host_listeners: Vec<(OciPortMapping, TcpListener)> = Vec::with_capacity(ports.len());
+        // Bind ALL host-side published TCP & UDP listeners FIRST so port conflicts fail fast & cleanly!
+        let mut host_tcp_listeners: Vec<(OciPortMapping, TcpListener)> = Vec::new();
+        let mut host_udp_listeners: Vec<(OciPortMapping, UdpSocket)> = Vec::new();
         for p in ports {
-            let bind_addr = format!("127.0.0.1:{}", p.host_port);
-            match TcpListener::bind(&bind_addr) {
-                Ok(l) => {
-                    let _ = l.set_nonblocking(true);
-                    host_listeners.push((p.clone(), l));
-                }
-                Err(e) => {
-                    return Err(format!("bind host published port {bind_addr} failed: {e}"));
-                }
+            let ip = if p.bind_lan { "0.0.0.0" } else { "127.0.0.1" };
+            let bind_addr = format!("{ip}:{}", p.host_port);
+            match p.protocol {
+                OciPortProtocol::Tcp => match TcpListener::bind(&bind_addr) {
+                    Ok(l) => {
+                        let _ = l.set_nonblocking(true);
+                        host_tcp_listeners.push((p.clone(), l));
+                    }
+                    Err(e) => {
+                        return Err(format!("bind host TCP published port {bind_addr} failed: {e}"));
+                    }
+                },
+                OciPortProtocol::Udp => match UdpSocket::bind(&bind_addr) {
+                    Ok(u) => {
+                        let _ = u.set_nonblocking(true);
+                        host_udp_listeners.push((p.clone(), u));
+                    }
+                    Err(e) => {
+                        return Err(format!("bind host UDP published port {bind_addr} failed: {e}"));
+                    }
+                },
             }
         }
 
@@ -294,7 +316,7 @@ impl OciNetBridge {
                     return;
                 }
 
-                // Serve container-netns outbound dials for published host ports until Shutdown
+                // Serve container-netns outbound dials (TCP & UDP NAT sessions) until Shutdown
                 while let Ok(cmd) = dial_rx.recv() {
                     match cmd {
                         NetNsCmd::DialContainer { port, reply } => {
@@ -305,6 +327,22 @@ impl OciNetBridge {
                             let target: SocketAddr =
                                 format!("127.0.0.1:{port}").parse().unwrap();
                             let res = TcpStream::connect_timeout(&target, Duration::from_secs(3))
+                                .map_err(|e| e.to_string());
+                            let _ = reply.send(res);
+                        }
+                        NetNsCmd::OpenUdpSession { port, reply } => {
+                            if stop_dial.load(Ordering::Relaxed) {
+                                let _ = reply.send(Err("bridge stopping".into()));
+                                break;
+                            }
+                            let res = UdpSocket::bind("127.0.0.1:0")
+                                .and_then(|s| {
+                                    let target: SocketAddr =
+                                        format!("127.0.0.1:{port}").parse().unwrap();
+                                    s.connect(target)?;
+                                    s.set_nonblocking(true)?;
+                                    Ok(s)
+                                })
                                 .map_err(|e| e.to_string());
                             let _ = reply.send(res);
                         }
@@ -361,16 +399,28 @@ impl OciNetBridge {
             }
         }
 
-        // 3. Host Published Port Listeners (`127.0.0.1:<host_port>` -> container `127.0.0.1:<container_port>`)
-        let mut port_threads = Vec::with_capacity(host_listeners.len());
-        for (pm, listener) in host_listeners {
+        // 3. Host Published Port Listeners (TCP & single-threaded bounded UDP NAT -> container 127.0.0.1:<port>)
+        let mut port_threads = Vec::with_capacity(host_tcp_listeners.len() + host_udp_listeners.len());
+        for (pm, listener) in host_tcp_listeners {
             let tx = dial_tx.clone();
             let st = Arc::clone(&stop);
             let wk = Arc::clone(&wake_rd);
             let cport = pm.container_port;
             if let Ok(h) = thread::Builder::new()
-                .name(format!("oci-p-{inst_id}-{}", pm.host_port))
+                .name(format!("oci-pt-{inst_id}-{}", pm.host_port))
                 .spawn(move || serve_published_port(listener, cport, tx, st, wk))
+            {
+                port_threads.push(h);
+            }
+        }
+        for (pm, udp_sock) in host_udp_listeners {
+            let tx = dial_tx.clone();
+            let st = Arc::clone(&stop);
+            let wk = Arc::clone(&wake_rd);
+            let cport = pm.container_port;
+            if let Ok(h) = thread::Builder::new()
+                .name(format!("oci-pu-{inst_id}-{}", pm.host_port))
+                .spawn(move || serve_published_udp_port(udp_sock, cport, tx, st, wk))
             {
                 port_threads.push(h);
             }
@@ -642,6 +692,125 @@ fn serve_published_port(
                 }
             });
         }
+    }
+}
+
+struct UdpNatSession {
+    client_addr: SocketAddr,
+    ct_sock: UdpSocket,
+    last_active: Instant,
+}
+
+/// Single-threaded bounded UDP `-p` NAT relay (`<= 64` concurrent client sessions, 60s LRU eviction).
+/// - Zero thread-exhaustion DoS (one thread serves all clients for this port).
+/// - Zero idle wakeups when `sessions.is_empty()` (`poll(..., -1)` woken instantaneously by `wake_rd`).
+/// - Joined synchronously by `OciNetBridge::stop()` -> `< 1ms` port release, zero `EADDRINUSE`!
+fn serve_published_udp_port(
+    host_udp: UdpSocket,
+    container_port: u16,
+    dial_tx: mpsc::Sender<NetNsCmd>,
+    stop: Arc<AtomicBool>,
+    wake_rd: Arc<WakeReadEnd>,
+) {
+    let host_fd = host_udp.as_raw_fd();
+    let wake_fd = wake_rd.raw_fd();
+    let mut sessions: Vec<UdpNatSession> = Vec::with_capacity(MAX_UDP_SESSIONS_PER_PORT);
+    let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(MAX_UDP_SESSIONS_PER_PORT + 2);
+    let mut buf = [0u8; 65535];
+
+    while !stop.load(Ordering::Relaxed) {
+        pfds.clear();
+        pfds.push(libc::pollfd {
+            fd: host_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        pfds.push(libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for s in &sessions {
+            pfds.push(libc::pollfd {
+                fd: s.ct_sock.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+
+        let timeout_ms = if sessions.is_empty() { -1 } else { 2000 };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if rc > 0 && (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            break;
+        }
+
+        let now = Instant::now();
+
+        // 1. Drain replies from container-netns UDP sockets back to their host clients
+        if rc > 0 {
+            for (idx, sess) in sessions.iter_mut().enumerate() {
+                if (pfds[idx + 2].revents & libc::POLLIN) != 0 {
+                    loop {
+                        match sess.ct_sock.recv(&mut buf) {
+                            Ok(n) if n > 0 => {
+                                let _ = host_udp.send_to(&buf[..n], sess.client_addr);
+                                sess.last_active = now;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Drain incoming datagrams from host clients -> container-netns UDP sessions
+        if rc > 0 && (pfds[0].revents & libc::POLLIN) != 0 {
+            loop {
+                match host_udp.recv_from(&mut buf) {
+                    Ok((n, src_addr)) => {
+                        if let Some(sess) = sessions.iter_mut().find(|s| s.client_addr == src_addr) {
+                            let _ = sess.ct_sock.send(&buf[..n]);
+                            sess.last_active = now;
+                        } else {
+                            if sessions.len() >= MAX_UDP_SESSIONS_PER_PORT {
+                                if let Some((oldest_i, _)) = sessions
+                                    .iter()
+                                    .enumerate()
+                                    .min_by_key(|(_, s)| s.last_active)
+                                {
+                                    sessions.swap_remove(oldest_i);
+                                }
+                            }
+                            let (rtx, rrx) = mpsc::sync_channel(1);
+                            if dial_tx
+                                .send(NetNsCmd::OpenUdpSession {
+                                    port: container_port,
+                                    reply: rtx,
+                                })
+                                .is_ok()
+                            {
+                                if let Ok(Ok(ct_sock)) = rrx.recv_timeout(Duration::from_secs(2)) {
+                                    let _ = ct_sock.send(&buf[..n]);
+                                    sessions.push(UdpNatSession {
+                                        client_addr: src_addr,
+                                        ct_sock,
+                                        last_active: now,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        // 3. Evict idle NAT sessions (> 60s)
+        sessions.retain(|s| now.duration_since(s.last_active) < Duration::from_secs(UDP_SESSION_IDLE_SECS));
     }
 }
 
