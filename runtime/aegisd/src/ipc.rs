@@ -70,6 +70,7 @@ fn ok_msg(message: impl Into<String>) -> ControlResponse {
         instances: None,
         exec: None,
         backup_manifest: None,
+        pods: None,
     }
 }
 
@@ -165,6 +166,7 @@ pub fn handle_request(
             instances: None,
             exec: None,
             backup_manifest: None,
+            pods: None,
         },
         ControlRequest::ListInstances => ControlResponse::Ok {
             message: "ok".into(),
@@ -172,6 +174,7 @@ pub fn handle_request(
             instances: Some(runtime.list_instances()),
             exec: None,
             backup_manifest: None,
+            pods: None,
         },
         ControlRequest::UpdateDnsPort { port } => {
             if let Some(d) = dns {
@@ -263,6 +266,7 @@ pub fn handle_request(
                     instances: Some(vec![summary]),
                     exec: None,
                     backup_manifest: None,
+                    pods: None,
                 },
                 Err(e) => ControlResponse::Err {
                     code: "START_ERR".into(),
@@ -310,6 +314,7 @@ pub fn handle_request(
                 instances: None,
                 exec: Some(exec),
                 backup_manifest: None,
+                pods: None,
             },
             Err(e) => ControlResponse::Err {
                 code: "EXEC_ERR".into(),
@@ -505,6 +510,7 @@ pub fn handle_request(
                     instances: None,
                     exec: None,
                     backup_manifest: Some(manifest),
+                    pods: None,
                 },
                 Err(e) => ControlResponse::Err {
                     code: "BACKUP_ERR".into(),
@@ -537,6 +543,7 @@ pub fn handle_request(
                     instances: None,
                     exec: None,
                     backup_manifest: Some(manifest),
+                    pods: None,
                 },
                 Err(e) => ControlResponse::Err {
                     code: "BACKUP_ERR".into(),
@@ -599,6 +606,84 @@ pub fn handle_request(
                 Ok(()) => ok_msg(format!("formatted named volume '{volume_name}' (ext4 -b 4096)")),
                 Err(e) => ControlResponse::Err {
                     code: "VOLUME_ERR".into(),
+                    message: e,
+                },
+            }
+        }
+        ControlRequest::CreatePod {
+            pod_id,
+            name,
+            net_relay_sock_path,
+            mut net_relay_token,
+            mut proxy_url,
+            app_dns_port,
+        } => {
+            if let Some(port) = app_dns_port {
+                if port > 0 {
+                    if let Some(d) = dns {
+                        d.update_app_port(port);
+                    }
+                    runtime
+                        .dns_app_port
+                        .store(port, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let res = runtime.create_pod(
+                pod_id,
+                name,
+                net_relay_sock_path,
+                net_relay_token.clone(),
+                proxy_url.clone(),
+                app_dns_port,
+            );
+            if let Some(ref mut t) = net_relay_token {
+                crate::container::zeroize_string(t);
+            }
+            if let Some(ref mut p) = proxy_url {
+                crate::container::zeroize_string(p);
+            }
+            match res {
+                Ok(pod) => ControlResponse::Ok {
+                    message: format!("pod '{}' created", pod.pod_id),
+                    probe: None,
+                    instances: None,
+                    exec: None,
+                    backup_manifest: None,
+                    pods: Some(vec![pod]),
+                },
+                Err(e) => ControlResponse::Err {
+                    code: "POD_ERR".into(),
+                    message: e,
+                },
+            }
+        }
+        ControlRequest::StopPod { pod_id } => match runtime.stop_pod(&pod_id) {
+            Ok(()) => ok_msg(format!("pod '{pod_id}' stopped")),
+            Err(e) => ControlResponse::Err {
+                code: "POD_ERR".into(),
+                message: e,
+            },
+        },
+        ControlRequest::ListPods => ControlResponse::Ok {
+            message: "ok".into(),
+            probe: None,
+            instances: None,
+            exec: None,
+            backup_manifest: None,
+            pods: Some(runtime.list_pods()),
+        },
+        ControlRequest::UpdateNetRelay {
+            sock_path,
+            mut token,
+        } => {
+            let res = runtime.update_net_relay(sock_path, token.clone());
+            if let Some(ref mut t) = token {
+                crate::container::zeroize_string(t);
+            }
+            match res {
+                Ok(()) => ok_msg("net relay updated"),
+                Err(e) => ControlResponse::Err {
+                    code: "NET_RELAY_ERR".into(),
                     message: e,
                 },
             }

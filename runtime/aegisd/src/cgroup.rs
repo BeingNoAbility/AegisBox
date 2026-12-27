@@ -174,6 +174,32 @@ impl HybridCgroupManager {
         self.kill_and_remove_v2_dir(&hdir);
     }
 
+    /// Dedicated cgroup v2 slice for an explicit Opt-In Pod's sleeping NetNS holder process
+    /// (`/sys/fs/cgroup/aegis/pod_<safe_id>`), automatically reaped on `StopPod` or traceless uninstall!
+    pub fn v2_pod_dir(&self, pod_id: &str) -> PathBuf {
+        let safe: String = pod_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .take(48)
+            .collect();
+        PathBuf::from(&self.info.v2_root)
+            .join(AEGIS_CG_NAME)
+            .join(format!("pod_{safe}"))
+    }
+
+    pub fn attach_pod_holder_pid(&self, pod_id: &str, pid: i32) -> Result<(), String> {
+        let dir = self.v2_pod_dir(pod_id);
+        fs::create_dir_all(&dir).map_err(|e| format!("mkdir v2 pod slice failed: {e}"))?;
+        fs::write(dir.join("cgroup.procs"), pid.to_string())
+            .map_err(|e| format!("attach pod holder pid {pid} to v2 pod slice failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn kill_and_cleanup_pod(&self, pod_id: &str) {
+        let pdir = self.v2_pod_dir(pod_id);
+        self.kill_and_remove_v2_dir(&pdir);
+    }
+
     /// Create v2 + applicable v1 cgroups for an instance.
     /// Returns `true` if a kernel memory controller wall (v2 or v1 memcg) is active,
     /// `false` if we must apply the tier-3 fallback (guest oom_score_adj = +500).

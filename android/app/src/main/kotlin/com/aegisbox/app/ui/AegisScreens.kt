@@ -85,6 +85,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.aegisbox.app.core.InstanceConfig
 import com.aegisbox.app.core.LiveInstanceStatus
 import com.aegisbox.app.core.NativeDisplayBridge
+import com.aegisbox.app.core.OciComposeParser
 import com.aegisbox.app.core.OciContainerConfig
 import com.aegisbox.app.core.OciImageRecord
 import com.aegisbox.app.core.OciPortConfig
@@ -126,6 +127,8 @@ fun AegisBoxRoot(vm: AegisViewModel) {
     var backupExportTarget by remember { mutableStateOf<InstanceConfig?>(null) }
     var showDeployDialog by remember { mutableStateOf(false) }
     var showPullOciDialog by remember { mutableStateOf(false) }
+    var showDeployComposeDialog by remember { mutableStateOf(false) }
+    var composeYamlDraft by remember { mutableStateOf("") }
     var showRegistrySettingsDialog by remember { mutableStateOf(false) }
     var showCreateVolDialog by remember { mutableStateOf(false) }
     var runOciImageTarget by remember { mutableStateOf<OciImageRecord?>(null) }
@@ -168,6 +171,19 @@ fun AegisBoxRoot(vm: AegisViewModel) {
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) vm.importOciArchiveViaSaf(uri)
+    }
+
+    val safImportComposeYamlPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            }.getOrNull()?.let { text ->
+                composeYamlDraft = text
+                showDeployComposeDialog = true
+            }
+        }
     }
 
     val safExportOciLogPicker = rememberLauncherForActivityResult(
@@ -216,6 +232,20 @@ fun AegisBoxRoot(vm: AegisViewModel) {
             onSaveMirrors = { vm.saveOciMirrors(it) },
             onSaveCred = { h, u, p -> vm.saveRegistryCred(h, u, p) },
             onDeleteCred = { vm.deleteRegistryCred(it) },
+        )
+    }
+
+    if (showDeployComposeDialog) {
+        DeployComposeDialog(
+            initialYaml = composeYamlDraft,
+            daemonConnected = state.daemonConnected,
+            onDismiss = { showDeployComposeDialog = false },
+            onPickYamlFile = { safImportComposeYamlPicker.launch(arrayOf("*/*")) },
+            onDeploy = { yaml ->
+                composeYamlDraft = yaml
+                showDeployComposeDialog = false
+                vm.deployComposeStack(yaml)
+            },
         )
     }
 
@@ -406,7 +436,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                                 fontSize = 19.sp
                             )
                             Text(
-                                "Zero-Kernel-Invasion Hardened Linux & OCI Host · v1.1.1",
+                                "Zero-Kernel-Invasion Hardened Linux & OCI Host · v1.2.0",
                                 color = TextSecondary,
                                 fontSize = 11.sp
                             )
@@ -494,6 +524,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         onCycleSudoPolicy = { vm.cycleInstanceSudoPolicy(it) },
                         onCyclePowerProfile = { vm.cycleInstancePowerProfile(it) },
                         onToggleAutoStart = { vm.toggleInstanceAutoStart(it) },
+                        onToggleOciCtl = { vm.toggleInstanceOciCtl(it) },
                         onExportAbox = { cfg ->
                             backupExportTarget = cfg
                             safExportAboxPicker.launch("${cfg.name}.abox")
@@ -513,9 +544,12 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                     3 -> OciTab(
                         state = state,
                         onOpenPullDialog = { showPullOciDialog = true },
+                        onOpenComposeDialog = { showDeployComposeDialog = true },
                         onOpenRegistrySettings = { showRegistrySettingsDialog = true },
                         onImportDockerSave = { safImportOciTarPicker.launch(arrayOf("*/*")) },
                         onOpenCreateVolume = { showCreateVolDialog = true },
+                        onStopPod = { vm.stopPod(it) },
+                        onDeletePod = { vm.deletePod(it) },
                         onRunImage = { img -> runOciImageTarget = img },
                         onDeleteImage = { vm.deleteOciImage(it) },
                         onDeleteVolume = { vm.deleteNamedVolume(it) },
@@ -677,6 +711,7 @@ private fun DashboardTab(
     onCycleSudoPolicy: (InstanceConfig) -> Unit,
     onCyclePowerProfile: (InstanceConfig) -> Unit,
     onToggleAutoStart: (InstanceConfig) -> Unit,
+    onToggleOciCtl: (InstanceConfig) -> Unit,
     onExportAbox: (InstanceConfig) -> Unit,
     onCopySudoToken: (Int) -> Unit,
     onSendSafFile: (Int) -> Unit,
@@ -794,6 +829,7 @@ private fun DashboardTab(
                 onCycleSudoPolicy = { onCycleSudoPolicy(cfg) },
                 onCyclePowerProfile = { onCyclePowerProfile(cfg) },
                 onToggleAutoStart = { onToggleAutoStart(cfg) },
+                onToggleOciCtl = { onToggleOciCtl(cfg) },
                 onExportAbox = { onExportAbox(cfg) },
                 onCopySudoToken = { onCopySudoToken(cfg.id) },
                 onSendSafFile = { onSendSafFile(cfg.id) },
@@ -823,6 +859,7 @@ private fun InstanceCard(
     onCycleSudoPolicy: () -> Unit,
     onCyclePowerProfile: () -> Unit,
     onToggleAutoStart: () -> Unit,
+    onToggleOciCtl: () -> Unit,
     onExportAbox: () -> Unit,
     onCopySudoToken: () -> Unit,
     onSendSafFile: () -> Unit,
@@ -851,6 +888,9 @@ private fun InstanceCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (live?.pidNsActive == true) {
                         StatusPill("PID_NS", CyanAccent)
+                    }
+                    if (live?.ociCtlEnabled == true) {
+                        StatusPill("OCI-CLI", Emerald)
                     }
                     if (cfg.hasCheckpoint) {
                         StatusPill("OVERLAY SNAPSHOT", Amber)
@@ -1017,6 +1057,17 @@ private fun InstanceCard(
                         if (cfg.autoStart) "AutoStart: ON" else "AutoStart: OFF",
                         fontSize = 11.sp,
                         color = if (cfg.autoStart) Emerald else TextSecondary
+                    )
+                }
+                OutlinedButton(
+                    onClick = onToggleOciCtl,
+                    enabled = !running && !busy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        if (cfg.enableOciCtl) "OCI CLI: ON" else "OCI CLI: OFF",
+                        fontSize = 11.sp,
+                        color = if (cfg.enableOciCtl) Emerald else TextSecondary
                     )
                 }
                 if (!cfg.hasCheckpoint) {
@@ -1660,9 +1711,12 @@ private fun DiagnosticsTab(
 private fun OciTab(
     state: AegisUiState,
     onOpenPullDialog: () -> Unit,
+    onOpenComposeDialog: () -> Unit,
     onOpenRegistrySettings: () -> Unit,
     onImportDockerSave: () -> Unit,
     onOpenCreateVolume: () -> Unit,
+    onStopPod: (String) -> Unit,
+    onDeletePod: (String) -> Unit,
     onRunImage: (OciImageRecord) -> Unit,
     onDeleteImage: (String) -> Unit,
     onDeleteVolume: (String) -> Unit,
@@ -1682,7 +1736,7 @@ private fun OciTab(
         item {
             Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(14.dp)) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Hardened Native No-dockerd OCI Runner (v1.1.1)", fontWeight = FontWeight.Bold, color = TextPrimary)
+                    Text("Hardened Native OCI Runner & Pods (v1.2.0)", fontWeight = FontWeight.Bold, color = TextPrimary)
                     Text(
                         state.statusBanner,
                         color = CyanAccent,
@@ -1690,21 +1744,27 @@ private fun OciTab(
                         fontSize = 12.sp,
                     )
                     Text(
-                        "CLONE_NEWNET TCP+UDP -p, Hardware Keystore secrets & logins, HTTPS Mirrors, --restart circuit breaker, multi-volume :ro, and LaneBOciService UID fence.",
+                        "Transparent smoltcp tun0 TCP/UDP via App AF_UNIX relay (VPN-safe, zero iptables), Opt-In Compose Pods with sibling DNS, unified HEALTHCHECK, Keystore secrets & HTTPS Mirrors.",
                         color = TextSecondary,
                         fontSize = 11.sp,
                     )
-                    if (state.ociMirrors.isNotEmpty() || state.ociRegistryCreds.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            if (state.ociMirrors.isNotEmpty()) {
-                                StatusPill("Mirrors: ${state.ociMirrors.size}", CyanAccent)
-                            }
-                            if (state.ociRegistryCreds.isNotEmpty()) {
-                                StatusPill("Keystore Logins: ${state.ociRegistryCreds.size}", Emerald)
-                            }
+                    val tunCapable = state.probeJson?.optBoolean("has_netns_tun", false) == true
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        StatusPill(
+                            if (tunCapable && state.netRelayActive) "TUN0 RELAY: READY" else "TUN0: PROXY FALLBACK",
+                            if (tunCapable && state.netRelayActive) Emerald else Amber,
+                        )
+                        if (state.livePods.isNotEmpty()) {
+                            StatusPill("Pods: ${state.livePods.size}", CyanAccent)
+                        }
+                        if (state.ociMirrors.isNotEmpty()) {
+                            StatusPill("Mirrors: ${state.ociMirrors.size}", CyanAccent)
+                        }
+                        if (state.ociRegistryCreds.isNotEmpty()) {
+                            StatusPill("Keystore Logins: ${state.ociRegistryCreds.size}", Emerald)
                         }
                     }
                     Row(
@@ -1718,6 +1778,13 @@ private fun OciTab(
                         ) {
                             Text("Pull OCI Image", fontWeight = FontWeight.Bold)
                         }
+                        Button(
+                            onClick = onOpenComposeDialog,
+                            enabled = state.daemonConnected && !state.busy,
+                            colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgDark),
+                        ) {
+                            Text("Deploy Compose", fontWeight = FontWeight.Bold)
+                        }
                         OutlinedButton(onClick = onOpenRegistrySettings, enabled = !state.busy) {
                             Text("Mirrors & Logins", color = CyanAccent)
                         }
@@ -1729,6 +1796,73 @@ private fun OciTab(
                             enabled = state.daemonConnected && !state.busy,
                         ) {
                             Text("New Volume")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 0. Opt-In Compose Pods
+        val allPodIds = (state.ociPods.map { it.podId } + state.livePods.keys).distinct()
+        if (allPodIds.isNotEmpty()) {
+            item {
+                Text(
+                    "Compose Pods (${allPodIds.size})",
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary,
+                    fontSize = 14.sp,
+                )
+            }
+            items(allPodIds, key = { "pod_$it" }) { pid ->
+                val rec = state.ociPods.firstOrNull { it.podId == pid }
+                val livePod = state.livePods[pid]
+                val members = state.ociContainers.filter { it.podId == pid }
+                Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(12.dp)) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(rec?.name ?: livePod?.name ?: pid, fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 14.sp)
+                                Text(
+                                    "$pid · ${members.size} service(s)" +
+                                        if (livePod != null && livePod.serviceHosts.isNotEmpty())
+                                            " · DNS: ${livePod.serviceHosts.joinToString(", ")} -> 127.0.0.1"
+                                        else "",
+                                    color = TextSecondary,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                if (livePod?.tunActive == true) {
+                                    StatusPill("TUN0", Emerald)
+                                }
+                                StatusPill(
+                                    if (livePod != null) "POD ONLINE" else "STOPPED",
+                                    if (livePod != null) Emerald else TextSecondary,
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (livePod != null) {
+                                OutlinedButton(
+                                    onClick = { onStopPod(pid) },
+                                    enabled = !state.busy,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                ) {
+                                    Text("Stop Pod", color = Amber, fontSize = 11.sp)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { onDeletePod(pid) },
+                                enabled = !state.busy,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            ) {
+                                Text("Delete Pod", color = Crimson, fontSize = 11.sp)
+                            }
                         }
                     }
                 }
@@ -1785,6 +1919,20 @@ private fun OciTab(
                                     text = if (ct.networkMode == "isolated_net_ns") "NETNS" else "HOST ⚠",
                                     color = if (ct.networkMode == "isolated_net_ns") Emerald else Amber,
                                 )
+                                if (live?.ociTunActive == true) {
+                                    StatusPill(text = "TUN0", color = Emerald)
+                                }
+                                if (!ct.podId.isNullOrBlank()) {
+                                    StatusPill(text = "POD:${ct.serviceName ?: ct.podId}", color = CyanAccent)
+                                }
+                                live?.ociHealthStatus?.let { hst ->
+                                    val hColor = when (hst) {
+                                        "healthy" -> Emerald
+                                        "unhealthy" -> Crimson
+                                        else -> Amber
+                                    }
+                                    StatusPill(text = "HC:${hst.uppercase()}", color = hColor)
+                                }
                                 if (ct.restartPolicy != "no") {
                                     val rc = live?.ociRestartCount ?: 0
                                     val lbl = if (ct.restartPolicy == "unless_stopped") "UNLESS-STOP" else "ON-FAIL"
@@ -2036,6 +2184,129 @@ private fun OciTab(
             }
         }
     }
+}
+
+@Composable
+private fun DeployComposeDialog(
+    initialYaml: String,
+    daemonConnected: Boolean,
+    onDismiss: () -> Unit,
+    onPickYamlFile: () -> Unit,
+    onDeploy: (String) -> Unit,
+) {
+    val sampleWebRedis = """
+        name: web-cache
+        services:
+          redis:
+            image: redis:7-alpine
+            healthcheck:
+              tcp_port: 6379
+              interval: 5s
+              timeout: 2s
+              retries: 3
+          web:
+            image: nginx:alpine
+            ports:
+              - "18080:80"
+            depends_on:
+              redis:
+                condition: service_healthy
+    """.trimIndent()
+    val sampleNginxHealth = """
+        name: web-hc
+        services:
+          web:
+            image: nginx:alpine
+            ports:
+              - "18080:80"
+            healthcheck:
+              tcp_port: 80
+              interval: 10s
+              timeout: 3s
+              retries: 3
+            restart: on-failure
+    """.trimIndent()
+
+    var yamlText by remember(initialYaml) { mutableStateOf(initialYaml.ifBlank { sampleNginxHealth }) }
+    val previewResult = remember(yamlText) { runCatching { OciComposeParser.parse(yamlText) } }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardDark,
+        title = { Text("Deploy Compose Stack (Opt-In Pod)", color = TextPrimary, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "Services share one isolated Pod NetNS with sibling DNS -> 127.0.0.1 and smoltcp tun0 outbound while retaining disjoint 100-ID UID blocks & Mount NS. Host bind mounts, network_mode:host, privileged & build are Fail-Closed blocked.",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onPickYamlFile,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) { Text("Load .yaml (SAF)", fontSize = 11.sp, color = CyanAccent) }
+                    OutlinedButton(
+                        onClick = { yamlText = sampleNginxHealth },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) { Text("Preset: Nginx+HC", fontSize = 11.sp, color = Emerald) }
+                    OutlinedButton(
+                        onClick = { yamlText = sampleWebRedis },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) { Text("Preset: Web+Redis Pod", fontSize = 11.sp, color = Emerald) }
+                }
+                OutlinedTextField(
+                    value = yamlText,
+                    onValueChange = { yamlText = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 140.dp, max = 240.dp),
+                    label = { Text("compose.yaml", fontSize = 11.sp) },
+                    textStyle = androidx.compose.ui.text.TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = TextPrimary,
+                    ),
+                    colors = aegisTextFieldColors(),
+                )
+                previewResult.onSuccess { stack ->
+                    val secretCount = stack.services.sumOf { it.secretEnv.size }
+                    Text(
+                        "Valid stack '${stack.stackName}' -> Pod '${stack.podId}' · ${stack.services.size} service(s): " +
+                            stack.services.joinToString(" -> ") { it.serviceName } +
+                            (if (stack.declaredVolumes.isNotEmpty()) " · Vols: ${stack.declaredVolumes.joinToString(",")}" else "") +
+                            (if (secretCount > 0) " · Keystore secrets: $secretCount" else ""),
+                        color = Emerald,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                    )
+                    for (w in stack.warnings) {
+                        Text("⚠ $w", color = Amber, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }.onFailure { err ->
+                    Text("Blocked / Invalid YAML: ${err.message}", color = Crimson, fontSize = 11.sp)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { if (previewResult.isSuccess) onDeploy(yamlText) },
+                enabled = daemonConnected && previewResult.isSuccess,
+                colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
+            ) {
+                Text("Deploy Pod", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = TextSecondary) }
+        },
+    )
 }
 
 @Composable

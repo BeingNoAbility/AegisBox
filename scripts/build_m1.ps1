@@ -32,10 +32,10 @@ $rtArm = (Get-ChildItem "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-
 $rtX64 = (Get-ChildItem "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\lib\clang" -Recurse -Filter "libclang_rt.builtins-x86_64-android.a" | Select-Object -First 1).FullName -replace '\\','/'
 
 $env:RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static -C link-arg=$rtArm -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
-cargo build --release -p aegis-init -p aegis-sudo --target aarch64-linux-android; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo build --release -p aegis-init -p aegis-sudo -p aegis-oci --target aarch64-linux-android; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $env:RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static -C link-arg=$rtX64 -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
-cargo build --release -p aegis-init -p aegis-sudo --target x86_64-linux-android; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo build --release -p aegis-init -p aegis-sudo -p aegis-oci --target x86_64-linux-android; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $env:RUSTFLAGS = ""
 
 $armDir = Join-Path $root 'android\app\src\main\jniLibs\arm64-v8a'
@@ -48,6 +48,8 @@ Copy-Item "$root\runtime\target\aarch64-linux-android\release\aegis-init" "$armD
 Copy-Item "$root\runtime\target\x86_64-linux-android\release\aegis-init" "$x64Dir\libaegis_init.so" -Force
 Copy-Item "$root\runtime\target\aarch64-linux-android\release\aegis-sudo" "$armDir\libaegis_sudo.so" -Force
 Copy-Item "$root\runtime\target\x86_64-linux-android\release\aegis-sudo" "$x64Dir\libaegis_sudo.so" -Force
+Copy-Item "$root\runtime\target\aarch64-linux-android\release\aegis-oci" "$armDir\libaegis_oci.so" -Force
+Copy-Item "$root\runtime\target\x86_64-linux-android\release\aegis-oci" "$x64Dir\libaegis_oci.so" -Force
 
 # 3. Compile 16KB-aligned C/C++20 native components (aegis-presenter + zero-libc libaegis-sysvshm.so)
 Write-Host ">>> Building 16KB-aligned aegis-presenter (Vulkan AHB + X11) and zero-libc libaegis_sysvshm.so..." -ForegroundColor Cyan
@@ -157,7 +159,7 @@ if ($Verify16KB) {
             Write-Host ("    PIE executable check: {0}/{1} -> INTERP={2}" -f $_.Directory.Name, $_.Name, $interp.Count)
             if ($interp.Count -eq 0) { throw "$($_.Name) MUST be an executable PIE with PT_INTERP!" }
         }
-        if ($_.Name -in @('libaegis_init.so', 'libaegis_sudo.so')) {
+        if ($_.Name -in @('libaegis_init.so', 'libaegis_sudo.so', 'libaegis_oci.so')) {
             $interp = $phdrs | Select-String 'INTERP'
             $needed = & $readelf -d $_.FullName | Select-String 'NEEDED'
             Write-Host ("    Static 16KB Bionic check: {0}/{1} -> INTERP={2}, DT_NEEDED={3}" -f $_.Directory.Name, $_.Name, $interp.Count, $needed.Count)

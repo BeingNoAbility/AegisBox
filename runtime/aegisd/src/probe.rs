@@ -44,6 +44,57 @@ fn probe_unshare_flag(flag: libc::c_int) -> bool {
     }
 }
 
+/// Runtime probe for M5a transparent `CLONE_NEWNET` + `/dev/tun` (`TUNSETIFF`) support.
+/// Runs inside a disposable forked child so zero interfaces or namespaces persist in `aegisd`.
+fn probe_netns_tun() -> bool {
+    const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+    const IFF_TUN: libc::c_short = 0x0001;
+    const IFF_NO_PI: libc::c_short = 0x1000;
+    #[repr(C)]
+    struct TunIfReq {
+        ifr_name: [libc::c_char; 16],
+        ifr_flags: libc::c_short,
+        _pad: [u8; 22],
+    }
+
+    let tun_path = if Path::new("/dev/tun").exists() {
+        "/dev/tun"
+    } else if Path::new("/dev/net/tun").exists() {
+        "/dev/net/tun"
+    } else {
+        return false;
+    };
+    let Ok(tun_c) = CString::new(tun_path) else {
+        return false;
+    };
+    unsafe {
+        let pid = libc::fork();
+        if pid < 0 {
+            return false;
+        }
+        if pid == 0 {
+            if libc::unshare(libc::CLONE_NEWNET) != 0 {
+                libc::_exit(1);
+            }
+            let fd = libc::open(tun_c.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC);
+            if fd < 0 {
+                libc::_exit(2);
+            }
+            let mut ifr: TunIfReq = std::mem::zeroed();
+            for (i, b) in b"aegis0".iter().enumerate() {
+                ifr.ifr_name[i] = *b as libc::c_char;
+            }
+            ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+            let rc = libc::ioctl(fd, TUNSETIFF as _, &mut ifr);
+            libc::close(fd);
+            libc::_exit(if rc == 0 { 0 } else { 3 });
+        }
+        let mut status: libc::c_int = 0;
+        let _ = libc::waitpid(pid, &mut status, 0);
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+    }
+}
+
 fn probe_sysvipc() -> bool {
     // Bionic libc omits SysV IPC wrappers, so invoke the raw kernel syscalls directly.
     const IPC_PRIVATE: libc::c_int = 0;
@@ -217,6 +268,7 @@ pub fn probe_system() -> ProbeReport {
     let has_pid_ns = probe_unshare_flag(libc::CLONE_NEWPID);
     let has_ipc_ns = probe_unshare_flag(libc::CLONE_NEWIPC);
     let has_net_ns = probe_unshare_flag(libc::CLONE_NEWNET);
+    let has_netns_tun = if has_net_ns { probe_netns_tun() } else { false };
     let has_user_ns = probe_unshare_flag(libc::CLONE_NEWUSER);
     let has_sysvipc = probe_sysvipc();
     let has_seccomp_unotify = probe_seccomp_unotify();
@@ -261,6 +313,7 @@ pub fn probe_system() -> ProbeReport {
         has_pid_ns,
         has_ipc_ns,
         has_net_ns,
+        has_netns_tun,
         has_user_ns,
         has_sysvipc,
         has_seccomp_unotify,

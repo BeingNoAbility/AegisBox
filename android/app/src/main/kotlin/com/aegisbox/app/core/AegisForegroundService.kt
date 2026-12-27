@@ -125,9 +125,10 @@ class AegisForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         AegisRuntimeHolder.init(applicationContext)
         if (intent == null) {
-            // Self-recovery after Android START_STICKY process restart (keeps DNS, VPN proxy & daemon IPC alive!)
+            // Self-recovery after Android START_STICKY process restart (keeps DNS, VPN proxy, NetRelay & daemon IPC alive!)
             val port = AegisRuntimeHolder.dnsServer.start()
             runCatching { AegisRuntimeHolder.vpnProxy.start() }
+            runCatching { AegisRuntimeHolder.netRelay.start() }
             if (!AegisRuntimeHolder.daemon.isConnected) {
                 AegisRuntimeHolder.daemon.startServerAndConnect(port) { connected, _ ->
                     if (connected) {
@@ -282,6 +283,9 @@ class AegisForegroundService : Service() {
                     count++
                 }
             }
+            for (pod in AegisRuntimeHolder.daemon.listPods()) {
+                runCatching { AegisRuntimeHolder.daemon.stopPod(pod.podId) }
+            }
             updateNotification("Stopped $count container(s) cleanly (0 tasks)")
             AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
         }
@@ -307,6 +311,7 @@ class AegisForegroundService : Service() {
         val dnsPort = AegisRuntimeHolder.dnsServer.start()
         val proxy = AegisRuntimeHolder.vpnProxy
         runCatching { proxy.start() }
+        val (relaySock, relayTok) = runCatching { AegisRuntimeHolder.netRelay.start() }.getOrNull() ?: (null to null)
         if (!AegisRuntimeHolder.daemon.isConnected) {
             AegisRuntimeHolder.daemon.startServerAndConnect(dnsPort, null)
         }
@@ -332,6 +337,11 @@ class AegisForegroundService : Service() {
                 } else {
                     null
                 }
+                val ociCtlTok = if (cfg.enableOciCtl) {
+                    deriveDeterministicToken("ocictl", cfg.id, 64)
+                } else {
+                    null
+                }
                 AegisRuntimeHolder.daemon.startInstance(
                     cfg = cfg,
                     dnsPort = dnsPort,
@@ -340,14 +350,28 @@ class AegisForegroundService : Service() {
                     driverOverlayDir = drvDir,
                     sudoToken = sudoTok,
                     proxyUrl = proxyUrl,
+                    ociCtlToken = ociCtlTok,
                 )
                 started++
             }
         }
         // Start opted-in `unless_stopped` OCI containers (Keystore unlocked post-BOOT_COMPLETED)
         // Uses shared Fail-Closed resolveContainerEnv() so missing Keystore secrets NEVER boot passwordless!
+        val createdPods = HashSet<String>()
         for (oct in ociTargets) {
             runCatching {
+                if (!oct.podId.isNullOrBlank() && createdPods.add(oct.podId)) {
+                    runCatching {
+                        AegisRuntimeHolder.daemon.createPod(
+                            podId = oct.podId,
+                            name = oct.podId,
+                            dnsPort = dnsPort,
+                            proxyUrl = ociAlwaysProxyUrl,
+                            netRelaySockPath = relaySock,
+                            netRelayToken = relayTok,
+                        )
+                    }
+                }
                 val mergedEnv = AegisRuntimeHolder.ociSecrets.resolveContainerEnv(oct)
                 val effProxy = if (oct.networkMode == "isolated_net_ns") ociAlwaysProxyUrl else proxyUrl
                 AegisRuntimeHolder.daemon.startOciContainer(
@@ -356,6 +380,8 @@ class AegisForegroundService : Service() {
                     proxyUrl = effProxy,
                     vaultMgr = vault,
                     resolvedEnv = mergedEnv,
+                    netRelaySockPath = relaySock,
+                    netRelayToken = relayTok,
                 )
                 started++
             }
@@ -449,6 +475,8 @@ object AegisRuntimeHolder {
         private set
     lateinit var vpnProxy: AegisVpnProxy
         private set
+    lateinit var netRelay: AegisNetRelay
+        private set
     lateinit var daemon: DaemonClient
         private set
 
@@ -461,6 +489,7 @@ object AegisRuntimeHolder {
         ociSecrets = OciSecretStore(vault)
         dnsServer = AegisDnsServer(appCtx)
         vpnProxy = AegisVpnProxy(appCtx, tokenManager)
+        netRelay = AegisNetRelay(appCtx, vault, tokenManager)
         daemon = DaemonClient(appCtx, vault, tokenManager)
         initialized = true
     }
@@ -484,5 +513,6 @@ object AegisRuntimeHolder {
         runCatching { daemon.shutdownDaemon() }
         runCatching { dnsServer.stop() }
         runCatching { vpnProxy.stop() }
+        runCatching { netRelay.stop() }
     }
 }

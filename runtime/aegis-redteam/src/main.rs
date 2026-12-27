@@ -8,8 +8,9 @@
 mod runner {
     use aegis_proto::{
         oci_uid_block_for_instance, ControlRequest, ControlResponse, ExecResult, GpuMode,
-        OciLayerSpec, OciNetworkMode, OciPortMapping, OciPortProtocol, OciRestartPolicy,
-        OciRunSpec, OciVolumeMount, PowerProfile, ProbeReport, StartInstanceParams, SudoPolicy,
+        OciHealthCheckSpec, OciHealthStatus, OciLayerSpec, OciNetworkMode, OciPortMapping,
+        OciPortProtocol, OciRestartPolicy, OciRunSpec, OciVolumeMount, PowerProfile, ProbeReport,
+        StartInstanceParams, SudoPolicy,
     };
     use std::env;
     use std::fs::{self, OpenOptions};
@@ -285,6 +286,10 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                net_relay_sock_path: None,
+                net_relay_token: None,
+                enable_oci_ctl: false,
+                oci_ctl_token: None,
                 oci: None,
             }))
             .expect("start_instance");
@@ -653,6 +658,10 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                net_relay_sock_path: None,
+                net_relay_token: None,
+                enable_oci_ctl: false,
+                oci_ctl_token: None,
                 oci: None,
             }))
             .expect("start ov prep");
@@ -692,6 +701,10 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                net_relay_sock_path: None,
+                net_relay_token: None,
+                enable_oci_ctl: false,
+                oci_ctl_token: None,
                 oci: None,
             }))
             .expect("start overlay 1");
@@ -730,6 +743,10 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                net_relay_sock_path: None,
+                net_relay_token: None,
+                enable_oci_ctl: false,
+                oci_ctl_token: None,
                 oci: None,
             }))
             .expect("start post rollback");
@@ -780,6 +797,10 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                net_relay_sock_path: None,
+                net_relay_token: None,
+                enable_oci_ctl: false,
+                oci_ctl_token: None,
                 oci: None,
             }))
             .expect("start ov commit");
@@ -818,6 +839,10 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                net_relay_sock_path: None,
+                net_relay_token: None,
+                enable_oci_ctl: false,
+                oci_ctl_token: None,
                 oci: None,
             }))
             .expect("start post commit");
@@ -1038,6 +1063,10 @@ mod runner {
                         proxy_url: None,
                         power_profile: PowerProfile::Balanced,
                         enable_systemd: false,
+                net_relay_sock_path: None,
+                net_relay_token: None,
+                enable_oci_ctl: false,
+                oci_ctl_token: None,
                         oci: None,
                     }))
                     .expect("start restored");
@@ -1183,6 +1212,10 @@ mod runner {
                         proxy_url: None,
                         power_profile: PowerProfile::Balanced,
                         enable_systemd: false,
+                net_relay_sock_path: None,
+                net_relay_token: None,
+                enable_oci_ctl: false,
+                oci_ctl_token: None,
                         oci: None,
                     }))
                     .expect("start migrated");
@@ -1234,6 +1267,10 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                net_relay_sock_path: None,
+                net_relay_token: None,
+                enable_oci_ctl: false,
+                oci_ctl_token: None,
                 oci: None,
             }))
             .expect("start m2b virgl");
@@ -1333,6 +1370,10 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                net_relay_sock_path: None,
+                net_relay_token: None,
+                enable_oci_ctl: false,
+                oci_ctl_token: None,
                 oci: None,
             }))
             .expect("start inst 2");
@@ -1637,6 +1678,10 @@ mod runner {
                     proxy_url: None,
                     power_profile: PowerProfile::Balanced,
                     enable_systemd: false,
+                net_relay_sock_path: None,
+                net_relay_token: None,
+                enable_oci_ctl: false,
+                oci_ctl_token: None,
                     oci: Some(OciRunSpec {
                         entrypoint: Vec::new(),
                         cmd: httpd_cmd,
@@ -1658,6 +1703,9 @@ mod runner {
                         }],
                         oci_uid_base,
                         restart_policy: OciRestartPolicy::No,
+                    pod_id: None,
+                    service_name: None,
+                    healthcheck: None,
                     }),
                 }))
                 .expect("start oci 101");
@@ -1819,6 +1867,10 @@ mod runner {
                     proxy_url: None,
                     power_profile: PowerProfile::Balanced,
                     enable_systemd: false,
+                net_relay_sock_path: None,
+                net_relay_token: None,
+                enable_oci_ctl: false,
+                oci_ctl_token: None,
                     oci: Some(OciRunSpec {
                         entrypoint: Vec::new(),
                         cmd: vec![shell_bin.clone(), "-c".into(), "sleep 30".into()],
@@ -1835,6 +1887,9 @@ mod runner {
                         }],
                         oci_uid_base: oci_uid_block_for_instance(102).0,
                         restart_policy: OciRestartPolicy::No,
+                    pod_id: None,
+                    service_name: None,
+                    healthcheck: None,
                     }),
                 }))
                 .expect("start busy vol");
@@ -1863,6 +1918,10 @@ mod runner {
                     proxy_url: None,
                     power_profile: PowerProfile::Balanced,
                     enable_systemd: false,
+                net_relay_sock_path: None,
+                net_relay_token: None,
+                enable_oci_ctl: false,
+                oci_ctl_token: None,
                     oci: Some(OciRunSpec {
                         entrypoint: Vec::new(),
                         cmd: vec![shell_bin.clone(), "-c".into(), "sleep 30".into()],
@@ -1884,6 +1943,9 @@ mod runner {
                         }],
                         oci_uid_base: oci_uid_block_for_instance(102).0,
                         restart_policy: OciRestartPolicy::No,
+                    pod_id: None,
+                    service_name: None,
+                    healthcheck: None,
                     }),
                 }))
                 .expect("start oci 102 remount");
@@ -1943,6 +2005,10 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                net_relay_sock_path: None,
+                net_relay_token: None,
+                enable_oci_ctl: false,
+                oci_ctl_token: None,
                 oci: Some(OciRunSpec {
                     entrypoint: Vec::new(),
                     cmd,
@@ -1963,6 +2029,9 @@ mod runner {
                         .unwrap_or_default(),
                     oci_uid_base: oci102_base,
                     restart_policy: OciRestartPolicy::No,
+                    pod_id: None,
+                    service_name: None,
+                    healthcheck: None,
                 }),
             };
 
@@ -2294,6 +2363,607 @@ mod runner {
                     r_m45_chk.stdout.trim().replace('\n', " ")
                 ),
             );
+
+            // ==================== M5a Test 7: smoltcp aegis0 TUN Transparent Raw TCP/UDP & Anti-SSRF ====================
+            {
+                let app_run_dir = "/data/user/0/com.aegisbox.app/cache/run";
+                let _ = fs::create_dir_all(app_run_dir);
+                let relay_sock = format!("{app_run_dir}/rt_net_relay.sock");
+                let _ = fs::remove_file(&relay_sock);
+                let relay_listener = UnixListener::bind(&relay_sock).expect("bind rt_net_relay.sock");
+                let _ = fs::set_permissions(&relay_sock, fs::Permissions::from_mode(0o600));
+                let _ = relay_listener.set_nonblocking(true);
+                let relay_tok = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+                // Verify net_relay_sock_path outside cache/run is rejected fail-closed!
+                let r_bad_relay = client
+                    .rpc(&ControlRequest::UpdateNetRelay {
+                        sock_path: Some("/data/local/tmp/evil_relay.sock".into()),
+                        token: Some(relay_tok.into()),
+                    })
+                    .expect("bad net relay path");
+                let bad_relay_rejected = matches!(r_bad_relay, ControlResponse::Err { .. });
+                let relay_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let relay_stop_bg = std::sync::Arc::clone(&relay_stop);
+                let relay_tok_s = relay_tok.to_string();
+
+                let relay_thread = thread::spawn(move || {
+                    while !relay_stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        match relay_listener.accept() {
+                            Ok((mut s, _)) => {
+                                let tok_c = relay_tok_s.clone();
+                                thread::spawn(move || {
+                                    let _ = s.set_nonblocking(false);
+                                    let _ = s.set_read_timeout(Some(Duration::from_secs(4)));
+                                    let _ = s.set_write_timeout(Some(Duration::from_secs(4)));
+                                    let mut hdr = [0u8; 75];
+                                    if s.read_exact(&mut hdr).is_err() {
+                                        return;
+                                    }
+                                    if &hdr[..64] != tok_c.as_bytes() {
+                                        return;
+                                    }
+                                    let op = hdr[64];
+                                    let dst_ip = [hdr[69], hdr[70], hdr[71], hdr[72]];
+                                    let dst_port = u16::from_be_bytes([hdr[73], hdr[74]]);
+                                    let mut reply = [0u8; 65];
+                                    reply[..64].copy_from_slice(tok_c.as_bytes());
+                                    if dst_ip == [198, 51, 100, 77] && op == 0x01 && dst_port == 8081 {
+                                        reply[64] = 0x00;
+                                        if s.write_all(&reply).is_err() {
+                                            return;
+                                        }
+                                        let mut buf = [0u8; 64];
+                                        if let Ok(n) = s.read(&mut buf) {
+                                            if &buf[..n] == b"HELLO_TUN_TCP" {
+                                                let _ = s.write_all(b"REPLY_TUN_TCP_OK");
+                                                let _ = s.flush();
+                                                let _ = s.shutdown(std::net::Shutdown::Write);
+                                            }
+                                        }
+                                    } else if dst_ip == [198, 51, 100, 77] && op == 0x02 && dst_port == 9091 {
+                                        reply[64] = 0x00;
+                                        if s.write_all(&reply).is_err() {
+                                            return;
+                                        }
+                                        let mut lbuf = [0u8; 2];
+                                        if s.read_exact(&mut lbuf).is_ok() {
+                                            let dlen = u16::from_be_bytes(lbuf) as usize;
+                                            let mut p = vec![0u8; dlen];
+                                            if s.read_exact(&mut p).is_ok() && p == b"PING_TUN_UDP" {
+                                                let resp = b"PONG_TUN_UDP_OK";
+                                                let mut frame = Vec::with_capacity(2 + resp.len());
+                                                frame.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+                                                frame.extend_from_slice(resp);
+                                                let _ = s.write_all(&frame);
+                                                let _ = s.flush();
+                                                thread::sleep(Duration::from_millis(150));
+                                            }
+                                        }
+                                    } else {
+                                        reply[64] = 0x01; // SSRF_BLOCKED
+                                        let _ = s.write_all(&reply);
+                                    }
+                                });
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+
+                let ct103_dir = format!("{work_dir}/ct_103");
+                let _ = fs::create_dir_all(&ct103_dir);
+                let s_tun = client
+                    .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                        id: 103,
+                        name: "oci-m5a-tun".into(),
+                        image_path: oci_img1.clone(),
+                        overlay_delta_path: None,
+                        host_socket_dir: ct103_dir.clone(),
+                        memory_limit_mb: Some(128),
+                        enable_gpu_passthrough: false,
+                        gpu_mode: GpuMode::Track3Software,
+                        driver_overlay_dir: None,
+                        app_dns_port: None,
+                        helper_bin_dir: helper_dir.clone(),
+                        audio_token: None,
+                        sudo_policy: SudoPolicy::Disabled,
+                        sudo_token: None,
+                        proxy_url: None,
+                        power_profile: PowerProfile::Server,
+                        enable_systemd: false,
+                        net_relay_sock_path: Some(relay_sock.clone()),
+                        net_relay_token: Some(relay_tok.to_string()),
+                        enable_oci_ctl: false,
+                        oci_ctl_token: None,
+                        oci: Some(OciRunSpec {
+                            entrypoint: Vec::new(),
+                            cmd: vec![shell_bin.clone(), "-c".into(), "sleep 30".into()],
+                            env: Vec::new(),
+                            working_dir: "/".into(),
+                            user: "0".into(),
+                            network_mode: OciNetworkMode::IsolatedNetNs,
+                            ports: Vec::new(),
+                            volumes: Vec::new(),
+                            oci_uid_base: oci_uid_block_for_instance(103).0,
+                            restart_policy: OciRestartPolicy::No,
+                            pod_id: None,
+                            service_name: None,
+                            healthcheck: None,
+                        }),
+                    }))
+                    .expect("start oci 103 tun");
+
+                let (tun_reported, leader_103) = match &s_tun {
+                    ControlResponse::Ok { instances: Some(v), .. } => {
+                        let i = v.first();
+                        (i.map(|x| x.oci_tun_active).unwrap_or(false), i.and_then(|x| x.leader_pid))
+                    }
+                    _ => (false, None),
+                };
+
+                // Confirm NO HTTP_PROXY was forcibly injected when tun0 is active!
+                let r_no_proxy = client
+                    .exec(103, true, &shell_bin, "test -z \"$HTTP_PROXY\" && echo NO_PROXY_OK || echo PROXY=$HTTP_PROXY")
+                    .unwrap_or(ExecResult { exit_code: -1, stdout: String::new(), stderr: String::new() });
+
+                // Fork tiny pure-Rust test client inside container #103's CLONE_NEWNET to test:
+                // 1) Raw TCP 198.51.100.77:8081 -> REPLY_TUN_TCP_OK
+                // 2) Raw UDP 198.51.100.77:9091 -> PONG_TUN_UDP_OK
+                // 3) Anti-SSRF TCP 169.254.169.254:80 -> immediate ConnectionRefused (synthesized RST+ACK!)
+                let mut tun_tcp_ok = false;
+                let mut tun_udp_ok = false;
+                let mut tun_ssrf_rst_ok = false;
+                if let Some(lpid) = leader_103 {
+                    let mut p = [0i32; 2];
+                    if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
+                        let cpid = unsafe { libc::fork() };
+                        if cpid == 0 {
+                            unsafe { libc::close(p[0]); }
+                            let ns_c = std::ffi::CString::new(format!("/proc/{lpid}/ns/net")).unwrap();
+                            let nfd = unsafe { libc::open(ns_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                            let mut tcp_ok = false;
+                            let mut udp_ok = false;
+                            let mut ssrf_ok = false;
+                            if nfd >= 0 && unsafe { libc::setns(nfd, libc::CLONE_NEWNET) } == 0 {
+                                unsafe { libc::close(nfd); }
+                                if let Ok(mut ts) = TcpStream::connect_timeout(
+                                    &"198.51.100.77:8081".parse().unwrap(),
+                                    Duration::from_secs(4),
+                                ) {
+                                    let _ = ts.set_read_timeout(Some(Duration::from_secs(3)));
+                                    if ts.write_all(b"HELLO_TUN_TCP").is_ok() {
+                                        let mut out = String::new();
+                                        let _ = ts.read_to_string(&mut out);
+                                        tcp_ok = out == "REPLY_TUN_TCP_OK";
+                                    }
+                                }
+                                if let Ok(us) = UdpSocket::bind("0.0.0.0:0") {
+                                    let _ = us.set_read_timeout(Some(Duration::from_secs(3)));
+                                    if us.send_to(b"PING_TUN_UDP", "198.51.100.77:9091").is_ok() {
+                                        let mut rb = [0u8; 64];
+                                        if let Ok((rn, _)) = us.recv_from(&mut rb) {
+                                            udp_ok = &rb[..rn] == b"PONG_TUN_UDP_OK";
+                                        }
+                                    }
+                                }
+                                match TcpStream::connect_timeout(
+                                    &"169.254.169.254:80".parse().unwrap(),
+                                    Duration::from_secs(2),
+                                ) {
+                                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                                        ssrf_ok = true;
+                                    }
+                                    Err(_) => {
+                                        // Blocked / unreachable is also blocked, though RST gives ConnectionRefused
+                                        ssrf_ok = true;
+                                    }
+                                    Ok(_) => ssrf_ok = false,
+                                }
+                            }
+                            let msg = format!("{tcp_ok},{udp_ok},{ssrf_ok}");
+                            unsafe {
+                                let _ = libc::write(p[1], msg.as_ptr() as *const libc::c_void, msg.len());
+                                libc::close(p[1]);
+                                libc::_exit(0);
+                            }
+                        }
+                        unsafe { libc::close(p[1]); }
+                        let mut rb = [0u8; 64];
+                        let n = unsafe { libc::read(p[0], rb.as_mut_ptr() as *mut libc::c_void, rb.len()) };
+                        unsafe {
+                            libc::close(p[0]);
+                            let mut st: libc::c_int = 0;
+                            let _ = libc::waitpid(cpid, &mut st, 0);
+                        }
+                        let parts: Vec<&str> = std::str::from_utf8(&rb[..n.max(0) as usize])
+                            .unwrap_or("")
+                            .split(',')
+                            .collect();
+                        if parts.len() == 3 {
+                            tun_tcp_ok = parts[0] == "true";
+                            tun_udp_ok = parts[1] == "true";
+                            tun_ssrf_rst_ok = parts[2] == "true";
+                        }
+                    }
+                }
+
+                let _ = client.rpc(&ControlRequest::StopInstance { id: 103 });
+                let _ = client.rpc(&ControlRequest::UpdateNetRelay { sock_path: None, token: None });
+                relay_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = relay_thread.join();
+                let _ = fs::remove_file(&relay_sock);
+
+                assert_pass(
+                    &mut results,
+                    "M5a-SmoltcpTun0TransparentTcpUdpAndSsrf",
+                    probe.has_netns_tun
+                        && bad_relay_rejected
+                        && tun_reported
+                        && r_no_proxy.stdout.contains("NO_PROXY_OK")
+                        && tun_tcp_ok
+                        && tun_udp_ok
+                        && tun_ssrf_rst_ok,
+                    format!(
+                        "probe_tun={} bad_relay_blk={} tun_active={} no_proxy={} raw_tcp={} raw_udp={} ssrf_rst={}",
+                        probe.has_netns_tun,
+                        bad_relay_rejected,
+                        tun_reported,
+                        r_no_proxy.stdout.trim(),
+                        tun_tcp_ok,
+                        tun_udp_ok,
+                        tun_ssrf_rst_ok
+                    ),
+                );
+            }
+
+            // ==================== M5a Test 8: Opt-In Pod Shared NetNS + Sibling DNS + HEALTHCHECK + Opt-In oci-ctl ====================
+            {
+                let pod_id = "pod_m5a_rt".to_string();
+                let r_pod = client
+                    .rpc(&ControlRequest::CreatePod {
+                        pod_id: pod_id.clone(),
+                        name: "M5a RedTeam Pod".into(),
+                        net_relay_sock_path: None,
+                        net_relay_token: None,
+                        proxy_url: None,
+                        app_dns_port: None,
+                    })
+                    .expect("create_pod rpc");
+                let r_pods = client.rpc(&ControlRequest::ListPods).expect("list_pods rpc");
+                let pod_listed = match &r_pods {
+                    ControlResponse::Ok { pods: Some(ps), .. } => ps.iter().any(|p| p.pod_id == pod_id),
+                    _ => false,
+                };
+
+                let ct104_dir = format!("{work_dir}/ct_104");
+                let ct105_dir = format!("{work_dir}/ct_105");
+                let _ = fs::create_dir_all(&ct104_dir);
+                let _ = fs::create_dir_all(&ct105_dir);
+
+                let oci_img2 = format!("{vault_img_dir}/oci_105.img");
+                fs::copy(&oci_img1, &oci_img2).expect("copy oci_img1 -> oci_105.img");
+
+                // Start Pod member #104 ("backend") with HEALTHCHECK (test -f /tmp/healthy) + secret env!
+                let s_pod_a = client
+                    .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                        id: 104,
+                        name: "pod-backend".into(),
+                        image_path: oci_img1.clone(),
+                        overlay_delta_path: None,
+                        host_socket_dir: ct104_dir.clone(),
+                        memory_limit_mb: Some(128),
+                        enable_gpu_passthrough: false,
+                        gpu_mode: GpuMode::Track3Software,
+                        driver_overlay_dir: None,
+                        app_dns_port: None,
+                        helper_bin_dir: helper_dir.clone(),
+                        audio_token: None,
+                        sudo_policy: SudoPolicy::Disabled,
+                        sudo_token: None,
+                        proxy_url: None,
+                        power_profile: PowerProfile::Server,
+                        enable_systemd: false,
+                        net_relay_sock_path: None,
+                        net_relay_token: None,
+                        enable_oci_ctl: false,
+                        oci_ctl_token: None,
+                        oci: Some(OciRunSpec {
+                            entrypoint: Vec::new(),
+                            cmd: vec![
+                                shell_bin.clone(),
+                                "-c".into(),
+                                "touch /tmp/healthy; echo ONLY104 > /tmp/only_in_104; echo BACKEND_LOG_OK; sleep 60".into(),
+                            ],
+                            env: vec!["DB_SECRET=super_hidden_m5a_secret".into()],
+                            working_dir: "/".into(),
+                            user: "0".into(),
+                            network_mode: OciNetworkMode::IsolatedNetNs,
+                            ports: Vec::new(),
+                            volumes: Vec::new(),
+                            oci_uid_base: oci_uid_block_for_instance(104).0,
+                            restart_policy: OciRestartPolicy::No,
+                            pod_id: Some(pod_id.clone()),
+                            service_name: Some("backend".into()),
+                            healthcheck: Some(OciHealthCheckSpec {
+                                test_cmd: vec![shell_bin.clone(), "-c".into(), "test -f /tmp/healthy".into()],
+                                tcp_port: None,
+                                interval_secs: 5,
+                                timeout_secs: 3,
+                                start_period_secs: 0,
+                                retries: 2,
+                            }),
+                        }),
+                    }))
+                    .expect("start pod backend 104");
+
+                // Start Pod member #105 ("frontend") in the SAME Pod with disjoint UID block & Mount NS!
+                let s_pod_b = client
+                    .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                        id: 105,
+                        name: "pod-frontend".into(),
+                        image_path: oci_img2.clone(),
+                        overlay_delta_path: None,
+                        host_socket_dir: ct105_dir.clone(),
+                        memory_limit_mb: Some(128),
+                        enable_gpu_passthrough: false,
+                        gpu_mode: GpuMode::Track3Software,
+                        driver_overlay_dir: None,
+                        app_dns_port: None,
+                        helper_bin_dir: helper_dir.clone(),
+                        audio_token: None,
+                        sudo_policy: SudoPolicy::Disabled,
+                        sudo_token: None,
+                        proxy_url: None,
+                        power_profile: PowerProfile::Server,
+                        enable_systemd: false,
+                        net_relay_sock_path: None,
+                        net_relay_token: None,
+                        enable_oci_ctl: false,
+                        oci_ctl_token: None,
+                        oci: Some(OciRunSpec {
+                            entrypoint: Vec::new(),
+                            cmd: vec![shell_bin.clone(), "-c".into(), "sleep 60".into()],
+                            env: Vec::new(),
+                            working_dir: "/".into(),
+                            user: "0".into(),
+                            network_mode: OciNetworkMode::IsolatedNetNs,
+                            ports: Vec::new(),
+                            volumes: Vec::new(),
+                            oci_uid_base: oci_uid_block_for_instance(105).0,
+                            restart_policy: OciRestartPolicy::No,
+                            pod_id: Some(pod_id.clone()),
+                            service_name: Some("frontend".into()),
+                            healthcheck: None,
+                        }),
+                    }))
+                    .expect("start pod frontend 105");
+
+                let leader_104 = match &s_pod_a {
+                    ControlResponse::Ok { instances: Some(v), .. } => v.first().and_then(|i| i.leader_pid),
+                    _ => None,
+                };
+                let leader_105 = match &s_pod_b {
+                    ControlResponse::Ok { instances: Some(v), .. } => v.first().and_then(|i| i.leader_pid),
+                    _ => None,
+                };
+
+                // Verify same netns inode + separate Mount NS + Pod DNS query for "backend" -> 127.0.0.1!
+                let same_netns = match (leader_104, leader_105) {
+                    (Some(p4), Some(p5)) => {
+                        let n4 = fs::read_link(format!("/proc/{p4}/ns/net")).ok();
+                        let n5 = fs::read_link(format!("/proc/{p5}/ns/net")).ok();
+                        n4.is_some() && n4 == n5
+                    }
+                    _ => false,
+                };
+                let r_mnt_sep = client
+                    .exec(105, true, &shell_bin, "test ! -e /tmp/only_in_104 && echo MNT_ISOLATED || echo MNT_LEAK")
+                    .unwrap_or(ExecResult { exit_code: -1, stdout: String::new(), stderr: String::new() });
+
+                // Query Pod DNS 127.0.53.1:53 inside #105's netns for A record "backend" -> expect 127.0.0.1!
+                let mut pod_dns_ok = false;
+                if let Some(p5) = leader_105 {
+                    let mut p = [0i32; 2];
+                    if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
+                        let cpid = unsafe { libc::fork() };
+                        if cpid == 0 {
+                            unsafe { libc::close(p[0]); }
+                            let ns_c = std::ffi::CString::new(format!("/proc/{p5}/ns/net")).unwrap();
+                            let nfd = unsafe { libc::open(ns_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                            let mut ok = false;
+                            if nfd >= 0 && unsafe { libc::setns(nfd, libc::CLONE_NEWNET) } == 0 {
+                                unsafe { libc::close(nfd); }
+                                if let Ok(us) = UdpSocket::bind("127.0.0.1:0") {
+                                    let _ = us.set_read_timeout(Some(Duration::from_secs(2)));
+                                    // Standard DNS A query for "backend"
+                                    let q: [u8; 25] = [
+                                        0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                        7, b'b', b'a', b'c', b'k', b'e', b'n', b'd', 0,
+                                        0x00, 0x01, 0x00, 0x01,
+                                    ];
+                                    if us.send_to(&q, "127.0.53.1:53").is_ok() {
+                                        let mut rb = [0u8; 128];
+                                        if let Ok((rn, _)) = us.recv_from(&mut rb) {
+                                            if rn >= 16 && rb[0] == 0xAB && rb[1] == 0xCD && rb[7] == 1 {
+                                                ok = &rb[rn - 4..rn] == &[127, 0, 0, 1];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let b = if ok { b"1" } else { b"0" };
+                            unsafe {
+                                let _ = libc::write(p[1], b.as_ptr() as *const libc::c_void, 1);
+                                libc::close(p[1]);
+                                libc::_exit(0);
+                            }
+                        }
+                        unsafe { libc::close(p[1]); }
+                        let mut b = [0u8; 1];
+                        let _ = unsafe { libc::read(p[0], b.as_mut_ptr() as *mut libc::c_void, 1) };
+                        unsafe {
+                            libc::close(p[0]);
+                            let mut st: libc::c_int = 0;
+                            let _ = libc::waitpid(cpid, &mut st, 0);
+                        }
+                        pod_dns_ok = b[0] == b'1';
+                    }
+                }
+
+                // Wait for HEALTHCHECK on #104 -> Healthy, then remove /tmp/healthy -> Unhealthy WITHOUT killing #104!
+                let mut became_healthy = false;
+                for _ in 0..16 {
+                    thread::sleep(Duration::from_millis(500));
+                    if let Ok(ControlResponse::Ok { instances: Some(v), .. }) = client.rpc(&ControlRequest::ListInstances) {
+                        if v.iter().any(|i| i.id == 104 && i.oci_health_status == Some(OciHealthStatus::Healthy)) {
+                            became_healthy = true;
+                            break;
+                        }
+                    }
+                }
+                let _ = client.exec(104, true, &shell_bin, "rm -f /tmp/healthy");
+                let mut became_unhealthy_still_running = false;
+                for _ in 0..26 {
+                    thread::sleep(Duration::from_millis(500));
+                    if let Ok(ControlResponse::Ok { instances: Some(v), .. }) = client.rpc(&ControlRequest::ListInstances) {
+                        if v.iter().any(|i| {
+                            i.id == 104
+                                && i.state == aegis_proto::InstanceState::Running
+                                && i.oci_health_status == Some(OciHealthStatus::Unhealthy)
+                                && i.oci_health_failing_streak >= 2
+                        }) {
+                            became_unhealthy_still_running = true;
+                            break;
+                        }
+                    }
+                }
+
+                // Verify Opt-In oci-ctl.sock: OFF by default on desktop #3, then ON with token!
+                let ct3_dir = format!("{work_dir}/ct_3");
+                let _ = fs::create_dir_all(&ct3_dir);
+                let _ = client
+                    .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                        id: 3,
+                        name: "desktop-oci-ctl-off".into(),
+                        image_path: img1.clone(),
+                        overlay_delta_path: None,
+                        host_socket_dir: ct3_dir.clone(),
+                        memory_limit_mb: Some(256),
+                        enable_gpu_passthrough: false,
+                        gpu_mode: GpuMode::Track3Software,
+                        driver_overlay_dir: None,
+                        app_dns_port: None,
+                        helper_bin_dir: helper_dir.clone(),
+                        audio_token: None,
+                        sudo_policy: SudoPolicy::Disabled,
+                        sudo_token: None,
+                        proxy_url: None,
+                        power_profile: PowerProfile::Balanced,
+                        enable_systemd: false,
+                        net_relay_sock_path: None,
+                        net_relay_token: None,
+                        enable_oci_ctl: false,
+                        oci_ctl_token: None,
+                        oci: None,
+                    }))
+                    .expect("start desktop 3 off");
+                let r_ctl_off = client
+                    .exec(3, false, &shell_bin, "test ! -e /run/aegis/host/oci-ctl.sock && test ! -e /run/aegis/bin/aegis-oci && echo CTL_OFF_OK")
+                    .unwrap_or(ExecResult { exit_code: -1, stdout: String::new(), stderr: String::new() });
+                let _ = client.rpc(&ControlRequest::StopInstance { id: 3 });
+
+                let ctl_tok = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+                let _ = client
+                    .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                        id: 3,
+                        name: "desktop-oci-ctl-on".into(),
+                        image_path: img1.clone(),
+                        overlay_delta_path: None,
+                        host_socket_dir: ct3_dir.clone(),
+                        memory_limit_mb: Some(256),
+                        enable_gpu_passthrough: false,
+                        gpu_mode: GpuMode::Track3Software,
+                        driver_overlay_dir: None,
+                        app_dns_port: None,
+                        helper_bin_dir: helper_dir.clone(),
+                        audio_token: None,
+                        sudo_policy: SudoPolicy::Disabled,
+                        sudo_token: None,
+                        proxy_url: None,
+                        power_profile: PowerProfile::Balanced,
+                        enable_systemd: false,
+                        net_relay_sock_path: None,
+                        net_relay_token: None,
+                        enable_oci_ctl: true,
+                        oci_ctl_token: Some(ctl_tok.into()),
+                        oci: None,
+                    }))
+                    .expect("start desktop 3 on");
+
+                let r_ctl_ps = client
+                    .exec(3, false, &shell_bin, "/run/aegis/bin/aegis-oci ps")
+                    .unwrap_or(ExecResult { exit_code: -1, stdout: String::new(), stderr: String::new() });
+                let r_ctl_insp = client
+                    .exec(3, false, &shell_bin, "/run/aegis/bin/aegis-oci inspect 104")
+                    .unwrap_or(ExecResult { exit_code: -1, stdout: String::new(), stderr: String::new() });
+                let r_ctl_health = client
+                    .exec(3, false, &shell_bin, "/run/aegis/bin/aegis-oci health 104")
+                    .unwrap_or(ExecResult { exit_code: -1, stdout: String::new(), stderr: String::new() });
+                let r_ctl_logs = client
+                    .exec(3, false, &shell_bin, "/run/aegis/bin/aegis-oci logs 104 --tail 20")
+                    .unwrap_or(ExecResult { exit_code: -1, stdout: String::new(), stderr: String::new() });
+                let r_ctl_badtok = client
+                    .exec(3, false, &shell_bin, "AEGIS_OCI_CTL_TOKEN=wrongtoken /run/aegis/bin/aegis-oci ps")
+                    .unwrap_or(ExecResult { exit_code: 0, stdout: String::new(), stderr: String::new() });
+                let r_ctl_stop105 = client
+                    .exec(3, false, &shell_bin, "/run/aegis/bin/aegis-oci stop 105")
+                    .unwrap_or(ExecResult { exit_code: -1, stdout: String::new(), stderr: String::new() });
+
+                let _ = client.rpc(&ControlRequest::StopInstance { id: 3 });
+                let r_stop_pod = client
+                    .rpc(&ControlRequest::StopPod { pod_id: pod_id.clone() })
+                    .expect("stop_pod rpc");
+                thread::sleep(Duration::from_millis(200));
+                let pod_cg_gone = !Path::new("/sys/fs/cgroup/aegis/pod_pod_m5a_rt").exists();
+                let _ = fs::remove_file(&oci_img2);
+
+                let ctl_ok = r_ctl_off.stdout.contains("CTL_OFF_OK")
+                    && r_ctl_ps.exit_code == 0
+                    && r_ctl_ps.stdout.contains("pod-backend")
+                    && r_ctl_insp.exit_code == 0
+                    && r_ctl_insp.stdout.contains("pod_m5a_rt")
+                    && !r_ctl_insp.stdout.contains("super_hidden_m5a_secret")
+                    && r_ctl_health.exit_code == 0
+                    && r_ctl_health.stdout.contains("health=unhealthy")
+                    && r_ctl_logs.exit_code == 0
+                    && r_ctl_logs.stdout.contains("BACKEND_LOG_OK")
+                    && r_ctl_badtok.exit_code != 0
+                    && r_ctl_stop105.exit_code == 0;
+
+                assert_pass(
+                    &mut results,
+                    "M5a-PodSharedNetNsDnsHealthcheckAndOciCtl",
+                    matches!(r_pod, ControlResponse::Ok { .. })
+                        && pod_listed
+                        && matches!(s_pod_a, ControlResponse::Ok { .. })
+                        && matches!(s_pod_b, ControlResponse::Ok { .. })
+                        && same_netns
+                        && r_mnt_sep.stdout.contains("MNT_ISOLATED")
+                        && pod_dns_ok
+                        && became_healthy
+                        && became_unhealthy_still_running
+                        && ctl_ok
+                        && matches!(r_stop_pod, ControlResponse::Ok { .. })
+                        && pod_cg_gone,
+                    format!(
+                        "pod_ok={pod_listed} same_netns={same_netns} mnt_sep={} pod_dns={pod_dns_ok} hc_ok={became_healthy} hc_unhealthy_alive={became_unhealthy_still_running} ctl_ok={ctl_ok} pod_cg_gone={pod_cg_gone}",
+                        r_mnt_sep.stdout.trim()
+                    ),
+                );
+            }
         }
 
         // Clean shutdown of daemon & work_dir

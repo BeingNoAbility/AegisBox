@@ -11,6 +11,7 @@ mod ipc;
 mod landlock;
 mod oci;
 mod oci_net;
+mod oci_tun;
 mod probe;
 mod seccomp;
 mod storage;

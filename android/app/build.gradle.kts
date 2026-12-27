@@ -13,8 +13,8 @@ android {
     applicationId = "com.aegisbox.app"
     minSdk = 33
     targetSdk = 35
-    versionCode = 111
-    versionName = "1.1.1"
+    versionCode = 120
+    versionName = "1.2.0"
 
     ndk {
       abiFilters += listOf("arm64-v8a", "x86_64")
@@ -82,6 +82,7 @@ dependencies {
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.compose.material3)
+  implementation(libs.snakeyaml.engine)
 
   debugImplementation(libs.androidx.compose.ui.tooling)
   debugImplementation(libs.androidx.compose.ui.test.manifest)

@@ -5,6 +5,7 @@ members = [
     "aegisd",
     "aegis-init",
     "aegis-sudo",
+    "aegis-oci",
     "aegis-redteam",
 ]
 

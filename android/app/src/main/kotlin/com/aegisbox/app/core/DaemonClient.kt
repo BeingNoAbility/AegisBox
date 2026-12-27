@@ -49,6 +49,21 @@ data class LiveInstanceStatus(
     val ociExitCode: Int? = null,
     val ociRestartCount: Int = 0,
     val ociCrashLoop: Boolean = false,
+    val ociPodId: String? = null,
+    val ociServiceName: String? = null,
+    val ociTunActive: Boolean = false,
+    val ociHealthStatus: String? = null, // "starting" | "healthy" | "unhealthy"
+    val ociHealthFailingStreak: Int = 0,
+    val ociCtlEnabled: Boolean = false,
+)
+
+data class LivePodStatus(
+    val podId: String,
+    val name: String,
+    val holderPid: Int,
+    val memberIds: List<Int>,
+    val serviceHosts: List<String>,
+    val tunActive: Boolean,
 )
 
 class PtySession(
@@ -230,11 +245,15 @@ class DaemonClient(
                         isConnected = true
                     }
 
-                    // Always sync LIVE DNS boundPort + fresh App-UID VPN proxy port/password to surviving
-                    // containers immediately upon reconnect (including headless START_STICKY recovery)!
+                    // Always sync LIVE DNS boundPort, App `0700` reverse AF_UNIX net_relay.sock, and
+                    // fresh App-UID VPN proxy port/password immediately upon reconnect!
                     val liveDnsPort = AegisRuntimeHolder.dnsServer.boundPort.takeIf { it > 0 } ?: dnsPort
                     if (liveDnsPort > 0) {
                         runCatching { sendRpc(JSONObject().put("op", "update_dns_port").put("port", liveDnsPort)) }
+                    }
+                    runCatching {
+                        val (relaySock, relayTok) = AegisRuntimeHolder.netRelay.start()
+                        updateNetRelay(relaySock, relayTok)
                     }
                     runCatching {
                         val proxy = AegisRuntimeHolder.vpnProxy
@@ -383,8 +402,81 @@ class DaemonClient(
                 ociExitCode = if (o.isNull("oci_exit_code")) null else o.optInt("oci_exit_code"),
                 ociRestartCount = o.optInt("oci_restart_count", 0),
                 ociCrashLoop = o.optBoolean("oci_crash_loop", false),
+                ociPodId = if (o.isNull("oci_pod_id")) null else o.optString("oci_pod_id").takeIf { it.isNotBlank() },
+                ociServiceName = if (o.isNull("oci_service_name")) null else o.optString("oci_service_name").takeIf { it.isNotBlank() },
+                ociTunActive = o.optBoolean("oci_tun_active", false),
+                ociHealthStatus = if (o.isNull("oci_health_status")) null else o.optString("oci_health_status").takeIf { it.isNotBlank() },
+                ociHealthFailingStreak = o.optInt("oci_health_failing_streak", 0),
+                ociCtlEnabled = o.optBoolean("oci_ctl_enabled", false),
             )
         }
+    }
+
+    fun updateNetRelay(sockPath: String?, token: String?) {
+        val req = JSONObject().put("op", "update_net_relay")
+        if (!sockPath.isNullOrBlank() && !token.isNullOrBlank()) {
+            req.put("sock_path", sockPath).put("token", token)
+        }
+        val resp = sendRpc(req)
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "update_net_relay failed"))
+        }
+    }
+
+    fun createPod(
+        podId: String,
+        name: String,
+        dnsPort: Int,
+        proxyUrl: String?,
+        netRelaySockPath: String?,
+        netRelayToken: String?,
+    ): LivePodStatus {
+        val req = JSONObject()
+            .put("op", "create_pod")
+            .put("pod_id", podId)
+            .put("name", name)
+            .put("app_dns_port", dnsPort)
+        if (!proxyUrl.isNullOrBlank()) req.put("proxy_url", proxyUrl)
+        if (!netRelaySockPath.isNullOrBlank() && !netRelayToken.isNullOrBlank()) {
+            req.put("net_relay_sock_path", netRelaySockPath)
+            req.put("net_relay_token", netRelayToken)
+        }
+        val resp = sendRpc(req)
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "create_pod failed"))
+        }
+        val arr = resp.optJSONArray("pods")
+        if (arr != null && arr.length() > 0) {
+            return parsePodSummary(arr.getJSONObject(0))
+        }
+        return LivePodStatus(podId, name, 0, emptyList(), emptyList(), false)
+    }
+
+    fun stopPod(podId: String) {
+        val resp = sendRpc(JSONObject().put("op", "stop_pod").put("pod_id", podId))
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "stop_pod failed"))
+        }
+    }
+
+    fun listPods(): List<LivePodStatus> {
+        val resp = sendRpc(JSONObject().put("op", "list_pods"))
+        if (resp.optString("status") != "ok") return emptyList()
+        val arr = resp.optJSONArray("pods") ?: JSONArray()
+        return (0 until arr.length()).map { i -> parsePodSummary(arr.getJSONObject(i)) }
+    }
+
+    private fun parsePodSummary(o: JSONObject): LivePodStatus {
+        val mArr = o.optJSONArray("member_ids") ?: JSONArray()
+        val hArr = o.optJSONArray("service_hosts") ?: JSONArray()
+        return LivePodStatus(
+            podId = o.getString("pod_id"),
+            name = o.optString("name", o.getString("pod_id")),
+            holderPid = o.optInt("holder_pid", 0),
+            memberIds = (0 until mArr.length()).map { mArr.getInt(it) },
+            serviceHosts = (0 until hArr.length()).map { hArr.optString(it, "") }.filter { it.isNotEmpty() },
+            tunActive = o.optBoolean("tun_active", false),
+        )
     }
 
     fun formatExt4(imagePath: String, label: String) {
@@ -454,6 +546,8 @@ class DaemonClient(
         proxyUrl: String?,
         vaultMgr: VaultManager,
         resolvedEnv: List<String> = cfg.env,
+        netRelaySockPath: String? = null,
+        netRelayToken: String? = null,
     ) {
         val portsArr = JSONArray()
         for (p in cfg.ports) {
@@ -486,6 +580,22 @@ class DaemonClient(
             .put("volumes", volsArr)
             .put("oci_uid_base", cfg.ociUidBase)
             .put("restart_policy", cfg.restartPolicy)
+        if (!cfg.podId.isNullOrBlank()) {
+            ociObj.put("pod_id", cfg.podId)
+        }
+        if (!cfg.serviceName.isNullOrBlank()) {
+            ociObj.put("service_name", cfg.serviceName)
+        }
+        cfg.healthcheck?.let { hc ->
+            val hcObj = JSONObject()
+                .put("test_cmd", JSONArray(hc.testCmd))
+                .put("interval_secs", hc.intervalSecs)
+                .put("timeout_secs", hc.timeoutSecs)
+                .put("start_period_secs", hc.startPeriodSecs)
+                .put("retries", hc.retries)
+            if (hc.tcpPort != null) hcObj.put("tcp_port", hc.tcpPort)
+            ociObj.put("healthcheck", hcObj)
+        }
 
         val req = JSONObject()
             .put("op", "start_instance")
@@ -507,6 +617,10 @@ class DaemonClient(
         if (!proxyUrl.isNullOrBlank()) {
             req.put("proxy_url", proxyUrl)
         }
+        if (!netRelaySockPath.isNullOrBlank() && !netRelayToken.isNullOrBlank()) {
+            req.put("net_relay_sock_path", netRelaySockPath)
+            req.put("net_relay_token", netRelayToken)
+        }
         val resp = sendRpc(req)
         if (resp.optString("status") != "ok") {
             throw IOException(resp.optString("message", "start_instance (OCI) failed"))
@@ -521,6 +635,7 @@ class DaemonClient(
         driverOverlayDir: String? = null,
         sudoToken: String? = null,
         proxyUrl: String? = null,
+        ociCtlToken: String? = null,
     ) {
         val req = JSONObject()
             .put("op", "start_instance")
@@ -533,6 +648,7 @@ class DaemonClient(
             .put("sudo_policy", cfg.sudoPolicy)
             .put("power_profile", cfg.powerProfile)
             .put("enable_systemd", cfg.enableSystemd)
+            .put("enable_oci_ctl", cfg.enableOciCtl && !ociCtlToken.isNullOrBlank())
             .put("app_dns_port", dnsPort)
             .put("helper_bin_dir", context.applicationInfo.nativeLibraryDir)
         if (cfg.hasCheckpoint) {
@@ -549,6 +665,9 @@ class DaemonClient(
         }
         if (!proxyUrl.isNullOrBlank()) {
             req.put("proxy_url", proxyUrl)
+        }
+        if (cfg.enableOciCtl && !ociCtlToken.isNullOrBlank()) {
+            req.put("oci_ctl_token", ociCtlToken)
         }
         val resp = sendRpc(req)
         if (resp.optString("status") != "ok") {

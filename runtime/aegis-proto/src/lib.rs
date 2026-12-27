@@ -125,6 +125,59 @@ pub struct OciLayerSpec {
     pub blob_path: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OciHealthStatus {
+    Starting,
+    Healthy,
+    Unhealthy,
+}
+
+fn default_hc_interval() -> u32 {
+    30
+}
+fn default_hc_timeout() -> u32 {
+    10
+}
+fn default_hc_retries() -> u32 {
+    3
+}
+
+/// M5a (v1.2a): Unified OCI/Compose healthcheck specification (command probe OR TCP port dial).
+/// Healthcheck ONLY reports status (`Starting`/`Healthy`/`Unhealthy`) and gates `depends_on: service_healthy`;
+/// it NEVER auto-kills unhealthy containers!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OciHealthCheckSpec {
+    /// Bounded command probe executed inside the container (empty when using `tcp_port`).
+    #[serde(default)]
+    pub test_cmd: Vec<String>,
+    /// Optional TCP port inside container `127.0.0.1:<port>` (used when `test_cmd` is empty).
+    #[serde(default)]
+    pub tcp_port: Option<u16>,
+    /// Seconds between health probes (clamped 5..=300, default 30).
+    #[serde(default = "default_hc_interval")]
+    pub interval_secs: u32,
+    /// Per-probe execution/dial timeout in seconds (clamped 1..=60, default 10).
+    #[serde(default = "default_hc_timeout")]
+    pub timeout_secs: u32,
+    /// Startup grace period in seconds during which failures keep status `Starting` (0..=600, default 0).
+    #[serde(default)]
+    pub start_period_secs: u32,
+    /// Consecutive failures before transitioning to `Unhealthy` (1..=20, default 3).
+    #[serde(default = "default_hc_retries")]
+    pub retries: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PodSummary {
+    pub pod_id: String,
+    pub name: String,
+    pub holder_pid: i32,
+    pub member_ids: Vec<u32>,
+    pub service_hosts: Vec<String>,
+    pub tun_active: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OciRunSpec {
     #[serde(default)]
@@ -149,6 +202,15 @@ pub struct OciRunSpec {
     /// M4.5 (v1.1.x): automatic restart policy enforced inside `aegisd` with backoff + circuit breaker.
     #[serde(default)]
     pub restart_policy: OciRestartPolicy,
+    /// M5a (v1.2a): optional explicit Opt-In Pod ID whose shared `pod_net_fd` this container joins.
+    #[serde(default)]
+    pub pod_id: Option<String>,
+    /// M5a (v1.2a): optional Compose service hostname registered inside the Pod's `127.0.53.1:53` DNS -> `127.0.0.1`.
+    #[serde(default)]
+    pub service_name: Option<String>,
+    /// M5a (v1.2a): optional unified OCI / Compose healthcheck configuration.
+    #[serde(default)]
+    pub healthcheck: Option<OciHealthCheckSpec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -233,6 +295,8 @@ pub struct ProbeReport {
     pub has_pid_ns: bool,
     pub has_ipc_ns: bool,
     pub has_net_ns: bool,
+    #[serde(default)]
+    pub has_netns_tun: bool,
     pub has_user_ns: bool,
     pub has_sysvipc: bool,
     pub has_seccomp_unotify: bool,
@@ -295,6 +359,18 @@ pub struct InstanceSummary {
     pub oci_restart_count: u32,
     #[serde(default)]
     pub oci_crash_loop: bool,
+    #[serde(default)]
+    pub oci_pod_id: Option<String>,
+    #[serde(default)]
+    pub oci_service_name: Option<String>,
+    #[serde(default)]
+    pub oci_tun_active: bool,
+    #[serde(default)]
+    pub oci_health_status: Option<OciHealthStatus>,
+    #[serde(default)]
+    pub oci_health_failing_streak: u32,
+    #[serde(default)]
+    pub oci_ctl_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -354,6 +430,18 @@ pub struct StartInstanceParams {
     /// M4 (v1.1): optional Hardened Native OCI container specification (`LaneBOciService` + `CLONE_NEWNET` + Named Volumes)
     #[serde(default)]
     pub oci: Option<OciRunSpec>,
+    /// M5a (v1.2a): optional App-owned `0700` reverse-connect `AF_UNIX` net relay socket path for `smoltcp` `tun0` outbound.
+    #[serde(default)]
+    pub net_relay_sock_path: Option<String>,
+    /// M5a (v1.2a): 256-bit Keystore-derived mutual auth token for `net_relay_sock_path` (volatile-zeroized in daemon).
+    #[serde(default)]
+    pub net_relay_token: Option<String>,
+    /// M5a (v1.2a): strictly opt-in (default OFF) controlled `/run/aegis/host/oci-ctl.sock` CLI for desktop Linux instances.
+    #[serde(default)]
+    pub enable_oci_ctl: bool,
+    /// M5a (v1.2a): per-instance auth token for `oci-ctl.sock` (`AEGIS_OCI_CTL_TOKEN`, volatile-zeroized on stop).
+    #[serde(default)]
+    pub oci_ctl_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -484,6 +572,32 @@ pub enum ControlRequest {
         volume_name: String,
         volume_image_path: String,
     },
+    /// M5a (v1.2a): Create an explicit Opt-In Pod holding a shared `CLONE_NEWNET` (`pod_net_fd`) + Pod DNS + `tun0`.
+    CreatePod {
+        pod_id: String,
+        name: String,
+        #[serde(default)]
+        net_relay_sock_path: Option<String>,
+        #[serde(default)]
+        net_relay_token: Option<String>,
+        #[serde(default)]
+        proxy_url: Option<String>,
+        #[serde(default)]
+        app_dns_port: Option<u16>,
+    },
+    /// M5a (v1.2a): Stop an Opt-In Pod and all member containers cleanly.
+    StopPod {
+        pod_id: String,
+    },
+    /// M5a (v1.2a): List active Opt-In Pods.
+    ListPods,
+    /// M5a (v1.2a): Update daemon's active App `0700` reverse-connect `AF_UNIX` net relay endpoint (for App restart reconnect).
+    UpdateNetRelay {
+        #[serde(default)]
+        sock_path: Option<String>,
+        #[serde(default)]
+        token: Option<String>,
+    },
     ShutdownDaemon,
 }
 
@@ -501,6 +615,8 @@ pub enum ControlResponse {
         exec: Option<ExecResult>,
         #[serde(skip_serializing_if = "Option::is_none")]
         backup_manifest: Option<BackupManifest>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pods: Option<Vec<PodSummary>>,
     },
     Err {
         code: String,
@@ -529,6 +645,27 @@ pub struct SudoProxyRequest {
 pub struct SudoProxyResponse {
     pub ok: bool,
     pub exit_code: i32,
+    pub error: Option<String>,
+}
+
+/// M5a (v1.2a): Request sent from desktop-container `aegis-oci` CLI to `aegisd` over opt-in
+/// `/run/aegis/host/oci-ctl.sock`. Strictly allowlisted: `ps`, `inspect`, `health`, `logs`, `stop`, `restart`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OciCtlRequest {
+    pub token: String,
+    pub action: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub tail_lines: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OciCtlResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -621,5 +758,44 @@ mod tests {
         let spec_json = r#"{"oci_uid_base":61000}"#;
         let spec: OciRunSpec = serde_json::from_str(spec_json).unwrap();
         assert_eq!(spec.restart_policy, OciRestartPolicy::No);
+        assert!(spec.pod_id.is_none());
+        assert!(spec.service_name.is_none());
+        assert!(spec.healthcheck.is_none());
+    }
+
+    #[test]
+    fn oci_m5a_pod_healthcheck_and_ctl_serde_roundtrip() {
+        let hc: OciHealthCheckSpec = serde_json::from_str(r#"{"tcp_port":80}"#).unwrap();
+        assert_eq!(hc.tcp_port, Some(80));
+        assert_eq!(hc.interval_secs, 30);
+        assert_eq!(hc.timeout_secs, 10);
+        assert_eq!(hc.start_period_secs, 0);
+        assert_eq!(hc.retries, 3);
+
+        let req = ControlRequest::CreatePod {
+            pod_id: "stack_web".into(),
+            name: "Web Stack".into(),
+            net_relay_sock_path: Some("/data/user/0/com.aegisbox.app/cache/run/net_relay.sock".into()),
+            net_relay_token: None,
+            proxy_url: None,
+            app_dns_port: Some(5353),
+        };
+        let raw = serde_json::to_string(&req).unwrap();
+        assert!(raw.contains("\"op\":\"create_pod\""));
+        let dec: ControlRequest = serde_json::from_str(&raw).unwrap();
+        match dec {
+            ControlRequest::CreatePod { pod_id, .. } => assert_eq!(pod_id, "stack_web"),
+            _ => panic!("expected CreatePod"),
+        }
+
+        let ctl = OciCtlRequest {
+            token: "tok123".into(),
+            action: "ps".into(),
+            target: None,
+            tail_lines: None,
+        };
+        let ctl_raw = serde_json::to_string(&ctl).unwrap();
+        let ctl_dec: OciCtlRequest = serde_json::from_str(&ctl_raw).unwrap();
+        assert_eq!(ctl_dec.action, "ps");
     }
 }

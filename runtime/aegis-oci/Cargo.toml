@@ -1,0 +1,13 @@
+[package]
+name = "aegis-oci"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "aegis-oci"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+aegis-proto.workspace = true

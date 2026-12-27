@@ -39,6 +39,22 @@ data class InstanceConfig(
     val powerProfile: String = "balanced",
     val autoStart: Boolean = false,
     val enableSystemd: Boolean = false,
+    val enableOciCtl: Boolean = false,
+)
+
+data class OciHealthCheckConfig(
+    val testCmd: List<String> = emptyList(),
+    val tcpPort: Int? = null,
+    val intervalSecs: Int = 30,
+    val timeoutSecs: Int = 10,
+    val startPeriodSecs: Int = 0,
+    val retries: Int = 3,
+)
+
+data class OciPodRecord(
+    val podId: String,
+    val name: String,
+    val memberIds: List<Int> = emptyList(),
 )
 
 data class OciImageRecord(
@@ -54,6 +70,7 @@ data class OciImageRecord(
     val user: String,
     val exposedPorts: List<Int>,
     val totalBytes: Long,
+    val healthcheck: OciHealthCheckConfig? = null,
 )
 
 data class OciVolumeConfig(
@@ -96,6 +113,9 @@ data class OciContainerConfig(
     val restartPolicy: String = "no", // "no" | "on_failure" | "unless_stopped"
     val secretEnvKeys: List<String> = emptyList(), // values stored strictly in Keystore OciSecretStore!
     val manuallyStopped: Boolean = false, // Docker `unless-stopped` semantics across reboot
+    val podId: String? = null, // M5a explicit Opt-In Pod shared NetNS
+    val serviceName: String? = null, // M5a sibling DNS name inside Pod
+    val healthcheck: OciHealthCheckConfig? = null, // M5a unified OCI/Compose HEALTHCHECK
 )
 
 /**
@@ -177,6 +197,7 @@ class VaultManager(private val context: Context) {
     private val ociImagesFile: File = File(vaultRoot, "oci_images.json")
     private val ociVolumesFile: File = File(vaultRoot, "oci_volumes.json")
     private val ociContainersFile: File = File(vaultRoot, "oci_containers.json")
+    private val ociPodsFile: File = File(vaultRoot, "oci_pods.json")
     private val ociMirrorsFile: File = File(vaultRoot, "oci_mirrors.json")
     private val settingsFile: File = File(vaultRoot, "settings.json")
     private val bootGuardFile: File = File(vaultRoot, "boot_guard.json")
@@ -348,6 +369,7 @@ class VaultManager(private val context: Context) {
                     powerProfile = o.optString("powerProfile", "balanced"),
                     autoStart = o.optBoolean("autoStart", false),
                     enableSystemd = o.optBoolean("enableSystemd", false),
+                    enableOciCtl = o.optBoolean("enableOciCtl", false),
                 )
             }
         } catch (_: Exception) {
@@ -371,6 +393,7 @@ class VaultManager(private val context: Context) {
                     put("powerProfile", c.powerProfile)
                     put("autoStart", c.autoStart)
                     put("enableSystemd", c.enableSystemd)
+                    put("enableOciCtl", c.enableOciCtl)
                 }
             )
         }
@@ -409,6 +432,13 @@ class VaultManager(private val context: Context) {
     fun updateInstanceSystemd(id: Int, enableSystemd: Boolean) {
         val updated = listConfigs().map { cfg ->
             if (cfg.id == id) cfg.copy(enableSystemd = enableSystemd) else cfg
+        }
+        saveConfigs(updated)
+    }
+
+    fun updateInstanceOciCtl(id: Int, enableOciCtl: Boolean) {
+        val updated = listConfigs().map { cfg ->
+            if (cfg.id == id) cfg.copy(enableOciCtl = enableOciCtl) else cfg
         }
         saveConfigs(updated)
     }
@@ -665,6 +695,33 @@ class VaultManager(private val context: Context) {
         return (0 until arr.length()).map { arr.optInt(it) }
     }
 
+    private fun parseHealthCheckJson(o: JSONObject?): OciHealthCheckConfig? {
+        if (o == null) return null
+        val cmd = jsonArrayToStrings(o.optJSONArray("testCmd"))
+        val tcp = if (o.isNull("tcpPort")) null else o.optInt("tcpPort").takeIf { it in 1..65535 }
+        if (cmd.isEmpty() && tcp == null) return null
+        return OciHealthCheckConfig(
+            testCmd = cmd,
+            tcpPort = tcp,
+            intervalSecs = o.optInt("intervalSecs", 30).coerceIn(5, 300),
+            timeoutSecs = o.optInt("timeoutSecs", 10).coerceIn(1, 60),
+            startPeriodSecs = o.optInt("startPeriodSecs", 0).coerceIn(0, 600),
+            retries = o.optInt("retries", 3).coerceIn(1, 20),
+        )
+    }
+
+    private fun healthCheckToJson(hc: OciHealthCheckConfig?): JSONObject? {
+        if (hc == null) return null
+        return JSONObject().apply {
+            put("testCmd", JSONArray(hc.testCmd))
+            if (hc.tcpPort != null) put("tcpPort", hc.tcpPort) else put("tcpPort", JSONObject.NULL)
+            put("intervalSecs", hc.intervalSecs)
+            put("timeoutSecs", hc.timeoutSecs)
+            put("startPeriodSecs", hc.startPeriodSecs)
+            put("retries", hc.retries)
+        }
+    }
+
     fun listOciImages(): List<OciImageRecord> {
         if (!ociImagesFile.exists()) return emptyList()
         return runCatching {
@@ -684,6 +741,7 @@ class VaultManager(private val context: Context) {
                     user = o.optString("user", ""),
                     exposedPorts = jsonArrayToInts(o.optJSONArray("exposedPorts")),
                     totalBytes = o.optLong("totalBytes", 0L),
+                    healthcheck = parseHealthCheckJson(o.optJSONObject("healthcheck")),
                 )
             }
         }.getOrElse { emptyList() }
@@ -707,6 +765,7 @@ class VaultManager(private val context: Context) {
                     put("user", img.user)
                     put("exposedPorts", JSONArray(img.exposedPorts))
                     put("totalBytes", img.totalBytes)
+                    healthCheckToJson(img.healthcheck)?.let { put("healthcheck", it) }
                 }
             )
         }
@@ -839,6 +898,9 @@ class VaultManager(private val context: Context) {
                     restartPolicy = o.optString("restartPolicy", "no"),
                     secretEnvKeys = jsonArrayToStrings(o.optJSONArray("secretEnvKeys")),
                     manuallyStopped = o.optBoolean("manuallyStopped", false),
+                    podId = if (o.isNull("podId")) null else o.optString("podId").takeIf { it.isNotBlank() },
+                    serviceName = if (o.isNull("serviceName")) null else o.optString("serviceName").takeIf { it.isNotBlank() },
+                    healthcheck = parseHealthCheckJson(o.optJSONObject("healthcheck")),
                 )
             }
         }.getOrElse { emptyList() }
@@ -887,6 +949,9 @@ class VaultManager(private val context: Context) {
                     put("restartPolicy", c.restartPolicy)
                     put("secretEnvKeys", JSONArray(c.secretEnvKeys))
                     put("manuallyStopped", c.manuallyStopped)
+                    if (!c.podId.isNullOrBlank()) put("podId", c.podId)
+                    if (!c.serviceName.isNullOrBlank()) put("serviceName", c.serviceName)
+                    healthCheckToJson(c.healthcheck)?.let { put("healthcheck", it) }
                 }
             )
         }
@@ -910,6 +975,9 @@ class VaultManager(private val context: Context) {
         memoryLimitMb: Int = 512,
         powerProfile: String = "server",
         restartPolicy: String = "no",
+        podId: String? = null,
+        serviceName: String? = null,
+        healthcheck: OciHealthCheckConfig? = null,
     ): OciContainerConfig {
         val existing = listOciContainers()
         var nextId = maxOf(100, (existing.maxOfOrNull { it.id } ?: 99) + 1)
@@ -953,9 +1021,57 @@ class VaultManager(private val context: Context) {
             powerProfile = safePower,
             restartPolicy = safeRestart,
             secretEnvKeys = secretEnvKeys.distinct(),
+            podId = podId?.trim()?.takeIf { it.isNotEmpty() },
+            serviceName = serviceName?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
+            healthcheck = healthcheck ?: image.healthcheck,
         )
         saveOciContainers(existing + cfg)
         return cfg
+    }
+
+    fun listOciPods(): List<OciPodRecord> {
+        if (!ociPodsFile.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(ociPodsFile.readText())
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                OciPodRecord(
+                    podId = o.getString("podId"),
+                    name = o.optString("name", o.getString("podId")),
+                    memberIds = jsonArrayToInts(o.optJSONArray("memberIds")),
+                )
+            }
+        }.getOrElse { emptyList() }
+    }
+
+    @Synchronized
+    fun saveOrReplaceOciPod(record: OciPodRecord) {
+        val list = listOciPods().filterNot { it.podId == record.podId } + record
+        val arr = JSONArray()
+        for (p in list) {
+            arr.put(
+                JSONObject()
+                    .put("podId", p.podId)
+                    .put("name", p.name)
+                    .put("memberIds", JSONArray(p.memberIds))
+            )
+        }
+        atomicWriteText(ociPodsFile, arr.toString(2))
+    }
+
+    @Synchronized
+    fun deleteOciPod(podId: String) {
+        val list = listOciPods().filterNot { it.podId == podId }
+        val arr = JSONArray()
+        for (p in list) {
+            arr.put(
+                JSONObject()
+                    .put("podId", p.podId)
+                    .put("name", p.name)
+                    .put("memberIds", JSONArray(p.memberIds))
+            )
+        }
+        atomicWriteText(ociPodsFile, arr.toString(2))
     }
 
     @Synchronized
