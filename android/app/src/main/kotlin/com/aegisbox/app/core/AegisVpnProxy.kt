@@ -51,7 +51,10 @@ import java.util.concurrent.atomic.AtomicLong
  * 5. Bounded concurrency (max 64 simultaneous tunnels), idle tunnel timeout, and tracked socket
  *    teardown on `stop()` so `tunnelSlots` can never leak or deadlock.
  */
-class AegisVpnProxy(private val context: Context) {
+class AegisVpnProxy(
+    private val context: Context,
+    private val tokenManager: KeystoreTokenManager? = null,
+) {
     companion object {
         private const val PROXY_USER = "aegis"
         private const val MAX_CONCURRENT_TUNNELS = 64
@@ -106,9 +109,19 @@ class AegisVpnProxy(private val context: Context) {
     @Synchronized
     fun start(): Int {
         if (running.get() && boundPort > 0 && serverSocket?.isClosed == false) return boundPort
-        val rnd = ByteArray(16)
-        SecureRandom().nextBytes(rnd)
-        sessionPassword = rnd.joinToString("") { "%02x".format(it) }
+        // Derive a stable per-install 128-bit password from Android Keystore when available so
+        // surviving isolated_net_ns OCI containers seamlessly keep proxy auth across App restarts!
+        sessionPassword = if (tokenManager != null) {
+            val base = tokenManager.getOrCreateToken()
+            MessageDigest.getInstance("SHA-256")
+                .digest("$base:vpn_proxy".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+                .take(32)
+        } else {
+            val rnd = ByteArray(16)
+            SecureRandom().nextBytes(rnd)
+            rnd.joinToString("") { "%02x".format(it) }
+        }
 
         // Explicitly bind IPv4 127.0.0.1 (InetAddress.getLoopbackAddress() returns IPv6 ::1 on Android 13+ ART!)
         val ipv4Loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))

@@ -1829,9 +1829,9 @@ mod runner {
             let busy_rejected = matches!(&r_vol_busy_fmt, ControlResponse::Err { code, .. } if code == "VOLUME_BUSY")
                 && matches!(&r_vol_busy_start, ControlResponse::Err { message, .. } if message.contains("VOLUME_BUSY"));
 
-            // Stop container #101 -> lock releases -> container #102 MUST mount `m4_vol` cleanly and read PERSIST_VOL_OK!
+            // Stop container #101 -> ZERO sleep -> container #102 MUST immediately bind SAME host_port 18088
+            // (verifies M4-A2-P1-1 synchronous OciNetBridge::stop()!) AND mount `m4_vol` cleanly!
             let _ = client.rpc(&ControlRequest::StopInstance { id: 101 });
-            thread::sleep(Duration::from_millis(200));
             let s_oci2 = client
                 .rpc(&ControlRequest::StartInstance(StartInstanceParams {
                     id: 102,
@@ -1858,7 +1858,10 @@ mod runner {
                         working_dir: "/".into(),
                         user: "0".into(),
                         network_mode: OciNetworkMode::IsolatedNetNs,
-                        ports: Vec::new(),
+                        ports: vec![OciPortMapping {
+                            host_port: 18088,
+                            container_port: 8080,
+                        }],
                         volumes: vec![OciVolumeMount {
                             volume_name: "m4_vol".into(),
                             volume_image_path: vol_path.clone(),
@@ -1876,14 +1879,15 @@ mod runner {
                     stdout: String::new(),
                     stderr: String::new(),
                 });
+            // Plant symlink volume traps `/evil_vol -> /etc` (leaf) and `/evil_proc -> /proc` (intermediate)
+            // + poisoned `/etc/aegis-oci-idmap.json` for audit regression checks!
+            let _ = client.exec(
+                102,
+                true,
+                &shell_bin,
+                "ln -sf /etc /evil_vol; ln -sf /proc /evil_proc; printf '{\"uid_base\":1000,\"uid_max\":1099,\"uids\":{\"1000\":1000},\"gids\":{\"1000\":65533}}' > /etc/aegis-oci-idmap.json; sync",
+            );
             let _ = client.rpc(&ControlRequest::StopInstance { id: 102 });
-            let _ = fs::remove_file(&vol_path);
-            let _ = fs::remove_file(&base_blob);
-            let _ = fs::remove_file(&l1_tar);
-            let _ = fs::remove_file(&l2_tar);
-            if let Some(ob) = ov_blob_cleanup {
-                let _ = fs::remove_file(ob);
-            }
             assert_pass(
                 &mut results,
                 "M4-NamedVolumeSingleMountLock",
@@ -1897,6 +1901,163 @@ mod runner {
                     busy_rejected,
                     matches!(s_oci2, ControlResponse::Ok { .. }),
                     r_vol_read.stdout.trim()
+                ),
+            );
+
+            // Test 5 (Round 1 Audit Regression):
+            // - Symlink Named Volume redirect `/evil_vol -> /etc` MUST fail AND roll back volume lock (no VOLUME_BUSY leak!)
+            // - Unknown non-root Config.User MUST fail-closed (never escalate to UID 0!)
+            // - Poisoned `/etc/aegis-oci-idmap.json` with `1000:65533` MUST be ignored & remapped into safe `61xxx` block!
+            // - Auto-exiting OCI workload (exit 42) MUST remove stale leader_pid (exec fails) & allow immediate restart!
+            let (oci102_base, oci102_max) = oci_uid_block_for_instance(102);
+            let make_oci102_params = |user: &str, cmd: Vec<String>, vol_target: Option<&str>| StartInstanceParams {
+                id: 102,
+                name: "oci-rt-102-audit".into(),
+                image_path: oci_img1.clone(),
+                overlay_delta_path: None,
+                host_socket_dir: ct102_dir.clone(),
+                memory_limit_mb: Some(128),
+                enable_gpu_passthrough: false,
+                gpu_mode: GpuMode::Track3Software,
+                driver_overlay_dir: None,
+                app_dns_port: None,
+                helper_bin_dir: helper_dir.clone(),
+                audio_token: None,
+                sudo_policy: SudoPolicy::Disabled,
+                sudo_token: None,
+                proxy_url: None,
+                power_profile: PowerProfile::Balanced,
+                enable_systemd: false,
+                oci: Some(OciRunSpec {
+                    entrypoint: Vec::new(),
+                    cmd,
+                    env: Vec::new(),
+                    working_dir: "/".into(),
+                    user: user.into(),
+                    network_mode: OciNetworkMode::IsolatedNetNs,
+                    ports: Vec::new(),
+                    volumes: vol_target
+                        .map(|t| {
+                            vec![OciVolumeMount {
+                                volume_name: "m4_vol".into(),
+                                volume_image_path: vol_path.clone(),
+                                target_path: t.into(),
+                                read_only: false,
+                            }]
+                        })
+                        .unwrap_or_default(),
+                    oci_uid_base: oci102_base,
+                }),
+            };
+
+            let r_sym_vol_leaf = client
+                .rpc(&ControlRequest::StartInstance(make_oci102_params(
+                    "0",
+                    vec![shell_bin.clone(), "-c".into(), "sleep 10".into()],
+                    Some("/evil_vol"),
+                )))
+                .expect("symlink leaf vol test");
+            let r_sym_vol_parent = client
+                .rpc(&ControlRequest::StartInstance(make_oci102_params(
+                    "0",
+                    vec![shell_bin.clone(), "-c".into(), "sleep 10".into()],
+                    Some("/evil_proc/sub"),
+                )))
+                .expect("symlink parent vol test");
+            let sym_vol_blocked = matches!(r_sym_vol_leaf, ControlResponse::Err { .. })
+                && matches!(r_sym_vol_parent, ControlResponse::Err { .. });
+
+            let r_unknown_user = client
+                .rpc(&ControlRequest::StartInstance(make_oci102_params(
+                    "nonexistent_nonroot",
+                    vec![shell_bin.clone(), "-c".into(), "id".into()],
+                    Some("/data"),
+                )))
+                .expect("unknown user test");
+            let unknown_user_blocked = matches!(r_unknown_user, ControlResponse::Err { .. });
+
+            // Poisoned idmap (`1000 -> 1000:65533`) MUST NOT grant UID 1000 or GID 65533;
+            // and m4_vol MUST still be unlocked after the two failed starts above!
+            let r_poison = client
+                .rpc(&ControlRequest::StartInstance(make_oci102_params(
+                    "1000:1000",
+                    vec![
+                        shell_bin.clone(),
+                        "-c".into(),
+                        "grep -E '^(Uid|Gid|Groups):' /proc/self/status; exit 42".into(),
+                    ],
+                    Some("/data"),
+                )))
+                .expect("poisoned idmap test");
+            let poison_started = matches!(r_poison, ControlResponse::Ok { .. });
+            thread::sleep(Duration::from_millis(600));
+            let poison_log = fs::read_to_string(format!("{ct102_dir}/oci.log")).unwrap_or_default();
+            let uid_line = poison_log.lines().find(|l| l.starts_with("Uid:")).unwrap_or("");
+            let gid_line = poison_log.lines().find(|l| l.starts_with("Gid:")).unwrap_or("");
+            let parsed_uid = uid_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let parsed_gid = gid_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let poison_safe = parsed_uid >= oci102_base
+                && parsed_uid <= oci102_max
+                && parsed_gid >= oci102_base
+                && parsed_gid <= oci102_max
+                && parsed_uid != 1000
+                && parsed_gid != 65533;
+
+            // After exit 42, exec MUST fail (stale leader_pid removed), list reports exit 42, and restart succeeds!
+            let r_exec_exited = client
+                .rpc(&ControlRequest::ExecCommand {
+                    id: 102,
+                    lane_b: false,
+                    argv: vec![shell_bin.clone(), "-c".into(), "true".into()],
+                    cwd: Some("/".into()),
+                })
+                .expect("exec exited oci");
+            let exec_rejected_after_exit = matches!(r_exec_exited, ControlResponse::Err { .. });
+            let list_after_exit = client.rpc(&ControlRequest::ListInstances).expect("list after exit");
+            let exit_42_recorded = match &list_after_exit {
+                ControlResponse::Ok { instances: Some(v), .. } => v
+                    .iter()
+                    .any(|i| i.id == 102 && i.state == aegis_proto::InstanceState::Stopped && i.oci_exit_code == Some(42)),
+                _ => false,
+            };
+            let r_restart = client
+                .rpc(&ControlRequest::StartInstance(make_oci102_params(
+                    "0",
+                    vec![shell_bin.clone(), "-c".into(), "sleep 10".into()],
+                    Some("/data"),
+                )))
+                .expect("restart after auto-exit");
+            let restart_ok = matches!(r_restart, ControlResponse::Ok { .. });
+            let _ = client.rpc(&ControlRequest::StopInstance { id: 102 });
+
+            let _ = fs::remove_file(&vol_path);
+            let _ = fs::remove_file(&base_blob);
+            let _ = fs::remove_file(&l1_tar);
+            let _ = fs::remove_file(&l2_tar);
+            if let Some(ob) = ov_blob_cleanup {
+                let _ = fs::remove_file(ob);
+            }
+
+            assert_pass(
+                &mut results,
+                "M4-AuditHardeningRegression",
+                sym_vol_blocked
+                    && unknown_user_blocked
+                    && poison_started
+                    && poison_safe
+                    && exec_rejected_after_exit
+                    && exit_42_recorded
+                    && restart_ok,
+                format!(
+                    "sym_vol_blk={sym_vol_blocked} unk_user_blk={unknown_user_blocked} poison_uid={parsed_uid}:{parsed_gid} (safe={poison_safe}) exec_exited_blk={exec_rejected_after_exit} exit42={exit_42_recorded} restart_ok={restart_ok}"
                 ),
             );
         }

@@ -20,7 +20,8 @@
 //!    `SelinuxRestoreGuard` around `waitpid()`.
 
 use aegis_proto::{
-    is_valid_oci_uid_block, OciLayerSpec, AID_INET_GID, NOBODY_UID_GID, OCI_UID_BLOCK_SIZE,
+    is_allowed_oci_gid, is_allowed_oci_uid, is_valid_oci_uid_block, OciLayerSpec, AID_INET_GID,
+    NOBODY_UID_GID, OCI_UID_BLOCK_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -423,11 +424,17 @@ pub(crate) fn apply_single_oci_tar_stream<R: Read>(
                 Some(p) if !p.as_os_str().is_empty() => resolve_confined_dest(dest_root, p)?,
                 _ => dest_root.to_path_buf(),
             };
-            if let Ok(entries) = fs::read_dir(&parent_dir) {
-                for child in entries.flatten() {
-                    let cp = child.path();
-                    if !created_in_layer.contains(&cp) {
-                        remove_existing_target(&cp)?;
+            // Verify parent_dir is a real directory (not a terminal symlink!) before reading/clearing
+            if fs::symlink_metadata(&parent_dir)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
+                if let Ok(entries) = fs::read_dir(&parent_dir) {
+                    for child in entries.flatten() {
+                        let cp = child.path();
+                        if !created_in_layer.contains(&cp) {
+                            remove_existing_target(&cp)?;
+                        }
                     }
                 }
             }
@@ -464,6 +471,17 @@ pub(crate) fn apply_single_oci_tar_stream<R: Read>(
             if !parent.exists() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("mkdir parent {}: {e}", parent.display()))?;
+            }
+            // Record all ancestor directories inside dest_root so a later `.wh..wh..opq` in the
+            // same layer never removes implicitly-created subdirectories containing same-layer files!
+            let mut anc = parent.to_path_buf();
+            while anc.starts_with(dest_root) && anc != dest_root {
+                if !created_in_layer.insert(anc.clone()) {
+                    break;
+                }
+                if !anc.pop() {
+                    break;
+                }
             }
         }
 
@@ -724,15 +742,36 @@ pub(crate) fn rewrite_passwd_and_group(
 }
 
 /// Resolve an OCI `Config.User` string (e.g. `""`, `"0"`, `"root"`, `"nginx"`, `"1000:1000"`, `"redis:redis"`)
-/// inside an already-`pivot_root`'d OCI container root into `(uid, gid)` guaranteed to pass the
-/// `LaneBOciService` UID/GID fence!
-pub fn resolve_oci_user_in_root(user_spec: &str, uid_base: u32, uid_max: u32) -> (u32, u32) {
+/// inside `root` (normally `"/"` after `pivot_root`) into `(uid, gid)` strictly confined to
+/// `{0, 65534, [uid_base..=uid_max]}` (and `3003` for GID only).
+///
+/// Hardened against `M4-P0-2`:
+/// 1. Treats container-writable `/etc/aegis-oci-idmap.json` as UNTRUSTED: overwrites `uid_base`/`uid_max`
+///    with the authoritative daemon parameters and strips any poisoned entry outside the safe allowlist.
+/// 2. Fail-Closed (`Err`) if an explicit non-root username or group name cannot be found in `/etc/passwd`
+///    or `/etc/group` (NEVER fail-open to `UID 0`!).
+/// 3. Double-asserts `is_allowed_oci_uid` & `is_allowed_oci_gid` on the final returned tuple.
+pub fn resolve_oci_user_in_dir(
+    root: &Path,
+    user_spec: &str,
+    uid_base: u32,
+    uid_max: u32,
+) -> Result<(u32, u32), String> {
+    if !is_valid_oci_uid_block(uid_base, uid_max) {
+        return Err(format!("invalid authoritative OCI UID block {uid_base}..={uid_max}"));
+    }
     let trimmed = user_spec.trim();
-    if trimmed.is_empty() || trimmed == "0" || trimmed == "root" || trimmed == "0:0" || trimmed == "root:root" {
-        return (0, 0);
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed == "root"
+        || trimmed == "0:0"
+        || trimmed == "root:root"
+    {
+        return Ok((0, 0));
     }
 
-    let remapper: OciIdRemapper = fs::read_to_string("/etc/aegis-oci-idmap.json")
+    // Deserialize untrusted /etc/aegis-oci-idmap.json and sanitize strictly against daemon's [uid_base..=uid_max]!
+    let mut remapper: OciIdRemapper = fs::read_to_string(root.join("etc/aegis-oci-idmap.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| OciIdRemapper {
@@ -741,59 +780,97 @@ pub fn resolve_oci_user_in_root(user_spec: &str, uid_base: u32, uid_max: u32) ->
             uids: HashMap::new(),
             gids: HashMap::new(),
         });
+    remapper.uid_base = uid_base;
+    remapper.uid_max = uid_max;
+    remapper
+        .uids
+        .retain(|_, &mut v| is_allowed_oci_uid(v, uid_base, uid_max));
+    remapper
+        .gids
+        .retain(|_, &mut v| is_allowed_oci_gid(v, uid_base, uid_max));
 
     let (user_part, group_part) = match trimmed.split_once(':') {
         Some((u, g)) => (u.trim(), Some(g.trim())),
         None => (trimmed, None),
     };
 
-    let mut resolved_uid: u32 = 0;
-    let mut default_gid: u32 = 0;
-
-    if let Ok(num_uid) = user_part.parse::<u32>() {
-        resolved_uid = remapper.lookup_or_deterministic_uid(num_uid);
-        default_gid = remapper.lookup_or_deterministic_gid(num_uid);
-    } else if !user_part.is_empty() {
-        if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
-            for line in passwd.lines() {
-                let parts: Vec<&str> = line.split(':').collect();
-                if parts.len() >= 4 && parts[0] == user_part {
-                    if let Ok(u) = parts[2].parse::<u32>() {
-                        resolved_uid = remapper.lookup_or_deterministic_uid(u);
-                    }
-                    if let Ok(g) = parts[3].parse::<u32>() {
-                        default_gid = remapper.lookup_or_deterministic_gid(g);
-                    }
-                    break;
-                }
+    let (resolved_uid, default_gid) = if user_part.is_empty() || user_part == "0" || user_part == "root" {
+        (0u32, 0u32)
+    } else if let Ok(num_uid) = user_part.parse::<u32>() {
+        (
+            remapper.lookup_or_deterministic_uid(num_uid),
+            remapper.lookup_or_deterministic_gid(num_uid),
+        )
+    } else {
+        let passwd = fs::read_to_string(root.join("etc/passwd"))
+            .map_err(|e| format!("fail-closed: cannot resolve OCI user '{user_part}' (/etc/passwd unreadable: {e})"))?;
+        let mut found: Option<(u32, u32)> = None;
+        for line in passwd.lines() {
+            let parts: Vec<&str> = line.split(':').collect();
+            if parts.len() >= 4 && parts[0] == user_part {
+                let u = parts[2]
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid UID in /etc/passwd for '{user_part}'"))?;
+                let g = parts[3]
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid GID in /etc/passwd for '{user_part}'"))?;
+                found = Some((
+                    remapper.lookup_or_deterministic_uid(u),
+                    remapper.lookup_or_deterministic_gid(g),
+                ));
+                break;
             }
         }
-    }
+        found.ok_or_else(|| {
+            format!("fail-closed: OCI user '{user_part}' not found in /etc/passwd (refusing fallback to UID 0)")
+        })?
+    };
 
     let resolved_gid = match group_part {
         Some(g_str) if !g_str.is_empty() => {
-            if let Ok(num_gid) = g_str.parse::<u32>() {
+            if g_str == "0" || g_str == "root" {
+                0u32
+            } else if let Ok(num_gid) = g_str.parse::<u32>() {
                 remapper.lookup_or_deterministic_gid(num_gid)
             } else {
-                let mut found = default_gid;
-                if let Ok(group) = fs::read_to_string("/etc/group") {
-                    for line in group.lines() {
-                        let parts: Vec<&str> = line.split(':').collect();
-                        if parts.len() >= 3 && parts[0] == g_str {
-                            if let Ok(g) = parts[2].parse::<u32>() {
-                                found = remapper.lookup_or_deterministic_gid(g);
-                            }
-                            break;
-                        }
+                let group = fs::read_to_string(root.join("etc/group"))
+                    .map_err(|e| format!("fail-closed: cannot resolve OCI group '{g_str}' (/etc/group unreadable: {e})"))?;
+                let mut found: Option<u32> = None;
+                for line in group.lines() {
+                    let parts: Vec<&str> = line.split(':').collect();
+                    if parts.len() >= 3 && parts[0] == g_str {
+                        let g = parts[2]
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid GID in /etc/group for '{g_str}'"))?;
+                        found = Some(remapper.lookup_or_deterministic_gid(g));
+                        break;
                     }
                 }
-                found
+                found.ok_or_else(|| {
+                    format!("fail-closed: OCI group '{g_str}' not found in /etc/group")
+                })?
             }
         }
         _ => default_gid,
     };
 
-    (resolved_uid, resolved_gid)
+    if !is_allowed_oci_uid(resolved_uid, uid_base, uid_max)
+        || !is_allowed_oci_gid(resolved_gid, uid_base, uid_max)
+    {
+        return Err(format!(
+            "fail-closed: resolved OCI identity ({resolved_uid}:{resolved_gid}) violates safe block {uid_base}..={uid_max}"
+        ));
+    }
+
+    Ok((resolved_uid, resolved_gid))
+}
+
+pub fn resolve_oci_user_in_root(
+    user_spec: &str,
+    uid_base: u32,
+    uid_max: u32,
+) -> Result<(u32, u32), String> {
+    resolve_oci_user_in_dir(Path::new("/"), user_spec, uid_base, uid_max)
 }
 
 /// Apply an ordered list of verified OCI image layers into an ext4 rootfs image inside an isolated
@@ -1211,5 +1288,38 @@ mod tests {
         assert!(validate_volume_target_path("/proc/self").is_err());
         assert!(validate_volume_target_path("/run/aegis/host").is_err());
         assert!(validate_volume_target_path("/data/../etc").is_err());
+    }
+
+    #[test]
+    fn oci_user_resolution_resists_idmap_poisoning_and_fails_closed() {
+        let tmp = PathBuf::from(format!("/data/local/tmp/aegis_idmap_ut_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("etc")).unwrap();
+        // Simulate attacker poisoning /etc/aegis-oci-idmap.json inside container to target AID_SYSTEM (1000) & hidepid (65533)!
+        fs::write(
+            tmp.join("etc/aegis-oci-idmap.json"),
+            r#"{"uid_base":1000,"uid_max":1099,"uids":{"1000":1000},"gids":{"1000":65533}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("etc/passwd"),
+            "root:x:0:0:root:/root:/bin/sh\nappuser:x:1000:65533::/:/bin/sh\n",
+        )
+        .unwrap();
+
+        let (u, g) = resolve_oci_user_in_dir(&tmp, "1000:1000", 61200, 61299).unwrap();
+        assert!(u >= 61200 && u <= 61299, "poisoned UID 1000 escaped: {u}");
+        assert!(g >= 61200 && g <= 61299, "poisoned GID 65533 escaped: {g}");
+
+        let (u2, g2) = resolve_oci_user_in_dir(&tmp, "appuser", 61200, 61299).unwrap();
+        assert!(u2 >= 61200 && u2 <= 61299, "passwd UID 1000 escaped: {u2}");
+        assert!(g2 >= 61200 && g2 <= 61299, "passwd GID 65533 escaped: {g2}");
+
+        // Unknown non-root username MUST fail closed (never fall back to UID 0!)
+        assert!(resolve_oci_user_in_dir(&tmp, "nonroot", 61200, 61299).is_err());
+        assert!(resolve_oci_user_in_dir(&tmp, "1000:nonexistentgrp", 61200, 61299).is_err());
+        assert_eq!(resolve_oci_user_in_dir(&tmp, "", 61200, 61299).unwrap(), (0, 0));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

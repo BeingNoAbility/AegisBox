@@ -1271,9 +1271,12 @@ private fun TerminalTab(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val ptyUid = state.activePtyInstanceId?.let { id ->
+                state.liveStatuses[id]?.laneAUid ?: (60000 + id)
+            }
             Text(
                 text = if (state.activePtyInstanceId != null)
-                    "PTY Attached: Instance #${state.activePtyInstanceId} (Lane A UID ${60000 + state.activePtyInstanceId})"
+                    "PTY Attached: Instance #${state.activePtyInstanceId} (Lane A UID $ptyUid)"
                 else "No active PTY session",
                 color = CyanAccent,
                 fontSize = 12.sp,
@@ -1361,7 +1364,7 @@ private fun DiagnosticsTab(
     onResetBootBreaker: () -> Unit,
     onTracelessUninstall: () -> Unit,
 ) {
-    val runningId = state.liveStatuses.keys.firstOrNull()
+    val runningId = state.liveStatuses.values.firstOrNull { !it.isOci && it.state == "Running" }?.id
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1756,6 +1759,8 @@ private fun OciTab(
             }
         } else {
             items(state.ociVolumes, key = { "vol_${it.name}" }) { vol ->
+                val refs = state.ociContainers.filter { ct -> ct.volumes.any { it.volumeName == vol.name } }
+                val inUse = refs.isNotEmpty()
                 Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(12.dp)) {
                     Row(
                         modifier = Modifier
@@ -1765,9 +1770,18 @@ private fun OciTab(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text(vol.name, fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 14.sp)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(vol.name, fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 14.sp)
+                                if (inUse) {
+                                    StatusPill(text = "IN USE (${refs.size})", color = Amber)
+                                }
+                            }
                             Text(
-                                "Sparse ext4 ${vol.sizeGb}GB · Single-Writer flock Guard",
+                                "Sparse ext4 ${vol.sizeGb}GB · Single-Writer flock Guard" +
+                                    if (inUse) " · ${refs.joinToString(", ") { it.name }}" else "",
                                 color = TextSecondary,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.sp,
@@ -1775,10 +1789,10 @@ private fun OciTab(
                         }
                         OutlinedButton(
                             onClick = { onDeleteVolume(vol.name) },
-                            enabled = !state.busy,
+                            enabled = !state.busy && !inUse,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         ) {
-                            Text("Delete", color = Crimson, fontSize = 11.sp)
+                            Text("Delete", color = if (inUse) TextSecondary else Crimson, fontSize = 11.sp)
                         }
                     }
                 }
@@ -1911,6 +1925,7 @@ private fun RunOciContainerDialog(
     var selectedVol by remember { mutableStateOf("") }
     var volTarget by remember { mutableStateOf("/data") }
     var customCmd by remember { mutableStateOf("") }
+    var validationError by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2000,26 +2015,43 @@ private fun RunOciContainerDialog(
                     singleLine = true,
                     label = { Text("Optional Command Override (leave blank for image default)", fontSize = 11.sp) },
                 )
+                validationError?.let { err ->
+                    Text(err, color = Crimson, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    val ports = if (networkMode == "isolated_net_ns") {
-                        portSpec.split(',').mapNotNull { seg ->
-                            val parts = seg.trim().split(':')
-                            if (parts.size == 2) {
-                                val hp = parts[0].trim().toIntOrNull()
-                                val cp = parts[1].trim().toIntOrNull()
-                                if (hp != null && cp != null && hp >= 1024 && cp in 1..65535) {
-                                    OciPortConfig(hp, cp)
-                                } else null
-                            } else null
+                    val ports = mutableListOf<OciPortConfig>()
+                    if (networkMode == "isolated_net_ns" && portSpec.isNotBlank()) {
+                        val seenHostPorts = HashSet<Int>()
+                        for (rawSeg in portSpec.split(',')) {
+                            val seg = rawSeg.trim()
+                            if (seg.isEmpty()) continue
+                            val parts = seg.split(':')
+                            val hp = parts.getOrNull(0)?.trim()?.toIntOrNull()
+                            val cp = parts.getOrNull(1)?.trim()?.toIntOrNull()
+                            if (parts.size != 2 || hp == null || cp == null || hp !in 1024..65535 || cp !in 1..65535) {
+                                validationError = "Invalid port mapping '$seg' (use hostPort:containerPort with host 1024..65535, container 1..65535)"
+                                return@Button
+                            }
+                            if (!seenHostPorts.add(hp)) {
+                                validationError = "Duplicate host port $hp"
+                                return@Button
+                            }
+                            ports.add(OciPortConfig(hp, cp))
                         }
+                    }
+                    val vols = if (selectedVol.isNotEmpty()) {
+                        val t = volTarget.trim()
+                        if (!t.startsWith("/") || t == "/" || t.split('/').any { it == ".." }) {
+                            validationError = "Invalid volume mount target '$t' (must be absolute path like /data)"
+                            return@Button
+                        }
+                        listOf(OciVolumeMountConfig(selectedVol, t, false))
                     } else emptyList()
-                    val vols = if (selectedVol.isNotEmpty() && volTarget.startsWith("/")) {
-                        listOf(OciVolumeMountConfig(selectedVol, volTarget.trim(), false))
-                    } else emptyList()
+                    validationError = null
                     onRun(name, networkMode, ports, vols, customCmd, 2)
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),

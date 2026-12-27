@@ -720,7 +720,7 @@ class VaultManager(private val context: Context) {
             (img.layerDigests + img.configDigest).map { it.removePrefix("sha256:").lowercase() }
         }.toSet()
         ociBlobsDir.listFiles()?.forEach { f ->
-            if (f.isFile && f.name !in keepHexes) {
+            if (f.isFile && !f.name.endsWith(".part") && f.name !in keepHexes) {
                 runCatching { f.delete() }
             }
         }

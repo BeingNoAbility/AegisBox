@@ -41,19 +41,34 @@ class OciRegistryClient(private val vault: VaultManager) {
                 "application/vnd.docker.distribution.manifest.v2+json"
 
         private const val MAX_ARCHIVE_IMPORT_BYTES = 2L * 1024L * 1024L * 1024L // 2 GiB cap
+        private const val MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024 // 4 MiB cap for registry JSON
+        private const val MIN_FREE_SPACE_BYTES = 512L * 1024L * 1024L // 512 MiB reserve
+        private const val SPACE_CHECK_INTERVAL_BYTES = 16L * 1024L * 1024L
         private const val MAX_ARCHIVE_ENTRIES = 10_000
         private const val MAX_REDIRECTS = 6
+        private val VALID_REF_REGEX = Regex("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
+        private val VALID_REPO_SEG_REGEX = Regex("^[a-zA-Z0-9._-]+$")
 
         fun parseImageRef(raw: String): ParsedOciRef {
             val trimmed = raw.trim()
-            if (trimmed.isEmpty() || trimmed.any { it <= ' ' }) {
+            if (trimmed.isEmpty() || trimmed.any { it <= ' ' || it == '?' || it == '#' || it == '\\' }) {
                 throw IllegalArgumentException("Invalid OCI image reference: '$raw'")
             }
 
+            val isDigestRef: Boolean
             val (namePart, refPart) = if (trimmed.contains("@sha256:")) {
                 val idx = trimmed.indexOf("@sha256:")
-                trimmed.substring(0, idx) to trimmed.substring(idx + 1)
+                val beforeAt = trimmed.substring(0, idx)
+                val digest = trimmed.substring(idx + 1)
+                normalizeSha256(digest) // Validates exact sha256:<64hex>
+                // Support canonical pinned form `name:tag@sha256:<hex>` by stripping `:tag` before query!
+                val lastSlash = beforeAt.lastIndexOf('/')
+                val lastColon = beforeAt.lastIndexOf(':')
+                val strippedName = if (lastColon > lastSlash) beforeAt.substring(0, lastColon) else beforeAt
+                isDigestRef = true
+                strippedName to "sha256:${normalizeSha256(digest)}"
             } else {
+                isDigestRef = false
                 val lastSlash = trimmed.lastIndexOf('/')
                 val lastColon = trimmed.lastIndexOf(':')
                 if (lastColon > lastSlash) {
@@ -65,6 +80,9 @@ class OciRegistryClient(private val vault: VaultManager) {
 
             if (namePart.isEmpty() || refPart.isEmpty() || namePart.contains("..") || refPart.contains("..")) {
                 throw IllegalArgumentException("Unsafe OCI reference: '$raw'")
+            }
+            if (!isDigestRef && !VALID_REF_REGEX.matches(refPart)) {
+                throw IllegalArgumentException("Invalid OCI tag '$refPart' in '$raw'")
             }
 
             val parts = namePart.split('/')
@@ -83,15 +101,40 @@ class OciRegistryClient(private val vault: VaultManager) {
                 "registry-1.docker.io" to namePart
             }
 
-            if (registry.isEmpty() || repo.isEmpty() || registry.contains('@')) {
+            if (registry.isEmpty() || repo.isEmpty() || registry.contains('@') ||
+                repo.split('/').any { it.isEmpty() || !VALID_REPO_SEG_REGEX.matches(it) }
+            ) {
                 throw IllegalArgumentException("Malformed OCI registry or repository: '$raw'")
             }
+            val sep = if (isDigestRef) "@" else ":"
             val display = if (registry == "registry-1.docker.io") {
-                "${repo.removePrefix("library/")}:$refPart"
+                "${repo.removePrefix("library/")}$sep$refPart"
             } else {
-                "$registry/$repo:$refPart"
+                "$registry/$repo$sep$refPart"
             }
             return ParsedOciRef(registry, repo, refPart, display)
+        }
+
+        private fun effectivePort(u: URL): Int = when {
+            u.port > 0 -> u.port
+            u.defaultPort > 0 -> u.defaultPort
+            else -> 443
+        }
+
+        private fun readBoundedUtf8(inp: InputStream, maxBytes: Int = MAX_JSON_RESPONSE_BYTES): String {
+            val baos = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = inp.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw IllegalStateException("OCI JSON payload exceeds ${maxBytes / (1024 * 1024)} MiB safety cap")
+                }
+                baos.write(buf, 0, n)
+            }
+            return baos.toString(Charsets.UTF_8.name())
         }
 
         private fun normalizeSha256(digest: String): String {
@@ -122,6 +165,7 @@ class OciRegistryClient(private val vault: VaultManager) {
             throw SecurityException("Only HTTPS OCI registries are permitted: $urlStr")
         }
         val origHost = currentUrl.host.lowercase()
+        val origPort = effectivePort(currentUrl)
 
         for (hop in 0..MAX_REDIRECTS) {
             val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
@@ -130,7 +174,10 @@ class OciRegistryClient(private val vault: VaultManager) {
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "AegisBox-OCI/1.1")
                 if (accept != null) setRequestProperty("Accept", accept)
-                if (!bearerToken.isNullOrBlank() && currentUrl.host.lowercase() == origHost) {
+                if (!bearerToken.isNullOrBlank() &&
+                    currentUrl.host.lowercase() == origHost &&
+                    effectivePort(currentUrl) == origPort
+                ) {
                     setRequestProperty("Authorization", "Bearer $bearerToken")
                 }
             }
@@ -171,7 +218,7 @@ class OciRegistryClient(private val vault: VaultManager) {
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("Registry token auth failed: HTTP ${conn.responseCode}")
             }
-            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val body = conn.inputStream.use { readBoundedUtf8(it) }
             val json = JSONObject(body)
             return json.optString("token").ifBlank { json.optString("access_token") }
                 .ifBlank { throw IllegalStateException("Empty Bearer token returned by $realm") }
@@ -205,7 +252,7 @@ class OciRegistryClient(private val vault: VaultManager) {
                 val errBody = runCatching { conn.errorStream?.bufferedReader()?.readText()?.take(200) }.getOrNull().orEmpty()
                 throw IllegalStateException("Manifest fetch failed (HTTP ${conn.responseCode}): $errBody")
             }
-            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val text = conn.inputStream.use { readBoundedUtf8(it) }
             return JSONObject(text)
         } finally {
             conn.disconnect()
@@ -242,7 +289,7 @@ class OciRegistryClient(private val vault: VaultManager) {
             outFile.delete()
         }
 
-        if (vault.ociBlobsDir.usableSpace < 512L * 1024L * 1024L) {
+        if (vault.ociBlobsDir.usableSpace < MIN_FREE_SPACE_BYTES) {
             throw IllegalStateException("Insufficient free space on /data for OCI blob cache (< 512 MiB)")
         }
 
@@ -253,6 +300,9 @@ class OciRegistryClient(private val vault: VaultManager) {
                 ?: conn.getHeaderField("www-authenticate")
                 ?: ""
             conn.disconnect()
+            if (!wwwAuth.startsWith("Bearer ", ignoreCase = true)) {
+                throw IllegalStateException("Registry requires unsupported auth scheme for blob: $wwwAuth")
+            }
             val newTok = fetchBearerToken(wwwAuth)
             tokenHolder.clear()
             tokenHolder.add(newTok)
@@ -265,18 +315,31 @@ class OciRegistryClient(private val vault: VaultManager) {
                 throw IllegalStateException("Blob download failed for $label: HTTP ${conn.responseCode}")
             }
             val totalLen = conn.contentLengthLong
+            if (totalLen > MAX_ARCHIVE_IMPORT_BYTES) {
+                throw IllegalStateException("OCI blob $label exceeds 2 GiB safety cap")
+            }
             val md = MessageDigest.getInstance("SHA-256")
             val buf = ByteArray(65536)
             var got = 0L
+            var lastSpaceCheck = 0L
             var lastUiMs = 0L
             conn.inputStream.use { inp ->
                 tmpFile.outputStream().use { out ->
                     while (true) {
                         val n = inp.read(buf)
                         if (n <= 0) break
+                        got += n
+                        if (got > MAX_ARCHIVE_IMPORT_BYTES) {
+                            throw IllegalStateException("OCI blob $label exceeded 2 GiB safety cap during stream")
+                        }
+                        if (got - lastSpaceCheck >= SPACE_CHECK_INTERVAL_BYTES) {
+                            lastSpaceCheck = got
+                            if (vault.ociBlobsDir.usableSpace < MIN_FREE_SPACE_BYTES) {
+                                throw IllegalStateException("Aborted OCI pull: /data free space dropped below 512 MiB")
+                            }
+                        }
                         out.write(buf, 0, n)
                         md.update(buf, 0, n)
-                        got += n
                         val now = System.currentTimeMillis()
                         if (now - lastUiMs >= 350L) {
                             lastUiMs = now
@@ -338,6 +401,20 @@ class OciRegistryClient(private val vault: VaultManager) {
         return out.sorted().distinct()
     }
 
+    private fun validateConfigOsArch(configRoot: JSONObject, targetArch: String, label: String): String {
+        val imgOs = configRoot.optString("os", "").lowercase()
+        val imgArch = configRoot.optString("architecture", "").lowercase()
+        if (imgOs != "linux") {
+            throw IllegalStateException("Unsupported OCI OS '${imgOs.ifEmpty { "unknown" }}' for '$label' (expected linux)")
+        }
+        if (imgArch != targetArch) {
+            throw IllegalStateException(
+                "Architecture mismatch for '$label': image is linux/${imgArch.ifEmpty { "unknown" }}, device requires linux/$targetArch"
+            )
+        }
+        return imgArch
+    }
+
     /**
      * Pull an OCI / Docker v2 image over HTTPS into the deduplicated `vault/oci_cache/` store.
      */
@@ -377,7 +454,11 @@ class OciRegistryClient(private val vault: VaultManager) {
 
         val configDigest = manifest.getJSONObject("config").getString("digest")
         val configFile = downloadVerifiedBlob(parsed, configDigest, tokenHolder, "config", onProgress)
+        if (configFile.length() > MAX_JSON_RESPONSE_BYTES) {
+            throw IllegalStateException("OCI config blob exceeds 4 MiB safety cap")
+        }
         val configRoot = JSONObject(configFile.readText(Charsets.UTF_8))
+        val verifiedArch = validateConfigOsArch(configRoot, targetArch, parsed.canonicalName)
         val cfgObj = configRoot.optJSONObject("config")
 
         val layersArr = manifest.getJSONArray("layers")
@@ -403,7 +484,7 @@ class OciRegistryClient(private val vault: VaultManager) {
         val record = OciImageRecord(
             id = "img_${System.currentTimeMillis()}_${normalizeSha256(configDigest).take(8)}",
             reference = parsed.canonicalName,
-            arch = targetArch,
+            arch = verifiedArch,
             configDigest = "sha256:${normalizeSha256(configDigest)}",
             layerDigests = layerDigests,
             entrypoint = jsonStringList(cfgObj?.optJSONArray("Entrypoint")),
@@ -428,6 +509,9 @@ class OciRegistryClient(private val vault: VaultManager) {
         nameHint: String,
         onProgress: (String) -> Unit,
     ): OciImageRecord {
+        if (vault.ociBlobsDir.usableSpace < MIN_FREE_SPACE_BYTES) {
+            throw IllegalStateException("Insufficient free space on /data for OCI archive import (< 512 MiB)")
+        }
         val stageDir = File(vault.ociCacheRoot, "tmp_import_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
             onProgress("Unpacking OCI / docker-save archive via SAF...")
@@ -468,11 +552,19 @@ class OciRegistryClient(private val vault: VaultManager) {
         }
         val dst = File(vault.ociBlobsDir, actualHex)
         if (!dst.exists() || dst.length() != src.length()) {
-            val tmp = File(vault.ociBlobsDir, "$actualHex.part")
-            src.copyTo(tmp, overwrite = true)
-            if (!tmp.renameTo(dst)) {
-                tmp.copyTo(dst, overwrite = true)
-                tmp.delete()
+            // Same-filesystem atomic move eliminates 2x disk usage spike during archive import!
+            if (!src.renameTo(dst)) {
+                val tmp = File(vault.ociBlobsDir, "$actualHex.part")
+                try {
+                    src.copyTo(tmp, overwrite = true)
+                    if (!tmp.renameTo(dst)) {
+                        tmp.copyTo(dst, overwrite = true)
+                        tmp.delete()
+                    }
+                } catch (t: Throwable) {
+                    runCatching { tmp.delete() }
+                    throw t
+                }
             }
         }
         return "sha256:$actualHex" to dst.length()
@@ -497,16 +589,22 @@ class OciRegistryClient(private val vault: VaultManager) {
         nameHint: String,
         onProgress: (String) -> Unit,
     ): OciImageRecord {
+        if (manifestFile.length() > MAX_JSON_RESPONSE_BYTES) {
+            throw IllegalArgumentException("docker save manifest.json exceeds 4 MiB safety cap")
+        }
         val arr = JSONArray(manifestFile.readText(Charsets.UTF_8))
         if (arr.length() == 0) throw IllegalArgumentException("Empty docker save manifest.json")
         val item = arr.getJSONObject(0)
         val repoTag = item.optJSONArray("RepoTags")?.optString(0)?.takeIf { it.isNotBlank() }
             ?: nameHint.substringBeforeLast('.').ifBlank { "imported-oci:latest" }
         val cfgFile = safeResolveChild(stageDir, item.getString("Config"))
-        val (cfgDigest, cfgSize) = ingestFileAsBlob(cfgFile)
+        if (cfgFile.length() > MAX_JSON_RESPONSE_BYTES) {
+            throw IllegalArgumentException("docker save config JSON exceeds 4 MiB safety cap")
+        }
         val cfgRoot = JSONObject(cfgFile.readText(Charsets.UTF_8))
+        val verifiedArch = validateConfigOsArch(cfgRoot, ociArch(), repoTag)
         val cfgObj = cfgRoot.optJSONObject("config")
-        val arch = cfgRoot.optString("architecture", ociArch()).ifBlank { ociArch() }
+        val (cfgDigest, cfgSize) = ingestFileAsBlob(cfgFile)
 
         val layersArr = item.getJSONArray("Layers")
         val layerDigests = mutableListOf<String>()
@@ -523,7 +621,7 @@ class OciRegistryClient(private val vault: VaultManager) {
         return OciImageRecord(
             id = "img_${System.currentTimeMillis()}_${cfgDigest.removePrefix("sha256:").take(8)}",
             reference = repoTag,
-            arch = arch,
+            arch = verifiedArch,
             configDigest = cfgDigest,
             layerDigests = layerDigests,
             entrypoint = jsonStringList(cfgObj?.optJSONArray("Entrypoint")),
@@ -542,36 +640,70 @@ class OciRegistryClient(private val vault: VaultManager) {
         nameHint: String,
         onProgress: (String) -> Unit,
     ): OciImageRecord {
+        if (indexFile.length() > MAX_JSON_RESPONSE_BYTES) {
+            throw IllegalArgumentException("oci-archive index.json exceeds 4 MiB safety cap")
+        }
         val idx = JSONObject(indexFile.readText(Charsets.UTF_8))
         val manifests = idx.getJSONArray("manifests")
         if (manifests.length() == 0) throw IllegalArgumentException("Empty oci-archive index.json")
-        val first = manifests.getJSONObject(0)
+        val targetArch = ociArch()
+
+        // Prefer matching linux/<targetArch> descriptor if index.json lists multiple platforms directly
+        var first = manifests.getJSONObject(0)
+        for (i in 0 until manifests.length()) {
+            val m = manifests.getJSONObject(i)
+            val plat = m.optJSONObject("platform") ?: continue
+            if (plat.optString("os", "") == "linux" && plat.optString("architecture", "") == targetArch) {
+                first = m
+                break
+            }
+        }
         val refName = first.optJSONObject("annotations")?.optString("org.opencontainers.image.ref.name")
             ?.takeIf { it.isNotBlank() }
             ?: nameHint.substringBeforeLast('.').ifBlank { "oci-archive:latest" }
         val manifestHex = normalizeSha256(first.getString("digest"))
-        var manifestJson = JSONObject(safeResolveChild(stageDir, "blobs/sha256/$manifestHex").readText(Charsets.UTF_8))
+        val topManifestFile = safeResolveChild(stageDir, "blobs/sha256/$manifestHex")
+        if (topManifestFile.length() > MAX_JSON_RESPONSE_BYTES) {
+            throw IllegalArgumentException("oci-archive manifest exceeds 4 MiB safety cap")
+        }
+        var manifestJson = JSONObject(topManifestFile.readText(Charsets.UTF_8))
         if (manifestJson.has("manifests")) {
             val sub = manifestJson.getJSONArray("manifests")
-            val targetArch = ociArch()
             var pickHex: String? = null
             for (i in 0 until sub.length()) {
                 val m = sub.getJSONObject(i)
-                val arch = m.optJSONObject("platform")?.optString("architecture", "") ?: ""
-                if (arch == targetArch || pickHex == null) {
-                    pickHex = normalizeSha256(m.getString("digest"))
-                    if (arch == targetArch) break
+                val plat = m.optJSONObject("platform") ?: continue
+                val os = plat.optString("os", "")
+                val arch = plat.optString("architecture", "")
+                val variant = plat.optString("variant", "")
+                if (os == "linux" && arch == targetArch) {
+                    if (targetArch != "arm64" || variant.isEmpty() || variant == "v8") {
+                        pickHex = normalizeSha256(m.getString("digest"))
+                        break
+                    }
+                    if (pickHex == null) {
+                        pickHex = normalizeSha256(m.getString("digest"))
+                    }
                 }
             }
-            manifestJson = JSONObject(safeResolveChild(stageDir, "blobs/sha256/${pickHex!!}").readText(Charsets.UTF_8))
+            val chosenHex = pickHex
+                ?: throw IllegalStateException("OCI archive '$refName' contains no linux/$targetArch manifest")
+            val subFile = safeResolveChild(stageDir, "blobs/sha256/$chosenHex")
+            if (subFile.length() > MAX_JSON_RESPONSE_BYTES) {
+                throw IllegalArgumentException("oci-archive sub-manifest exceeds 4 MiB safety cap")
+            }
+            manifestJson = JSONObject(subFile.readText(Charsets.UTF_8))
         }
 
         val cfgHex = normalizeSha256(manifestJson.getJSONObject("config").getString("digest"))
         val cfgFile = safeResolveChild(stageDir, "blobs/sha256/$cfgHex")
-        val (cfgDigest, cfgSize) = ingestFileAsBlob(cfgFile, cfgHex)
+        if (cfgFile.length() > MAX_JSON_RESPONSE_BYTES) {
+            throw IllegalArgumentException("oci-archive config JSON exceeds 4 MiB safety cap")
+        }
         val cfgRoot = JSONObject(cfgFile.readText(Charsets.UTF_8))
+        val verifiedArch = validateConfigOsArch(cfgRoot, targetArch, refName)
         val cfgObj = cfgRoot.optJSONObject("config")
-        val arch = cfgRoot.optString("architecture", ociArch()).ifBlank { ociArch() }
+        val (cfgDigest, cfgSize) = ingestFileAsBlob(cfgFile, cfgHex)
 
         val layersArr = manifestJson.getJSONArray("layers")
         val layerDigests = mutableListOf<String>()
@@ -588,7 +720,7 @@ class OciRegistryClient(private val vault: VaultManager) {
         return OciImageRecord(
             id = "img_${System.currentTimeMillis()}_${cfgHex.take(8)}",
             reference = refName,
-            arch = arch,
+            arch = verifiedArch,
             configDigest = cfgDigest,
             layerDigests = layerDigests,
             entrypoint = jsonStringList(cfgObj?.optJSONArray("Entrypoint")),
@@ -603,14 +735,18 @@ class OciRegistryClient(private val vault: VaultManager) {
 
     /**
      * Minimal, zero-dependency streaming POSIX/USTAR/GNU-LongName/PAX tar reader for outer
-     * `docker save` / `oci-archive` bundles (ignores symlinks/devices; strictly confines paths).
+     * `docker save` / `oci-archive` bundles (ignores symlinks/devices; strictly confines paths
+     * and supports regular-file hardlinks within `destRoot` for multi-layer docker saves).
      */
     private fun extractMinimalTar(inp: InputStream, destRoot: File) {
         val hdr = ByteArray(512)
         val buf = ByteArray(65536)
         var entries = 0
         var totalBytes = 0L
+        var lastSpaceCheck = 0L
         var pendingLongName: String? = null
+        var pendingPaxSize: Long? = null
+        var pendingPaxLink: String? = null
         val destCanon = destRoot.canonicalFile
 
         fun readFully(target: ByteArray, len: Int): Boolean {
@@ -664,41 +800,59 @@ class OciRegistryClient(private val vault: VaultManager) {
                 throw IllegalArgumentException("Archive exceeds max $MAX_ARCHIVE_ENTRIES entries")
             }
             val typeFlag = hdr[156].toInt().toChar()
-            val size = parseOctal(hdr, 124, 12)
-            if (size < 0 || size > MAX_ARCHIVE_IMPORT_BYTES) {
-                throw IllegalArgumentException("Invalid archive entry size: $size")
+            val headerSize = parseOctal(hdr, 124, 12)
+            if (headerSize < 0 || headerSize > MAX_ARCHIVE_IMPORT_BYTES) {
+                throw IllegalArgumentException("Invalid archive entry size: $headerSize")
             }
-            val pad = ((512L - (size % 512L)) % 512L)
 
             if (typeFlag == 'L') {
                 // GNU LongName
-                val data = ByteArray(size.toInt().coerceAtMost(4096))
+                val pad = ((512L - (headerSize % 512L)) % 512L)
+                val data = ByteArray(headerSize.toInt().coerceAtMost(4096))
                 if (readFully(data, data.size)) {
                     pendingLongName = String(data, Charsets.UTF_8).trimEnd('\u0000')
                 }
-                if (size > data.size) skipFully(size - data.size)
+                if (headerSize > data.size) skipFully(headerSize - data.size)
                 skipFully(pad)
                 continue
             }
-            if (typeFlag == 'x' || typeFlag == 'g') {
-                // PAX extended header: extract `path=` if present
-                if (size <= 65536) {
-                    val data = ByteArray(size.toInt())
+            if (typeFlag == 'g') {
+                // Global PAX header: skip safely without clobbering per-entry path/size!
+                val pad = ((512L - (headerSize % 512L)) % 512L)
+                skipFully(headerSize + pad)
+                continue
+            }
+            if (typeFlag == 'x') {
+                // Per-entry PAX extended header: extract `path=`, `size=`, `linkpath=`
+                val pad = ((512L - (headerSize % 512L)) % 512L)
+                if (headerSize <= 65536) {
+                    val data = ByteArray(headerSize.toInt())
                     if (readFully(data, data.size)) {
                         val txt = String(data, Charsets.UTF_8)
                         for (line in txt.lines()) {
                             val sp = line.indexOf(' ')
-                            if (sp > 0 && line.substring(sp + 1).startsWith("path=")) {
-                                pendingLongName = line.substring(sp + 6)
+                            if (sp <= 0) continue
+                            val kv = line.substring(sp + 1)
+                            when {
+                                kv.startsWith("path=") -> pendingLongName = kv.substring(5)
+                                kv.startsWith("size=") -> pendingPaxSize = kv.substring(5).toLongOrNull()
+                                kv.startsWith("linkpath=") -> pendingPaxLink = kv.substring(9)
                             }
                         }
                     }
                 } else {
-                    skipFully(size)
+                    skipFully(headerSize)
                 }
                 skipFully(pad)
                 continue
             }
+
+            val size = pendingPaxSize ?: headerSize
+            pendingPaxSize = null
+            if (size < 0 || size > MAX_ARCHIVE_IMPORT_BYTES) {
+                throw IllegalArgumentException("Invalid PAX archive entry size: $size")
+            }
+            val pad = ((512L - (size % 512L)) % 512L)
 
             val rawName = pendingLongName ?: run {
                 val prefix = parseCString(hdr, 345, 155)
@@ -706,6 +860,37 @@ class OciRegistryClient(private val vault: VaultManager) {
                 if (prefix.isNotEmpty()) "$prefix/$name" else name
             }
             pendingLongName = null
+
+            val rawLink = pendingPaxLink ?: parseCString(hdr, 157, 100)
+            pendingPaxLink = null
+
+            if (typeFlag == '1') {
+                // Confined hardlink to an already-extracted regular file (used by older docker save deduplication)
+                val cleanRel = rawName.trimStart('/').removePrefix("./")
+                val cleanLink = rawLink.trimStart('/').removePrefix("./")
+                if (cleanRel.isEmpty() || cleanRel.split('/').any { it == ".." } ||
+                    cleanLink.isEmpty() || cleanLink.split('/').any { it == ".." }
+                ) {
+                    throw SecurityException("Tar-slip rejected in hardlink entry: $rawName -> $rawLink")
+                }
+                val outFile = File(destCanon, cleanRel).canonicalFile
+                val targetFile = File(destCanon, cleanLink).canonicalFile
+                if (!outFile.path.startsWith(destCanon.path + File.separator) ||
+                    !targetFile.path.startsWith(destCanon.path + File.separator)
+                ) {
+                    throw SecurityException("Archive hardlink escaped staging dir: $rawName -> $rawLink")
+                }
+                if (targetFile.isFile) {
+                    outFile.parentFile?.mkdirs()
+                    runCatching {
+                        android.system.Os.link(targetFile.path, outFile.path)
+                    }.onFailure {
+                        targetFile.copyTo(outFile, overwrite = true)
+                    }
+                }
+                skipFully(size + pad)
+                continue
+            }
 
             val isRegular = (typeFlag == '0' || typeFlag == '\u0000')
             if (!isRegular) {
@@ -734,6 +919,12 @@ class OciRegistryClient(private val vault: VaultManager) {
                     totalBytes += n
                     if (totalBytes > MAX_ARCHIVE_IMPORT_BYTES) {
                         throw IllegalArgumentException("Archive exceeded 2 GiB safety limit")
+                    }
+                    if (totalBytes - lastSpaceCheck >= SPACE_CHECK_INTERVAL_BYTES) {
+                        lastSpaceCheck = totalBytes
+                        if (vault.ociBlobsDir.usableSpace < MIN_FREE_SPACE_BYTES) {
+                            throw IllegalStateException("Aborted archive import: /data free space dropped below 512 MiB")
+                        }
                     }
                 }
             }

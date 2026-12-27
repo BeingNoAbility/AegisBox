@@ -7,31 +7,30 @@
 //! 3. **Linux socket netns affinity**: sockets created inside a single dedicated per-container
 //!    `setns(ct_net_fd, CLONE_NEWNET)` thread (`oci-netns-<id>`) permanently belong to the
 //!    container's network namespace even when served from regular host-netns `aegisd` threads!
-//! 4. Provides three bridged services inside the isolated netns:
-//!    - **`127.0.53.1:53` (UDP + TCP)**: forwards DNS queries to App's live `DnsResolver` port.
-//!    - **`127.0.53.2:<egress_port>` (TCP)**: forwards outbound HTTP/CONNECT/SOCKS5 traffic to
-//!      App's unprivileged `AegisVpnProxy` (`127.0.0.1:<app_proxy_port>`), giving OCI containers
-//!      automatic Android VPN + Wi-Fi/5G routing AND App-side anti-SSRF protection!
-//!    - **Published inbound ports (`-p 127.0.0.1:<host_port>:<container_port>`)**: binds strictly
-//!      on host `127.0.0.1` (`host_port >= 1024`) and dials `127.0.0.1:<container_port>` inside
-//!      the container's netns with bounded concurrency (max 64 connections per port)!
+//! 4. **Zero-race synchronous teardown (`M4-A2-P1-1`)**: a shared non-blocking `wake_pipe` wakes
+//!    every `poll()` listener instantaneously (`< 1ms`), and `OciNetBridge::stop()` joins all
+//!    host published-port listener threads before returning so immediate container restart NEVER
+//!    hits `EADDRINUSE`!
 
 use aegis_proto::{OciPortMapping, DNS_FORWARD_BIND_ADDR};
 use std::collections::HashSet;
 use std::ffi::CString;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::dns_fwd::build_servfail;
 
 const MAX_PUBLISHED_PORTS: usize = 32;
 const MAX_INFLIGHT_DNS_PER_CT: usize = 32;
 const MAX_CONNS_PER_PORT: usize = 64;
+const RELAY_POLL_TIMEOUT_SECS: u64 = 5;
+const RELAY_IDLE_TIMEOUT_SECS: u64 = 120;
 
 const SIOCGIFFLAGS: libc::c_ulong = 0x8913;
 const SIOCSIFFLAGS: libc::c_ulong = 0x8914;
@@ -147,11 +146,22 @@ fn try_acquire_conn_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Con
     }
 }
 
+/// Shared read-end FD wrapper for waking all `poll()` loops simultaneously on shutdown!
+struct WakeReadEnd(File);
+impl WakeReadEnd {
+    fn raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
 pub struct OciNetBridge {
     pub egress_port: u16,
     stop: Arc<AtomicBool>,
+    wake_wr: Mutex<Option<File>>,
     dial_tx: Mutex<Option<mpsc::Sender<NetNsCmd>>>,
     host_proxy_port: Arc<AtomicU16>,
+    port_threads: Mutex<Vec<JoinHandle<()>>>,
+    bg_threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl OciNetBridge {
@@ -184,15 +194,27 @@ impl OciNetBridge {
             }
         }
 
-        // Open container's network namespace FD in parent
+        // Open container's network namespace FD wrapped in RAII File (zero FD leak on any error!)
         let ns_path = CString::new(format!("/proc/{leader_pid}/ns/net")).unwrap();
-        let net_fd = unsafe { libc::open(ns_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if net_fd < 0 {
+        let net_raw = unsafe { libc::open(ns_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if net_raw < 0 {
             return Err(format!(
                 "open /proc/{leader_pid}/ns/net failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
+        let net_file = unsafe { File::from_raw_fd(net_raw) };
+
+        // Create wake pipe so stop() interrupts every poll() listener instantaneously (< 1ms!)
+        let mut wake_fds = [-1i32; 2];
+        if unsafe { libc::pipe2(wake_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(format!(
+                "pipe2 for OCI netns wake failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let wake_rd = Arc::new(WakeReadEnd(unsafe { File::from_raw_fd(wake_fds[0]) }));
+        let wake_wr = unsafe { File::from_raw_fd(wake_fds[1]) };
 
         // Bind ALL host-side published port listeners FIRST so port conflicts fail fast & cleanly!
         let mut host_listeners: Vec<(OciPortMapping, TcpListener)> = Vec::with_capacity(ports.len());
@@ -204,11 +226,13 @@ impl OciNetBridge {
                     host_listeners.push((p.clone(), l));
                 }
                 Err(e) => {
-                    unsafe { libc::close(net_fd); }
                     return Err(format!("bind host published port {bind_addr} failed: {e}"));
                 }
             }
         }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_dial = Arc::clone(&stop);
 
         // Spawn single dedicated thread that enters container's CLONE_NEWNET ONCE, binds container
         // DNS + egress sockets, sends them back, and serves DialContainer commands!
@@ -216,12 +240,12 @@ impl OciNetBridge {
             mpsc::sync_channel::<Result<(UdpSocket, Option<TcpListener>, TcpListener, u16), String>>(1);
         let (dial_tx, dial_rx) = mpsc::channel::<NetNsCmd>();
 
-        thread::Builder::new()
+        let netns_handle = thread::Builder::new()
             .name(format!("oci-netns-{inst_id}"))
             .spawn(move || {
-                let rc = unsafe { libc::setns(net_fd, libc::CLONE_NEWNET) };
+                let rc = unsafe { libc::setns(net_file.as_raw_fd(), libc::CLONE_NEWNET) };
                 let err = std::io::Error::last_os_error();
-                unsafe { libc::close(net_fd); }
+                drop(net_file);
                 if rc != 0 {
                     let _ = setup_tx.send(Err(format!("setns(CLONE_NEWNET) failed: {err}")));
                     return;
@@ -229,7 +253,7 @@ impl OciNetBridge {
 
                 let dns_udp = match UdpSocket::bind(DNS_FORWARD_BIND_ADDR) {
                     Ok(s) => {
-                        let _ = s.set_read_timeout(Some(Duration::from_millis(400)));
+                        let _ = s.set_nonblocking(true);
                         s
                     }
                     Err(e) => {
@@ -274,6 +298,10 @@ impl OciNetBridge {
                 while let Ok(cmd) = dial_rx.recv() {
                     match cmd {
                         NetNsCmd::DialContainer { port, reply } => {
+                            if stop_dial.load(Ordering::Relaxed) {
+                                let _ = reply.send(Err("bridge stopping".into()));
+                                break;
+                            }
                             let target: SocketAddr =
                                 format!("127.0.0.1:{port}").parse().unwrap();
                             let res = TcpStream::connect_timeout(&target, Duration::from_secs(3))
@@ -290,8 +318,8 @@ impl OciNetBridge {
             .recv()
             .map_err(|_| "oci-netns thread terminated during setup".to_string())??;
 
-        let stop = Arc::new(AtomicBool::new(false));
         let host_proxy_port = Arc::new(AtomicU16::new(initial_host_proxy_port));
+        let mut bg_threads = vec![netns_handle];
 
         // 1. Container-netns DNS UDP + TCP forwarders -> host App DnsResolver
         let dns_inflight = Arc::new(AtomicUsize::new(0));
@@ -299,43 +327,63 @@ impl OciNetBridge {
             let p_ref = Arc::clone(&app_dns_port);
             let inf = Arc::clone(&dns_inflight);
             let st = Arc::clone(&stop);
-            let _ = thread::Builder::new()
+            let wk = Arc::clone(&wake_rd);
+            if let Ok(h) = thread::Builder::new()
                 .name(format!("oci-dnsu-{inst_id}"))
-                .spawn(move || serve_netns_dns_udp(dns_udp, p_ref, inf, st));
+                .spawn(move || serve_netns_dns_udp(dns_udp, p_ref, inf, st, wk))
+            {
+                bg_threads.push(h);
+            }
         }
         if let Some(tcp_l) = dns_tcp {
             let p_ref = Arc::clone(&app_dns_port);
             let inf = Arc::clone(&dns_inflight);
             let st = Arc::clone(&stop);
-            let _ = thread::Builder::new()
+            let wk = Arc::clone(&wake_rd);
+            if let Ok(h) = thread::Builder::new()
                 .name(format!("oci-dnst-{inst_id}"))
-                .spawn(move || serve_netns_dns_tcp(tcp_l, p_ref, inf, st));
+                .spawn(move || serve_netns_dns_tcp(tcp_l, p_ref, inf, st, wk))
+            {
+                bg_threads.push(h);
+            }
         }
 
         // 2. Container-netns Egress Relay (`127.0.53.2:<egress_port>` -> host App AegisVpnProxy)
         {
             let hp = Arc::clone(&host_proxy_port);
             let st = Arc::clone(&stop);
-            let _ = thread::Builder::new()
+            let wk = Arc::clone(&wake_rd);
+            if let Ok(h) = thread::Builder::new()
                 .name(format!("oci-egress-{inst_id}"))
-                .spawn(move || serve_netns_egress(egress_listener, hp, st));
+                .spawn(move || serve_netns_egress(egress_listener, hp, st, wk))
+            {
+                bg_threads.push(h);
+            }
         }
 
         // 3. Host Published Port Listeners (`127.0.0.1:<host_port>` -> container `127.0.0.1:<container_port>`)
+        let mut port_threads = Vec::with_capacity(host_listeners.len());
         for (pm, listener) in host_listeners {
             let tx = dial_tx.clone();
             let st = Arc::clone(&stop);
+            let wk = Arc::clone(&wake_rd);
             let cport = pm.container_port;
-            let _ = thread::Builder::new()
+            if let Ok(h) = thread::Builder::new()
                 .name(format!("oci-p-{inst_id}-{}", pm.host_port))
-                .spawn(move || serve_published_port(listener, cport, tx, st));
+                .spawn(move || serve_published_port(listener, cport, tx, st, wk))
+            {
+                port_threads.push(h);
+            }
         }
 
         Ok(Self {
             egress_port,
             stop,
+            wake_wr: Mutex::new(Some(wake_wr)),
             dial_tx: Mutex::new(Some(dial_tx)),
             host_proxy_port,
+            port_threads: Mutex::new(port_threads),
+            bg_threads: Mutex::new(bg_threads),
         })
     }
 
@@ -343,11 +391,32 @@ impl OciNetBridge {
         self.host_proxy_port.store(port, Ordering::SeqCst);
     }
 
+    /// Synchronously stop all host published-port listeners before returning so immediate
+    /// container restart NEVER races with `EADDRINUSE` (`M4-A2-P1-1`).
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        // Closing wake_wr triggers immediate POLLHUP on wake_rd in EVERY poll() listener thread!
+        if let Ok(mut guard) = self.wake_wr.lock() {
+            if let Some(mut wr) = guard.take() {
+                let _ = wr.write_all(b"S");
+                drop(wr);
+            }
+        }
         if let Ok(mut guard) = self.dial_tx.lock() {
             if let Some(tx) = guard.take() {
                 let _ = tx.send(NetNsCmd::Shutdown);
+            }
+        }
+        // Join all host published-port listeners so every 127.0.0.1:<host_port> socket is dropped!
+        if let Ok(mut guard) = self.port_threads.lock() {
+            for h in guard.drain(..) {
+                let _ = h.join();
+            }
+        }
+        // Also join background DNS/egress/netns threads cleanly (all woken by wake_wr EOF!)
+        if let Ok(mut guard) = self.bg_threads.lock() {
+            for h in guard.drain(..) {
+                let _ = h.join();
             }
         }
     }
@@ -359,14 +428,46 @@ impl Drop for OciNetBridge {
     }
 }
 
+/// Poll `sock_fd` for `POLLIN` alongside `wake_rd` (returns `false` immediately when bridge stops).
+fn poll_socket_or_wake(sock_fd: RawFd, wake_rd: &WakeReadEnd, stop: &AtomicBool) -> bool {
+    let mut pfds = [
+        libc::pollfd {
+            fd: sock_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_rd.raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+    if stop.load(Ordering::Relaxed) || rc <= 0 {
+        return false;
+    }
+    if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+        return false;
+    }
+    (pfds[0].revents & libc::POLLIN) != 0
+}
+
 fn serve_netns_dns_udp(
     listener: UdpSocket,
     app_port: Arc<AtomicU16>,
     inflight: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
+    wake_rd: Arc<WakeReadEnd>,
 ) {
+    let raw_fd = listener.as_raw_fd();
     let mut buf = [0u8; 4096];
     while !stop.load(Ordering::Relaxed) {
+        if !poll_socket_or_wake(raw_fd, &wake_rd, &stop) {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            continue;
+        }
         match listener.recv_from(&mut buf) {
             Ok((n, src)) if n >= 12 => {
                 let port = app_port.load(Ordering::Relaxed);
@@ -383,7 +484,6 @@ fn serve_netns_dns_udp(
                     let _ = thread::Builder::new().name("oci-du-w".into()).spawn(move || {
                         let _guard = slot;
                         let mut replied = false;
-                        // Opened in host netns -> reaches App DnsResolver on host 127.0.0.1:<port>!
                         if let Ok(upstream) = UdpSocket::bind("127.0.0.1:0") {
                             let _ = upstream.set_read_timeout(Some(Duration::from_secs(4)));
                             let dst: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -411,15 +511,14 @@ fn serve_netns_dns_tcp(
     app_port: Arc<AtomicU16>,
     inflight: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
+    wake_rd: Arc<WakeReadEnd>,
 ) {
     let raw_fd = listener.as_raw_fd();
     while !stop.load(Ordering::Relaxed) {
-        let mut pfd = libc::pollfd {
-            fd: raw_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if unsafe { libc::poll(&mut pfd, 1, 400) } <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+        if !poll_socket_or_wake(raw_fd, &wake_rd, &stop) {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             continue;
         }
         if let Ok((mut client, _)) = listener.accept() {
@@ -435,7 +534,8 @@ fn serve_netns_dns_tcp(
                 let _ = client.set_nonblocking(false);
                 let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
-                if let Ok(mut upstream) = TcpStream::connect(format!("127.0.0.1:{port}")) {
+                let dst: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+                if let Ok(mut upstream) = TcpStream::connect_timeout(&dst, Duration::from_secs(4)) {
                     let _ = upstream.set_read_timeout(Some(Duration::from_secs(5)));
                     let _ = upstream.set_write_timeout(Some(Duration::from_secs(5)));
                     let mut len_buf = [0u8; 2];
@@ -471,16 +571,15 @@ fn serve_netns_egress(
     listener: TcpListener,
     host_proxy_port: Arc<AtomicU16>,
     stop: Arc<AtomicBool>,
+    wake_rd: Arc<WakeReadEnd>,
 ) {
     let raw_fd = listener.as_raw_fd();
     let inflight = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Relaxed) {
-        let mut pfd = libc::pollfd {
-            fd: raw_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if unsafe { libc::poll(&mut pfd, 1, 400) } <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+        if !poll_socket_or_wake(raw_fd, &wake_rd, &stop) {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             continue;
         }
         if let Ok((client, _)) = listener.accept() {
@@ -491,12 +590,13 @@ fn serve_netns_egress(
             let Some(slot) = try_acquire_conn_slot(&inflight, MAX_CONNS_PER_PORT) else {
                 continue;
             };
+            let st_w = Arc::clone(&stop);
             let _ = thread::Builder::new().name("oci-eg-w".into()).spawn(move || {
                 let _guard = slot;
                 let _ = client.set_nonblocking(false);
                 let dst: SocketAddr = format!("127.0.0.1:{target_port}").parse().unwrap();
                 if let Ok(upstream) = TcpStream::connect_timeout(&dst, Duration::from_secs(5)) {
-                    pump_tcp_pair(client, upstream);
+                    pump_tcp_pair(client, upstream, st_w);
                 }
             });
         }
@@ -508,16 +608,15 @@ fn serve_published_port(
     container_port: u16,
     dial_tx: mpsc::Sender<NetNsCmd>,
     stop: Arc<AtomicBool>,
+    wake_rd: Arc<WakeReadEnd>,
 ) {
     let raw_fd = listener.as_raw_fd();
     let inflight = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Relaxed) {
-        let mut pfd = libc::pollfd {
-            fd: raw_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if unsafe { libc::poll(&mut pfd, 1, 400) } <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+        if !poll_socket_or_wake(raw_fd, &wake_rd, &stop) {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             continue;
         }
         if let Ok((client, _)) = listener.accept() {
@@ -525,6 +624,7 @@ fn serve_published_port(
                 continue;
             };
             let tx_c = dial_tx.clone();
+            let st_w = Arc::clone(&stop);
             let _ = thread::Builder::new().name("oci-pf-w".into()).spawn(move || {
                 let _guard = slot;
                 let _ = client.set_nonblocking(false);
@@ -537,7 +637,7 @@ fn serve_published_port(
                     .is_ok()
                 {
                     if let Ok(Ok(ct_stream)) = rrx.recv_timeout(Duration::from_secs(4)) {
-                        pump_tcp_pair(client, ct_stream);
+                        pump_tcp_pair(client, ct_stream, st_w);
                     }
                 }
             });
@@ -545,23 +645,46 @@ fn serve_published_port(
     }
 }
 
-fn pump_tcp_pair(a: TcpStream, b: TcpStream) {
+fn relay_one_way(mut src: TcpStream, mut dst: TcpStream, stop: Arc<AtomicBool>) {
+    let mut buf = [0u8; 16384];
+    let mut last_io = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                last_io = Instant::now();
+                if dst.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if last_io.elapsed() >= Duration::from_secs(RELAY_IDLE_TIMEOUT_SECS) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = dst.shutdown(std::net::Shutdown::Write);
+}
+
+fn pump_tcp_pair(a: TcpStream, b: TcpStream, stop: Arc<AtomicBool>) {
     let _ = a.set_nodelay(true);
     let _ = b.set_nodelay(true);
-    let _ = a.set_read_timeout(Some(Duration::from_secs(120)));
-    let _ = b.set_read_timeout(Some(Duration::from_secs(120)));
+    let poll_to = Some(Duration::from_secs(RELAY_POLL_TIMEOUT_SECS));
+    let _ = a.set_read_timeout(poll_to);
+    let _ = b.set_read_timeout(poll_to);
+    let _ = a.set_write_timeout(Some(Duration::from_secs(15)));
+    let _ = b.set_write_timeout(Some(Duration::from_secs(15)));
 
-    let (Ok(mut a_r), Ok(mut b_w)) = (a.try_clone(), b.try_clone()) else {
+    let (Ok(a_r), Ok(b_w)) = (a.try_clone(), b.try_clone()) else {
         return;
     };
-    let mut b_r = b;
-    let mut a_w = a;
-
-    let t = thread::spawn(move || {
-        let _ = std::io::copy(&mut a_r, &mut b_w);
-        let _ = b_w.shutdown(std::net::Shutdown::Write);
-    });
-    let _ = std::io::copy(&mut b_r, &mut a_w);
-    let _ = a_w.shutdown(std::net::Shutdown::Write);
+    let st_sub = Arc::clone(&stop);
+    let t = thread::spawn(move || relay_one_way(a_r, b_w, st_sub));
+    relay_one_way(b, a, stop);
     let _ = t.join();
 }

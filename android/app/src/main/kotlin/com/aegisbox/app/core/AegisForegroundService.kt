@@ -129,7 +129,22 @@ class AegisForegroundService : Service() {
             val port = AegisRuntimeHolder.dnsServer.start()
             runCatching { AegisRuntimeHolder.vpnProxy.start() }
             if (!AegisRuntimeHolder.daemon.isConnected) {
-                AegisRuntimeHolder.daemon.startServerAndConnect(port, null)
+                AegisRuntimeHolder.daemon.startServerAndConnect(port) { connected, _ ->
+                    if (connected) {
+                        worker.execute {
+                            runCatching {
+                                val proxyUrl = AegisRuntimeHolder.vpnProxy.httpProxyUrl().takeIf { it.isNotBlank() }
+                                if (proxyUrl != null) {
+                                    for (inst in AegisRuntimeHolder.daemon.listInstances()) {
+                                        if (inst.state == "Running" && inst.isOci && inst.ociNetworkMode == "isolated_net_ns") {
+                                            runCatching { AegisRuntimeHolder.daemon.updateProxyUrl(inst.id, proxyUrl) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -258,6 +273,7 @@ class AegisForegroundService : Service() {
             AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = true)
             var count = 0
             for (inst in AegisRuntimeHolder.daemon.listInstances()) {
+                if (inst.state == "Stopped") continue
                 runCatching {
                     AegisRuntimeHolder.daemon.stopInstance(inst.id)
                     count++
@@ -413,7 +429,7 @@ object AegisRuntimeHolder {
         vault = VaultManager(appCtx)
         tokenManager = KeystoreTokenManager(appCtx)
         dnsServer = AegisDnsServer(appCtx)
-        vpnProxy = AegisVpnProxy(appCtx)
+        vpnProxy = AegisVpnProxy(appCtx, tokenManager)
         daemon = DaemonClient(appCtx, vault, tokenManager)
         initialized = true
     }

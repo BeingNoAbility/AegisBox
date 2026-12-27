@@ -250,6 +250,27 @@ fn emit_which_who_rule(
     f.push(stmt(BPF_LD | BPF_W | BPF_ABS, 0));
 }
 
+/// Statically block `process_vm_readv`, `process_vm_writev`, and any `ptrace` call other than
+/// `PTRACE_TRACEME (0)` (required on L3 Landlock v6 since `LANDLOCK_SCOPE_SIGNAL` does not cover
+/// ptrace or cross-process memory syscalls, and stock Android GKI disables `CONFIG_SECURITY_YAMA`).
+fn emit_static_ptrace_and_procvm_block(f: &mut Vec<SockFilter>, eperm: u32) {
+    for nr in [
+        libc::SYS_process_vm_readv as u32,
+        libc::SYS_process_vm_writev as u32,
+    ] {
+        f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1));
+        f.push(stmt(BPF_RET | BPF_K, eperm));
+    }
+    // ptrace(request=arg0, ...): allow ONLY request == 0 (PTRACE_TRACEME, low32==0 && high32==0)
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SYS_ptrace as u32, 0, 6));
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, 16));
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2));
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, 20));
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0));
+    f.push(stmt(BPF_RET | BPF_K, eperm));
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, 0));
+}
+
 /// Emit classic BPF check validating a single 64-bit syscall argument `arg_idx` (0..=5) as a safe
 /// OCI UID or GID. On rejection, jumps to `deny_patches` (which caller patches to a single `RET EPERM`
 /// instruction at the end of the syscall block).
@@ -478,7 +499,8 @@ fn build_filter(profile: SeccompProfile) -> Vec<SockFilter> {
             // Pure static BPF: NO USER_NOTIF, NO pid!=0 block on sched_setaffinity/prlimit64!
         }
         SeccompProfile::LaneBL3Static => {
-            // L3 Landlock v6 handles signals; statically block cross-PID resource syscalls
+            // L3 Landlock v6 handles signals; statically block cross-PID resource, ptrace & process_vm_* syscalls
+            emit_static_ptrace_and_procvm_block(&mut f, eperm);
             for nr in cross_pid_arg0_syscalls() {
                 f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 4));
                 f.push(stmt(BPF_LD | BPF_W | BPF_ABS, 16));
@@ -551,6 +573,7 @@ fn build_filter(profile: SeccompProfile) -> Vec<SockFilter> {
                     SECCOMP_RET_USER_NOTIF,
                 );
             } else {
+                emit_static_ptrace_and_procvm_block(&mut f, eperm);
                 for nr in cross_pid_arg0_syscalls() {
                     f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 4));
                     f.push(stmt(BPF_LD | BPF_W | BPF_ABS, 16));
@@ -1077,6 +1100,23 @@ mod tests {
         assert_eq!(
             eval_bpf(&prog_l3, &mk_data(libc::SYS_setgroups, [1, 0x1000, 0, 0, 0, 0])),
             SECCOMP_RET_ERRNO // errno=0 safe no-op
+        );
+        // M4-P0-1: L3 static profiles MUST block process_vm_readv/writev and non-TRACEME ptrace!
+        assert_eq!(
+            eval_bpf(&prog_l3, &mk_data(libc::SYS_process_vm_readv, [1, 0, 0, 0, 0, 0])),
+            eperm
+        );
+        assert_eq!(
+            eval_bpf(&prog_l3, &mk_data(libc::SYS_process_vm_writev, [1, 0, 0, 0, 0, 0])),
+            eperm
+        );
+        assert_eq!(
+            eval_bpf(&prog_l3, &mk_data(libc::SYS_ptrace, [16 /* PTRACE_ATTACH */, 1, 0, 0, 0, 0])),
+            eperm
+        );
+        assert_eq!(
+            eval_bpf(&prog_l3, &mk_data(libc::SYS_ptrace, [0 /* PTRACE_TRACEME */, 0, 0, 0, 0, 0])),
+            SECCOMP_RET_ALLOW
         );
     }
 }

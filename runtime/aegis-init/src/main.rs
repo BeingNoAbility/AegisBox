@@ -7,7 +7,10 @@
 //!      child processes with zero idle polling (`sigsuspend` + `WNOHANG`) until `SIGTERM`/`SIGINT`.
 //! 2. **OCI Supervisor Mode** (`--oci-log <path> [--workdir <dir>] -- <cmd> [args...]`):
 //!    - Sets `PR_SET_CHILD_SUBREAPER`, spawns `<cmd> [args...]` in its own process group (`setpgid(0,0)`),
-//!      streams combined `stdout`+`stderr` into a size-capped log file (2 MiB rotation to `<path>.1`),
+//!      opens pre-created `<path>` strictly with `O_NOFOLLOW | O_APPEND` + `fstat(S_ISREG)` and rotates
+//!      at 2 MiB strictly via in-place `ftruncate(0)` (preserving the App-owned `app_data_file` MCS inode
+//!      so `untrusted_app` never hits SELinux `mlsconstrain` AVC denials -> `M4-P1-2`!).
+//!    - Uses a `SIGCHLD` self-pipe for 0 idle wakeups/sec while waiting on stdout + child exit,
 //!      forwards `SIGTERM`/`SIGINT` to the workload process group, reaps all zombies, and exits
 //!      with the primary workload's exact exit code!
 
@@ -15,10 +18,9 @@
 mod unix_impl {
     use std::env;
     use std::ffi::CString;
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{self, File};
     use std::io::Write;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
+    use std::os::unix::io::FromRawFd;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
     const OCI_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB cap per log file
@@ -26,6 +28,7 @@ mod unix_impl {
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
     static FORWARD_SIG: AtomicI32 = AtomicI32::new(0);
     static CHILD_PGID: AtomicI32 = AtomicI32::new(0);
+    static SIGCHLD_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
     extern "C" fn handle_shutdown(sig: libc::c_int) {
         SHUTDOWN.store(true, Ordering::SeqCst);
@@ -39,7 +42,13 @@ mod unix_impl {
     }
 
     extern "C" fn handle_sigchld(_sig: libc::c_int) {
-        // Wakes sigsuspend() or poll() cleanly when a child exits.
+        let fd = SIGCHLD_WAKE_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let b = [1u8];
+            unsafe {
+                let _ = libc::write(fd, b.as_ptr() as *const libc::c_void, 1);
+            }
+        }
     }
 
     fn install_handler(sig: libc::c_int, handler: extern "C" fn(libc::c_int)) {
@@ -47,7 +56,7 @@ mod unix_impl {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = handler as *const () as libc::sighandler_t;
             libc::sigemptyset(&mut sa.sa_mask);
-            sa.sa_flags = 0;
+            sa.sa_flags = libc::SA_RESTART;
             let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
         }
     }
@@ -101,34 +110,55 @@ mod unix_impl {
         0
     }
 
-    fn open_oci_log(path: &str) -> Option<(File, u64)> {
-        let f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .ok()?;
-        let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-        Some((f, size))
+    /// Open the pre-created App-owned + MCS-labeled `oci.log` strictly with `O_NOFOLLOW | O_APPEND`
+    /// and verify `fstat(S_ISREG)`. Never creates a fresh root-owned inode without MCS if the file
+    /// already exists (and never follows a container-planted symlink!).
+    fn open_oci_log_nofollow(path: &str) -> Option<(File, u64)> {
+        let cpath = CString::new(path).ok()?;
+        let mut fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_WRONLY | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+            fd = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o644,
+                )
+            };
+        }
+        if fd < 0 {
+            return None;
+        }
+        let f = unsafe { File::from_raw_fd(fd) };
+        let meta = f.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some((f, meta.len()))
     }
 
-    fn write_rotated_log(log_path: &str, log_opt: &mut Option<(File, u64)>, data: &[u8]) {
+    /// Write log data with in-place 2 MiB truncation rotation (`ftruncate(0)`).
+    /// Because the file is opened with `O_APPEND`, the kernel automatically writes at offset 0 after
+    /// `set_len(0)` with zero sparse holes AND preserves the original App UID + MCS SELinux inode!
+    fn write_rotated_log(log_opt: &mut Option<(File, u64)>, data: &[u8]) {
         if data.is_empty() {
             return;
         }
         if let Some((ref mut file, ref mut written)) = log_opt {
             if *written + (data.len() as u64) > OCI_LOG_MAX_BYTES {
                 let _ = file.flush();
-                let backup = format!("{log_path}.1");
-                if fs::rename(log_path, &backup).is_ok() {
-                    *log_opt = open_oci_log(log_path);
-                } else {
-                    // Non-root OCI user inside 0755 App-owned host_socket_dir: truncate in-place cleanly!
-                    let _ = file.set_len(0);
+                if file.set_len(0).is_ok() {
                     *written = 0;
+                    let marker = b"[aegis-init] log rotated in-place (2 MiB cap)\n";
+                    if file.write_all(marker).is_ok() {
+                        *written = marker.len() as u64;
+                    }
                 }
             }
-        }
-        if let Some((ref mut file, ref mut written)) = log_opt {
             if file.write_all(data).is_ok() {
                 *written = written.saturating_add(data.len() as u64);
             }
@@ -155,9 +185,16 @@ mod unix_impl {
     }
 
     fn run_oci_supervisor(log_path: &str, workdir: Option<&str>, cmd_argv: &[String]) -> i32 {
+        let mut log_opt = open_oci_log_nofollow(log_path);
         if cmd_argv.is_empty() || cmd_argv[0].is_empty() {
-            let _ = fs::write(log_path, b"[aegis-init] error: empty OCI command\n");
+            write_rotated_log(&mut log_opt, b"[aegis-init] error: empty OCI command\n");
             return 126;
+        }
+
+        // Self-pipe for SIGCHLD wakeup -> 0 idle wakeups/sec while workload runs!
+        let mut sig_pipe = [-1i32; 2];
+        if unsafe { libc::pipe2(sig_pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0 {
+            SIGCHLD_WAKE_FD.store(sig_pipe[1], Ordering::SeqCst);
         }
 
         unsafe {
@@ -171,7 +208,7 @@ mod unix_impl {
 
         let mut pipe_fds = [0i32; 2];
         if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            let _ = fs::write(log_path, b"[aegis-init] error: pipe2 failed\n");
+            write_rotated_log(&mut log_opt, b"[aegis-init] error: pipe2 failed\n");
             return 1;
         }
 
@@ -190,7 +227,7 @@ mod unix_impl {
                 libc::close(pipe_fds[0]);
                 libc::close(pipe_fds[1]);
             }
-            let _ = fs::write(log_path, b"[aegis-init] error: fork OCI workload failed\n");
+            write_rotated_log(&mut log_opt, b"[aegis-init] error: fork OCI workload failed\n");
             return 1;
         }
 
@@ -246,14 +283,12 @@ mod unix_impl {
         unsafe {
             let _ = libc::setpgid(child, child);
             libc::close(pipe_fds[1]);
-            // Set read end non-blocking so poll() drives both log reading and zombie reaping!
             let flags = libc::fcntl(pipe_fds[0], libc::F_GETFL);
             if flags >= 0 {
                 let _ = libc::fcntl(pipe_fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
         }
 
-        // If shutdown signal arrived right before CHILD_PGID was stored, forward it immediately
         if SHUTDOWN.load(Ordering::SeqCst) {
             let sig = FORWARD_SIG.load(Ordering::SeqCst);
             if sig > 0 {
@@ -261,22 +296,30 @@ mod unix_impl {
             }
         }
 
-        // Ensure parent directory of log exists
-        if let Some(parent) = Path::new(log_path).parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let mut log_opt = open_oci_log(log_path);
         let start_banner = format!(
             "[aegis-init] started pid={child} cmd={}\n",
             cmd_argv.join(" ")
         );
-        write_rotated_log(log_path, &mut log_opt, start_banner.as_bytes());
+        write_rotated_log(&mut log_opt, start_banner.as_bytes());
 
         let mut primary_exit_code: Option<i32> = None;
         let mut pipe_open = true;
         let mut buf = [0u8; 8192];
+        let mut sig_drain = [0u8; 64];
 
         loop {
+            // Drain SIGCHLD self-pipe tokens
+            if sig_pipe[0] >= 0 {
+                while unsafe {
+                    libc::read(
+                        sig_pipe[0],
+                        sig_drain.as_mut_ptr() as *mut libc::c_void,
+                        sig_drain.len(),
+                    )
+                } > 0
+                {}
+            }
+
             // Reap any exited children (both primary workload & reparented orphans!)
             loop {
                 let mut st: libc::c_int = 0;
@@ -307,7 +350,7 @@ mod unix_impl {
                         )
                     };
                     if n > 0 {
-                        write_rotated_log(log_path, &mut log_opt, &buf[..n as usize]);
+                        write_rotated_log(&mut log_opt, &buf[..n as usize]);
                     } else if n == 0 {
                         pipe_open = false;
                         break;
@@ -326,36 +369,68 @@ mod unix_impl {
                 break;
             }
 
-            if pipe_open {
+            // Event-driven poll (timeout = -1 while alive -> 0 idle wakeups/sec; 50ms drain after primary exits!)
+            let timeout_ms = if primary_exit_code.is_some() {
+                50
+            } else if sig_pipe[0] >= 0 {
+                -1
+            } else {
+                250
+            };
+            if pipe_open && sig_pipe[0] >= 0 {
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: pipe_fds[0],
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: sig_pipe[0],
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+                if primary_exit_code.is_some() && (pfds[0].revents & libc::POLLIN) == 0 {
+                    break;
+                }
+            } else if pipe_open {
                 let mut pfd = libc::pollfd {
                     fd: pipe_fds[0],
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                // 250ms timeout guarantees fast exit once primary exits even if a background grandchild holds stdout open!
-                let timeout_ms = if primary_exit_code.is_some() { 50 } else { 250 };
                 let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
                 if primary_exit_code.is_some() && (pfd.revents & libc::POLLIN) == 0 {
                     break;
                 }
+            } else if sig_pipe[0] >= 0 {
+                let mut pfd = libc::pollfd {
+                    fd: sig_pipe[0],
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let _ = unsafe { libc::poll(&mut pfd, 1, -1) };
             } else {
-                // Pipe closed before waitpid saw child exit; sleep briefly until SIGCHLD
                 unsafe { libc::usleep(20_000); }
             }
         }
 
+        SIGCHLD_WAKE_FD.store(-1, Ordering::SeqCst);
         unsafe {
             libc::close(pipe_fds[0]);
+            if sig_pipe[0] >= 0 {
+                libc::close(sig_pipe[0]);
+                libc::close(sig_pipe[1]);
+            }
         }
 
         let code = primary_exit_code.unwrap_or(0);
         let end_banner = format!("[aegis-init] exited code={code}\n");
-        write_rotated_log(log_path, &mut log_opt, end_banner.as_bytes());
+        write_rotated_log(&mut log_opt, end_banner.as_bytes());
         if let Some((ref mut f, _)) = log_opt {
             let _ = f.flush();
         }
-        // Clean up any remaining sibling workers in workload process group
-        let _ = Path::new(log_path).as_os_str().as_bytes();
         unsafe {
             let _ = libc::kill(-child, libc::SIGTERM);
         }

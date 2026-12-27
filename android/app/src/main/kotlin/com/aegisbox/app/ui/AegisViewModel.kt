@@ -330,6 +330,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 val freshProxyUrl = effectiveProxyUrl()
                 val ociAlwaysProxyUrl = ensureOciEgressProxyUrl()
                 for ((runningId, st) in live) {
+                    if (st.state == "Stopped") continue
                     if (!st.isOci && !audioHandles.containsKey(runningId)) {
                         ensureAudioBridgeForInstance(runningId)
                     }
@@ -1104,7 +1105,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun reconnectDesktopPresenter() {
-        val instId = _state.value.desktopInstanceId ?: _state.value.liveStatuses.keys.firstOrNull() ?: return
+        val instId = _state.value.desktopInstanceId
+            ?: _state.value.liveStatuses.values.firstOrNull { !it.isOci && it.state == "Running" }?.id
+            ?: return
         val surf = activeSurface ?: return
         if (!surf.isValid) return
         presenterReconnectAttempts = 0
@@ -1319,7 +1322,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleExternalMonitor(activityContext: Context, displayId: Int) {
-        val instId = _state.value.desktopInstanceId ?: _state.value.liveStatuses.keys.firstOrNull() ?: return
+        val instId = _state.value.desktopInstanceId
+            ?: _state.value.liveStatuses.values.firstOrNull { !it.isOci && it.state == "Running" }?.id
+            ?: return
         if (_state.value.activeExternalDisplayId == displayId) {
             externalDisplayMgr.dismiss()
             _state.update { it.copy(activeExternalDisplayId = null, touchpadMode = false) }
@@ -1498,6 +1503,17 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteNamedVolume(name: String) {
         viewModelScope.launch(Dispatchers.IO) {
+            val refs = AegisRuntimeHolder.vault.listOciContainers()
+                .filter { ct -> ct.volumes.any { it.volumeName == name } }
+            if (refs.isNotEmpty()) {
+                val names = refs.joinToString(", ") { it.name }
+                _state.update {
+                    it.copy(
+                        statusBanner = "Cannot delete volume '$name': in use by OCI container(s): $names (delete container first)"
+                    )
+                }
+                return@launch
+            }
             AegisRuntimeHolder.vault.deleteNamedVolume(name)
             refreshConfigs()
             _state.update { it.copy(statusBanner = "Deleted Named Volume '$name'") }
@@ -1577,8 +1593,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(busy = true, statusBanner = "Starting OCI '${cfg.name}'...") }
             try {
-                // Stop stale exited record if present in daemon before clean restart
-                if (_state.value.liveStatuses.containsKey(cfg.id)) {
+                // Stop live running/frozen record if present in daemon before clean restart
+                val prev = _state.value.liveStatuses[cfg.id]
+                if (prev != null && prev.state != "Stopped") {
                     runCatching { AegisRuntimeHolder.daemon.stopInstance(cfg.id) }
                 }
                 val proxyUrl = if (cfg.networkMode == "isolated_net_ns") ensureOciEgressProxyUrl() else effectiveProxyUrl()
@@ -1656,11 +1673,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun attachTerminal(id: Int) {
         viewModelScope.launch(Dispatchers.IO) {
             closePty()
+            val uidLabel = _state.value.liveStatuses[id]?.laneAUid ?: (60000 + id)
             _state.update {
                 it.copy(
                     selectedTab = 2,
                     activePtyInstanceId = id,
-                    terminalLog = "[AegisBox] Attaching interactive Lane A PTY (instance #$id, UID ${60000 + id})...\n"
+                    terminalLog = "[AegisBox] Attaching interactive Lane A PTY (instance #$id, UID $uidLabel)...\n"
                 )
             }
             try {

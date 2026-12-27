@@ -10,10 +10,11 @@
 //! - Interactive PTY bridge over reverse-connected Unix socket to App
 
 use aegis_proto::{
-    instance_uid, is_valid_oci_uid_block, ExecResult, GpuMode, InstanceState, InstanceSummary,
-    OciNetworkMode, OciPortMapping, OciVolumeMount, PowerProfile, ProbeReport, SecurityTier,
-    StartInstanceParams, SudoPolicy, SudoProxyRequest, SudoProxyResponse, AID_INET_GID,
-    OCI_UID_BLOCK_SIZE, PROCFS_HIDEPID_GID, PTY_MSG_DATA, PTY_MSG_EXIT, PTY_MSG_RESIZE,
+    instance_uid, is_allowed_oci_gid, is_allowed_oci_uid, is_valid_oci_uid_block, ExecResult,
+    GpuMode, InstanceState, InstanceSummary, OciNetworkMode, OciPortMapping, OciVolumeMount,
+    PowerProfile, ProbeReport, SecurityTier, StartInstanceParams, SudoPolicy, SudoProxyRequest,
+    SudoProxyResponse, AID_INET_GID, OCI_UID_BLOCK_SIZE, PROCFS_HIDEPID_GID, PTY_MSG_DATA,
+    PTY_MSG_EXIT, PTY_MSG_RESIZE,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -23,7 +24,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -131,6 +132,7 @@ fn prepare_exec(
 
 pub struct RunningInstance {
     pub id: u32,
+    pub gen: u64,
     pub name: String,
     pub state: InstanceState,
     pub leader_pid: i32,
@@ -163,7 +165,30 @@ pub struct RunningInstance {
     pub oci_network_mode: Option<OciNetworkMode>,
     pub oci_ports: Vec<OciPortMapping>,
     pub oci_net_bridge: Option<Arc<OciNetBridge>>,
-    pub oci_exit_code: Arc<Mutex<Option<i32>>>,
+}
+
+struct ExitedOciRecord {
+    name: String,
+    lane_a_uid: u32,
+    oci_uid_base: Option<u32>,
+    oci_network_mode: Option<OciNetworkMode>,
+    oci_ports: Vec<OciPortMapping>,
+    exit_code: i32,
+}
+
+struct OciVolumeRollbackGuard<'a> {
+    rt: &'a ContainerRuntime,
+    inst_id: u32,
+    inst_gen: u64,
+    armed: bool,
+}
+
+impl<'a> Drop for OciVolumeRollbackGuard<'a> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.rt.release_oci_volumes_for_gen(self.inst_id, self.inst_gen);
+        }
+    }
 }
 
 pub struct SpawnHandle {
@@ -216,9 +241,16 @@ pub struct ContainerRuntime {
     pub app_data_dir: String,
     pub native_lib_dir: Option<PathBuf>,
     pub dns_app_port: Arc<AtomicU16>,
+    next_inst_gen: AtomicU64,
+    /// Per-instance lifecycle mutex strictly serializing start_instance, stop_instance, and reap-oci cleanup!
+    lifecycle_locks: Mutex<HashMap<u32, Arc<Mutex<()>>>>,
+    /// Strictly LIVE (Running / Frozen) instances ONLY — exited OCI containers are immediately removed
+    /// so a recycled leader_pid can NEVER be entered via setns()!
     pub instances: Mutex<HashMap<u32, RunningInstance>>,
-    /// Single-writer / single-mount Named Volume locks (`canonical_path -> (owner_inst_id, flock File)`).
-    pub mounted_volumes: Mutex<HashMap<PathBuf, (u32, fs::File)>>,
+    /// Exit codes of recently exited OCI containers (no leader_pid retained!).
+    exited_oci_codes: Mutex<HashMap<u32, ExitedOciRecord>>,
+    /// Single-writer / single-mount Named Volume locks (`canonical_path -> (owner_inst_id, owner_gen, flock File)`).
+    pub mounted_volumes: Mutex<HashMap<PathBuf, (u32, u64, fs::File)>>,
 }
 
 impl ContainerRuntime {
@@ -240,9 +272,17 @@ impl ContainerRuntime {
             app_data_dir,
             native_lib_dir,
             dns_app_port,
+            next_inst_gen: AtomicU64::new(1),
+            lifecycle_locks: Mutex::new(HashMap::new()),
             instances: Mutex::new(HashMap::new()),
+            exited_oci_codes: Mutex::new(HashMap::new()),
             mounted_volumes: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn lifecycle_mutex(&self, id: u32) -> Arc<Mutex<()>> {
+        let mut map = self.lifecycle_locks.lock().unwrap();
+        Arc::clone(map.entry(id).or_insert_with(|| Arc::new(Mutex::new(()))))
     }
 
     pub fn is_volume_in_use(&self, volume_image_path: &str) -> bool {
@@ -257,6 +297,7 @@ impl ContainerRuntime {
     fn acquire_oci_volumes(
         &self,
         inst_id: u32,
+        inst_gen: u64,
         volumes: &[OciVolumeMount],
     ) -> Result<Vec<(String, String, bool)>, String> {
         if volumes.len() > 16 {
@@ -285,7 +326,7 @@ impl ContainerRuntime {
                 }
                 {
                     let guard = self.mounted_volumes.lock().unwrap();
-                    if let Some((owner, _)) = guard.get(&canon) {
+                    if let Some((owner, _, _)) = guard.get(&canon) {
                         return Err(format!(
                             "VOLUME_BUSY: volume '{}' is already mounted by container #{owner}",
                             vol.volume_name
@@ -330,7 +371,7 @@ impl ContainerRuntime {
         let mut guard = self.mounted_volumes.lock().unwrap();
         // Double-check under lock so concurrent start_instance calls can NEVER both succeed!
         for (canon, _, _, _) in &acquired {
-            if let Some((owner, _)) = guard.get(canon) {
+            if let Some((owner, _, _)) = guard.get(canon) {
                 return Err(format!(
                     "VOLUME_BUSY: volume {} is already mounted by container #{owner}",
                     canon.display()
@@ -339,17 +380,25 @@ impl ContainerRuntime {
         }
         for (canon, lock_file, norm_target, ro) in acquired {
             mount_specs.push((canon.to_string_lossy().into_owned(), norm_target, ro));
-            guard.insert(canon, (inst_id, lock_file));
+            guard.insert(canon, (inst_id, inst_gen, lock_file));
         }
         Ok(mount_specs)
     }
 
-    fn release_oci_volumes(&self, inst_id: u32) {
+    /// Release Named Volume locks strictly belonging to `(inst_id, inst_gen)` so an old reaper can
+    /// NEVER release or re-label volumes mounted by a newer generation of the same container ID!
+    fn release_oci_volumes_for_gen(&self, inst_id: u32, inst_gen: u64) {
         let released: Vec<PathBuf> = {
             let mut guard = self.mounted_volumes.lock().unwrap();
             let keys: Vec<PathBuf> = guard
                 .iter()
-                .filter_map(|(k, (owner, _))| if *owner == inst_id { Some(k.clone()) } else { None })
+                .filter_map(|(k, (owner, gen, _))| {
+                    if *owner == inst_id && *gen == inst_gen {
+                        Some(k.clone())
+                    } else {
+                        None
+                    }
+                })
                 .collect();
             for k in &keys {
                 guard.remove(k); // Dropping File releases OS flock immediately!
@@ -506,36 +555,68 @@ impl ContainerRuntime {
     }
 
     pub fn list_instances(&self) -> Vec<InstanceSummary> {
-        let guard = self.instances.lock().unwrap();
-        guard
-            .values()
-            .map(|inst| {
-                let pids = self.cgroups.list_pids(inst.id);
-                let mem = self.cgroups.memory_usage_bytes(inst.id);
-                InstanceSummary {
-                    id: inst.id,
-                    name: inst.name.clone(),
-                    state: inst.state,
-                    lane_a_uid: inst.lane_a_uid,
-                    security_tier: self.probe.security_tier,
-                    leader_pid: Some(inst.leader_pid),
-                    task_count: pids.len(),
-                    memory_bytes: mem,
-                    overlay_active: inst.overlay_delta_path.is_some(),
-                    presenter_pid: inst.presenter_pid,
-                    xlorie_pid: inst.xlorie_pid,
-                    gpu_mode_active: inst.gpu_mode_active,
-                    virgl_pid: inst.virgl_pid,
-                    power_profile: inst.power_profile,
-                    pid_ns_active: inst.pid_ns_active,
-                    is_oci: inst.is_oci,
-                    oci_network_mode: inst.oci_network_mode,
-                    oci_ports: inst.oci_ports.clone(),
-                    oci_uid_base: inst.oci_uid_range.map(|(b, _)| b),
-                    oci_exit_code: *inst.oci_exit_code.lock().unwrap(),
-                }
-            })
-            .collect()
+        let mut out: Vec<InstanceSummary> = {
+            let guard = self.instances.lock().unwrap();
+            guard
+                .values()
+                .map(|inst| {
+                    let pids = self.cgroups.list_pids(inst.id);
+                    let mem = self.cgroups.memory_usage_bytes(inst.id);
+                    InstanceSummary {
+                        id: inst.id,
+                        name: inst.name.clone(),
+                        state: inst.state,
+                        lane_a_uid: inst.lane_a_uid,
+                        security_tier: self.probe.security_tier,
+                        leader_pid: Some(inst.leader_pid),
+                        task_count: pids.len(),
+                        memory_bytes: mem,
+                        overlay_active: inst.overlay_delta_path.is_some(),
+                        presenter_pid: inst.presenter_pid,
+                        xlorie_pid: inst.xlorie_pid,
+                        gpu_mode_active: inst.gpu_mode_active,
+                        virgl_pid: inst.virgl_pid,
+                        power_profile: inst.power_profile,
+                        pid_ns_active: inst.pid_ns_active,
+                        is_oci: inst.is_oci,
+                        oci_network_mode: inst.oci_network_mode,
+                        oci_ports: inst.oci_ports.clone(),
+                        oci_uid_base: inst.oci_uid_range.map(|(b, _)| b),
+                        oci_exit_code: None,
+                    }
+                })
+                .collect()
+        };
+        let live_ids: HashSet<u32> = out.iter().map(|s| s.id).collect();
+        let exited = self.exited_oci_codes.lock().unwrap();
+        for (&id, rec) in exited.iter() {
+            if live_ids.contains(&id) {
+                continue;
+            }
+            out.push(InstanceSummary {
+                id,
+                name: rec.name.clone(),
+                state: InstanceState::Stopped,
+                lane_a_uid: rec.lane_a_uid,
+                security_tier: self.probe.security_tier,
+                leader_pid: None,
+                task_count: 0,
+                memory_bytes: 0,
+                overlay_active: false,
+                presenter_pid: None,
+                xlorie_pid: None,
+                gpu_mode_active: GpuMode::Track3Software,
+                virgl_pid: None,
+                power_profile: PowerProfile::Balanced,
+                pid_ns_active: false,
+                is_oci: true,
+                oci_network_mode: rec.oci_network_mode,
+                oci_ports: rec.oci_ports.clone(),
+                oci_uid_base: rec.oci_uid_base,
+                oci_exit_code: Some(rec.exit_code),
+            });
+        }
+        out
     }
 
     /// Returns true if `image_path` (canonicalized) is currently mounted as base or delta by ANY running instance.
@@ -559,12 +640,17 @@ impl ContainerRuntime {
     }
 
     pub fn start_instance(self: &Arc<Self>, params: StartInstanceParams) -> Result<InstanceSummary, String> {
+        let lc_mu = self.lifecycle_mutex(params.id);
+        let _lc_guard = lc_mu.lock().unwrap();
+
         {
             let guard = self.instances.lock().unwrap();
             if guard.contains_key(&params.id) {
                 return Err(format!("instance {} is already running", params.id));
             }
         }
+        self.exited_oci_codes.lock().unwrap().remove(&params.id);
+        let inst_gen = self.next_inst_gen.fetch_add(1, Ordering::Relaxed);
 
         check_host_data_reserve()?;
         if !Path::new(&params.image_path).exists() {
@@ -584,6 +670,8 @@ impl ContainerRuntime {
             }
         }
 
+        let is_oci = params.oci.is_some();
+
         // Prepare per-instance host socket dir (owned by App, chmod 0755 so Lane A can traverse /run/aegis/host/)
         fs::create_dir_all(&params.host_socket_dir)
             .map_err(|e| format!("create host_socket_dir failed: {e}"))?;
@@ -591,31 +679,37 @@ impl ContainerRuntime {
         unsafe {
             let _ = libc::chmod(dir_c.as_ptr(), 0o755);
         }
-        // Prepare container X11 Unix socket dir (/tmp/.X11-unix bind-mounted to host_socket_dir/X11-unix)
-        let x11_dir = format!("{}/X11-unix", params.host_socket_dir);
-        let _ = fs::create_dir_all(&x11_dir);
-        if let Ok(xc) = CString::new(x11_dir.as_str()) {
-            unsafe { let _ = libc::chmod(xc.as_ptr(), 0o1777); }
-        }
-        // Prepare dedicated Lane-A-writable framebuffer exchange dir (/run/aegis/host/fb -> Xvfb_screen0)
-        let fb_dir = format!("{}/fb", params.host_socket_dir);
-        let _ = fs::create_dir_all(&fb_dir);
-        let lane_a_uid_pre = instance_uid(params.id);
-        if let Ok(fc) = CString::new(fb_dir.as_str()) {
-            unsafe {
-                let _ = libc::chown(fc.as_ptr(), lane_a_uid_pre, lane_a_uid_pre);
-                let _ = libc::chmod(fc.as_ptr(), 0o755);
+        // Only desktop instances need X11-unix/ and fb/ directories under ct_<id>/
+        if !is_oci {
+            let x11_dir = format!("{}/X11-unix", params.host_socket_dir);
+            let _ = fs::create_dir_all(&x11_dir);
+            if let Ok(xc) = CString::new(x11_dir.as_str()) {
+                unsafe { let _ = libc::chmod(xc.as_ptr(), 0o1777); }
+            }
+            let fb_dir = format!("{}/fb", params.host_socket_dir);
+            let _ = fs::create_dir_all(&fb_dir);
+            let lane_a_uid_pre = instance_uid(params.id);
+            if let Ok(fc) = CString::new(fb_dir.as_str()) {
+                unsafe {
+                    let _ = libc::chown(fc.as_ptr(), lane_a_uid_pre, lane_a_uid_pre);
+                    let _ = libc::chmod(fc.as_ptr(), 0o755);
+                }
             }
         }
 
         let validated_proxy_url = sanitize_proxy_url(params.proxy_url.clone())?;
 
         // M4 (v1.1): Validate OCI spec & acquire exclusive Named Volume locks BEFORE fork!
-        let is_oci = params.oci.is_some();
         let mut oci_uid_range: Option<(u32, u32)> = None;
         let mut oci_isolated_net = false;
         let mut oci_vol_specs: Vec<(String, String, bool)> = Vec::new();
         let mut oci_cmd_argv: Vec<String> = Vec::new();
+        let mut vol_guard = OciVolumeRollbackGuard {
+            rt: self,
+            inst_id: params.id,
+            inst_gen,
+            armed: false,
+        };
         if let Some(ref oci) = params.oci {
             let uid_base = oci.oci_uid_base;
             let uid_max = uid_base.saturating_add(OCI_UID_BLOCK_SIZE - 1);
@@ -649,7 +743,8 @@ impl ContainerRuntime {
                     return Err(format!("duplicate published host port {}", p.host_port));
                 }
             }
-            oci_vol_specs = self.acquire_oci_volumes(params.id, &oci.volumes)?;
+            oci_vol_specs = self.acquire_oci_volumes(params.id, inst_gen, &oci.volumes)?;
+            vol_guard.armed = true;
             oci_uid_range = Some((uid_base, uid_max));
 
             // Pre-create App-readable oci.log inside ct_<id>/ with native App UID + app_data_file MCS label!
@@ -665,15 +760,8 @@ impl ContainerRuntime {
         }
 
         // Re-validate canonical helper_bin_dir & libaegis_virgl.so right before execution (zero TOCTOU!)
-        let canon_helper_dir = match self.validate_helper_bin_dir(&params.helper_bin_dir) {
-            Ok(d) => d,
-            Err(e) => {
-                if is_oci {
-                    self.release_oci_volumes(params.id);
-                }
-                return Err(e);
-            }
-        };
+        // RAII vol_guard automatically releases any acquired Named Volumes on early return!
+        let canon_helper_dir = self.validate_helper_bin_dir(&params.helper_bin_dir)?;
         let virgl_bin_canon = if is_oci {
             None
         } else {
@@ -767,7 +855,6 @@ impl ContainerRuntime {
         let mut oci_net_sync_pipe = [-1i32; 2];
         if oci_isolated_net {
             if unsafe { libc::pipe2(oci_net_sync_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-                self.release_oci_volumes(params.id);
                 let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
                 return Err("pipe2 for OCI netns sync failed".into());
             }
@@ -797,7 +884,6 @@ impl ContainerRuntime {
                         libc::close(oci_net_sync_pipe[1]);
                     }
                 }
-                self.release_oci_volumes(params.id);
                 let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
                 return Err("socketpair for OCI seccomp user_notif failed".into());
             }
@@ -818,7 +904,6 @@ impl ContainerRuntime {
                     libc::close(oci_notif_pair[1]);
                 }
             }
-            self.release_oci_volumes(params.id);
             let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
             return Err("pipe2 failed".into());
         }
@@ -862,8 +947,21 @@ impl ContainerRuntime {
         let sudo_sock_host = format!("{}/sudo.sock", params.host_socket_dir);
         let _ = fs::remove_file(&sudo_sock_host);
         let sudo_listener = if !is_oci {
-            let l = UnixListener::bind(&sudo_sock_host)
-                .map_err(|e| format!("bind sudo.sock failed: {e}"))?;
+            let l = match UnixListener::bind(&sudo_sock_host) {
+                Ok(l) => l,
+                Err(e) => {
+                    unsafe {
+                        libc::close(ready_pipe[0]);
+                        libc::close(ready_pipe[1]);
+                        if anchor_pair[0] >= 0 { libc::close(anchor_pair[0]); libc::close(anchor_pair[1]); }
+                        if ov_fd_pair[0] >= 0 { libc::close(ov_fd_pair[0]); libc::close(ov_fd_pair[1]); }
+                        if oci_net_sync_pipe[0] >= 0 { libc::close(oci_net_sync_pipe[0]); libc::close(oci_net_sync_pipe[1]); }
+                        if oci_notif_pair[0] >= 0 { libc::close(oci_notif_pair[0]); libc::close(oci_notif_pair[1]); }
+                    }
+                    let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
+                    return Err(format!("bind sudo.sock failed: {e}"));
+                }
+            };
             let sudo_c = CString::new(sudo_sock_host.as_str()).unwrap();
             unsafe {
                 let _ = libc::chmod(sudo_c.as_ptr(), 0o666);
@@ -884,9 +982,14 @@ impl ContainerRuntime {
                 unsafe {
                     libc::close(ready_pipe[0]);
                     libc::close(ready_pipe[1]);
+                    if anchor_pair[0] >= 0 { libc::close(anchor_pair[0]); libc::close(anchor_pair[1]); }
+                    if ov_fd_pair[0] >= 0 { libc::close(ov_fd_pair[0]); libc::close(ov_fd_pair[1]); }
+                    if oci_net_sync_pipe[0] >= 0 { libc::close(oci_net_sync_pipe[0]); libc::close(oci_net_sync_pipe[1]); }
+                    if oci_notif_pair[0] >= 0 { libc::close(oci_notif_pair[0]); libc::close(oci_notif_pair[1]); }
                     if pid_sync_pipe[0] >= 0 { libc::close(pid_sync_pipe[0]); libc::close(pid_sync_pipe[1]); }
                     if pid_out_pipe[0] >= 0 { libc::close(pid_out_pipe[0]); libc::close(pid_out_pipe[1]); }
                 }
+                let _ = fs::remove_file(&sudo_sock_host);
                 let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
                 return Err("pipe2 for Tier 2 PID_NS failed".into());
             }
@@ -910,9 +1013,7 @@ impl ContainerRuntime {
                 if oci_net_sync_pipe[0] >= 0 { libc::close(oci_net_sync_pipe[0]); libc::close(oci_net_sync_pipe[1]); }
                 if oci_notif_pair[0] >= 0 { libc::close(oci_notif_pair[0]); libc::close(oci_notif_pair[1]); }
             }
-            if is_oci {
-                self.release_oci_volumes(params.id);
-            }
+            let _ = fs::remove_file(&sudo_sock_host);
             let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
             return Err("fork container leader failed".into());
         }
@@ -1045,10 +1146,20 @@ impl ContainerRuntime {
                 if pid_sync_pipe[1] >= 0 { libc::close(pid_sync_pipe[1]); }
                 if pid_out_pipe[0] >= 0 { libc::close(pid_out_pipe[0]); }
             }
-            if is_oci {
-                self.release_oci_volumes(params.id);
+            if let Some(vpid) = virgl_pid {
+                kill_process_group(vpid);
             }
             let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
+            reap_pid_blocking(pid);
+            vol_guard.armed = false;
+            self.release_oci_volumes_for_gen(params.id, inst_gen);
+            restore_parent_selinux_context(&params.image_path);
+            if overlay_active {
+                if let Some(ref dp) = params.overlay_delta_path {
+                    restore_parent_selinux_context(dp);
+                }
+            }
+            let _ = fs::remove_file(&sudo_sock_host);
             return Err(e);
         }
 
@@ -1066,15 +1177,14 @@ impl ContainerRuntime {
             }
             unsafe {
                 libc::close(pid_out_pipe[0]);
-                let mut st: libc::c_int = 0;
-                let _ = libc::waitpid(pid, &mut st, 0);
             }
+            reap_pid_blocking(pid);
             if off == 4 { i32::from_ne_bytes(pb) } else { pid }
         } else {
             pid
         };
 
-        // Wait for container mount + pivot_root readiness
+        // Wait for container mount + pivot_root (+ OCI user resolution) readiness
         let mut msg_buf = Vec::new();
         let mut chunk = [0u8; 256];
         loop {
@@ -1114,12 +1224,21 @@ impl ContainerRuntime {
             if oci_notif_pair[0] >= 0 {
                 unsafe { libc::close(oci_notif_pair[0]); }
             }
-            if is_oci {
-                self.release_oci_volumes(params.id);
-            }
-            let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
             if anchor_pair[0] >= 0 {
                 unsafe { libc::close(anchor_pair[0]); }
+            }
+            // Strict rollback order: kill cgroup & Mount NS -> reap leader -> unlock volumes -> restore SELinux!
+            let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
+            if !use_pid_ns {
+                reap_pid_blocking(pid);
+            }
+            vol_guard.armed = false;
+            self.release_oci_volumes_for_gen(params.id, inst_gen);
+            restore_parent_selinux_context(&params.image_path);
+            if overlay_active {
+                if let Some(ref dp) = params.overlay_delta_path {
+                    restore_parent_selinux_context(dp);
+                }
             }
             let _ = fs::remove_file(&sudo_sock_host);
             return Err(format!(
@@ -1164,8 +1283,14 @@ impl ContainerRuntime {
                             libc::close(oci_notif_pair[0]);
                         }
                     }
-                    self.release_oci_volumes(params.id);
+                    // Strict rollback order: kill cgroup & Mount NS -> reap leader -> unlock volumes -> restore SELinux!
                     let _ = self.cgroups.atomic_kill_and_cleanup(params.id, 0);
+                    if !use_pid_ns {
+                        reap_pid_blocking(pid);
+                    }
+                    vol_guard.armed = false;
+                    self.release_oci_volumes_for_gen(params.id, inst_gen);
+                    restore_parent_selinux_context(&params.image_path);
                     return Err(format!("OCI CLONE_NEWNET bridge setup failed: {e}"));
                 }
             }
@@ -1198,12 +1323,12 @@ impl ContainerRuntime {
             .as_ref()
             .map(|o| o.ports.clone())
             .unwrap_or_default();
-        let oci_exit_code = Arc::new(Mutex::new(None));
 
         let sudo_stop = Arc::new(AtomicBool::new(false));
         let sudo_inflight = Arc::new(AtomicUsize::new(0));
         let inst = RunningInstance {
             id: params.id,
+            gen: inst_gen,
             name: params.name.clone(),
             state: InstanceState::Running,
             leader_pid,
@@ -1237,13 +1362,13 @@ impl ContainerRuntime {
             oci_network_mode,
             oci_ports: oci_ports.clone(),
             oci_net_bridge,
-            oci_exit_code: Arc::clone(&oci_exit_code),
         };
 
         {
             let mut guard = self.instances.lock().unwrap();
             guard.insert(params.id, inst);
         }
+        vol_guard.armed = false;
 
         // Spawn sudo proxy listener thread ONLY for desktop instances (never OCI containers!)
         if let Some(listener) = sudo_listener {
@@ -1257,7 +1382,8 @@ impl ContainerRuntime {
         }
 
         // For OCI containers, spawn a background reaper/watcher so if the workload exits cleanly or crashes,
-        // its exit code is recorded, Named Volume flocks are IMMEDIATELY released, and ports are freed!
+        // its exit code is recorded, its stale leader_pid is REMOVED from self.instances, published ports are
+        // synchronously released, Named Volume flocks are released, and rootfs SELinux MCS label is restored!
         if is_oci {
             let rt_reap = Arc::clone(self);
             let inst_id = params.id;
@@ -1286,29 +1412,44 @@ impl ContainerRuntime {
                         }
                         0
                     };
-                    let should_cleanup = {
+
+                    // Serialize cleanup strictly against stop_instance() and start_instance() for this inst_id!
+                    let lc = rt_reap.lifecycle_mutex(inst_id);
+                    let _lc_guard = lc.lock().unwrap();
+
+                    let removed = {
                         let mut guard = rt_reap.instances.lock().unwrap();
-                        if let Some(inst) = guard.get_mut(&inst_id) {
-                            if inst.leader_pid == leader_pid {
-                                *inst.oci_exit_code.lock().unwrap() = Some(code);
-                                inst.state = InstanceState::Stopped;
-                                if let Some(br) = inst.oci_net_bridge.take() {
-                                    br.stop();
-                                }
-                                true
-                            } else {
-                                false
-                            }
+                        if guard
+                            .get(&inst_id)
+                            .map(|i| i.gen == inst_gen && i.leader_pid == leader_pid)
+                            .unwrap_or(false)
+                        {
+                            guard.remove(&inst_id)
                         } else {
-                            false
+                            None
                         }
                     };
-                    if should_cleanup {
+                    if let Some(inst) = removed {
+                        rt_reap.exited_oci_codes.lock().unwrap().insert(
+                            inst_id,
+                            ExitedOciRecord {
+                                name: inst.name,
+                                lane_a_uid: inst.lane_a_uid,
+                                oci_uid_base: inst.oci_uid_range.map(|(b, _)| b),
+                                oci_network_mode: inst.oci_network_mode,
+                                oci_ports: inst.oci_ports,
+                                exit_code: code,
+                            },
+                        );
+                        if let Some(br) = inst.oci_net_bridge {
+                            br.stop();
+                        }
                         // Terminate any remaining child processes inside the OCI cgroup so its
                         // private Mount NS and AUTOCLEAR loop devices tear down cleanly before
                         // releasing Named Volumes and restoring SELinux MCS labels!
                         let _ = rt_reap.cgroups.atomic_kill_and_cleanup(inst_id, 200);
-                        rt_reap.release_oci_volumes(inst_id);
+                        rt_reap.release_oci_volumes_for_gen(inst_id, inst_gen);
+                        restore_parent_selinux_context(&inst.image_path);
                     }
                 });
         }
@@ -1338,12 +1479,14 @@ impl ContainerRuntime {
     }
 
     pub fn stop_instance(&self, id: u32, graceful_ms: u64) -> Result<(), String> {
+        let lc_mu = self.lifecycle_mutex(id);
+        let _lc_guard = lc_mu.lock().unwrap();
+
+        self.exited_oci_codes.lock().unwrap().remove(&id);
         let removed = {
             let mut guard = self.instances.lock().unwrap();
             guard.remove(&id)
         };
-        let restore_img = removed.as_ref().map(|i| i.image_path.clone());
-        let restore_delta = removed.as_ref().and_then(|i| i.overlay_delta_path.clone());
         if let Some(inst) = removed {
             if let Some(br) = inst.oci_net_bridge {
                 br.stop();
@@ -1374,20 +1517,22 @@ impl ContainerRuntime {
             // unprivileged App `deleteInstanceFiles` / `wipeAllVaultData` never hits EACCES!
             remove_non_symlink_subdir(&inst.host_socket_dir, ".xaux");
             remove_non_symlink_subdir(&inst.host_socket_dir, "X11-unix");
-        }
-        self.cgroups.atomic_kill_and_cleanup(id, graceful_ms)?;
-        // Release any Named Volume OS flocks & restore parent SELinux MCS labels
-        self.release_oci_volumes(id);
-        // Reap any direct child leader/presenter zombie
-        unsafe {
-            let mut st: libc::c_int = 0;
-            while libc::waitpid(-1, &mut st, libc::WNOHANG) > 0 {}
-        }
-        if let Some(img) = restore_img {
-            restore_parent_selinux_context(&img);
-        }
-        if let Some(delta) = restore_delta {
-            restore_parent_selinux_context(&delta);
+
+            self.cgroups.atomic_kill_and_cleanup(id, graceful_ms)?;
+            // Reap ONLY this non-OCI instance's direct leader_pid (NEVER global waitpid(-1) which steals
+            // exit statuses from concurrent OCI reapers, execs, or layer appliers!).
+            if !inst.is_oci && !inst.pid_ns_active {
+                let mut st: libc::c_int = 0;
+                let _ = unsafe { libc::waitpid(inst.leader_pid, &mut st, libc::WNOHANG) };
+            }
+            // Release Named Volume OS flocks & restore parent SELinux MCS labels for THIS generation only!
+            self.release_oci_volumes_for_gen(id, inst.gen);
+            restore_parent_selinux_context(&inst.image_path);
+            if let Some(ref delta) = inst.overlay_delta_path {
+                restore_parent_selinux_context(delta);
+            }
+        } else {
+            self.cgroups.atomic_kill_and_cleanup(id, graceful_ms)?;
         }
         Ok(())
     }
@@ -2057,12 +2202,14 @@ impl ContainerRuntime {
         };
 
         // Socketpair to pass SECCOMP_RET_USER_NOTIF listener FD back to aegisd supervisor thread
+        // (On L3 without PID_NS, OCI Lane B exec children also use USER_NOTIF because they enter
+        // via setns() outside the OCI leader's Landlock signal domain!)
         let need_notif = !pid_ns_active
             && lane_b
-            && matches!(
+            && (matches!(
                 self.probe.security_tier,
                 SecurityTier::L1Stock515 | SecurityTier::L2LandlockFs
-            );
+            ) || oci_uid_range.is_some());
         let mut notif_pair = [-1i32; 2];
         if need_notif {
             if unsafe {
@@ -2418,9 +2565,23 @@ fn run_container_leader_child(
     for (vol_img, target_rel, read_only) in oci_vol_specs {
         let rel_trim = target_rel.trim_start_matches('/');
         let dst_path = crate::storage::resolve_confined_dest(Path::new(newroot), Path::new(rel_trim))?;
+        // Re-validate the symlink-resolved guest path so an untrusted OCI image cannot redirect
+        // e.g. `/data -> /etc` or `/data -> /proc` to replace protected system directories!
+        let resolved_rel = dst_path
+            .strip_prefix(Path::new(newroot))
+            .map_err(|_| format!("volume target escaped newroot: {}", dst_path.display()))?;
+        let resolved_guest = format!("/{}", resolved_rel.to_string_lossy().trim_start_matches('/'));
+        validate_volume_target_path(&resolved_guest)?;
         if let Ok(m) = fs::symlink_metadata(&dst_path) {
+            if m.file_type().is_symlink() {
+                return Err(format!(
+                    "volume target '{target_rel}' must not be a symlink (symlink redirection blocked)"
+                ));
+            }
             if !m.is_dir() {
-                let _ = fs::remove_file(&dst_path);
+                return Err(format!(
+                    "volume target '{target_rel}' exists and is not a directory"
+                ));
             }
         }
         fs::create_dir_all(&dst_path)
@@ -2557,14 +2718,30 @@ fn run_container_leader_child(
         let _ = libc::setrlimit(libc::RLIMIT_NPROC, &lim);
     }
 
-    // Notify parent aegisd that mount + pivot_root (+ CLONE_NEWNET loopback) succeeded
+    // Resolve & validate OCI Config.User BEFORE signalling "OK" to parent so poisoned idmaps or
+    // unknown non-root usernames fail start_instance() synchronously & fail-closed!
+    let oci_resolved_user = if let Some(oci) = oci_spec {
+        let uid_base = oci.oci_uid_base;
+        let uid_max = uid_base.saturating_add(OCI_UID_BLOCK_SIZE - 1);
+        let (u, g) = resolve_oci_user_in_root(&oci.user, uid_base, uid_max)?;
+        if !is_allowed_oci_uid(u, uid_base, uid_max) || !is_allowed_oci_gid(g, uid_base, uid_max) {
+            return Err(format!(
+                "fail-closed: resolved OCI user {u}:{g} outside safe block {uid_base}..={uid_max}"
+            ));
+        }
+        Some((u, g, uid_base, uid_max))
+    } else {
+        None
+    };
+
+    // Notify parent aegisd that mount + pivot_root (+ CLONE_NEWNET loopback + OCI user validation) succeeded
     unsafe {
         let _ = libc::write(ready_fd, b"OK".as_ptr() as *const libc::c_void, 2);
         libc::close(ready_fd);
     }
 
     // 9-OCI (M4 v1.1): Hardened Native OCI Runner (`LaneBOciService` or mapped non-root Lane A)
-    if let Some(oci) = oci_spec {
+    if let (Some(oci), Some((target_uid, target_gid, uid_base, uid_max))) = (oci_spec, oci_resolved_user) {
         // Wait for parent to bind CLONE_NEWNET DNS + Egress listeners before launching OCI workload!
         let mut egress_port: u16 = 0;
         if let Some(sync_rd) = oci_net_sync_rd {
@@ -2587,10 +2764,6 @@ fn run_container_leader_child(
             unsafe { libc::close(sync_rd); }
             egress_port = u16::from_ne_bytes(pb);
         }
-
-        let uid_base = oci.oci_uid_base;
-        let uid_max = uid_base.saturating_add(OCI_UID_BLOCK_SIZE - 1);
-        let (target_uid, target_gid) = resolve_oci_user_in_root(&oci.user, uid_base, uid_max);
 
         // On L1 (GKI 5.15) root OCI workload, static bind-mask all host UID 0 PID dirs in /proc!
         if target_uid == 0 && !use_pid_ns && probe.security_tier == SecurityTier::L1Stock515 {
@@ -2644,12 +2817,27 @@ fn run_container_leader_child(
             close_fds_from(3);
         }
 
-        // Build clean OCI environment
+        let effective_proxy = if oci_isolated_net && egress_port > 0 {
+            host_proxy_url.and_then(|u| rewrite_proxy_url_for_netns(u, egress_port))
+        } else {
+            host_proxy_url.map(|u| u.to_string())
+        };
+
+        // Build clean OCI environment (strip any pre-existing proxy vars before injecting AegisBox proxy
+        // so glibc/musl getenv() never returns an earlier empty/stale HTTP_PROXY entry!)
         let mut env_list: Vec<String> = Vec::new();
         let mut has_path = false;
         let mut has_ld_preload = false;
         for kv in &oci.env {
             if let Some((k, _)) = kv.split_once('=') {
+                if effective_proxy.is_some()
+                    && matches!(
+                        k.to_ascii_uppercase().as_str(),
+                        "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+                    )
+                {
+                    continue;
+                }
                 if k == "PATH" {
                     has_path = true;
                 }
@@ -2667,11 +2855,6 @@ fn run_container_leader_child(
         if !probe.has_sysvipc && !has_ld_preload && Path::new("/run/aegis/bin/libaegis-sysvshm.so").exists() {
             env_list.push("LD_PRELOAD=/run/aegis/bin/libaegis-sysvshm.so".into());
         }
-        let effective_proxy = if oci_isolated_net && egress_port > 0 {
-            host_proxy_url.and_then(|u| rewrite_proxy_url_for_netns(u, egress_port))
-        } else {
-            host_proxy_url.map(|u| u.to_string())
-        };
         if let Some(ref purl) = effective_proxy {
             env_list.push(format!("HTTP_PROXY={purl}"));
             env_list.push(format!("HTTPS_PROXY={purl}"));
@@ -2706,11 +2889,13 @@ fn run_container_leader_child(
             .map(|s| CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
             .collect();
 
-        // Apply permanent capability drops, Landlock (L2/L3), and Seccomp (LaneBOciService or LaneA)!
+        // Apply permanent capability drops, Landlock (L2/L3, with SCOPE_SIGNAL on L3 when !use_pid_ns!),
+        // and Seccomp (LaneBOciService or LaneA)!
+        let oci_scope_signal = !use_pid_ns && probe.landlock_abi >= 6;
         if target_uid == 0 {
             drop_to_lane_b_oci()?;
             if probe.landlock_abi >= 1 {
-                apply_container_landlock(probe.landlock_abi, false, probe.landlock_abi >= 6)?;
+                apply_container_landlock(probe.landlock_abi, oci_scope_signal, probe.landlock_abi >= 6)?;
             }
             let use_unotify = keep_notif >= 0;
             let profile = SeccompProfile::LaneBOciService {
@@ -2728,6 +2913,13 @@ fn run_container_leader_child(
                 unsafe { libc::close(keep_notif); }
             }
         } else {
+            if !is_allowed_oci_uid(target_uid, uid_base, uid_max)
+                || !is_allowed_oci_gid(target_gid, uid_base, uid_max)
+            {
+                return Err(format!(
+                    "fail-closed: target OCI user {target_uid}:{target_gid} outside {uid_base}..={uid_max}"
+                ));
+            }
             let gids = if target_gid == AID_INET_GID {
                 vec![AID_INET_GID]
             } else {
@@ -2735,7 +2927,7 @@ fn run_container_leader_child(
             };
             drop_to_lane_a(target_uid, &gids)?;
             if probe.landlock_abi >= 1 {
-                apply_container_landlock(probe.landlock_abi, false, probe.landlock_abi >= 6)?;
+                apply_container_landlock(probe.landlock_abi, oci_scope_signal, probe.landlock_abi >= 6)?;
             }
             install_seccomp(SeccompProfile::LaneA)?;
         }
@@ -4378,6 +4570,20 @@ fn sanitize_proxy_url(raw: Option<String>) -> Result<Option<String>, String> {
     Ok(Some(trimmed.to_string()))
 }
 
+fn reap_pid_blocking(pid: i32) {
+    if pid <= 1 {
+        return;
+    }
+    let mut st: libc::c_int = 0;
+    loop {
+        let w = unsafe { libc::waitpid(pid, &mut st, 0) };
+        if w < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
 fn kill_process_group(pgid: i32) {
     if pgid <= 1 {
         return;
@@ -4389,7 +4595,7 @@ fn kill_process_group(pgid: i32) {
     unsafe {
         let _ = libc::kill(-pgid, libc::SIGKILL);
         let mut st: libc::c_int = 0;
-        while libc::waitpid(-1, &mut st, libc::WNOHANG) > 0 {}
+        let _ = libc::waitpid(pgid, &mut st, libc::WNOHANG);
     }
 }
 

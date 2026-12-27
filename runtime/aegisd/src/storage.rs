@@ -202,14 +202,20 @@ pub fn set_loop_selinux_context(image_path: &str) {
 /// Wait deterministically for the Linux kernel's async `delayed_fput` / `LO_FLAGS_AUTOCLEAR`
 /// loop teardown to detach `image_path` (disappearing from `/sys/block/loop*/loop/backing_file`)
 /// BEFORE restoring `app_data_file` MCS context, preventing any `kworker` `avc: denied { write }`!
+/// Matches strictly by exact `(st_dev, st_ino)` or exact canonical path (NEVER by basename alone,
+/// avoiding cross-instance false matches on `rootfs.img` -> `M4-A2-P1-5`).
 pub fn wait_loop_detached(image_path: &str) {
+    // Only `.img` files can be loop-attached; skip logs/locks/directories immediately!
+    if !image_path.ends_with(".img") {
+        return;
+    }
+    use std::os::unix::fs::MetadataExt;
     let canon = fs::canonicalize(image_path)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| image_path.to_string());
-    let file_name = Path::new(&canon)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let target_dev_ino = fs::symlink_metadata(&canon)
+        .ok()
+        .map(|m| (m.dev(), m.ino()));
 
     for _ in 0..60 {
         let mut still_attached = false;
@@ -222,10 +228,23 @@ pub fn wait_loop_detached(image_path: &str) {
                 let bf_path = ent.path().join("loop/backing_file");
                 if let Ok(bf) = fs::read_to_string(&bf_path) {
                     let trimmed = bf.trim();
-                    if trimmed == canon
+                    let path_match = trimmed == canon
                         || trimmed == image_path
-                        || (!file_name.is_empty() && trimmed.ends_with(&format!("/{file_name}")))
-                    {
+                        || trimmed.strip_suffix(" (deleted)") == Some(canon.as_str())
+                        || trimmed.strip_suffix(" (deleted)") == Some(image_path);
+                    let ino_match = if !path_match {
+                        if let Some((tdev, tino)) = target_dev_ino {
+                            fs::symlink_metadata(trimmed)
+                                .ok()
+                                .map(|m| m.dev() == tdev && m.ino() == tino)
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if path_match || ino_match {
                         still_attached = true;
                         break;
                     }
