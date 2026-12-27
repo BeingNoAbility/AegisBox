@@ -199,9 +199,52 @@ pub fn set_loop_selinux_context(image_path: &str) {
     }
 }
 
+/// Wait deterministically for the Linux kernel's async `delayed_fput` / `LO_FLAGS_AUTOCLEAR`
+/// loop teardown to detach `image_path` (disappearing from `/sys/block/loop*/loop/backing_file`)
+/// BEFORE restoring `app_data_file` MCS context, preventing any `kworker` `avc: denied { write }`!
+pub fn wait_loop_detached(image_path: &str) {
+    let canon = fs::canonicalize(image_path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| image_path.to_string());
+    let file_name = Path::new(&canon)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    for _ in 0..60 {
+        let mut still_attached = false;
+        if let Ok(entries) = fs::read_dir("/sys/block") {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if !name.starts_with("loop") {
+                    continue;
+                }
+                let bf_path = ent.path().join("loop/backing_file");
+                if let Ok(bf) = fs::read_to_string(&bf_path) {
+                    let trimmed = bf.trim();
+                    if trimmed == canon
+                        || trimmed == image_path
+                        || (!file_name.is_empty() && trimmed.ends_with(&format!("/{file_name}")))
+                    {
+                        still_attached = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !still_attached {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 /// Restore `image_path`'s SELinux label back to its parent directory's native `app_data_file` MCS context
 /// after clean unmount so even offline App operations have native access.
 pub fn restore_parent_selinux_context(image_path: &str) {
+    // Wait until any async kworker ext4 superblock flush & loop AUTOCLEAR detach has completed!
+    wait_loop_detached(image_path);
+
     let parent = match Path::new(image_path).parent().and_then(|p| p.to_str()) {
         Some(s) => s,
         None => return,
@@ -581,7 +624,7 @@ pub fn commit_overlay_delta(base_image_path: &str, delta_path: &str) -> Result<(
     read_child_pipe_result(pid, pipe_fds[0], pipe_fds[1])
 }
 
-fn isolate_private_staging_mnt() -> Result<(), String> {
+pub(crate) fn isolate_private_staging_mnt() -> Result<(), String> {
     if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
         return Err(format!("unshare(CLONE_NEWNS) failed: {}", std::io::Error::last_os_error()));
     }
@@ -615,7 +658,7 @@ fn isolate_private_staging_mnt() -> Result<(), String> {
     Ok(())
 }
 
-fn read_child_pipe_result(pid: i32, rd: RawFd, wr: RawFd) -> Result<(), String> {
+pub(crate) fn read_child_pipe_result(pid: i32, rd: RawFd, wr: RawFd) -> Result<(), String> {
     unsafe { libc::close(wr); }
     let mut buf = Vec::new();
     let mut tmp = [0u8; 512];
@@ -660,7 +703,7 @@ fn is_opaque_overlay_dir(path: &Path) -> bool {
     false
 }
 
-fn remove_existing_target(dst: &Path) -> Result<(), String> {
+pub(crate) fn remove_existing_target(dst: &Path) -> Result<(), String> {
     if let Ok(dm) = fs::symlink_metadata(dst) {
         if dm.is_dir() {
             fs::remove_dir_all(dst).map_err(|e| format!("remove_dir_all {}: {e}", dst.display()))?;
@@ -671,12 +714,12 @@ fn remove_existing_target(dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn path_to_cstring(path: &Path) -> Result<CString, String> {
+pub(crate) fn path_to_cstring(path: &Path) -> Result<CString, String> {
     CString::new(path.as_os_str().as_bytes())
         .map_err(|_| format!("invalid NUL in path {}", path.display()))
 }
 
-fn apply_timestamps(path: &Path, atime_sec: i64, atime_nsec: i64, mtime_sec: i64, mtime_nsec: i64) {
+pub(crate) fn apply_timestamps(path: &Path, atime_sec: i64, atime_nsec: i64, mtime_sec: i64, mtime_nsec: i64) {
     if let Ok(c) = path_to_cstring(path) {
         let times = [
             libc::timespec {
@@ -851,7 +894,7 @@ fn merge_overlay_dir(
     Ok(())
 }
 
-fn apply_owner_mode(
+pub(crate) fn apply_owner_mode(
     path: &Path,
     uid: u32,
     gid: u32,
@@ -1012,7 +1055,7 @@ fn sanitize_tar_rel_path(raw: &Path) -> Result<Option<PathBuf>, String> {
 /// Resolve a relative entry path safely inside `dest_root` using a bounded multi-hop work queue
 /// (`SYMLOOP_MAX = 40`), ensuring multi-hop symlinks (`a -> b -> /outside`) NEVER escape `dest_root`
 /// while still supporting legitimate merged-usr symlinks (`/bin -> usr/bin`, `/lib64 -> usr/lib`).
-fn resolve_confined_dest(dest_root: &Path, rel: &Path) -> Result<PathBuf, String> {
+pub(crate) fn resolve_confined_dest(dest_root: &Path, rel: &Path) -> Result<PathBuf, String> {
     const MAX_SYMLINK_DEPTH: usize = 40;
     let mut queue: VecDeque<std::ffi::OsString> = rel
         .components()
@@ -1285,7 +1328,7 @@ pub fn extract_archive_hardened_file(
 }
 
 /// Safely ensure a directory inside the `pivot_root`'d rootfs is a real directory (replacing any symlink).
-fn ensure_real_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn ensure_real_dir(path: &Path) -> Result<(), String> {
     if let Ok(m) = fs::symlink_metadata(path) {
         if m.is_dir() {
             return Ok(());
@@ -1296,7 +1339,7 @@ fn ensure_real_dir(path: &Path) -> Result<(), String> {
 }
 
 /// Safely write a regular file inside the `pivot_root`'d rootfs, replacing any symlink at target first.
-fn write_file_no_symlink(path: &Path, content: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file_no_symlink(path: &Path, content: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         ensure_real_dir(parent)?;
     }
@@ -1651,8 +1694,17 @@ fn extract_child_in_private_ns(
     let _ = fs::remove_file(sudo_link);
     let _ = std::os::unix::fs::symlink("/run/aegis/bin/aegis-sudo", sudo_link);
 
-    // Sync writes; kernel automatically tears down private Mount NS and releases AUTOCLEAR loop on child exit!
-    unsafe { libc::sync(); }
+    // Sync & synchronously remount RO so ext4 flushes journal and marks superblock clean BEFORE child exits!
+    unsafe {
+        libc::sync();
+        let _ = libc::mount(
+            std::ptr::null(),
+            root_c.as_ptr(),
+            std::ptr::null(),
+            libc::MS_REMOUNT | libc::MS_RDONLY,
+            std::ptr::null(),
+        );
+    }
     Ok(())
 }
 

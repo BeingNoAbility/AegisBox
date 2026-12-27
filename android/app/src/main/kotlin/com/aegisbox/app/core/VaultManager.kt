@@ -41,6 +41,56 @@ data class InstanceConfig(
     val enableSystemd: Boolean = false,
 )
 
+data class OciImageRecord(
+    val id: String,
+    val reference: String,
+    val arch: String,
+    val configDigest: String,
+    val layerDigests: List<String>,
+    val entrypoint: List<String>,
+    val cmd: List<String>,
+    val env: List<String>,
+    val workingDir: String,
+    val user: String,
+    val exposedPorts: List<Int>,
+    val totalBytes: Long,
+)
+
+data class OciVolumeConfig(
+    val name: String,
+    val sizeGb: Int,
+    val imagePath: String,
+)
+
+data class OciPortConfig(
+    val hostPort: Int,
+    val containerPort: Int,
+)
+
+data class OciVolumeMountConfig(
+    val volumeName: String,
+    val targetPath: String,
+    val readOnly: Boolean = false,
+)
+
+data class OciContainerConfig(
+    val id: Int,
+    val name: String,
+    val imageRef: String,
+    val sizeGb: Int,
+    val imagePath: String,
+    val hostSocketDir: String,
+    val ociUidBase: Int,
+    val entrypoint: List<String>,
+    val cmd: List<String>,
+    val env: List<String>,
+    val workingDir: String,
+    val user: String,
+    val networkMode: String = "isolated_net_ns", // "isolated_net_ns" | "host_with_warning"
+    val ports: List<OciPortConfig> = emptyList(),
+    val volumes: List<OciVolumeMountConfig> = emptyList(),
+)
+
 /**
  * Manages AegisBox's single persistent vault strictly inside `/data/user/0/<pkg>/files/vault/`.
  * Every `.img` file is created & sparsely sized by the unprivileged Android App process so it
@@ -112,8 +162,14 @@ class VaultManager(private val context: Context) {
     val instancesRoot: File = File(vaultRoot, "instances").apply { mkdirs() }
     val driversRoot: File = File(vaultRoot, "drivers").apply { mkdirs() }
     val cacheRoot: File = File(vaultRoot, "cache").apply { mkdirs() }
+    val ociCacheRoot: File = File(vaultRoot, "oci_cache").apply { mkdirs() }
+    val ociBlobsDir: File = File(ociCacheRoot, "blobs/sha256").apply { mkdirs() }
+    val volumesRoot: File = File(vaultRoot, "volumes").apply { mkdirs() }
     val runRoot: File = File(context.cacheDir, "run").apply { mkdirs() }
     private val manifestFile: File = File(vaultRoot, "instances.json")
+    private val ociImagesFile: File = File(vaultRoot, "oci_images.json")
+    private val ociVolumesFile: File = File(vaultRoot, "oci_volumes.json")
+    private val ociContainersFile: File = File(vaultRoot, "oci_containers.json")
     private val settingsFile: File = File(vaultRoot, "settings.json")
     private val bootGuardFile: File = File(vaultRoot, "boot_guard.json")
 
@@ -130,6 +186,20 @@ class VaultManager(private val context: Context) {
     fun audioSocketPath(id: Int): String = File(instanceSocketDir(id), "pulse.sock").absolutePath
 
     fun deltaImageFile(id: Int): File = File(instancesRoot, "inst_$id/delta.img")
+
+    fun ociLogFile(id: Int): File = File(instanceSocketDir(id), "oci.log")
+
+    fun ociBlobFile(digest: String): File {
+        val hex = digest.removePrefix("sha256:").lowercase()
+        return File(ociBlobsDir, hex)
+    }
+
+    fun volumeImageFile(name: String): File = File(volumesRoot, "$name.img")
+
+    fun allocateOciUidBase(instId: Int): Int {
+        val slot = (instId - 100).coerceAtLeast(0) % 270
+        return if (slot < 45) 61000 + slot * 100 else 66000 + (slot - 45) * 100
+    }
 
     fun newSessionToken64(): String {
         val bytes = ByteArray(32)
@@ -569,7 +639,283 @@ class VaultManager(private val context: Context) {
         instancesRoot.mkdirs()
         driversRoot.mkdirs()
         cacheRoot.mkdirs()
+        ociCacheRoot.mkdirs()
+        ociBlobsDir.mkdirs()
+        volumesRoot.mkdirs()
         runRoot.mkdirs()
+    }
+
+    /* ==================== M4 (v1.1) OCI Images, Named Volumes & OCI Containers ==================== */
+
+    private fun jsonArrayToStrings(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).map { arr.optString(it, "") }
+    }
+
+    private fun jsonArrayToInts(arr: JSONArray?): List<Int> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).map { arr.optInt(it) }
+    }
+
+    fun listOciImages(): List<OciImageRecord> {
+        if (!ociImagesFile.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(ociImagesFile.readText())
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                OciImageRecord(
+                    id = o.getString("id"),
+                    reference = o.getString("reference"),
+                    arch = o.optString("arch", "arm64"),
+                    configDigest = o.optString("configDigest", ""),
+                    layerDigests = jsonArrayToStrings(o.optJSONArray("layerDigests")),
+                    entrypoint = jsonArrayToStrings(o.optJSONArray("entrypoint")),
+                    cmd = jsonArrayToStrings(o.optJSONArray("cmd")),
+                    env = jsonArrayToStrings(o.optJSONArray("env")),
+                    workingDir = o.optString("workingDir", ""),
+                    user = o.optString("user", ""),
+                    exposedPorts = jsonArrayToInts(o.optJSONArray("exposedPorts")),
+                    totalBytes = o.optLong("totalBytes", 0L),
+                )
+            }
+        }.getOrElse { emptyList() }
+    }
+
+    @Synchronized
+    private fun saveOciImages(list: List<OciImageRecord>) {
+        val arr = JSONArray()
+        for (img in list) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", img.id)
+                    put("reference", img.reference)
+                    put("arch", img.arch)
+                    put("configDigest", img.configDigest)
+                    put("layerDigests", JSONArray(img.layerDigests))
+                    put("entrypoint", JSONArray(img.entrypoint))
+                    put("cmd", JSONArray(img.cmd))
+                    put("env", JSONArray(img.env))
+                    put("workingDir", img.workingDir)
+                    put("user", img.user)
+                    put("exposedPorts", JSONArray(img.exposedPorts))
+                    put("totalBytes", img.totalBytes)
+                }
+            )
+        }
+        atomicWriteText(ociImagesFile, arr.toString(2))
+    }
+
+    @Synchronized
+    fun saveOrReplaceOciImage(record: OciImageRecord) {
+        val filtered = listOciImages().filterNot { it.reference == record.reference }
+        saveOciImages(filtered + record)
+    }
+
+    @Synchronized
+    fun deleteOciImage(id: String) {
+        val remaining = listOciImages().filterNot { it.id == id }
+        saveOciImages(remaining)
+        // Garbage-collect unreferenced blobs from oci_cache/blobs/sha256
+        val keepHexes = remaining.flatMap { img ->
+            (img.layerDigests + img.configDigest).map { it.removePrefix("sha256:").lowercase() }
+        }.toSet()
+        ociBlobsDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name !in keepHexes) {
+                runCatching { f.delete() }
+            }
+        }
+    }
+
+    fun listOciVolumes(): List<OciVolumeConfig> {
+        if (!ociVolumesFile.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(ociVolumesFile.readText())
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.getJSONObject(i)
+                val name = o.getString("name")
+                val f = volumeImageFile(name)
+                if (!f.exists()) null
+                else OciVolumeConfig(
+                    name = name,
+                    sizeGb = o.optInt("sizeGb", 1),
+                    imagePath = f.absolutePath,
+                )
+            }
+        }.getOrElse { emptyList() }
+    }
+
+    @Synchronized
+    private fun saveOciVolumes(list: List<OciVolumeConfig>) {
+        val arr = JSONArray()
+        for (v in list) {
+            arr.put(
+                JSONObject().apply {
+                    put("name", v.name)
+                    put("sizeGb", v.sizeGb)
+                }
+            )
+        }
+        atomicWriteText(ociVolumesFile, arr.toString(2))
+    }
+
+    @Synchronized
+    fun allocateNamedVolume(rawName: String, sizeGb: Int = 1): OciVolumeConfig {
+        val name = rawName.trim()
+        if (!Regex("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$").matches(name)) {
+            throw IllegalArgumentException("Volume name must match [a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
+        }
+        val existing = listOciVolumes()
+        if (existing.any { it.name == name }) {
+            throw IllegalArgumentException("Volume '$name' already exists")
+        }
+        val safeGb = sizeGb.coerceIn(1, 32)
+        val imgFile = volumeImageFile(name)
+        RandomAccessFile(imgFile, "rw").use { raf ->
+            raf.setLength(safeGb.toLong() * 1024L * 1024L * 1024L)
+        }
+        val cfg = OciVolumeConfig(name = name, sizeGb = safeGb, imagePath = imgFile.absolutePath)
+        saveOciVolumes(existing + cfg)
+        return cfg
+    }
+
+    @Synchronized
+    fun deleteNamedVolume(name: String) {
+        saveOciVolumes(listOciVolumes().filterNot { it.name == name })
+        runCatching { volumeImageFile(name).delete() }
+    }
+
+    fun listOciContainers(): List<OciContainerConfig> {
+        if (!ociContainersFile.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(ociContainersFile.readText())
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                val id = o.getInt("id")
+                val portsArr = o.optJSONArray("ports") ?: JSONArray()
+                val ports = (0 until portsArr.length()).map { pi ->
+                    val po = portsArr.getJSONObject(pi)
+                    OciPortConfig(po.getInt("hostPort"), po.getInt("containerPort"))
+                }
+                val volsArr = o.optJSONArray("volumes") ?: JSONArray()
+                val vols = (0 until volsArr.length()).map { vi ->
+                    val vo = volsArr.getJSONObject(vi)
+                    OciVolumeMountConfig(
+                        volumeName = vo.getString("volumeName"),
+                        targetPath = vo.getString("targetPath"),
+                        readOnly = vo.optBoolean("readOnly", false),
+                    )
+                }
+                OciContainerConfig(
+                    id = id,
+                    name = o.getString("name"),
+                    imageRef = o.optString("imageRef", "oci"),
+                    sizeGb = o.optInt("sizeGb", 2),
+                    imagePath = File(instancesRoot, "inst_$id/rootfs.img").absolutePath,
+                    hostSocketDir = instanceSocketDir(id).absolutePath,
+                    ociUidBase = o.optInt("ociUidBase", allocateOciUidBase(id)),
+                    entrypoint = jsonArrayToStrings(o.optJSONArray("entrypoint")),
+                    cmd = jsonArrayToStrings(o.optJSONArray("cmd")),
+                    env = jsonArrayToStrings(o.optJSONArray("env")),
+                    workingDir = o.optString("workingDir", ""),
+                    user = o.optString("user", ""),
+                    networkMode = o.optString("networkMode", "isolated_net_ns"),
+                    ports = ports,
+                    volumes = vols,
+                )
+            }
+        }.getOrElse { emptyList() }
+    }
+
+    @Synchronized
+    private fun saveOciContainers(list: List<OciContainerConfig>) {
+        val arr = JSONArray()
+        for (c in list) {
+            val portsArr = JSONArray()
+            for (p in c.ports) {
+                portsArr.put(JSONObject().put("hostPort", p.hostPort).put("containerPort", p.containerPort))
+            }
+            val volsArr = JSONArray()
+            for (v in c.volumes) {
+                volsArr.put(
+                    JSONObject()
+                        .put("volumeName", v.volumeName)
+                        .put("targetPath", v.targetPath)
+                        .put("readOnly", v.readOnly)
+                )
+            }
+            arr.put(
+                JSONObject().apply {
+                    put("id", c.id)
+                    put("name", c.name)
+                    put("imageRef", c.imageRef)
+                    put("sizeGb", c.sizeGb)
+                    put("ociUidBase", c.ociUidBase)
+                    put("entrypoint", JSONArray(c.entrypoint))
+                    put("cmd", JSONArray(c.cmd))
+                    put("env", JSONArray(c.env))
+                    put("workingDir", c.workingDir)
+                    put("user", c.user)
+                    put("networkMode", c.networkMode)
+                    put("ports", portsArr)
+                    put("volumes", volsArr)
+                }
+            )
+        }
+        atomicWriteText(ociContainersFile, arr.toString(2))
+    }
+
+    @Synchronized
+    fun allocateOciContainer(
+        name: String,
+        image: OciImageRecord,
+        sizeGb: Int,
+        networkMode: String,
+        ports: List<OciPortConfig>,
+        volumes: List<OciVolumeMountConfig>,
+        overrideCmd: List<String> = emptyList(),
+    ): OciContainerConfig {
+        val existing = listOciContainers()
+        var nextId = maxOf(100, (existing.maxOfOrNull { it.id } ?: 99) + 1)
+        while (File(instancesRoot, "inst_$nextId").exists()) {
+            nextId++
+        }
+        val instDir = File(instancesRoot, "inst_$nextId").apply { mkdirs() }
+        val imgFile = File(instDir, "rootfs.img")
+        val safeGb = sizeGb.coerceIn(1, 32)
+        RandomAccessFile(imgFile, "rw").use { raf ->
+            raf.setLength(safeGb.toLong() * 1024L * 1024L * 1024L)
+        }
+        val safeName = name.trim().ifBlank {
+            image.reference.substringBefore(':').substringAfterLast('/').replace(Regex("[^a-zA-Z0-9._-]"), "-") + "-$nextId"
+        }
+        val effectiveCmd = if (overrideCmd.isNotEmpty()) overrideCmd else image.cmd
+        val effectiveEntrypoint = if (overrideCmd.isNotEmpty()) emptyList() else image.entrypoint
+        val cfg = OciContainerConfig(
+            id = nextId,
+            name = safeName,
+            imageRef = image.reference,
+            sizeGb = safeGb,
+            imagePath = imgFile.absolutePath,
+            hostSocketDir = instanceSocketDir(nextId).absolutePath,
+            ociUidBase = allocateOciUidBase(nextId),
+            entrypoint = effectiveEntrypoint,
+            cmd = effectiveCmd,
+            env = image.env,
+            workingDir = image.workingDir,
+            user = image.user,
+            networkMode = networkMode,
+            ports = ports,
+            volumes = volumes,
+        )
+        saveOciContainers(existing + cfg)
+        return cfg
+    }
+
+    @Synchronized
+    fun deleteOciContainerFiles(id: Int) {
+        saveOciContainers(listOciContainers().filterNot { it.id == id })
+        File(instancesRoot, "inst_$id").deleteRecursively()
+        File(runRoot, "ct_$id").deleteRecursively()
     }
 
     /* ==================== Multi-Distro Verified HTTPS Downloads ==================== */

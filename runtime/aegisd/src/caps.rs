@@ -140,6 +140,40 @@ pub fn drop_to_lane_b() -> Result<(), String> {
     Ok(())
 }
 
+/// Permanently drop all host-dangerous capabilities for `LaneBOciService` (UID 0 OCI entrypoints
+/// that drop privileges to mapped safe UIDs `61000..=88999`).
+/// Sets supplementary groups strictly to `[3003]` (`AID_INET` ONLY — NEVER `0`, `3009`, `1015`, or `65533`!)
+/// so when workers drop via `setgid`/`setuid` (with `setgroups` fenced by Seccomp), zero root or
+/// Android-privileged supplementary group is ever retained!
+pub fn drop_to_lane_b_oci() -> Result<(), String> {
+    let oci_gids: [u32; 1] = [aegis_proto::AID_INET_GID];
+    unsafe {
+        let _ = libc::setgroups(oci_gids.len() as _, oci_gids.as_ptr());
+        let _ = libc::setresgid(0, 0, 0);
+        let _ = libc::setresuid(0, 0, 0);
+    }
+
+    let last = max_cap();
+    let mut keep_mask: u64 = 0;
+    for &c in LANE_B_KEEP_CAPS {
+        if c <= last {
+            keep_mask |= 1u64 << c;
+        }
+    }
+
+    for cap in 0..=last {
+        if (keep_mask & (1u64 << cap)) == 0 {
+            unsafe {
+                let _ = libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
+            }
+        }
+    }
+
+    capset_mask(keep_mask)?;
+    set_no_new_privs()?;
+    Ok(())
+}
+
 /// Drop all host-dangerous caps for the L3 shared-domain `aegis-anchor` supervisor, while retaining
 /// ONLY `CAP_SETPCAP` in addition to `LANE_B_KEEP_CAPS` so forked Lane A / Lane B children can
 /// execute `PR_CAPBSET_DROP` to clear their own bounding sets cleanly (and drop `CAP_SETPCAP`).

@@ -9,6 +9,8 @@ mod container;
 mod dns_fwd;
 mod ipc;
 mod landlock;
+mod oci;
+mod oci_net;
 mod probe;
 mod seccomp;
 mod storage;
@@ -350,12 +352,6 @@ fn main() {
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let app_data_dir = format!("/data/user/0/{pkg_name}");
-    let runtime = Arc::new(ContainerRuntime::new(
-        sys_probe,
-        Arc::clone(&cgroups),
-        app_uid,
-        app_data_dir.clone(),
-    ));
 
     // 3. Start 127.0.53.1:53 DNS forwarder -> App DnsResolver
     let dns = match DnsForwarder::start(dns_port, Arc::clone(&shutdown)) {
@@ -365,6 +361,18 @@ fn main() {
             None
         }
     };
+    let shared_dns_port = dns
+        .as_ref()
+        .map(|d| d.shared_app_port())
+        .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicU16::new(dns_port)));
+
+    let runtime = Arc::new(ContainerRuntime::new(
+        sys_probe,
+        Arc::clone(&cgroups),
+        app_uid,
+        app_data_dir.clone(),
+        shared_dns_port,
+    ));
 
     // 4. Start Bionic __system_property_wait("sys.shutdown.requested") graceful shutdown watcher
     {

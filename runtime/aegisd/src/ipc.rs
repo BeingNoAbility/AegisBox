@@ -17,6 +17,9 @@ use std::time::Duration;
 use crate::backup::{export_abox_backup, import_abox_backup, validate_confined_vault_image_path};
 use crate::container::{verify_peer_uid, ContainerRuntime};
 use crate::dns_fwd::DnsForwarder;
+use crate::oci::{
+    apply_oci_layers_into_image, format_volume_image, validate_confined_volume_image_path,
+};
 use crate::storage::{
     commit_overlay_delta, extract_rootfs_into_image, format_ext4_image, prepare_overlay_delta,
 };
@@ -171,6 +174,9 @@ pub fn handle_request(
             if let Some(d) = dns {
                 d.update_app_port(port);
             }
+            runtime
+                .dns_app_port
+                .store(port, std::sync::atomic::Ordering::SeqCst);
             ok_msg(format!("dns port updated to {port}"))
         }
         ControlRequest::FormatExt4 { image_path, label } => {
@@ -231,6 +237,9 @@ pub fn handle_request(
                 if let Some(d) = dns {
                     d.update_app_port(port);
                 }
+                runtime
+                    .dns_app_port
+                    .store(port, std::sync::atomic::Ordering::SeqCst);
             }
             match runtime.validate_helper_bin_dir(&params.helper_bin_dir) {
                 Ok(canon_dir) => {
@@ -527,6 +536,65 @@ pub fn handle_request(
                 },
                 Err(e) => ControlResponse::Err {
                     code: "BACKUP_ERR".into(),
+                    message: e,
+                },
+            }
+        }
+        ControlRequest::ApplyOciLayers {
+            image_path,
+            layers,
+            inst_id: _,
+            oci_uid_base,
+        } => {
+            let canon = match validate_confined_vault_image_path(&runtime.app_data_dir, &image_path) {
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(e) => {
+                    return ControlResponse::Err {
+                        code: "OCI_APPLY_ERR".into(),
+                        message: e,
+                    };
+                }
+            };
+            if runtime.is_image_in_use(&canon) {
+                return ControlResponse::Err {
+                    code: "OCI_APPLY_ERR".into(),
+                    message: "cannot apply OCI layers onto an image currently mounted by a running instance".into(),
+                };
+            }
+            match apply_oci_layers_into_image(&runtime.app_data_dir, &canon, &layers, oci_uid_base) {
+                Ok(()) => ok_msg(format!("applied {} OCI layers cleanly", layers.len())),
+                Err(e) => ControlResponse::Err {
+                    code: "OCI_APPLY_ERR".into(),
+                    message: e,
+                },
+            }
+        }
+        ControlRequest::FormatVolume {
+            volume_name,
+            volume_image_path,
+        } => {
+            let canon = match validate_confined_volume_image_path(
+                &runtime.app_data_dir,
+                &volume_image_path,
+            ) {
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(e) => {
+                    return ControlResponse::Err {
+                        code: "VOLUME_ERR".into(),
+                        message: e,
+                    };
+                }
+            };
+            if runtime.is_volume_in_use(&canon) {
+                return ControlResponse::Err {
+                    code: "VOLUME_BUSY".into(),
+                    message: format!("volume '{volume_name}' is currently mounted by a running container"),
+                };
+            }
+            match format_volume_image(&canon, &volume_name) {
+                Ok(()) => ok_msg(format!("formatted named volume '{volume_name}' (ext4 -b 4096)")),
+                Err(e) => ControlResponse::Err {
+                    code: "VOLUME_ERR".into(),
                     message: e,
                 },
             }

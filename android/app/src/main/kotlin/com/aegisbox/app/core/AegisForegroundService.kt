@@ -169,6 +169,7 @@ class AegisForegroundService : Service() {
                 var frozenCount = 0
                 for (inst in live) {
                     if (!isScreenOff.get()) break
+                    if (inst.isOci) continue // Never auto-freeze background OCI service containers on screen-off
                     val profile = configsById[inst.id]?.powerProfile ?: inst.powerProfile
                     if (inst.state == "Running" && profile == "balanced") {
                         runCatching {

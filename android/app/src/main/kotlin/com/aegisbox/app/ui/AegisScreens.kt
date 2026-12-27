@@ -83,6 +83,11 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.aegisbox.app.core.InstanceConfig
 import com.aegisbox.app.core.LiveInstanceStatus
 import com.aegisbox.app.core.NativeDisplayBridge
+import com.aegisbox.app.core.OciContainerConfig
+import com.aegisbox.app.core.OciImageRecord
+import com.aegisbox.app.core.OciPortConfig
+import com.aegisbox.app.core.OciVolumeConfig
+import com.aegisbox.app.core.OciVolumeMountConfig
 import com.aegisbox.app.core.VaultManager
 
 private val BgDark = Color(0xFF0B0F14)
@@ -114,6 +119,9 @@ fun AegisBoxRoot(vm: AegisViewModel) {
     var exchangeTargetInstId by remember { mutableStateOf<Int?>(null) }
     var backupExportTarget by remember { mutableStateOf<InstanceConfig?>(null) }
     var showDeployDialog by remember { mutableStateOf(false) }
+    var showPullOciDialog by remember { mutableStateOf(false) }
+    var showCreateVolDialog by remember { mutableStateOf(false) }
+    var runOciImageTarget by remember { mutableStateOf<OciImageRecord?>(null) }
 
     val safTarPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -147,12 +155,89 @@ fun AegisBoxRoot(vm: AegisViewModel) {
         if (uri != null) vm.importBackupViaSaf(uri)
     }
 
+    val safImportOciTarPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) vm.importOciArchiveViaSaf(uri)
+    }
+
     if (showDeployDialog) {
         DeployDistroDialog(
             onDismiss = { showDeployDialog = false },
             onDeploy = { distroId, name, sizeGb ->
                 showDeployDialog = false
                 vm.deployDistro(distroId, name, sizeGb)
+            },
+        )
+    }
+
+    if (showPullOciDialog) {
+        PullOciImageDialog(
+            onDismiss = { showPullOciDialog = false },
+            onPull = { ref ->
+                showPullOciDialog = false
+                vm.pullOciImage(ref)
+            },
+        )
+    }
+
+    if (showCreateVolDialog) {
+        CreateVolumeDialog(
+            onDismiss = { showCreateVolDialog = false },
+            onCreate = { name, sizeGb ->
+                showCreateVolDialog = false
+                vm.createNamedVolume(name, sizeGb)
+            },
+        )
+    }
+
+    runOciImageTarget?.let { targetImg ->
+        RunOciContainerDialog(
+            image = targetImg,
+            volumes = state.ociVolumes,
+            onDismiss = { runOciImageTarget = null },
+            onRun = { name, netMode, ports, vols, customCmd, sizeGb ->
+                runOciImageTarget = null
+                vm.createAndRunOciContainer(targetImg, name, netMode, ports, vols, customCmd, sizeGb)
+            },
+        )
+    }
+
+    state.ociLogContainerId?.let { logId ->
+        AlertDialog(
+            onDismissRequest = { vm.closeOciLogs() },
+            containerColor = CardDark,
+            title = { Text("OCI Container #$logId Logs", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 160.dp, max = 380.dp)
+                        .background(TerminalBg, RoundedCornerShape(8.dp))
+                        .padding(10.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = state.ociLogText,
+                        color = Color(0xFFD1FAE5),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { vm.openOciLogs(logId) },
+                    colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgDark),
+                ) {
+                    Text("Refresh", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.closeOciLogs() }) {
+                    Text("Close", color = TextSecondary)
+                }
             },
         )
     }
@@ -173,7 +258,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                                 fontSize = 19.sp
                             )
                             Text(
-                                "Zero-Kernel-Invasion Hardened Linux Host · v1.0 GA",
+                                "Zero-Kernel-Invasion Hardened Linux & OCI Host · v1.1",
                                 color = TextSecondary,
                                 fontSize = 11.sp
                             )
@@ -207,13 +292,19 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         selected = state.selectedTab == 2,
                         onClick = { vm.selectTab(2) },
                         icon = { Text(">_", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) },
-                        label = { Text("Terminal", fontSize = 11.sp) }
+                        label = { Text("Terminal", fontSize = 10.sp) }
                     )
                     NavigationBarItem(
                         selected = state.selectedTab == 3,
                         onClick = { vm.selectTab(3) },
+                        icon = { Text("⊞", fontSize = 18.sp) },
+                        label = { Text("OCI", fontSize = 10.sp) }
+                    )
+                    NavigationBarItem(
+                        selected = state.selectedTab == 4,
+                        onClick = { vm.selectTab(4) },
                         icon = { Text("◈", fontSize = 18.sp) },
-                        label = { Text("Diagnostics", fontSize = 11.sp) }
+                        label = { Text("Diag", fontSize = 10.sp) }
                     )
                 }
             }
@@ -270,6 +361,20 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         state = state,
                         onSend = { vm.sendTerminalBytes(it) },
                         onClear = { vm.clearTerminal() }
+                    )
+                    3 -> OciTab(
+                        state = state,
+                        onOpenPullDialog = { showPullOciDialog = true },
+                        onImportDockerSave = { safImportOciTarPicker.launch(arrayOf("*/*")) },
+                        onOpenCreateVolume = { showCreateVolDialog = true },
+                        onRunImage = { img -> runOciImageTarget = img },
+                        onDeleteImage = { vm.deleteOciImage(it) },
+                        onDeleteVolume = { vm.deleteNamedVolume(it) },
+                        onStartContainer = { vm.startOciContainer(it) },
+                        onStopContainer = { vm.stopOciContainer(it) },
+                        onViewLogs = { vm.openOciLogs(it) },
+                        onShell = { vm.attachTerminal(it) },
+                        onDeleteContainer = { vm.deleteOciContainer(it) },
                     )
                     else -> DiagnosticsTab(
                         state = state,
@@ -1395,6 +1500,537 @@ private fun DiagnosticsTab(
             }
         }
     }
+}
+
+@Composable
+private fun OciTab(
+    state: AegisUiState,
+    onOpenPullDialog: () -> Unit,
+    onImportDockerSave: () -> Unit,
+    onOpenCreateVolume: () -> Unit,
+    onRunImage: (OciImageRecord) -> Unit,
+    onDeleteImage: (String) -> Unit,
+    onDeleteVolume: (String) -> Unit,
+    onStartContainer: (OciContainerConfig) -> Unit,
+    onStopContainer: (Int) -> Unit,
+    onViewLogs: (Int) -> Unit,
+    onShell: (Int) -> Unit,
+    onDeleteContainer: (Int) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(14.dp)) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Hardened Native No-dockerd OCI Runner (v1.1)", fontWeight = FontWeight.Bold, color = TextPrimary)
+                    Text(
+                        state.statusBanner,
+                        color = CyanAccent,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                    )
+                    Text(
+                        "Default CLONE_NEWNET (abstract Unix sockets isolated even on GKI 5.15), LaneBOciService Seccomp UID/GID fence (1..59999 & 65533 hard-blocked), zero SUID/SGID, single-writer Named Volumes.",
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = onOpenPullDialog,
+                            enabled = !state.busy,
+                            colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
+                        ) {
+                            Text("Pull OCI Image", fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(onClick = onImportDockerSave, enabled = !state.busy) {
+                            Text("Import docker save")
+                        }
+                        OutlinedButton(
+                            onClick = onOpenCreateVolume,
+                            enabled = state.daemonConnected && !state.busy,
+                        ) {
+                            Text("New Volume")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. OCI Containers
+        item {
+            Text(
+                "OCI Containers (${state.ociContainers.size})",
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary,
+                fontSize = 14.sp,
+            )
+        }
+        if (state.ociContainers.isEmpty()) {
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = CardDark)) {
+                    Text(
+                        "No OCI containers yet. Pull nginx:alpine, redis:7-alpine, or busybox below and tap Run.",
+                        modifier = Modifier.padding(14.dp),
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+        } else {
+            items(state.ociContainers, key = { "oci_ct_${it.id}" }) { ct ->
+                val live = state.liveStatuses[ct.id]
+                val running = live != null && live.state == "Running"
+                Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(14.dp)) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(ct.name, fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 15.sp)
+                                Text(
+                                    "${ct.imageRef} · UID ${ct.ociUidBase}..${ct.ociUidBase + 99}",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                StatusPill(
+                                    text = if (ct.networkMode == "isolated_net_ns") "CLONE_NEWNET" else "HOST NET ⚠",
+                                    color = if (ct.networkMode == "isolated_net_ns") Emerald else Amber,
+                                )
+                                val stText = when {
+                                    running -> "RUNNING"
+                                    live?.ociExitCode != null -> "EXIT(${live.ociExitCode})"
+                                    else -> "STOPPED"
+                                }
+                                StatusPill(
+                                    text = stText,
+                                    color = if (running) Emerald else TextSecondary,
+                                )
+                            }
+                        }
+                        if (ct.ports.isNotEmpty()) {
+                            Text(
+                                "Ports: " + ct.ports.joinToString(", ") { "127.0.0.1:${it.hostPort} -> :${it.containerPort}" },
+                                color = CyanAccent,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        if (ct.volumes.isNotEmpty()) {
+                            Text(
+                                "Volumes: " + ct.volumes.joinToString(", ") { "${it.volumeName}:${it.targetPath}" },
+                                color = Amber,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (!running) {
+                                Button(
+                                    onClick = { onStartContainer(ct) },
+                                    enabled = state.daemonConnected && !state.busy,
+                                    colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
+                                ) {
+                                    Text("Start", fontWeight = FontWeight.Bold)
+                                }
+                            } else {
+                                OutlinedButton(onClick = { onStopContainer(ct.id) }) {
+                                    Text("Stop", color = Crimson)
+                                }
+                                Button(
+                                    onClick = { onShell(ct.id) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgDark),
+                                ) {
+                                    Text("Shell", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            OutlinedButton(onClick = { onViewLogs(ct.id) }) {
+                                Text("Logs")
+                            }
+                            if (!running) {
+                                OutlinedButton(onClick = { onDeleteContainer(ct.id) }, enabled = !state.busy) {
+                                    Text("Delete", color = Crimson)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Pulled / Imported OCI Images
+        item {
+            Text(
+                "Cached OCI Images (${state.ociImages.size})",
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary,
+                fontSize = 14.sp,
+            )
+        }
+        if (state.ociImages.isEmpty()) {
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = CardDark)) {
+                    Text(
+                        "No cached OCI images. Tap 'Pull OCI Image' (Docker Hub / GHCR / Quay) or 'Import docker save'.",
+                        modifier = Modifier.padding(14.dp),
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+        } else {
+            items(state.ociImages, key = { it.id }) { img ->
+                Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(12.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(img.reference, fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 14.sp)
+                            val mb = String.format(java.util.Locale.US, "%.1f MB", img.totalBytes / (1024.0 * 1024.0))
+                            Text(
+                                "linux/${img.arch} · ${img.layerDigests.size} layers · $mb" +
+                                    if (img.exposedPorts.isNotEmpty()) " · ports ${img.exposedPorts.joinToString(",")}" else "",
+                                color = TextSecondary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Button(
+                                onClick = { onRunImage(img) },
+                                enabled = state.daemonConnected && !state.busy,
+                                colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgDark),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            ) {
+                                Text("Run", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { onDeleteImage(img.id) },
+                                enabled = !state.busy,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("Rm", color = Crimson, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Single-Writer Named Volumes
+        item {
+            Text(
+                "Named Volumes (${state.ociVolumes.size})",
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary,
+                fontSize = 14.sp,
+            )
+        }
+        if (state.ociVolumes.isEmpty()) {
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = CardDark)) {
+                    Text(
+                        "No Named Volumes. Create a sparse ext4 -b 4096 volume protected by OS flock single-mount locking.",
+                        modifier = Modifier.padding(14.dp),
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+        } else {
+            items(state.ociVolumes, key = { "vol_${it.name}" }) { vol ->
+                Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(12.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(vol.name, fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 14.sp)
+                            Text(
+                                "Sparse ext4 ${vol.sizeGb}GB · Single-Writer flock Guard",
+                                color = TextSecondary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { onDeleteVolume(vol.name) },
+                            enabled = !state.busy,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text("Delete", color = Crimson, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PullOciImageDialog(
+    onDismiss: () -> Unit,
+    onPull: (String) -> Unit,
+) {
+    var ref by remember { mutableStateOf("nginx:alpine") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardDark,
+        title = { Text("Pull OCI Image (Registry v2)", color = TextPrimary, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Pulls multi-arch linux/arm64 or linux/amd64 manifests over HTTPS into App-private deduplicated SHA-256 cache.",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf("nginx:alpine", "redis:7-alpine", "busybox:latest").forEach { preset ->
+                        OutlinedButton(
+                            onClick = { ref = preset },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        ) {
+                            Text(preset, fontSize = 11.sp, color = CyanAccent)
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = ref,
+                    onValueChange = { ref = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Image Reference (e.g. nginx:alpine, ghcr.io/org/app:tag)", fontSize = 11.sp) },
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { if (ref.isNotBlank()) onPull(ref.trim()) },
+                colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
+            ) {
+                Text("Pull", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = TextSecondary) }
+        },
+    )
+}
+
+@Composable
+private fun CreateVolumeDialog(
+    onDismiss: () -> Unit,
+    onCreate: (String, Int) -> Unit,
+) {
+    var name by remember { mutableStateOf("data_vol") }
+    var sizeGb by remember { mutableIntStateOf(1) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardDark,
+        title = { Text("Create Named Volume", color = TextPrimary, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Stored as sparse ext4 -b 4096 under vault/volumes/<name>.img with OS flock single-mount locking (prevents concurrent ext4 corruption).",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Volume Name", fontSize = 12.sp) },
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Size:", color = TextSecondary, fontSize = 12.sp)
+                    listOf(1, 2, 4, 8).forEach { gb ->
+                        OutlinedButton(
+                            onClick = { sizeGb = gb },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        ) {
+                            Text("${gb}GB", fontSize = 11.sp, color = if (sizeGb == gb) Emerald else TextSecondary)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { if (name.isNotBlank()) onCreate(name.trim(), sizeGb) },
+                colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
+            ) {
+                Text("Create", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = TextSecondary) }
+        },
+    )
+}
+
+@Composable
+private fun RunOciContainerDialog(
+    image: OciImageRecord,
+    volumes: List<OciVolumeConfig>,
+    onDismiss: () -> Unit,
+    onRun: (String, String, List<OciPortConfig>, List<OciVolumeMountConfig>, String, Int) -> Unit,
+) {
+    val defaultName = remember(image.id) {
+        image.reference.substringBefore(':').substringAfterLast('/').replace(Regex("[^a-zA-Z0-9._-]"), "-")
+    }
+    val defaultPortStr = remember(image.id) {
+        image.exposedPorts.firstOrNull()?.let { p -> "${if (p < 1024) 18000 + p else p}:$p" } ?: ""
+    }
+    var name by remember { mutableStateOf(defaultName) }
+    var networkMode by remember { mutableStateOf("isolated_net_ns") }
+    var portSpec by remember { mutableStateOf(defaultPortStr) }
+    var selectedVol by remember { mutableStateOf("") }
+    var volTarget by remember { mutableStateOf("/data") }
+    var customCmd by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardDark,
+        title = { Text("Run ${image.reference}", color = TextPrimary, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Container Name", fontSize = 11.sp) },
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = { networkMode = "isolated_net_ns" },
+                        colors = if (networkMode == "isolated_net_ns")
+                            ButtonDefaults.outlinedButtonColors(containerColor = Emerald.copy(alpha = 0.18f))
+                        else ButtonDefaults.outlinedButtonColors(),
+                    ) {
+                        Text("Isolated NetNS", fontSize = 11.sp, color = if (networkMode == "isolated_net_ns") Emerald else TextSecondary)
+                    }
+                    OutlinedButton(
+                        onClick = { networkMode = "host_with_warning" },
+                        colors = if (networkMode == "host_with_warning")
+                            ButtonDefaults.outlinedButtonColors(containerColor = Amber.copy(alpha = 0.18f))
+                        else ButtonDefaults.outlinedButtonColors(),
+                    ) {
+                        Text("Host Net ⚠", fontSize = 11.sp, color = if (networkMode == "host_with_warning") Amber else TextSecondary)
+                    }
+                }
+                if (networkMode == "host_with_warning") {
+                    Text(
+                        "Warning: Host Network shares Android loopback & abstract Unix sockets on GKI 5.15–6.6. Use Isolated NetNS unless required.",
+                        color = Amber,
+                        fontSize = 11.sp,
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = portSpec,
+                        onValueChange = { portSpec = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Publish Ports (e.g. 18080:80, 16379:6379)", fontSize = 11.sp) },
+                    )
+                }
+                if (volumes.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Volume:", color = TextSecondary, fontSize = 11.sp)
+                        OutlinedButton(
+                            onClick = { selectedVol = "" },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text("None", fontSize = 11.sp, color = if (selectedVol.isEmpty()) CyanAccent else TextSecondary)
+                        }
+                        volumes.forEach { v ->
+                            OutlinedButton(
+                                onClick = { selectedVol = v.name },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(v.name, fontSize = 11.sp, color = if (selectedVol == v.name) Emerald else TextSecondary)
+                            }
+                        }
+                    }
+                    if (selectedVol.isNotEmpty()) {
+                        OutlinedTextField(
+                            value = volTarget,
+                            onValueChange = { volTarget = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            label = { Text("Volume Mount Target (e.g. /data)", fontSize = 11.sp) },
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = customCmd,
+                    onValueChange = { customCmd = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Optional Command Override (leave blank for image default)", fontSize = 11.sp) },
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val ports = if (networkMode == "isolated_net_ns") {
+                        portSpec.split(',').mapNotNull { seg ->
+                            val parts = seg.trim().split(':')
+                            if (parts.size == 2) {
+                                val hp = parts[0].trim().toIntOrNull()
+                                val cp = parts[1].trim().toIntOrNull()
+                                if (hp != null && cp != null && hp >= 1024 && cp in 1..65535) {
+                                    OciPortConfig(hp, cp)
+                                } else null
+                            } else null
+                        }
+                    } else emptyList()
+                    val vols = if (selectedVol.isNotEmpty() && volTarget.startsWith("/")) {
+                        listOf(OciVolumeMountConfig(selectedVol, volTarget.trim(), false))
+                    } else emptyList()
+                    onRun(name, networkMode, ports, vols, customCmd, 2)
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
+            ) {
+                Text("Create & Run", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = TextSecondary) }
+        },
+    )
 }
 
 @Composable

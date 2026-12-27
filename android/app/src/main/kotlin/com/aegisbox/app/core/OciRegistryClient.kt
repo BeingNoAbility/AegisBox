@@ -1,0 +1,743 @@
+package com.aegisbox.app.core
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.zip.GZIPInputStream
+
+data class ParsedOciRef(
+    val registry: String,
+    val repository: String,
+    val reference: String,
+    val canonicalName: String,
+)
+
+/**
+ * Unprivileged App-side OCI Distribution Spec v1.1 Registry Puller & `docker save` / `oci-archive` SAF Importer.
+ *
+ * Security & Architecture Invariants:
+ * 1. Runs 100% inside the unprivileged Android App process (`UID 10xxx`) so TLS, system CA roots,
+ *    Private DNS, and Android `VpnService` work natively with ZERO privileged network access!
+ * 2. Deduplicated content-addressed blob cache strictly under `/data/user/0/<pkg>/files/vault/oci_cache/blobs/sha256/`.
+ * 3. Every config & layer blob is streamed through SHA-256 verification before atomic rename into cache;
+ *    cross-host redirects (e.g. Docker Hub -> Cloudflare R2 / S3 presigned URLs) strip `Authorization`
+ *    headers and enforce HTTPS!
+ * 4. Pure-Kotlin streaming POSIX/USTAR/PAX tar reader for `docker save` (`manifest.json`) and
+ *    `oci-archive` (`index.json`) SAF imports with tar-slip rejection and size caps.
+ */
+class OciRegistryClient(private val vault: VaultManager) {
+    companion object {
+        private const val ACCEPT_MANIFESTS =
+            "application/vnd.oci.image.index.v1+json, " +
+                "application/vnd.docker.distribution.manifest.list.v2+json, " +
+                "application/vnd.oci.image.manifest.v1+json, " +
+                "application/vnd.docker.distribution.manifest.v2+json"
+
+        private const val MAX_ARCHIVE_IMPORT_BYTES = 2L * 1024L * 1024L * 1024L // 2 GiB cap
+        private const val MAX_ARCHIVE_ENTRIES = 10_000
+        private const val MAX_REDIRECTS = 6
+
+        fun parseImageRef(raw: String): ParsedOciRef {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.any { it <= ' ' }) {
+                throw IllegalArgumentException("Invalid OCI image reference: '$raw'")
+            }
+
+            val (namePart, refPart) = if (trimmed.contains("@sha256:")) {
+                val idx = trimmed.indexOf("@sha256:")
+                trimmed.substring(0, idx) to trimmed.substring(idx + 1)
+            } else {
+                val lastSlash = trimmed.lastIndexOf('/')
+                val lastColon = trimmed.lastIndexOf(':')
+                if (lastColon > lastSlash) {
+                    trimmed.substring(0, lastColon) to trimmed.substring(lastColon + 1)
+                } else {
+                    trimmed to "latest"
+                }
+            }
+
+            if (namePart.isEmpty() || refPart.isEmpty() || namePart.contains("..") || refPart.contains("..")) {
+                throw IllegalArgumentException("Unsafe OCI reference: '$raw'")
+            }
+
+            val parts = namePart.split('/')
+            val (registry, repo) = if (parts.size == 1) {
+                "registry-1.docker.io" to "library/${parts[0]}"
+            } else if (parts[0].contains('.') || parts[0].contains(':') || parts[0] == "localhost") {
+                val reg = if (parts[0] == "docker.io" || parts[0] == "index.docker.io") {
+                    "registry-1.docker.io"
+                } else {
+                    parts[0]
+                }
+                val r = parts.drop(1).joinToString("/")
+                val finalRepo = if (reg == "registry-1.docker.io" && !r.contains('/')) "library/$r" else r
+                reg to finalRepo
+            } else {
+                "registry-1.docker.io" to namePart
+            }
+
+            if (registry.isEmpty() || repo.isEmpty() || registry.contains('@')) {
+                throw IllegalArgumentException("Malformed OCI registry or repository: '$raw'")
+            }
+            val display = if (registry == "registry-1.docker.io") {
+                "${repo.removePrefix("library/")}:$refPart"
+            } else {
+                "$registry/$repo:$refPart"
+            }
+            return ParsedOciRef(registry, repo, refPart, display)
+        }
+
+        private fun normalizeSha256(digest: String): String {
+            val hex = digest.removePrefix("sha256:").lowercase()
+            if (hex.length != 64 || !hex.all { it in '0'..'9' || it in 'a'..'f' }) {
+                throw SecurityException("Invalid sha256 digest: $digest")
+            }
+            return hex
+        }
+    }
+
+    private fun ociArch(): String = when (vault.deviceArch()) {
+        "x86_64" -> "amd64"
+        else -> "arm64"
+    }
+
+    /**
+     * Open an HTTPS URL following up to [MAX_REDIRECTS] redirects while stripping the `Authorization`
+     * header on cross-host redirects (required by Docker Hub S3/Cloudflare R2 presigned blob URLs!).
+     */
+    private fun openHttpsWithAuth(
+        urlStr: String,
+        bearerToken: String?,
+        accept: String? = null,
+    ): HttpURLConnection {
+        var currentUrl = URL(urlStr)
+        if (!currentUrl.protocol.equals("https", ignoreCase = true)) {
+            throw SecurityException("Only HTTPS OCI registries are permitted: $urlStr")
+        }
+        val origHost = currentUrl.host.lowercase()
+
+        for (hop in 0..MAX_REDIRECTS) {
+            val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 20_000
+                readTimeout = 60_000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "AegisBox-OCI/1.1")
+                if (accept != null) setRequestProperty("Accept", accept)
+                if (!bearerToken.isNullOrBlank() && currentUrl.host.lowercase() == origHost) {
+                    setRequestProperty("Authorization", "Bearer $bearerToken")
+                }
+            }
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) throw IllegalStateException("Redirect HTTP $code missing Location")
+                val nextUrl = URL(currentUrl, loc)
+                if (!nextUrl.protocol.equals("https", ignoreCase = true)) {
+                    throw SecurityException("Refusing downgrade to non-HTTPS redirect: $nextUrl")
+                }
+                currentUrl = nextUrl
+                continue
+            }
+            return conn
+        }
+        throw IllegalStateException("Too many redirects fetching $urlStr")
+    }
+
+    private fun fetchBearerToken(wwwAuthHeader: String): String {
+        val params = mutableMapOf<String, String>()
+        val matcher = Regex("""([a-zA-Z0-9_-]+)="([^"]*)"""").findAll(wwwAuthHeader)
+        for (m in matcher) {
+            params[m.groupValues[1].lowercase()] = m.groupValues[2]
+        }
+        val realm = params["realm"] ?: throw IllegalStateException("Missing Bearer realm in WWW-Authenticate")
+        if (!realm.startsWith("https://", ignoreCase = true)) {
+            throw SecurityException("Refusing non-HTTPS auth realm: $realm")
+        }
+        val qs = buildList {
+            params["service"]?.let { add("service=${URLEncoder.encode(it, "UTF-8")}") }
+            params["scope"]?.let { add("scope=${URLEncoder.encode(it, "UTF-8")}") }
+        }.joinToString("&")
+        val authUrl = if (qs.isEmpty()) realm else if (realm.contains('?')) "$realm&$qs" else "$realm?$qs"
+        val conn = openHttpsWithAuth(authUrl, null, "application/json")
+        try {
+            if (conn.responseCode !in 200..299) {
+                throw IllegalStateException("Registry token auth failed: HTTP ${conn.responseCode}")
+            }
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val json = JSONObject(body)
+            return json.optString("token").ifBlank { json.optString("access_token") }
+                .ifBlank { throw IllegalStateException("Empty Bearer token returned by $realm") }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchManifestJson(
+        parsed: ParsedOciRef,
+        refOrDigest: String,
+        tokenHolder: MutableList<String?>,
+    ): JSONObject {
+        val url = "https://${parsed.registry}/v2/${parsed.repository}/manifests/$refOrDigest"
+        var conn = openHttpsWithAuth(url, tokenHolder.firstOrNull(), ACCEPT_MANIFESTS)
+        if (conn.responseCode == 401) {
+            val wwwAuth = conn.getHeaderField("WWW-Authenticate")
+                ?: conn.getHeaderField("www-authenticate")
+                ?: ""
+            conn.disconnect()
+            if (!wwwAuth.startsWith("Bearer ", ignoreCase = true)) {
+                throw IllegalStateException("Registry requires unsupported auth scheme: $wwwAuth")
+            }
+            val newTok = fetchBearerToken(wwwAuth)
+            tokenHolder.clear()
+            tokenHolder.add(newTok)
+            conn = openHttpsWithAuth(url, newTok, ACCEPT_MANIFESTS)
+        }
+        try {
+            if (conn.responseCode !in 200..299) {
+                val errBody = runCatching { conn.errorStream?.bufferedReader()?.readText()?.take(200) }.getOrNull().orEmpty()
+                throw IllegalStateException("Manifest fetch failed (HTTP ${conn.responseCode}): $errBody")
+            }
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            return JSONObject(text)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun sha256File(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(65536)
+        file.inputStream().use { inp ->
+            while (true) {
+                val n = inp.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun downloadVerifiedBlob(
+        parsed: ParsedOciRef,
+        digest: String,
+        tokenHolder: MutableList<String?>,
+        label: String,
+        onProgress: (String) -> Unit,
+    ): File {
+        val hex = normalizeSha256(digest)
+        val outFile = File(vault.ociBlobsDir, hex)
+        if (outFile.exists() && outFile.length() > 0L) {
+            if (sha256File(outFile).equals(hex, ignoreCase = true)) {
+                onProgress("Cache hit for $label (${hex.take(12)})")
+                return outFile
+            }
+            outFile.delete()
+        }
+
+        if (vault.ociBlobsDir.usableSpace < 512L * 1024L * 1024L) {
+            throw IllegalStateException("Insufficient free space on /data for OCI blob cache (< 512 MiB)")
+        }
+
+        val url = "https://${parsed.registry}/v2/${parsed.repository}/blobs/sha256:$hex"
+        var conn = openHttpsWithAuth(url, tokenHolder.firstOrNull(), null)
+        if (conn.responseCode == 401) {
+            val wwwAuth = conn.getHeaderField("WWW-Authenticate")
+                ?: conn.getHeaderField("www-authenticate")
+                ?: ""
+            conn.disconnect()
+            val newTok = fetchBearerToken(wwwAuth)
+            tokenHolder.clear()
+            tokenHolder.add(newTok)
+            conn = openHttpsWithAuth(url, newTok, null)
+        }
+
+        val tmpFile = File(vault.ociBlobsDir, "$hex.part")
+        try {
+            if (conn.responseCode !in 200..299) {
+                throw IllegalStateException("Blob download failed for $label: HTTP ${conn.responseCode}")
+            }
+            val totalLen = conn.contentLengthLong
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(65536)
+            var got = 0L
+            var lastUiMs = 0L
+            conn.inputStream.use { inp ->
+                tmpFile.outputStream().use { out ->
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        md.update(buf, 0, n)
+                        got += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastUiMs >= 350L) {
+                            lastUiMs = now
+                            val mb = got / (1024.0 * 1024.0)
+                            if (totalLen > 0L) {
+                                val pct = ((got * 100L) / totalLen).coerceIn(0, 100)
+                                onProgress(
+                                    String.format(
+                                        java.util.Locale.US,
+                                        "Pulling %s: %d%% (%.1f MB)",
+                                        label,
+                                        pct,
+                                        mb
+                                    )
+                                )
+                            } else {
+                                onProgress(String.format(java.util.Locale.US, "Pulling %s: %.1f MB", label, mb))
+                            }
+                        }
+                    }
+                }
+            }
+            val actualHex = md.digest().joinToString("") { "%02x".format(it) }
+            if (!actualHex.equals(hex, ignoreCase = true)) {
+                tmpFile.delete()
+                throw SecurityException("OCI blob SHA-256 mismatch for $label (expected=$hex, got=$actualHex)")
+            }
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
+            return outFile
+        } catch (t: Throwable) {
+            runCatching { tmpFile.delete() }
+            throw t
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun jsonStringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            if (arr.isNull(i)) null else arr.optString(i)
+        }
+    }
+
+    private fun parseExposedPorts(cfgObj: JSONObject?): List<Int> {
+        val ep = cfgObj?.optJSONObject("ExposedPorts") ?: return emptyList()
+        val out = mutableListOf<Int>()
+        val keys = ep.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val portNum = k.substringBefore('/').toIntOrNull()
+            if (portNum != null && portNum in 1..65535) {
+                out.add(portNum)
+            }
+        }
+        return out.sorted().distinct()
+    }
+
+    /**
+     * Pull an OCI / Docker v2 image over HTTPS into the deduplicated `vault/oci_cache/` store.
+     */
+    fun pullImage(rawRef: String, onProgress: (String) -> Unit): OciImageRecord {
+        val parsed = parseImageRef(rawRef)
+        val targetArch = ociArch()
+        val tokenHolder = mutableListOf<String?>(null)
+
+        onProgress("Resolving ${parsed.canonicalName} ($targetArch)...")
+        var manifest = fetchManifestJson(parsed, parsed.reference, tokenHolder)
+
+        // Handle Multi-Arch Image Index / Docker Manifest List
+        if (manifest.has("manifests")) {
+            val list = manifest.getJSONArray("manifests")
+            var chosenDigest: String? = null
+            for (i in 0 until list.length()) {
+                val m = list.getJSONObject(i)
+                val plat = m.optJSONObject("platform") ?: continue
+                val os = plat.optString("os", "")
+                val arch = plat.optString("architecture", "")
+                val variant = plat.optString("variant", "")
+                if (os == "linux" && arch == targetArch) {
+                    if (targetArch != "arm64" || variant.isEmpty() || variant == "v8") {
+                        chosenDigest = m.getString("digest")
+                        break
+                    }
+                    if (chosenDigest == null) {
+                        chosenDigest = m.getString("digest")
+                    }
+                }
+            }
+            val digest = chosenDigest
+                ?: throw IllegalStateException("Image '${parsed.canonicalName}' has no linux/$targetArch manifest")
+            onProgress("Selected linux/$targetArch manifest (${digest.take(19)})...")
+            manifest = fetchManifestJson(parsed, digest, tokenHolder)
+        }
+
+        val configDigest = manifest.getJSONObject("config").getString("digest")
+        val configFile = downloadVerifiedBlob(parsed, configDigest, tokenHolder, "config", onProgress)
+        val configRoot = JSONObject(configFile.readText(Charsets.UTF_8))
+        val cfgObj = configRoot.optJSONObject("config")
+
+        val layersArr = manifest.getJSONArray("layers")
+        if (layersArr.length() == 0) {
+            throw IllegalStateException("OCI manifest contains 0 layers")
+        }
+        val layerDigests = mutableListOf<String>()
+        var totalBytes = configFile.length()
+        for (i in 0 until layersArr.length()) {
+            val lObj = layersArr.getJSONObject(i)
+            val lDigest = lObj.getString("digest")
+            val blob = downloadVerifiedBlob(
+                parsed,
+                lDigest,
+                tokenHolder,
+                "layer ${i + 1}/${layersArr.length()}",
+                onProgress,
+            )
+            layerDigests.add("sha256:${normalizeSha256(lDigest)}")
+            totalBytes += blob.length()
+        }
+
+        val record = OciImageRecord(
+            id = "img_${System.currentTimeMillis()}_${normalizeSha256(configDigest).take(8)}",
+            reference = parsed.canonicalName,
+            arch = targetArch,
+            configDigest = "sha256:${normalizeSha256(configDigest)}",
+            layerDigests = layerDigests,
+            entrypoint = jsonStringList(cfgObj?.optJSONArray("Entrypoint")),
+            cmd = jsonStringList(cfgObj?.optJSONArray("Cmd")),
+            env = jsonStringList(cfgObj?.optJSONArray("Env")),
+            workingDir = cfgObj?.optString("WorkingDir", "").orEmpty(),
+            user = cfgObj?.optString("User", "").orEmpty(),
+            exposedPorts = parseExposedPorts(cfgObj),
+            totalBytes = totalBytes,
+        )
+        vault.saveOrReplaceOciImage(record)
+        onProgress("Pulled ${record.reference} (${layerDigests.size} layers, ${totalBytes / (1024 * 1024)} MB cached)")
+        return record
+    }
+
+    /**
+     * Import an offline `docker save` (`manifest.json`) or `oci-archive` (`index.json`) tarball via Android SAF
+     * into `vault/oci_cache/blobs/sha256/` with strict tar-slip & size guards.
+     */
+    fun importArchiveTar(
+        input: InputStream,
+        nameHint: String,
+        onProgress: (String) -> Unit,
+    ): OciImageRecord {
+        val stageDir = File(vault.ociCacheRoot, "tmp_import_${System.currentTimeMillis()}").apply { mkdirs() }
+        try {
+            onProgress("Unpacking OCI / docker-save archive via SAF...")
+            val bis = BufferedInputStream(input, 65536)
+            bis.mark(4)
+            val b0 = bis.read()
+            val b1 = bis.read()
+            bis.reset()
+            val tarStream: InputStream = if (b0 == 0x1F && b1 == 0x8B) {
+                GZIPInputStream(bis, 65536)
+            } else {
+                bis
+            }
+            extractMinimalTar(tarStream, stageDir)
+
+            val ociIndex = File(stageDir, "index.json")
+            val dockerManifest = File(stageDir, "manifest.json")
+
+            val record = when {
+                dockerManifest.isFile -> importDockerSaveDir(stageDir, dockerManifest, nameHint, onProgress)
+                ociIndex.isFile -> importOciArchiveDir(stageDir, ociIndex, nameHint, onProgress)
+                else -> throw IllegalArgumentException(
+                    "Archive missing manifest.json (docker save) and index.json (oci-archive)"
+                )
+            }
+            vault.saveOrReplaceOciImage(record)
+            onProgress("Imported OCI archive '${record.reference}' (${record.layerDigests.size} layers)")
+            return record
+        } finally {
+            stageDir.deleteRecursively()
+        }
+    }
+
+    private fun ingestFileAsBlob(src: File, expectedHex: String? = null): Pair<String, Long> {
+        val actualHex = sha256File(src)
+        if (expectedHex != null && !actualHex.equals(expectedHex, ignoreCase = true)) {
+            throw SecurityException("Archive blob SHA-256 mismatch (expected=$expectedHex, got=$actualHex)")
+        }
+        val dst = File(vault.ociBlobsDir, actualHex)
+        if (!dst.exists() || dst.length() != src.length()) {
+            val tmp = File(vault.ociBlobsDir, "$actualHex.part")
+            src.copyTo(tmp, overwrite = true)
+            if (!tmp.renameTo(dst)) {
+                tmp.copyTo(dst, overwrite = true)
+                tmp.delete()
+            }
+        }
+        return "sha256:$actualHex" to dst.length()
+    }
+
+    private fun safeResolveChild(root: File, rel: String): File {
+        val clean = rel.trimStart('/')
+        if (clean.isEmpty() || clean.contains("..")) {
+            throw SecurityException("Archive path traversal rejected: $rel")
+        }
+        val rootCanon = root.canonicalFile
+        val cand = File(rootCanon, clean).canonicalFile
+        if (!cand.path.startsWith(rootCanon.path + File.separator)) {
+            throw SecurityException("Archive path escaped staging root: $rel")
+        }
+        return cand
+    }
+
+    private fun importDockerSaveDir(
+        stageDir: File,
+        manifestFile: File,
+        nameHint: String,
+        onProgress: (String) -> Unit,
+    ): OciImageRecord {
+        val arr = JSONArray(manifestFile.readText(Charsets.UTF_8))
+        if (arr.length() == 0) throw IllegalArgumentException("Empty docker save manifest.json")
+        val item = arr.getJSONObject(0)
+        val repoTag = item.optJSONArray("RepoTags")?.optString(0)?.takeIf { it.isNotBlank() }
+            ?: nameHint.substringBeforeLast('.').ifBlank { "imported-oci:latest" }
+        val cfgFile = safeResolveChild(stageDir, item.getString("Config"))
+        val (cfgDigest, cfgSize) = ingestFileAsBlob(cfgFile)
+        val cfgRoot = JSONObject(cfgFile.readText(Charsets.UTF_8))
+        val cfgObj = cfgRoot.optJSONObject("config")
+        val arch = cfgRoot.optString("architecture", ociArch()).ifBlank { ociArch() }
+
+        val layersArr = item.getJSONArray("Layers")
+        val layerDigests = mutableListOf<String>()
+        var totalBytes = cfgSize
+        for (i in 0 until layersArr.length()) {
+            val relLayer = layersArr.getString(i)
+            onProgress("Verifying docker-save layer ${i + 1}/${layersArr.length()}...")
+            val lf = safeResolveChild(stageDir, relLayer)
+            val (dig, sz) = ingestFileAsBlob(lf)
+            layerDigests.add(dig)
+            totalBytes += sz
+        }
+
+        return OciImageRecord(
+            id = "img_${System.currentTimeMillis()}_${cfgDigest.removePrefix("sha256:").take(8)}",
+            reference = repoTag,
+            arch = arch,
+            configDigest = cfgDigest,
+            layerDigests = layerDigests,
+            entrypoint = jsonStringList(cfgObj?.optJSONArray("Entrypoint")),
+            cmd = jsonStringList(cfgObj?.optJSONArray("Cmd")),
+            env = jsonStringList(cfgObj?.optJSONArray("Env")),
+            workingDir = cfgObj?.optString("WorkingDir", "").orEmpty(),
+            user = cfgObj?.optString("User", "").orEmpty(),
+            exposedPorts = parseExposedPorts(cfgObj),
+            totalBytes = totalBytes,
+        )
+    }
+
+    private fun importOciArchiveDir(
+        stageDir: File,
+        indexFile: File,
+        nameHint: String,
+        onProgress: (String) -> Unit,
+    ): OciImageRecord {
+        val idx = JSONObject(indexFile.readText(Charsets.UTF_8))
+        val manifests = idx.getJSONArray("manifests")
+        if (manifests.length() == 0) throw IllegalArgumentException("Empty oci-archive index.json")
+        val first = manifests.getJSONObject(0)
+        val refName = first.optJSONObject("annotations")?.optString("org.opencontainers.image.ref.name")
+            ?.takeIf { it.isNotBlank() }
+            ?: nameHint.substringBeforeLast('.').ifBlank { "oci-archive:latest" }
+        val manifestHex = normalizeSha256(first.getString("digest"))
+        var manifestJson = JSONObject(safeResolveChild(stageDir, "blobs/sha256/$manifestHex").readText(Charsets.UTF_8))
+        if (manifestJson.has("manifests")) {
+            val sub = manifestJson.getJSONArray("manifests")
+            val targetArch = ociArch()
+            var pickHex: String? = null
+            for (i in 0 until sub.length()) {
+                val m = sub.getJSONObject(i)
+                val arch = m.optJSONObject("platform")?.optString("architecture", "") ?: ""
+                if (arch == targetArch || pickHex == null) {
+                    pickHex = normalizeSha256(m.getString("digest"))
+                    if (arch == targetArch) break
+                }
+            }
+            manifestJson = JSONObject(safeResolveChild(stageDir, "blobs/sha256/${pickHex!!}").readText(Charsets.UTF_8))
+        }
+
+        val cfgHex = normalizeSha256(manifestJson.getJSONObject("config").getString("digest"))
+        val cfgFile = safeResolveChild(stageDir, "blobs/sha256/$cfgHex")
+        val (cfgDigest, cfgSize) = ingestFileAsBlob(cfgFile, cfgHex)
+        val cfgRoot = JSONObject(cfgFile.readText(Charsets.UTF_8))
+        val cfgObj = cfgRoot.optJSONObject("config")
+        val arch = cfgRoot.optString("architecture", ociArch()).ifBlank { ociArch() }
+
+        val layersArr = manifestJson.getJSONArray("layers")
+        val layerDigests = mutableListOf<String>()
+        var totalBytes = cfgSize
+        for (i in 0 until layersArr.length()) {
+            val lHex = normalizeSha256(layersArr.getJSONObject(i).getString("digest"))
+            onProgress("Verifying oci-archive layer ${i + 1}/${layersArr.length()}...")
+            val lf = safeResolveChild(stageDir, "blobs/sha256/$lHex")
+            val (dig, sz) = ingestFileAsBlob(lf, lHex)
+            layerDigests.add(dig)
+            totalBytes += sz
+        }
+
+        return OciImageRecord(
+            id = "img_${System.currentTimeMillis()}_${cfgHex.take(8)}",
+            reference = refName,
+            arch = arch,
+            configDigest = cfgDigest,
+            layerDigests = layerDigests,
+            entrypoint = jsonStringList(cfgObj?.optJSONArray("Entrypoint")),
+            cmd = jsonStringList(cfgObj?.optJSONArray("Cmd")),
+            env = jsonStringList(cfgObj?.optJSONArray("Env")),
+            workingDir = cfgObj?.optString("WorkingDir", "").orEmpty(),
+            user = cfgObj?.optString("User", "").orEmpty(),
+            exposedPorts = parseExposedPorts(cfgObj),
+            totalBytes = totalBytes,
+        )
+    }
+
+    /**
+     * Minimal, zero-dependency streaming POSIX/USTAR/GNU-LongName/PAX tar reader for outer
+     * `docker save` / `oci-archive` bundles (ignores symlinks/devices; strictly confines paths).
+     */
+    private fun extractMinimalTar(inp: InputStream, destRoot: File) {
+        val hdr = ByteArray(512)
+        val buf = ByteArray(65536)
+        var entries = 0
+        var totalBytes = 0L
+        var pendingLongName: String? = null
+        val destCanon = destRoot.canonicalFile
+
+        fun readFully(target: ByteArray, len: Int): Boolean {
+            var off = 0
+            while (off < len) {
+                val n = inp.read(target, off, len - off)
+                if (n < 0) return false
+                off += n
+            }
+            return true
+        }
+
+        fun skipFully(count: Long) {
+            var rem = count
+            while (rem > 0) {
+                val chunk = minOf(rem, buf.size.toLong()).toInt()
+                val n = inp.read(buf, 0, chunk)
+                if (n <= 0) break
+                rem -= n
+            }
+        }
+
+        fun parseOctal(b: ByteArray, off: Int, len: Int): Long {
+            var end = off + len
+            while (end > off && (b[end - 1].toInt() == 0 || b[end - 1].toInt() == ' '.code)) end--
+            var start = off
+            while (start < end && b[start].toInt() == ' '.code) start++
+            if (start >= end) return 0L
+            // GNU base-256 binary size encoding
+            if ((b[start].toInt() and 0x80) != 0) {
+                var v = 0L
+                for (i in (start + 1) until (off + len)) {
+                    v = (v shl 8) or (b[i].toInt() and 0xFF).toLong()
+                }
+                return v
+            }
+            val s = String(b, start, end - start, Charsets.US_ASCII)
+            return s.toLongOrNull(8) ?: 0L
+        }
+
+        fun parseCString(b: ByteArray, off: Int, len: Int): String {
+            var end = off
+            while (end < off + len && b[end].toInt() != 0) end++
+            return String(b, off, end - off, Charsets.UTF_8)
+        }
+
+        while (readFully(hdr, 512)) {
+            if (hdr.all { it.toInt() == 0 }) break
+            entries++
+            if (entries > MAX_ARCHIVE_ENTRIES) {
+                throw IllegalArgumentException("Archive exceeds max $MAX_ARCHIVE_ENTRIES entries")
+            }
+            val typeFlag = hdr[156].toInt().toChar()
+            val size = parseOctal(hdr, 124, 12)
+            if (size < 0 || size > MAX_ARCHIVE_IMPORT_BYTES) {
+                throw IllegalArgumentException("Invalid archive entry size: $size")
+            }
+            val pad = ((512L - (size % 512L)) % 512L)
+
+            if (typeFlag == 'L') {
+                // GNU LongName
+                val data = ByteArray(size.toInt().coerceAtMost(4096))
+                if (readFully(data, data.size)) {
+                    pendingLongName = String(data, Charsets.UTF_8).trimEnd('\u0000')
+                }
+                if (size > data.size) skipFully(size - data.size)
+                skipFully(pad)
+                continue
+            }
+            if (typeFlag == 'x' || typeFlag == 'g') {
+                // PAX extended header: extract `path=` if present
+                if (size <= 65536) {
+                    val data = ByteArray(size.toInt())
+                    if (readFully(data, data.size)) {
+                        val txt = String(data, Charsets.UTF_8)
+                        for (line in txt.lines()) {
+                            val sp = line.indexOf(' ')
+                            if (sp > 0 && line.substring(sp + 1).startsWith("path=")) {
+                                pendingLongName = line.substring(sp + 6)
+                            }
+                        }
+                    }
+                } else {
+                    skipFully(size)
+                }
+                skipFully(pad)
+                continue
+            }
+
+            val rawName = pendingLongName ?: run {
+                val prefix = parseCString(hdr, 345, 155)
+                val name = parseCString(hdr, 0, 100)
+                if (prefix.isNotEmpty()) "$prefix/$name" else name
+            }
+            pendingLongName = null
+
+            val isRegular = (typeFlag == '0' || typeFlag == '\u0000')
+            if (!isRegular) {
+                skipFully(size + pad)
+                continue
+            }
+
+            val cleanRel = rawName.trimStart('/').removePrefix("./")
+            if (cleanRel.isEmpty() || cleanRel.split('/').any { it == ".." }) {
+                throw SecurityException("Tar-slip rejected in archive: $rawName")
+            }
+            val outFile = File(destCanon, cleanRel).canonicalFile
+            if (!outFile.path.startsWith(destCanon.path + File.separator)) {
+                throw SecurityException("Archive entry escaped staging dir: $rawName")
+            }
+            outFile.parentFile?.mkdirs()
+
+            var rem = size
+            outFile.outputStream().use { out ->
+                while (rem > 0) {
+                    val chunk = minOf(rem, buf.size.toLong()).toInt()
+                    val n = inp.read(buf, 0, chunk)
+                    if (n <= 0) throw IllegalStateException("Truncated tar entry: $rawName")
+                    out.write(buf, 0, n)
+                    rem -= n
+                    totalBytes += n
+                    if (totalBytes > MAX_ARCHIVE_IMPORT_BYTES) {
+                        throw IllegalArgumentException("Archive exceeded 2 GiB safety limit")
+                    }
+                }
+            }
+            skipFully(pad)
+        }
+    }
+}

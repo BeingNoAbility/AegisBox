@@ -36,7 +36,7 @@ fn try_acquire_slot(inflight: &Arc<AtomicUsize>) -> Option<InflightGuard> {
 
 /// Build an RFC 1035 compliant SERVFAIL response preserving the original Question section
 /// when well-formed, or zeroing QDCOUNT if the question section cannot be parsed cleanly.
-fn build_servfail(query: &[u8]) -> Vec<u8> {
+pub(crate) fn build_servfail(query: &[u8]) -> Vec<u8> {
     if query.len() < 12 {
         return Vec::new();
     }
@@ -125,6 +125,10 @@ impl DnsForwarder {
 
     pub fn update_app_port(&self, port: u16) {
         self.app_port.store(port, Ordering::SeqCst);
+    }
+
+    pub fn shared_app_port(&self) -> Arc<AtomicU16> {
+        Arc::clone(&self.app_port)
     }
 
     #[allow(dead_code)]

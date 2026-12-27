@@ -4,6 +4,12 @@ use serde::{Deserialize, Serialize};
 pub const CONTAINER_UID_BASE: u32 = 60000;
 /// Explicit unused GID for procfs hidepid=2 so UID 0 / GID 0 cannot silently bypass it.
 pub const PROCFS_HIDEPID_GID: u32 = 65533;
+/// Nobody/nogroup standard unprivileged sentinel UID/GID.
+pub const NOBODY_UID_GID: u32 = 65534;
+/// Android AID_INET supplementary GID (allowed for GID syscalls only, never UID).
+pub const AID_INET_GID: u32 = 3003;
+/// Per-OCI-container UID/GID block size (100 distinct IDs per container, non-overlapping).
+pub const OCI_UID_BLOCK_SIZE: u32 = 100;
 /// Loopback address bound by aegisd for glibc port-53 DNS forwarding (avoids 127.0.0.1:53 Clash/AdGuard conflict).
 pub const DNS_FORWARD_BIND_ADDR: &str = "127.0.53.1:53";
 /// Minimum reserved space on host /data: max(8 GiB, 10%).
@@ -13,6 +19,107 @@ pub const HOST_DATA_MIN_RESERVE_PCT: u64 = 10;
 /// Compute the deterministic Lane A UID/GID for an instance slot.
 pub fn instance_uid(inst_id: u32) -> u32 {
     CONTAINER_UID_BASE.saturating_add(inst_id)
+}
+
+/// Compute a deterministic 100-ID Android-safe UID/GID block `[base, max]` for an OCI container.
+/// Strictly stays within `61000..=88999` (AOSP unallocated `60000..=89999`) and ALWAYS skips
+/// the `65500..=65599` band containing `PROCFS_HIDEPID_GID (65533)` and `NOBODY_UID_GID (65534)`.
+pub fn oci_uid_block_for_instance(inst_id: u32) -> (u32, u32) {
+    let slot = inst_id.saturating_sub(100) % 270;
+    let base = if slot < 45 {
+        61000 + slot * OCI_UID_BLOCK_SIZE
+    } else {
+        66000 + (slot - 45) * OCI_UID_BLOCK_SIZE
+    };
+    (base, base + OCI_UID_BLOCK_SIZE - 1)
+}
+
+/// Validate that a caller-supplied OCI UID/GID block `[uid_base, uid_max]` is strictly confined
+/// within AOSP's unallocated safe range and NEVER overlaps Android UIDs, `65533`, or `65534`.
+pub fn is_valid_oci_uid_block(uid_base: u32, uid_max: u32) -> bool {
+    if uid_base < 61000 || uid_max > 88999 || uid_max < uid_base {
+        return false;
+    }
+    if (uid_max - uid_base) >= OCI_UID_BLOCK_SIZE {
+        return false;
+    }
+    // Must not overlap PROCFS_HIDEPID_GID (65533) or NOBODY_UID_GID (65534)
+    if uid_base <= NOBODY_UID_GID && uid_max >= PROCFS_HIDEPID_GID {
+        return false;
+    }
+    true
+}
+
+/// Check whether a single UID is permitted inside `LaneBOciService` (`0`, `65534`, or `[uid_base..=uid_max]`).
+pub fn is_allowed_oci_uid(uid: u32, uid_base: u32, uid_max: u32) -> bool {
+    uid == 0 || uid == NOBODY_UID_GID || (uid >= uid_base && uid <= uid_max)
+}
+
+/// Check whether a single GID is permitted inside `LaneBOciService` (`0`, `3003`, `65534`, or `[uid_base..=uid_max]`).
+pub fn is_allowed_oci_gid(gid: u32, uid_base: u32, uid_max: u32) -> bool {
+    gid == 0 || gid == AID_INET_GID || gid == NOBODY_UID_GID || (gid >= uid_base && gid <= uid_max)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OciNetworkMode {
+    /// Default M4 mode: isolated `CLONE_NEWNET` (isolates ports + Android abstract Unix sockets even on GKI 5.15)
+    /// bridged via `aegisd` `setns(net)` DNS/port-publish/App-UID egress relay (zero host `iptables`).
+    #[default]
+    IsolatedNetNs,
+    /// Opt-in host network namespace (displays warning in UI; shares host loopback & abstract sockets on L1/L2).
+    HostWithWarning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OciPortMapping {
+    /// Loopback port on Android host (`127.0.0.1:<host_port>`, must be >= 1024).
+    pub host_port: u16,
+    /// Target TCP port inside container (`127.0.0.1:<container_port>`, must be >= 1).
+    pub container_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OciVolumeMount {
+    /// Safe volume identifier (`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`).
+    pub volume_name: String,
+    /// Confined host path inside `<app_data_dir>/files/vault/volumes/<name>.img`.
+    pub volume_image_path: String,
+    /// Absolute mount destination inside container (e.g. `/data`, `/var/lib/postgresql/data`).
+    pub target_path: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OciLayerSpec {
+    /// Verified OCI digest (`sha256:<64 hex chars>`).
+    pub digest: String,
+    /// Confined host blob path inside `<app_data_dir>/files/vault/oci_cache/`.
+    pub blob_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OciRunSpec {
+    #[serde(default)]
+    pub entrypoint: Vec<String>,
+    #[serde(default)]
+    pub cmd: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub working_dir: String,
+    /// OCI `Config.User` (empty / `"0"` / `"root"` / `"nginx"` / `"1000:1000"`).
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub network_mode: OciNetworkMode,
+    #[serde(default)]
+    pub ports: Vec<OciPortMapping>,
+    #[serde(default)]
+    pub volumes: Vec<OciVolumeMount>,
+    /// Base of this container's dedicated 100-ID Android-safe UID/GID block (`61000..=88900`, skipping `65533`).
+    pub oci_uid_base: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -145,6 +252,16 @@ pub struct InstanceSummary {
     pub power_profile: PowerProfile,
     #[serde(default)]
     pub pid_ns_active: bool,
+    #[serde(default)]
+    pub is_oci: bool,
+    #[serde(default)]
+    pub oci_network_mode: Option<OciNetworkMode>,
+    #[serde(default)]
+    pub oci_ports: Vec<OciPortMapping>,
+    #[serde(default)]
+    pub oci_uid_base: Option<u32>,
+    #[serde(default)]
+    pub oci_exit_code: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -201,6 +318,9 @@ pub struct StartInstanceParams {
     /// Tier 2 opt-in: when host kernel supports `CONFIG_PID_NS=y`, boot native `/sbin/init` (`systemd`) as PID 1
     #[serde(default)]
     pub enable_systemd: bool,
+    /// M4 (v1.1): optional Hardened Native OCI container specification (`LaneBOciService` + `CLONE_NEWNET` + Named Volumes)
+    #[serde(default)]
+    pub oci: Option<OciRunSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,6 +438,19 @@ pub enum ControlRequest {
         backup_sock_path: String,
         token: String,
     },
+    /// M4 (v1.1): Apply verified OCI image layers in-process (pure Rust, inside `pivot_root`'d Mount NS)
+    /// with OCI whiteouts, SUID/SGID/device stripping, and Android-safe UID/GID rewrite (`1..=59999 -> 61xxx`).
+    ApplyOciLayers {
+        image_path: String,
+        layers: Vec<OciLayerSpec>,
+        inst_id: u32,
+        oci_uid_base: u32,
+    },
+    /// M4 (v1.1): Format an App-preallocated Named Volume (`vault/volumes/<name>.img`) as `ext4 -b 4096`.
+    FormatVolume {
+        volume_name: String,
+        volume_image_path: String,
+    },
     ShutdownDaemon,
 }
 
@@ -385,6 +518,30 @@ mod tests {
         assert_eq!(PROCFS_HIDEPID_GID, 65533); // Non-zero unused gid
         assert_eq!(DNS_FORWARD_BIND_ADDR, "127.0.53.1:53");
         assert_eq!(GpuMode::default(), GpuMode::Auto);
+    }
+
+    #[test]
+    fn oci_uid_blocks_strictly_avoid_android_and_hidepid_ranges() {
+        for inst_id in 100..500u32 {
+            let (base, max) = oci_uid_block_for_instance(inst_id);
+            assert!(is_valid_oci_uid_block(base, max), "invalid block for {inst_id}: {base}..={max}");
+            assert!(base >= 61000 && max <= 88999);
+            assert!(max < PROCFS_HIDEPID_GID || base > NOBODY_UID_GID);
+            assert!(!is_allowed_oci_uid(1000, base, max));
+            assert!(!is_allowed_oci_uid(10001, base, max));
+            assert!(!is_allowed_oci_uid(3003, base, max));
+            assert!(!is_allowed_oci_uid(PROCFS_HIDEPID_GID, base, max));
+            assert!(!is_allowed_oci_uid(90001, base, max));
+            assert!(is_allowed_oci_uid(0, base, max));
+            assert!(is_allowed_oci_uid(NOBODY_UID_GID, base, max));
+            assert!(is_allowed_oci_uid(base, base, max));
+            assert!(is_allowed_oci_uid(max, base, max));
+            assert!(is_allowed_oci_gid(AID_INET_GID, base, max));
+            assert!(!is_allowed_oci_gid(PROCFS_HIDEPID_GID, base, max));
+        }
+        assert!(!is_valid_oci_uid_block(1000, 1099));
+        assert!(!is_valid_oci_uid_block(65500, 65599));
+        assert!(!is_valid_oci_uid_block(90000, 90099));
     }
 
     #[test]

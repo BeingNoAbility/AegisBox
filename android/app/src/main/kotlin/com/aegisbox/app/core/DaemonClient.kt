@@ -43,6 +43,10 @@ data class LiveInstanceStatus(
     val virglPid: Int? = null,
     val powerProfile: String = "balanced",
     val pidNsActive: Boolean = false,
+    val isOci: Boolean = false,
+    val ociNetworkMode: String? = null,
+    val ociUidBase: Int? = null,
+    val ociExitCode: Int? = null,
 )
 
 class PtySession(
@@ -232,14 +236,22 @@ class DaemonClient(
                     }
                     runCatching {
                         val proxy = AegisRuntimeHolder.vpnProxy
-                        val liveUrl = if (proxy.isAndroidVpnActive()) {
-                            if (proxy.boundPort <= 0) proxy.start()
-                            proxy.httpProxyUrl().takeIf { it.isNotBlank() }
-                        } else {
-                            null
+                        val vpnUp = proxy.isAndroidVpnActive()
+                        val liveInstances = listInstances()
+                        val needAlwaysProxy = vpnUp || liveInstances.any {
+                            it.isOci && it.ociNetworkMode == "isolated_net_ns"
                         }
-                        for (inst in listInstances()) {
-                            runCatching { updateProxyUrl(inst.id, liveUrl) }
+                        if (needAlwaysProxy && proxy.boundPort <= 0) {
+                            proxy.start()
+                        }
+                        val proxyUrl = proxy.httpProxyUrl().takeIf { it.isNotBlank() }
+                        for (inst in liveInstances) {
+                            val urlForInst = when {
+                                inst.isOci && inst.ociNetworkMode == "isolated_net_ns" -> proxyUrl
+                                vpnUp -> proxyUrl
+                                else -> null
+                            }
+                            runCatching { updateProxyUrl(inst.id, urlForInst) }
                         }
                     }
 
@@ -363,6 +375,10 @@ class DaemonClient(
                 virglPid = if (o.isNull("virgl_pid")) null else o.optInt("virgl_pid"),
                 powerProfile = o.optString("power_profile", "balanced"),
                 pidNsActive = o.optBoolean("pid_ns_active", false),
+                isOci = o.optBoolean("is_oci", false),
+                ociNetworkMode = if (o.isNull("oci_network_mode")) null else o.optString("oci_network_mode"),
+                ociUidBase = if (o.isNull("oci_uid_base")) null else o.optInt("oci_uid_base"),
+                ociExitCode = if (o.isNull("oci_exit_code")) null else o.optInt("oci_exit_code"),
             )
         }
     }
@@ -390,6 +406,99 @@ class DaemonClient(
         )
         if (resp.optString("status") != "ok") {
             throw IOException(resp.optString("message", "extract_rootfs failed"))
+        }
+    }
+
+    fun applyOciLayers(
+        imagePath: String,
+        layers: List<Pair<String, String>>,
+        instId: Int,
+        ociUidBase: Int,
+    ) {
+        val arr = JSONArray()
+        for ((digest, blobPath) in layers) {
+            arr.put(JSONObject().put("digest", digest).put("blob_path", blobPath))
+        }
+        val resp = sendRpc(
+            JSONObject()
+                .put("op", "apply_oci_layers")
+                .put("image_path", imagePath)
+                .put("layers", arr)
+                .put("inst_id", instId)
+                .put("oci_uid_base", ociUidBase)
+        )
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "apply_oci_layers failed"))
+        }
+    }
+
+    fun formatVolume(volumeName: String, volumeImagePath: String) {
+        val resp = sendRpc(
+            JSONObject()
+                .put("op", "format_volume")
+                .put("volume_name", volumeName)
+                .put("volume_image_path", volumeImagePath)
+        )
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "format_volume failed"))
+        }
+    }
+
+    fun startOciContainer(
+        cfg: OciContainerConfig,
+        dnsPort: Int,
+        proxyUrl: String?,
+        vaultMgr: VaultManager,
+    ) {
+        val portsArr = JSONArray()
+        for (p in cfg.ports) {
+            portsArr.put(
+                JSONObject()
+                    .put("host_port", p.hostPort)
+                    .put("container_port", p.containerPort)
+            )
+        }
+        val volsArr = JSONArray()
+        for (v in cfg.volumes) {
+            volsArr.put(
+                JSONObject()
+                    .put("volume_name", v.volumeName)
+                    .put("volume_image_path", vaultMgr.volumeImageFile(v.volumeName).absolutePath)
+                    .put("target_path", v.targetPath)
+                    .put("read_only", v.readOnly)
+            )
+        }
+        val ociObj = JSONObject()
+            .put("entrypoint", JSONArray(cfg.entrypoint))
+            .put("cmd", JSONArray(cfg.cmd))
+            .put("env", JSONArray(cfg.env))
+            .put("working_dir", cfg.workingDir)
+            .put("user", cfg.user)
+            .put("network_mode", cfg.networkMode)
+            .put("ports", portsArr)
+            .put("volumes", volsArr)
+            .put("oci_uid_base", cfg.ociUidBase)
+
+        val req = JSONObject()
+            .put("op", "start_instance")
+            .put("id", cfg.id)
+            .put("name", cfg.name)
+            .put("image_path", cfg.imagePath)
+            .put("host_socket_dir", cfg.hostSocketDir)
+            .put("enable_gpu_passthrough", false)
+            .put("gpu_mode", "track3_software")
+            .put("sudo_policy", "disabled")
+            .put("power_profile", "balanced")
+            .put("enable_systemd", false)
+            .put("app_dns_port", dnsPort)
+            .put("helper_bin_dir", context.applicationInfo.nativeLibraryDir)
+            .put("oci", ociObj)
+        if (!proxyUrl.isNullOrBlank()) {
+            req.put("proxy_url", proxyUrl)
+        }
+        val resp = sendRpc(req)
+        if (resp.optString("status") != "ok") {
+            throw IOException(resp.optString("message", "start_instance (OCI) failed"))
         }
     }
 

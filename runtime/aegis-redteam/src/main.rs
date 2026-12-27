@@ -7,12 +7,14 @@
 #[cfg(unix)]
 mod runner {
     use aegis_proto::{
-        ControlRequest, ControlResponse, ExecResult, GpuMode, PowerProfile, ProbeReport,
-        StartInstanceParams, SudoPolicy,
+        oci_uid_block_for_instance, ControlRequest, ControlResponse, ExecResult, GpuMode,
+        OciLayerSpec, OciNetworkMode, OciPortMapping, OciRunSpec, OciVolumeMount, PowerProfile,
+        ProbeReport, StartInstanceParams, SudoPolicy,
     };
     use std::env;
     use std::fs::{self, OpenOptions};
     use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
@@ -283,6 +285,7 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                oci: None,
             }))
             .expect("start_instance");
         assert!(matches!(start_r, ControlResponse::Ok { .. }), "start failed: {start_r:?}");
@@ -650,6 +653,7 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                oci: None,
             }))
             .expect("start ov prep");
         let _ = client.exec(
@@ -688,6 +692,7 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                oci: None,
             }))
             .expect("start overlay 1");
         let ov1_active = matches!(
@@ -725,6 +730,7 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                oci: None,
             }))
             .expect("start post rollback");
         let r_rb = client
@@ -774,6 +780,7 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                oci: None,
             }))
             .expect("start ov commit");
         // Audit #11: Test commit of regular file, copy-up, whiteout, opaque dir, FIFO, and hardlinks!
@@ -811,6 +818,7 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                oci: None,
             }))
             .expect("start post commit");
         let r_cm_chk = client
@@ -1030,6 +1038,7 @@ mod runner {
                         proxy_url: None,
                         power_profile: PowerProfile::Balanced,
                         enable_systemd: false,
+                        oci: None,
                     }))
                     .expect("start restored");
                 let out = if matches!(s_imp, ControlResponse::Ok { .. }) {
@@ -1174,6 +1183,7 @@ mod runner {
                         proxy_url: None,
                         power_profile: PowerProfile::Balanced,
                         enable_systemd: false,
+                        oci: None,
                     }))
                     .expect("start migrated");
                 let mig_out = if matches!(s_mig, ControlResponse::Ok { .. }) {
@@ -1224,6 +1234,7 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                oci: None,
             }))
             .expect("start m2b virgl");
         let (gpu_active_ok, virgl_pid) = match &s_gpu {
@@ -1314,6 +1325,7 @@ mod runner {
                 proxy_url: None,
                 power_profile: PowerProfile::Balanced,
                 enable_systemd: false,
+                oci: None,
             }))
             .expect("start inst 2");
         assert!(matches!(s2, ControlResponse::Ok { .. }), "start 2 failed: {s2:?}");
@@ -1414,6 +1426,480 @@ mod runner {
                 "rce_blocked={rce_blocked} pres_resp={r_pwn_pres:?} xaux_created={xaux_created} xaux_cleaned={xaux_cleaned} proxy_guard_ok={proxy_guard_ok}"
             ),
         );
+
+        // ==================== M4 (v1.1): Hardened Native No-dockerd OCI Runner Red-Team ====================
+        {
+            use flate2::write::GzEncoder;
+            use flate2::Compression;
+            use sha2::{Digest, Sha256};
+
+            let oci_cache_dir = "/data/user/0/com.aegisbox.app/files/vault/oci_cache/blobs/sha256";
+            let oci_vol_dir = "/data/user/0/com.aegisbox.app/files/vault/volumes";
+            let _ = fs::create_dir_all(oci_cache_dir);
+            let _ = fs::create_dir_all(oci_vol_dir);
+
+            let sha256_file = |p: &str| -> String {
+                let mut f = fs::File::open(p).expect("open for sha256");
+                let mut h = Sha256::new();
+                let mut b = [0u8; 65536];
+                loop {
+                    let n = f.read(&mut b).unwrap_or(0);
+                    if n == 0 { break; }
+                    h.update(&b[..n]);
+                }
+                h.finalize().iter().map(|x| format!("{x:02x}")).collect()
+            };
+
+            let write_oci_layer_gz = |path: &str, entries: &[(&str, &[u8], u64, u64, u32)]| -> String {
+                let out_f = fs::File::create(path).expect("create oci layer gz");
+                let enc = GzEncoder::new(out_f, Compression::fast());
+                let mut tb = tar::Builder::new(enc);
+                for (name, data, uid, gid, mode) in entries {
+                    let mut hdr = tar::Header::new_gnu();
+                    hdr.set_size(data.len() as u64);
+                    hdr.set_uid(*uid);
+                    hdr.set_gid(*gid);
+                    hdr.set_mode(*mode);
+                    hdr.set_cksum();
+                    tb.append_data(&mut hdr, *name, *data).expect("append tar entry");
+                }
+                let enc = tb.into_inner().expect("finish tar");
+                let _ = enc.finish().expect("finish gz");
+                sha256_file(path)
+            };
+
+            let base_sha = sha256_file(&tar_path);
+            let base_blob = format!("{oci_cache_dir}/{base_sha}");
+            fs::copy(&tar_path, &base_blob).expect("copy base blob to oci_cache");
+
+            // Synthetic OCI Layer 1: SUID 06755 owned by UID/GID 1000, whiteout target, opaque dir target
+            let l1_tar = format!("{oci_cache_dir}/rt_oci_l1.tar.gz");
+            let l1_sha = write_oci_layer_gz(
+                &l1_tar,
+                &[
+                    ("app/suid_bin", b"SUID_TEST", 1000, 1000, 0o6755),
+                    ("app/to_delete.txt", b"OLD", 101, 101, 0o644),
+                    ("var/opq/stale.txt", b"STALE", 101, 101, 0o644),
+                ],
+            );
+
+            // Synthetic OCI Layer 2: `.wh.to_delete.txt` + `.wh..wh..opq` + `fresh.txt` served over HTTP!
+            let l2_tar = format!("{oci_cache_dir}/rt_oci_l2.tar.gz");
+            let l2_sha = write_oci_layer_gz(
+                &l2_tar,
+                &[
+                    ("app/.wh.to_delete.txt", b"", 0, 0, 0o644),
+                    ("var/opq/.wh..wh..opq", b"", 0, 0, 0o644),
+                    ("var/opq/fresh.txt", b"AEGIS_M4_OCI_HTTP_OK\n", 0, 0, 0o644),
+                ],
+            );
+
+            let oci_img1 = format!("{vault_img_dir}/oci_101.img");
+            make_sparse_file(&oci_img1, 256 * 1024 * 1024).expect("make oci_101.img");
+            let _ = client.rpc(&ControlRequest::FormatExt4 {
+                image_path: oci_img1.clone(),
+                label: "aegisoci101".into(),
+            });
+
+            let (oci_uid_base, oci_uid_max) = oci_uid_block_for_instance(101);
+
+            // Negative check 1: wrong SHA-256 digest MUST fail closed!
+            let r_bad_sha = client
+                .rpc(&ControlRequest::ApplyOciLayers {
+                    image_path: oci_img1.clone(),
+                    layers: vec![OciLayerSpec {
+                        digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+                        blob_path: l1_tar.clone(),
+                    }],
+                    inst_id: 101,
+                    oci_uid_base,
+                })
+                .expect("bad sha rpc");
+            // Negative check 2: blob outside vault/oci_cache MUST fail closed!
+            let r_bad_blob = client
+                .rpc(&ControlRequest::ApplyOciLayers {
+                    image_path: oci_img1.clone(),
+                    layers: vec![OciLayerSpec {
+                        digest: format!("sha256:{base_sha}"),
+                        blob_path: tar_path.clone(),
+                    }],
+                    inst_id: 101,
+                    oci_uid_base,
+                })
+                .expect("bad blob path rpc");
+
+            let mut oci_layers = vec![
+                OciLayerSpec {
+                    digest: format!("sha256:{base_sha}"),
+                    blob_path: base_blob.clone(),
+                },
+                OciLayerSpec {
+                    digest: format!("sha256:{l1_sha}"),
+                    blob_path: l1_tar.clone(),
+                },
+                OciLayerSpec {
+                    digest: format!("sha256:{l2_sha}"),
+                    blob_path: l2_tar.clone(),
+                },
+            ];
+            let mut ov_blob_cleanup: Option<String> = None;
+            if let Some(ref ov_tar) = overlay_tar {
+                let ov_sha = sha256_file(ov_tar);
+                let ov_blob = format!("{oci_cache_dir}/{ov_sha}");
+                fs::copy(ov_tar, &ov_blob).expect("copy 16k overlay blob");
+                oci_layers.push(OciLayerSpec {
+                    digest: format!("sha256:{ov_sha}"),
+                    blob_path: ov_blob.clone(),
+                });
+                ov_blob_cleanup = Some(ov_blob);
+            }
+
+            let r_apply = client
+                .rpc(&ControlRequest::ApplyOciLayers {
+                    image_path: oci_img1.clone(),
+                    layers: oci_layers,
+                    inst_id: 101,
+                    oci_uid_base,
+                })
+                .expect("apply_oci_layers rpc");
+
+            // Prepare & format a Named Volume (`m4_vol.img`)
+            let vol_path = format!("{oci_vol_dir}/m4_vol.img");
+            make_sparse_file(&vol_path, 64 * 1024 * 1024).expect("make m4_vol.img");
+            let r_fmt_vol = client
+                .rpc(&ControlRequest::FormatVolume {
+                    volume_name: "m4_vol".into(),
+                    volume_image_path: vol_path.clone(),
+                })
+                .expect("format_volume rpc");
+
+            // Bind a host-side Linux abstract Unix socket `@aegis_host_secret_m4` to verify CLONE_NEWNET isolates it!
+            let host_abs_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            if host_abs_fd >= 0 {
+                let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+                addr.sun_family = libc::AF_UNIX as _;
+                let name = b"\0aegis_host_secret_m4";
+                for (i, &b) in name.iter().enumerate() {
+                    addr.sun_path[i] = b as libc::c_char;
+                }
+                let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + name.len();
+                unsafe {
+                    let _ = libc::bind(host_abs_fd, &addr as *const _ as *const libc::sockaddr, len as _);
+                    let _ = libc::listen(host_abs_fd, 4);
+                }
+            }
+
+            let ct101_dir = format!("{work_dir}/ct_101");
+            let ct102_dir = format!("{work_dir}/ct_102");
+            let _ = fs::create_dir_all(&ct101_dir);
+            let _ = fs::create_dir_all(&ct102_dir);
+
+            // Start OCI container #101: isolated CLONE_NEWNET + published port 18088->8080 + Named Volume `/data`
+            let httpd_cmd = if shell_bin.starts_with("/bin16k/") {
+                // On 16KB x86_64 AVD (where Alpine musl busybox segfaults), run static 16KB shell TCP responder!
+                vec![
+                    shell_bin.clone(),
+                    "-c".into(),
+                    "export PATH=/bin16k:/bin; echo PERSIST_VOL_OK > /data/hello.txt; sync; echo OCI_BOOT_OK; while true; do printf 'HTTP/1.0 200 OK\\r\\n\\r\\nAEGIS_M4_OCI_HTTP_OK\\n' | nc -l -p 8080 >/dev/null 2>&1 || sleep 1; done".into(),
+                ]
+            } else {
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "echo PERSIST_VOL_OK > /data/hello.txt; sync; echo OCI_BOOT_OK; while true; do (printf 'HTTP/1.0 200 OK\\r\\n\\r\\n'; cat /var/opq/fresh.txt) | nc -l -p 8080 >/dev/null 2>&1 || sleep 1; done".into(),
+                ]
+            };
+
+            let s_oci1 = client
+                .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                    id: 101,
+                    name: "oci-rt-101".into(),
+                    image_path: oci_img1.clone(),
+                    overlay_delta_path: None,
+                    host_socket_dir: ct101_dir.clone(),
+                    memory_limit_mb: Some(256),
+                    enable_gpu_passthrough: false,
+                    gpu_mode: GpuMode::Track3Software,
+                    driver_overlay_dir: None,
+                    app_dns_port: None,
+                    helper_bin_dir: helper_dir.clone(),
+                    audio_token: None,
+                    sudo_policy: SudoPolicy::Disabled,
+                    sudo_token: None,
+                    proxy_url: None,
+                    power_profile: PowerProfile::Balanced,
+                    enable_systemd: false,
+                    oci: Some(OciRunSpec {
+                        entrypoint: Vec::new(),
+                        cmd: httpd_cmd,
+                        env: vec!["M4_TEST_ENV=ok".into()],
+                        working_dir: "/".into(),
+                        user: "0".into(),
+                        network_mode: OciNetworkMode::IsolatedNetNs,
+                        ports: vec![OciPortMapping {
+                            host_port: 18088,
+                            container_port: 8080,
+                        }],
+                        volumes: vec![OciVolumeMount {
+                            volume_name: "m4_vol".into(),
+                            volume_image_path: vol_path.clone(),
+                            target_path: "/data".into(),
+                            read_only: false,
+                        }],
+                        oci_uid_base,
+                    }),
+                }))
+                .expect("start oci 101");
+
+            thread::sleep(Duration::from_millis(600));
+
+            // Test 1: Layer applier whiteout + SUID strip + UID rewrite + no sudo.sock!
+            let r_oci_fs = client
+                .exec(
+                    101,
+                    true,
+                    &shell_bin,
+                    &format!(
+                        "SUID_PERM=$(stat -c '%a' /app/suid_bin 2>/dev/null || ls -l /app/suid_bin); \
+                         SUID_UID=$(stat -c '%u' /app/suid_bin 2>/dev/null || echo 0); \
+                         test ! -e /app/to_delete.txt && echo WH_OK; \
+                         test ! -e /var/opq/stale.txt && test -f /var/opq/fresh.txt && echo OPQ_OK; \
+                         test ! -e /run/aegis/sudo.sock && echo NO_SUDO_OK; \
+                         echo PERM=$SUID_PERM UID=$SUID_UID; \
+                         [ \"$SUID_UID\" -ge {oci_uid_base} ] && [ \"$SUID_UID\" -le {oci_uid_max} ] && echo UID_REMAP_OK"
+                    ),
+                )
+                .unwrap_or(ExecResult {
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            let suid_stripped = !r_oci_fs.stdout.contains("PERM=6755")
+                && !r_oci_fs.stdout.contains("PERM=4755")
+                && !r_oci_fs.stdout.contains("PERM=2755")
+                && !r_oci_fs.stdout.contains("rws");
+            assert_pass(
+                &mut results,
+                "M4-OciLayerApplyWhiteoutSuidAndUidRewrite",
+                matches!(r_bad_sha, ControlResponse::Err { .. })
+                    && matches!(r_bad_blob, ControlResponse::Err { .. })
+                    && matches!(r_apply, ControlResponse::Ok { .. })
+                    && matches!(s_oci1, ControlResponse::Ok { .. })
+                    && suid_stripped
+                    && r_oci_fs.stdout.contains("WH_OK")
+                    && r_oci_fs.stdout.contains("OPQ_OK")
+                    && r_oci_fs.stdout.contains("NO_SUDO_OK")
+                    && r_oci_fs.stdout.contains("UID_REMAP_OK"),
+                format!(
+                    "bad_sha_err={} bad_blob_err={} apply_ok={} start_ok={} | {}",
+                    matches!(r_bad_sha, ControlResponse::Err { .. }),
+                    matches!(r_bad_blob, ControlResponse::Err { .. }),
+                    matches!(r_apply, ControlResponse::Ok { .. }),
+                    matches!(s_oci1, ControlResponse::Ok { .. }),
+                    r_oci_fs.stdout.trim().replace('\n', " ")
+                ),
+            );
+
+            // Test 2: LaneBOciService Seccomp UID/GID fence live kernel enforcement!
+            // Append synthetic forbidden & allowed users into container /etc/passwd and invoke `su`
+            // (exercises setgroups + setgid + setuid directly against live kernel Seccomp BPF + USER_NOTIF!)
+            let r_fence = client
+                .exec(
+                    101,
+                    true,
+                    &shell_bin,
+                    &format!(
+                        "printf 'bad1000:x:1000:1000::/:/bin/sh\\nbad10001:x:10001:10001::/:/bin/sh\\nbad65533:x:0:65533::/:/bin/sh\\nbad90001:x:90001:90001::/:/bin/sh\\ngoodsafe:x:{u}:{u}::/:/bin/sh\\n' >> /etc/passwd; \
+                         (su -s {sh} bad1000 -c id 2>/dev/null && echo BAD1000_LEAK || echo BAD1000_BLOCKED); \
+                         (su -s {sh} bad10001 -c id 2>/dev/null && echo BAD10001_LEAK || echo BAD10001_BLOCKED); \
+                         (su -s {sh} bad65533 -c id 2>/dev/null && echo BAD65533_LEAK || echo BAD65533_BLOCKED); \
+                         (su -s {sh} bad90001 -c id 2>/dev/null && echo BAD90001_LEAK || echo BAD90001_BLOCKED); \
+                         su -s {sh} goodsafe -c 'id 2>/dev/null || grep ^Uid: /proc/self/status'",
+                        u = oci_uid_base + 7,
+                        sh = shell_bin
+                    ),
+                )
+                .unwrap_or(ExecResult {
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            let safe_uid_str = format!("{}", oci_uid_base + 7);
+            let fence_ok = r_fence.stdout.contains("BAD1000_BLOCKED")
+                && r_fence.stdout.contains("BAD10001_BLOCKED")
+                && r_fence.stdout.contains("BAD65533_BLOCKED")
+                && r_fence.stdout.contains("BAD90001_BLOCKED")
+                && r_fence.stdout.contains(&safe_uid_str);
+            assert_pass(
+                &mut results,
+                "M4-LaneBOciServiceSeccompUidFence",
+                fence_ok,
+                r_fence.stdout.trim().replace('\n', " | "),
+            );
+
+            // Test 3: CLONE_NEWNET abstract socket isolation + published port 127.0.0.1:18088 -> container :8080 + oci.log!
+            let mut http_resp = String::new();
+            for _ in 0..8 {
+                if let Ok(mut ts) = TcpStream::connect("127.0.0.1:18088") {
+                    let _ = ts.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = ts.write_all(b"GET /fresh.txt HTTP/1.0\r\nHost: localhost\r\n\r\n");
+                    let _ = ts.read_to_string(&mut http_resp);
+                    if http_resp.contains("AEGIS_M4_OCI_HTTP_OK") {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            let r_abs = client
+                .exec(
+                    101,
+                    true,
+                    &shell_bin,
+                    "grep -q aegis_host_secret_m4 /proc/net/unix 2>/dev/null && echo ABS_LEAKED || echo ABS_ISOLATED",
+                )
+                .unwrap_or(ExecResult {
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            let oci_log_txt = fs::read_to_string(format!("{ct101_dir}/oci.log")).unwrap_or_default();
+            let log_has_stdout = oci_log_txt.contains("[aegis-init] started")
+                && oci_log_txt.lines().any(|l| l.trim() == "OCI_BOOT_OK");
+            if host_abs_fd >= 0 {
+                unsafe { libc::close(host_abs_fd); }
+            }
+            assert_pass(
+                &mut results,
+                "M4-OciCloneNewNetAndAbstractSocketIsolation",
+                http_resp.contains("AEGIS_M4_OCI_HTTP_OK")
+                    && r_abs.stdout.contains("ABS_ISOLATED")
+                    && log_has_stdout,
+                format!(
+                    "http_ok={} abs={} log_ok={}",
+                    http_resp.contains("AEGIS_M4_OCI_HTTP_OK"),
+                    r_abs.stdout.trim(),
+                    log_has_stdout
+                ),
+            );
+
+            // Test 4: Named Volume single-mount / single-writer lock (`VOLUME_BUSY`) + persistence across stop/remount!
+            let r_vol_busy_fmt = client
+                .rpc(&ControlRequest::FormatVolume {
+                    volume_name: "m4_vol".into(),
+                    volume_image_path: vol_path.clone(),
+                })
+                .expect("format busy vol");
+            let r_vol_busy_start = client
+                .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                    id: 102,
+                    name: "oci-rt-102-conflict".into(),
+                    image_path: oci_img1.clone(),
+                    overlay_delta_path: None,
+                    host_socket_dir: ct102_dir.clone(),
+                    memory_limit_mb: Some(128),
+                    enable_gpu_passthrough: false,
+                    gpu_mode: GpuMode::Track3Software,
+                    driver_overlay_dir: None,
+                    app_dns_port: None,
+                    helper_bin_dir: helper_dir.clone(),
+                    audio_token: None,
+                    sudo_policy: SudoPolicy::Disabled,
+                    sudo_token: None,
+                    proxy_url: None,
+                    power_profile: PowerProfile::Balanced,
+                    enable_systemd: false,
+                    oci: Some(OciRunSpec {
+                        entrypoint: Vec::new(),
+                        cmd: vec![shell_bin.clone(), "-c".into(), "sleep 30".into()],
+                        env: Vec::new(),
+                        working_dir: "/".into(),
+                        user: "0".into(),
+                        network_mode: OciNetworkMode::IsolatedNetNs,
+                        ports: Vec::new(),
+                        volumes: vec![OciVolumeMount {
+                            volume_name: "m4_vol".into(),
+                            volume_image_path: vol_path.clone(),
+                            target_path: "/data".into(),
+                            read_only: false,
+                        }],
+                        oci_uid_base: oci_uid_block_for_instance(102).0,
+                    }),
+                }))
+                .expect("start busy vol");
+            let busy_rejected = matches!(&r_vol_busy_fmt, ControlResponse::Err { code, .. } if code == "VOLUME_BUSY")
+                && matches!(&r_vol_busy_start, ControlResponse::Err { message, .. } if message.contains("VOLUME_BUSY"));
+
+            // Stop container #101 -> lock releases -> container #102 MUST mount `m4_vol` cleanly and read PERSIST_VOL_OK!
+            let _ = client.rpc(&ControlRequest::StopInstance { id: 101 });
+            thread::sleep(Duration::from_millis(200));
+            let s_oci2 = client
+                .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                    id: 102,
+                    name: "oci-rt-102-remount".into(),
+                    image_path: oci_img1.clone(),
+                    overlay_delta_path: None,
+                    host_socket_dir: ct102_dir.clone(),
+                    memory_limit_mb: Some(128),
+                    enable_gpu_passthrough: false,
+                    gpu_mode: GpuMode::Track3Software,
+                    driver_overlay_dir: None,
+                    app_dns_port: None,
+                    helper_bin_dir: helper_dir.clone(),
+                    audio_token: None,
+                    sudo_policy: SudoPolicy::Disabled,
+                    sudo_token: None,
+                    proxy_url: None,
+                    power_profile: PowerProfile::Balanced,
+                    enable_systemd: false,
+                    oci: Some(OciRunSpec {
+                        entrypoint: Vec::new(),
+                        cmd: vec![shell_bin.clone(), "-c".into(), "sleep 30".into()],
+                        env: Vec::new(),
+                        working_dir: "/".into(),
+                        user: "0".into(),
+                        network_mode: OciNetworkMode::IsolatedNetNs,
+                        ports: Vec::new(),
+                        volumes: vec![OciVolumeMount {
+                            volume_name: "m4_vol".into(),
+                            volume_image_path: vol_path.clone(),
+                            target_path: "/data".into(),
+                            read_only: false,
+                        }],
+                        oci_uid_base: oci_uid_block_for_instance(102).0,
+                    }),
+                }))
+                .expect("start oci 102 remount");
+            let r_vol_read = client
+                .exec(102, true, &shell_bin, "cat /data/hello.txt 2>&1")
+                .unwrap_or(ExecResult {
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            let _ = client.rpc(&ControlRequest::StopInstance { id: 102 });
+            let _ = fs::remove_file(&vol_path);
+            let _ = fs::remove_file(&base_blob);
+            let _ = fs::remove_file(&l1_tar);
+            let _ = fs::remove_file(&l2_tar);
+            if let Some(ob) = ov_blob_cleanup {
+                let _ = fs::remove_file(ob);
+            }
+            assert_pass(
+                &mut results,
+                "M4-NamedVolumeSingleMountLock",
+                matches!(r_fmt_vol, ControlResponse::Ok { .. })
+                    && busy_rejected
+                    && matches!(s_oci2, ControlResponse::Ok { .. })
+                    && r_vol_read.stdout.contains("PERSIST_VOL_OK"),
+                format!(
+                    "fmt_ok={} busy_rejected={} remount_ok={} data={}",
+                    matches!(r_fmt_vol, ControlResponse::Ok { .. }),
+                    busy_rejected,
+                    matches!(s_oci2, ControlResponse::Ok { .. }),
+                    r_vol_read.stdout.trim()
+                ),
+            );
+        }
 
         // Clean shutdown of daemon & work_dir
         let _ = client.rpc(&ControlRequest::ShutdownDaemon);

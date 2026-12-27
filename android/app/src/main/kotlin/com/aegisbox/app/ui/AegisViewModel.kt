@@ -26,6 +26,12 @@ import com.aegisbox.app.core.InstanceConfig
 import com.aegisbox.app.core.LiveInstanceStatus
 import com.aegisbox.app.core.NativeAudioBridge
 import com.aegisbox.app.core.NativeDisplayBridge
+import com.aegisbox.app.core.OciContainerConfig
+import com.aegisbox.app.core.OciImageRecord
+import com.aegisbox.app.core.OciPortConfig
+import com.aegisbox.app.core.OciRegistryClient
+import com.aegisbox.app.core.OciVolumeConfig
+import com.aegisbox.app.core.OciVolumeMountConfig
 import com.aegisbox.app.core.PtySession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,7 +45,7 @@ import java.io.File
 import java.security.MessageDigest
 
 data class AegisUiState(
-    val selectedTab: Int = 0, // 0=Instances, 1=Desktop, 2=Terminal, 3=Diagnostics
+    val selectedTab: Int = 0, // 0=Instances, 1=Desktop, 2=Terminal, 3=OCI, 4=Diagnostics
     val daemonConnected: Boolean = false,
     val statusBanner: String = "Tap Connect to launch aegisd via KernelSU su",
     val busy: Boolean = false,
@@ -55,6 +61,12 @@ data class AegisUiState(
     val configs: List<InstanceConfig> = emptyList(),
     val driverProfiles: List<String> = emptyList(),
     val liveStatuses: Map<Int, LiveInstanceStatus> = emptyMap(),
+    // M4 (v1.1) Hardened Native OCI Runner state
+    val ociImages: List<OciImageRecord> = emptyList(),
+    val ociVolumes: List<OciVolumeConfig> = emptyList(),
+    val ociContainers: List<OciContainerConfig> = emptyList(),
+    val ociLogContainerId: Int? = null,
+    val ociLogText: String = "",
     // Desktop / Presenter M2a state
     val desktopInstanceId: Int? = null,
     val desktopWidth: Int = 1280,
@@ -190,7 +202,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(vpnActive = vpnUp, vpnProxyPort = proxy.boundPort) }
             if (vpnUp != prevUp && _state.value.vpnProxyMode == "auto" && AegisRuntimeHolder.daemon.isConnected) {
                 val url = effectiveProxyUrl()
-                for (id in _state.value.liveStatuses.keys.toList()) {
+                for ((id, st) in _state.value.liveStatuses.entries.toList()) {
+                    if (st.isOci && st.ociNetworkMode == "isolated_net_ns") continue
                     runCatching { AegisRuntimeHolder.daemon.updateProxyUrl(id, url) }
                 }
             }
@@ -228,8 +241,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 proxy.start()
             }
             val url = effectiveProxyUrl()
-            val liveIds = _state.value.liveStatuses.keys.toList()
-            for (id in liveIds) {
+            for ((id, st) in _state.value.liveStatuses.entries.toList()) {
+                if (st.isOci && st.ociNetworkMode == "isolated_net_ns") continue
                 runCatching { AegisRuntimeHolder.daemon.updateProxyUrl(id, url) }
             }
             _state.update {
@@ -251,10 +264,16 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         val vault = AegisRuntimeHolder.vault
         val cfgs = vault.listConfigs()
         val drvs = vault.listDriverProfiles()
+        val oImgs = vault.listOciImages()
+        val oVols = vault.listOciVolumes()
+        val oCts = vault.listOciContainers()
         _state.update {
             it.copy(
                 configs = cfgs,
                 driverProfiles = drvs,
+                ociImages = oImgs,
+                ociVolumes = oVols,
+                ociContainers = oCts,
                 screenOffFreezeDelaySec = vault.getScreenOffFreezeDelaySec(),
                 bootAutoStartEnabled = vault.isBootAutoStartGlobalEnabled(),
                 bootCircuitTripped = vault.isBootCircuitBreakerTripped(),
@@ -303,14 +322,23 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 val live = AegisRuntimeHolder.daemon.listInstances().associateBy { it.id }
                 val cfgs = AegisRuntimeHolder.vault.listConfigs()
                 val drvs = AegisRuntimeHolder.vault.listDriverProfiles()
+                val oImgs = AegisRuntimeHolder.vault.listOciImages()
+                val oVols = AegisRuntimeHolder.vault.listOciVolumes()
+                val oCts = AegisRuntimeHolder.vault.listOciContainers()
                 // Re-attach AAudio bridges & push fresh App-UID VPN proxy port/password for containers
                 // that survived an App restart or live APK upgrade!
                 val freshProxyUrl = effectiveProxyUrl()
-                for (runningId in live.keys) {
-                    if (!audioHandles.containsKey(runningId)) {
+                val ociAlwaysProxyUrl = ensureOciEgressProxyUrl()
+                for ((runningId, st) in live) {
+                    if (!st.isOci && !audioHandles.containsKey(runningId)) {
                         ensureAudioBridgeForInstance(runningId)
                     }
-                    runCatching { AegisRuntimeHolder.daemon.updateProxyUrl(runningId, freshProxyUrl) }
+                    val targetProxy = if (st.isOci && st.ociNetworkMode == "isolated_net_ns") {
+                        ociAlwaysProxyUrl
+                    } else {
+                        freshProxyUrl
+                    }
+                    runCatching { AegisRuntimeHolder.daemon.updateProxyUrl(runningId, targetProxy) }
                 }
                 val runningCount = live.values.count { it.state == "Running" }
                 runCatching {
@@ -328,6 +356,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                         probeJson = probe,
                         configs = cfgs,
                         driverProfiles = drvs,
+                        ociImages = oImgs,
+                        ociVolumes = oVols,
+                        ociContainers = oCts,
                         liveStatuses = live,
                         vpnActive = vpnUp,
                         vpnProxyPort = proxyPort,
@@ -1371,6 +1402,241 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 _state.update { it.copy(desktopStatus = "Audio test error: ${e.message}") }
             }
         }
+    }
+
+    /* ==================== M4 (v1.1) Hardened Native No-dockerd OCI Runner ==================== */
+
+    private fun ensureOciEgressProxyUrl(): String? {
+        val proxy = AegisRuntimeHolder.vpnProxy
+        if (proxy.boundPort <= 0) proxy.start()
+        return proxy.httpProxyUrl().takeIf { it.isNotBlank() }
+    }
+
+    fun pullOciImage(rawRef: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busy = true, statusBanner = "Pulling OCI image '$rawRef'...") }
+            try {
+                val client = OciRegistryClient(AegisRuntimeHolder.vault)
+                val record = client.pullImage(rawRef) { progress ->
+                    _state.update { it.copy(statusBanner = progress) }
+                }
+                refreshConfigs()
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        statusBanner = "Pulled '${record.reference}' (${record.layerDigests.size} layers, ${record.arch})"
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(busy = false, statusBanner = "OCI pull failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun importOciArchiveViaSaf(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busy = true, statusBanner = "Importing docker save / oci-archive via SAF...") }
+            try {
+                val cr = getApplication<Application>().contentResolver
+                var displayName = "oci_import.tar"
+                cr.query(uri, null, null, null, null)?.use { c ->
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && c.moveToFirst()) {
+                        val n = c.getString(idx)
+                        if (!n.isNullOrBlank()) displayName = n
+                    }
+                }
+                val inp = cr.openInputStream(uri) ?: throw IllegalStateException("Cannot open SAF URI")
+                val client = OciRegistryClient(AegisRuntimeHolder.vault)
+                val record = inp.use { stream ->
+                    client.importArchiveTar(stream, displayName) { progress ->
+                        _state.update { it.copy(statusBanner = progress) }
+                    }
+                }
+                refreshConfigs()
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        statusBanner = "Imported OCI image '${record.reference}' (${record.layerDigests.size} layers)"
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(busy = false, statusBanner = "OCI archive import failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun deleteOciImage(id: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            AegisRuntimeHolder.vault.deleteOciImage(id)
+            refreshConfigs()
+            _state.update { it.copy(statusBanner = "Removed OCI image & pruned unreferenced blobs") }
+        }
+    }
+
+    fun createNamedVolume(name: String, sizeGb: Int = 1) {
+        if (!AegisRuntimeHolder.daemon.isConnected) {
+            _state.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busy = true, statusBanner = "Creating Named Volume '$name' (${sizeGb}GB sparse ext4)...") }
+            var createdName: String? = null
+            try {
+                val vol = AegisRuntimeHolder.vault.allocateNamedVolume(name, sizeGb)
+                createdName = vol.name
+                AegisRuntimeHolder.daemon.formatVolume(vol.name, vol.imagePath)
+                refreshConfigs()
+                _state.update { it.copy(busy = false, statusBanner = "Named Volume '${vol.name}' ready (${vol.sizeGb}GB ext4 -b 4096)") }
+            } catch (e: Exception) {
+                createdName?.let { runCatching { AegisRuntimeHolder.vault.deleteNamedVolume(it) } }
+                refreshConfigs()
+                _state.update { it.copy(busy = false, statusBanner = "Volume create failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun deleteNamedVolume(name: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            AegisRuntimeHolder.vault.deleteNamedVolume(name)
+            refreshConfigs()
+            _state.update { it.copy(statusBanner = "Deleted Named Volume '$name'") }
+        }
+    }
+
+    fun createAndRunOciContainer(
+        image: OciImageRecord,
+        name: String,
+        networkMode: String,
+        ports: List<OciPortConfig>,
+        volumes: List<OciVolumeMountConfig>,
+        customCmd: String,
+        sizeGb: Int = 2,
+    ) {
+        if (!AegisRuntimeHolder.daemon.isConnected) {
+            _state.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busy = true, statusBanner = "Provisioning OCI container from ${image.reference}...") }
+            var createdId: Int? = null
+            try {
+                val vault = AegisRuntimeHolder.vault
+                val cmdOverride = customCmd.trim().takeIf { it.isNotEmpty() }
+                    ?.let { listOf("/bin/sh", "-c", it) }
+                    ?: emptyList()
+                val cfg = vault.allocateOciContainer(
+                    name = name,
+                    image = image,
+                    sizeGb = sizeGb,
+                    networkMode = networkMode,
+                    ports = ports,
+                    volumes = volumes,
+                    overrideCmd = cmdOverride,
+                )
+                createdId = cfg.id
+                _state.update { it.copy(statusBanner = "Formatting ext4 -b 4096 for '${cfg.name}'...") }
+                AegisRuntimeHolder.daemon.formatExt4(cfg.imagePath, cfg.name)
+
+                _state.update { it.copy(statusBanner = "Applying ${image.layerDigests.size} verified OCI layers (UID ${cfg.ociUidBase}..${cfg.ociUidBase + 99})...") }
+                val layerPairs = image.layerDigests.map { dig ->
+                    val blobFile = vault.ociBlobFile(dig)
+                    if (!blobFile.exists()) {
+                        throw IllegalStateException("Missing cached OCI blob $dig — re-pull image")
+                    }
+                    dig to blobFile.absolutePath
+                }
+                AegisRuntimeHolder.daemon.applyOciLayers(cfg.imagePath, layerPairs, cfg.id, cfg.ociUidBase)
+
+                _state.update { it.copy(statusBanner = "Starting OCI container '${cfg.name}' (${cfg.networkMode})...") }
+                val proxyUrl = if (cfg.networkMode == "isolated_net_ns") ensureOciEgressProxyUrl() else effectiveProxyUrl()
+                AegisRuntimeHolder.daemon.startOciContainer(
+                    cfg = cfg,
+                    dnsPort = AegisRuntimeHolder.dnsServer.boundPort,
+                    proxyUrl = proxyUrl,
+                    vaultMgr = vault,
+                )
+                _state.update { it.copy(statusBanner = "OCI container '${cfg.name}' running (UID block ${cfg.ociUidBase}..${cfg.ociUidBase + 99})") }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                createdId?.let {
+                    runCatching { AegisRuntimeHolder.daemon.stopInstance(it) }
+                    runCatching { AegisRuntimeHolder.vault.deleteOciContainerFiles(it) }
+                }
+                refreshConfigs()
+                _state.update { it.copy(busy = false, statusBanner = "OCI run failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun startOciContainer(cfg: OciContainerConfig) {
+        if (!AegisRuntimeHolder.daemon.isConnected) {
+            _state.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busy = true, statusBanner = "Starting OCI '${cfg.name}'...") }
+            try {
+                // Stop stale exited record if present in daemon before clean restart
+                if (_state.value.liveStatuses.containsKey(cfg.id)) {
+                    runCatching { AegisRuntimeHolder.daemon.stopInstance(cfg.id) }
+                }
+                val proxyUrl = if (cfg.networkMode == "isolated_net_ns") ensureOciEgressProxyUrl() else effectiveProxyUrl()
+                AegisRuntimeHolder.daemon.startOciContainer(
+                    cfg = cfg,
+                    dnsPort = AegisRuntimeHolder.dnsServer.boundPort,
+                    proxyUrl = proxyUrl,
+                    vaultMgr = AegisRuntimeHolder.vault,
+                )
+                _state.update { it.copy(statusBanner = "OCI container '${cfg.name}' started") }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                _state.update { it.copy(busy = false, statusBanner = "OCI start failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun stopOciContainer(id: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busy = true, statusBanner = "Stopping OCI container #$id...") }
+            if (_state.value.activePtyInstanceId == id) closePty()
+            try {
+                AegisRuntimeHolder.daemon.stopInstance(id)
+                _state.update { it.copy(statusBanner = "OCI container #$id stopped cleanly") }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                _state.update { it.copy(busy = false, statusBanner = "OCI stop failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun deleteOciContainer(id: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (_state.value.activePtyInstanceId == id) closePty()
+            runCatching { AegisRuntimeHolder.daemon.stopInstance(id) }
+            AegisRuntimeHolder.vault.deleteOciContainerFiles(id)
+            refreshDaemonState()
+            _state.update { it.copy(statusBanner = "Deleted OCI container #$id cleanly") }
+        }
+    }
+
+    fun openOciLogs(id: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val f = AegisRuntimeHolder.vault.ociLogFile(id)
+            val txt = if (f.exists()) {
+                runCatching {
+                    val raw = f.readText(Charsets.UTF_8)
+                    if (raw.length > 32000) "...[truncated]...\n" + raw.takeLast(30000) else raw
+                }.getOrElse { "(cannot read log: ${it.message})" }
+            } else {
+                "(no logs recorded yet)"
+            }
+            _state.update { it.copy(ociLogContainerId = id, ociLogText = txt.ifBlank { "(empty log)" }) }
+        }
+    }
+
+    fun closeOciLogs() {
+        _state.update { it.copy(ociLogContainerId = null, ociLogText = "") }
     }
 
     /* ==================== Terminal & Diagnostics ==================== */
