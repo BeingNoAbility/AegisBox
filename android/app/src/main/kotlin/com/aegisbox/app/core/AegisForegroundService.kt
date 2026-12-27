@@ -42,7 +42,14 @@ class AegisForegroundService : Service() {
     private val shutdownReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_SHUTDOWN) {
-                AegisRuntimeHolder.onDeviceShutdown()
+                val pending = goAsync()
+                Thread {
+                    try {
+                        AegisRuntimeHolder.onDeviceShutdown()
+                    } finally {
+                        pending.finish()
+                    }
+                }.start()
             }
         }
     }
@@ -62,10 +69,11 @@ class AegisForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         AegisRuntimeHolder.init(applicationContext)
         if (intent == null) {
-            // Self-recovery after Android START_STICKY process restart (keeps DNS & daemon IPC alive!)
+            // Self-recovery after Android START_STICKY process restart (keeps DNS, VPN proxy & daemon IPC alive!)
             val port = AegisRuntimeHolder.dnsServer.start()
+            runCatching { AegisRuntimeHolder.vpnProxy.start() }
             if (!AegisRuntimeHolder.daemon.isConnected) {
-                AegisRuntimeHolder.daemon.startServerAndConnect(port) { _, _ -> }
+                AegisRuntimeHolder.daemon.startServerAndConnect(port, null)
             }
         }
         val text = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: "AegisBox daemon & DNS bridge ready"

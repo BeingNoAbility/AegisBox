@@ -233,33 +233,109 @@ fn main() {
     enter_global_mount_namespace();
     reap_stale_uninstalled_daemons(app_uid);
 
-    // 0b. Singleton daemon lock strictly inside App's cache/run dir (100% traceless on uninstall).
-    //     If an existing aegisd survived App restart or APK upgrade, exit 0 cleanly so it reconnects
-    //     to ctrl.sock with all running containers intact instead of causing split-brain!
+    // 0b. Hardened singleton daemon lock strictly inside App's persistent vault dir
+    //     (`/data/user/0/<pkg>/files/vault/.aegisd.lock` — immune to Android "Clear Cache" yet
+    //     100% erased on uninstall). Uses O_NOFOLLOW + fstat(S_ISREG) + flock + lstat inode
+    //     verification loop + fchown(app_uid) + Fail-Closed on ELOOP/error!
     let _singleton_lock_fd = {
-        let lock_dir = std::path::Path::new(&ctrl_sock)
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("/data/user/0"));
-        let lock_path = lock_dir.join(".aegisd.lock");
-        let lock_c = std::ffi::CString::new(lock_path.to_string_lossy().as_bytes()).ok();
-        let mut lfd = -1i32;
-        if let Some(lc) = lock_c {
-            lfd = unsafe {
+        let files_dir = std::path::PathBuf::from(format!("/data/user/0/{pkg_name}/files"));
+        let vault_dir = files_dir.join("vault");
+        let check_dir_no_symlink = |p: &std::path::Path| -> bool {
+            let Ok(cp) = std::ffi::CString::new(p.to_string_lossy().as_bytes()) else {
+                return false;
+            };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            unsafe { libc::lstat(cp.as_ptr(), &mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR }
+        };
+        if !vault_dir.exists() {
+            if let Err(e) = std::fs::create_dir_all(&vault_dir) {
+                eprintln!("[aegisd] fail-closed: create_dir_all({}) failed: {e}", vault_dir.display());
+                std::process::exit(1);
+            }
+            if app_uid > 0 {
+                if let Ok(vc) = std::ffi::CString::new(vault_dir.to_string_lossy().as_bytes()) {
+                    unsafe {
+                        let _ = libc::chown(vc.as_ptr(), app_uid, app_uid);
+                    }
+                }
+                storage::restore_parent_selinux_context(&vault_dir.to_string_lossy());
+            }
+        }
+        if !check_dir_no_symlink(&files_dir) || !check_dir_no_symlink(&vault_dir) {
+            eprintln!(
+                "[aegisd] fail-closed: vault directory {} is missing or symlink",
+                vault_dir.display()
+            );
+            std::process::exit(1);
+        }
+        let lock_path = vault_dir.join(".aegisd.lock");
+        let lock_c = match std::ffi::CString::new(lock_path.to_string_lossy().as_bytes()) {
+            Ok(c) => c,
+            Err(_) => {
+                eprintln!("[aegisd] invalid lock path");
+                std::process::exit(1);
+            }
+        };
+        let mut acquired_fd = -1i32;
+        for _attempt in 0..8 {
+            let lfd = unsafe {
                 libc::open(
-                    lc.as_ptr(),
-                    libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
+                    lock_c.as_ptr(),
+                    libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW,
                     0o600,
                 )
             };
-            if lfd >= 0 {
-                if unsafe { libc::flock(lfd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                    eprintln!("[aegisd] active daemon already holds {}; exiting cleanly so existing daemon reconnects", lock_path.display());
-                    unsafe { libc::close(lfd); }
+            if lfd < 0 {
+                eprintln!(
+                    "[aegisd] fail-closed: open({}) failed: {}",
+                    lock_path.display(),
+                    std::io::Error::last_os_error()
+                );
+                std::process::exit(1);
+            }
+            let mut fst: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(lfd, &mut fst) } != 0
+                || (fst.st_mode & libc::S_IFMT) != libc::S_IFREG
+            {
+                unsafe { libc::close(lfd); }
+                eprintln!("[aegisd] fail-closed: {} is not a regular file", lock_path.display());
+                std::process::exit(1);
+            }
+            if unsafe { libc::flock(lfd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { libc::close(lfd); }
+                if err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                {
+                    eprintln!(
+                        "[aegisd] active daemon already holds {}; exiting cleanly so existing daemon reconnects",
+                        lock_path.display()
+                    );
                     std::process::exit(0);
                 }
+                eprintln!("[aegisd] fail-closed: flock failed: {err}");
+                std::process::exit(1);
             }
+            // Verify path was not unlinked/swapped between open() and flock()
+            let mut lst: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::lstat(lock_c.as_ptr(), &mut lst) } == 0
+                && lst.st_dev == fst.st_dev
+                && lst.st_ino == fst.st_ino
+            {
+                unsafe {
+                    let _ = libc::fchown(lfd, app_uid, app_uid);
+                }
+                storage::restore_parent_selinux_context(&lock_path.to_string_lossy());
+                acquired_fd = lfd;
+                break;
+            }
+            unsafe { libc::close(lfd); }
         }
-        lfd
+        if acquired_fd < 0 {
+            eprintln!("[aegisd] fail-closed: could not stabilize singleton lock inode");
+            std::process::exit(1);
+        }
+        acquired_fd
     };
 
     // 1. Dynamic runtime kernel/hardware probe (never infers kernel features from Android SDK!)

@@ -242,7 +242,7 @@ pub enum ControlRequest {
         #[serde(default)]
         refresh_hz: Option<u32>,
     },
-    /// Stop attached `aegis-presenter` & `Xlorie` for instance `id`
+    /// Stop attached `aegis-presenter` for instance `id` (keeps headless `Xlorie` alive across SurfaceView detach/rotation)
     StopPresenter {
         id: u32,
     },

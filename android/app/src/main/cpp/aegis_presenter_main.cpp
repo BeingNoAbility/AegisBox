@@ -1484,6 +1484,10 @@ int main(int argc, char **argv) {
     }
 
     std::atomic<uint32_t> inflight_mask{0};
+    std::atomic<int64_t> last_dmabuf_ms{0};
+    std::atomic<bool> dmabuf_client_active{false};
+    std::atomic<uint32_t> dmabuf_src_w{0};
+    std::atomic<uint32_t> dmabuf_src_h{0};
 
     /* Input reader thread (App -> Presenter -> X11 XTEST) */
     std::thread input_thread([&]() {
@@ -1501,16 +1505,26 @@ int main(int argc, char **argv) {
                 AegisFrameToken tok{};
                 if (!read_exact(sock, &tok, sizeof(tok))) break;
                 if (tok.buffer_idx < sw_cnt) {
-                    inflight_mask.fetch_and(~(1u << tok.buffer_idx), std::memory_order_relaxed);
+                    inflight_mask.fetch_and(~(1u << tok.buffer_idx), std::memory_order_release);
                 }
             } else if (hdr.type == AEGIS_DMSG_POINTER_MOVE && hdr.payload_len == sizeof(AegisPointerMove)) {
                 AegisPointerMove mv{};
                 if (!read_exact(sock, &mv, sizeof(mv))) break;
                 int32_t tx = mv.x;
                 int32_t ty = mv.y;
-                if (xvfb.active() && xvfb.width() > 0 && xvfb.height() > 0) {
-                    tx = static_cast<int32_t>((static_cast<int64_t>(mv.x) * xvfb.width()) / sw_w);
-                    ty = static_cast<int32_t>((static_cast<int64_t>(mv.y) * xvfb.height()) / sw_h);
+                uint32_t src_w = 0;
+                uint32_t src_h = 0;
+                if (dmabuf_client_active.load(std::memory_order_acquire)) {
+                    src_w = dmabuf_src_w.load(std::memory_order_acquire);
+                    src_h = dmabuf_src_h.load(std::memory_order_acquire);
+                }
+                if ((src_w == 0 || src_h == 0) && xvfb.active()) {
+                    src_w = xvfb.width();
+                    src_h = xvfb.height();
+                }
+                if (src_w > 0 && src_h > 0 && sw_w > 0 && sw_h > 0) {
+                    tx = static_cast<int32_t>((static_cast<int64_t>(mv.x) * src_w) / sw_w);
+                    ty = static_cast<int32_t>((static_cast<int64_t>(mv.y) * src_h) / sw_h);
                 }
                 x11.inject_motion(tx, ty);
             } else if (hdr.type == AEGIS_DMSG_POINTER_BUTTON && hdr.payload_len == sizeof(AegisPointerButton)) {
@@ -1522,19 +1536,27 @@ int main(int argc, char **argv) {
                 if (!read_exact(sock, &kev, sizeof(kev))) break;
                 x11.inject_key(kev.code, kev.pressed != 0, kev.is_keysym != 0);
             } else {
-                // Skip unknown payload cleanly
-                std::vector<uint8_t> skip(hdr.payload_len);
-                if (hdr.payload_len > 0 && !read_exact(sock, skip.data(), skip.size())) break;
+                // Skip unknown payload via fixed 256B stack buffer (OOM-immune)
+                uint8_t discard[256];
+                uint32_t rem = hdr.payload_len;
+                bool ok = true;
+                while (rem > 0) {
+                    uint32_t chunk = (rem > sizeof(discard)) ? static_cast<uint32_t>(sizeof(discard)) : rem;
+                    if (!read_exact(sock, discard, chunk)) {
+                        ok = false;
+                        break;
+                    }
+                    rem -= chunk;
+                }
+                if (!ok) break;
             }
         }
     });
 
-    /* 6. Main dynamic-Hz render / presentation loop + hardened zero-copy DMA-BUF/memfd receiver thread */
+    /* 6. Main dynamic-Hz render / presentation loop + hardened multiplexed zero-copy DMA-BUF/memfd receiver thread */
     std::mutex present_mtx;
     std::atomic<uint32_t> next_slot{0};
     std::atomic<uint32_t> seq{1};
-    std::atomic<int64_t> last_dmabuf_ms{0};
-    std::atomic<bool> dmabuf_client_active{false};
 
     /* Acquire a free swapchain buffer slot respecting SurfaceFlinger OnComplete inflight_mask backpressure! */
     auto acquire_free_slot = [&]() -> uint32_t {
@@ -1562,127 +1584,218 @@ int main(int argc, char **argv) {
         if (srv < 0) return;
         struct sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
+        if (dmabuf_sock_path.size() >= sizeof(addr.sun_path)) {
+            close(srv);
+            return;
+        }
         strncpy(addr.sun_path, dmabuf_sock_path.c_str(), sizeof(addr.sun_path) - 1);
         if (bind(srv, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
             close(srv);
             return;
         }
+        struct stat bind_st{};
+        bool has_bind_st = (lstat(dmabuf_sock_path.c_str(), &bind_st) == 0);
         chmod(dmabuf_sock_path.c_str(), 0666);
         listen(srv, 8);
         LOGI("Listening for zero-copy DMA-BUF/memfd frames on %s (vk_dmabuf=%d, lane_a_uid=%u)",
              dmabuf_sock_path.c_str(), presenter.has_dmabuf_import() ? 1 : 0, lane_a_uid);
 
+        struct DmabufClient {
+            int fd = -1;
+            uid_t uid = 0;
+            int64_t last_active_ms = 0;
+            bool has_presented = false;
+        };
+        constexpr size_t MAX_DMABUF_CLIENTS = 4;
+        constexpr int64_t NONROOT_IDLE_TIMEOUT_MS = 5000;
+        std::vector<DmabufClient> clients;
         std::vector<uint8_t> dmabuf_scratch;
         std::vector<uint8_t> dmabuf_io_buf;
-        while (!g_stop.load(std::memory_order_relaxed)) {
-            struct pollfd pfd{srv, POLLIN, 0};
-            if (poll(&pfd, 1, 200) <= 0) continue;
-            int cfd = accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
-            if (cfd < 0) continue;
 
-            /* Enforce SO_PEERCRED: ONLY allow this container's lane_a_uid (or UID 0) */
-            struct ucred dcred{};
-            socklen_t dclen = sizeof(dcred);
-            bool uid_ok = (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &dcred, &dclen) == 0) &&
-                          (dcred.uid == 0 || (lane_a_uid > 0 ? dcred.uid == lane_a_uid : dcred.uid >= 60000));
-            if (!uid_ok) {
-                LOGE("Rejected unauthorized dmabuf.sock peer uid=%u (expected 0 or %u)", dcred.uid, lane_a_uid);
-                close(cfd);
-                continue;
-            }
+        auto steady_ms = []() -> int64_t {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
 
-            struct timeval tv{2, 0};
-            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-            while (!g_stop.load(std::memory_order_relaxed)) {
-                /* Wait cleanly with poll() so idle connected Xlorie clients NEVER time out! */
-                struct pollfd cpfd{cfd, POLLIN, 0};
-                int pr = poll(&cpfd, 1, 200);
-                if (pr == 0) continue;
-                if (pr < 0) {
-                    if (errno == EINTR) continue;
+        auto update_client_active_flag = [&]() {
+            bool any_presented = false;
+            for (const auto &c : clients) {
+                if (c.has_presented) {
+                    any_presented = true;
                     break;
                 }
-                if ((cpfd.revents & (POLLERR | POLLNVAL)) != 0) break;
+            }
+            dmabuf_client_active.store(any_presented, std::memory_order_release);
+        };
 
-                AegisDmabufFrameMsg fmsg{};
-                struct iovec iov{&fmsg, sizeof(fmsg)};
-                alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 4)];
-                struct msghdr msg{};
-                msg.msg_iov = &iov;
-                msg.msg_iovlen = 1;
-                msg.msg_control = cbuf;
-                msg.msg_controllen = sizeof(cbuf);
+        while (!g_stop.load(std::memory_order_relaxed)) {
+            std::vector<struct pollfd> pfds;
+            pfds.reserve(1 + clients.size());
+            pfds.push_back({srv, POLLIN, 0});
+            for (const auto &c : clients) {
+                pfds.push_back({c.fd, POLLIN, 0});
+            }
 
-                ssize_t n = recvmsg(cfd, &msg, MSG_CMSG_CLOEXEC);
-                std::vector<int> recv_fds;
-                for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
-                    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
-                        if (cm->cmsg_len >= CMSG_LEN(0)) {
-                            size_t dbytes = cm->cmsg_len - CMSG_LEN(0);
-                            size_t cnt = dbytes / sizeof(int);
-                            const uint8_t *dp = CMSG_DATA(cm);
-                            for (size_t k = 0; k < cnt; k++) {
-                                int fd = -1;
-                                memcpy(&fd, dp + k * sizeof(int), sizeof(int));
-                                if (fd >= 0) recv_fds.push_back(fd);
+            int pr = poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 200);
+            int64_t tick_ms = steady_ms();
+
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+
+            // 1. Handle incoming connections (UID 0 Xlorie can always preempt idle non-root clients!)
+            if (pr > 0 && (pfds[0].revents & POLLIN) != 0) {
+                int cfd = accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
+                if (cfd >= 0) {
+                    struct ucred dcred{};
+                    socklen_t dclen = sizeof(dcred);
+                    bool uid_ok = (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &dcred, &dclen) == 0) &&
+                                  (dcred.uid == 0 || (lane_a_uid > 0 ? dcred.uid == lane_a_uid : dcred.uid >= 60000));
+                    if (!uid_ok) {
+                        LOGE("Rejected unauthorized dmabuf.sock peer uid=%u (expected 0 or %u)", dcred.uid, lane_a_uid);
+                        close(cfd);
+                    } else {
+                        if (clients.size() >= MAX_DMABUF_CLIENTS) {
+                            if (dcred.uid == 0) {
+                                // Evict oldest non-root client (or oldest client if all are root)
+                                size_t evict_idx = 0;
+                                bool found_nonroot = false;
+                                for (size_t i = 0; i < clients.size(); i++) {
+                                    if (clients[i].uid != 0) {
+                                        if (!found_nonroot || clients[i].last_active_ms < clients[evict_idx].last_active_ms) {
+                                            evict_idx = i;
+                                            found_nonroot = true;
+                                        }
+                                    }
+                                }
+                                close(clients[evict_idx].fd);
+                                clients.erase(clients.begin() + static_cast<ptrdiff_t>(evict_idx));
+                            } else {
+                                close(cfd);
+                                cfd = -1;
+                            }
+                        }
+                        if (cfd >= 0) {
+                            struct timeval tv{2, 0};
+                            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                            clients.push_back(DmabufClient{cfd, dcred.uid, tick_ms, false});
+                        }
+                    }
+                }
+            }
+
+            // 2. Service readable clients & evict disconnected or idle non-root clients
+            for (size_t idx = clients.size(); idx > 0; idx--) {
+                size_t ci = idx - 1;
+                short rev = (1 + ci < pfds.size()) ? pfds[1 + ci].revents : 0;
+
+                if ((rev & (POLLERR | POLLNVAL)) != 0) {
+                    close(clients[ci].fd);
+                    clients.erase(clients.begin() + static_cast<ptrdiff_t>(ci));
+                    continue;
+                }
+
+                if ((rev & (POLLIN | POLLHUP)) != 0) {
+                    int cfd = clients[ci].fd;
+                    AegisDmabufFrameMsg fmsg{};
+                    struct iovec iov{&fmsg, sizeof(fmsg)};
+                    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 4)];
+                    struct msghdr msg{};
+                    msg.msg_iov = &iov;
+                    msg.msg_iovlen = 1;
+                    msg.msg_control = cbuf;
+                    msg.msg_controllen = sizeof(cbuf);
+
+                    ssize_t n = recvmsg(cfd, &msg, MSG_CMSG_CLOEXEC);
+                    std::vector<int> recv_fds;
+                    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+                        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                            if (cm->cmsg_len >= CMSG_LEN(0)) {
+                                size_t dbytes = cm->cmsg_len - CMSG_LEN(0);
+                                size_t cnt = dbytes / sizeof(int);
+                                const uint8_t *dp = CMSG_DATA(cm);
+                                for (size_t k = 0; k < cnt; k++) {
+                                    int fd = -1;
+                                    memcpy(&fd, dp + k * sizeof(int), sizeof(int));
+                                    if (fd >= 0) recv_fds.push_back(fd);
+                                }
                             }
                         }
                     }
-                }
-                if (n != static_cast<ssize_t>(sizeof(fmsg)) ||
-                    (msg.msg_flags & MSG_CTRUNC) != 0 ||
-                    recv_fds.size() != 1 ||
-                    fmsg.magic != AEGIS_DMABUF_MAGIC) {
-                    for (int fd : recv_fds) close(fd);
-                    break;
-                }
-                int recv_fd = recv_fds[0];
+                    if (n != static_cast<ssize_t>(sizeof(fmsg)) ||
+                        (msg.msg_flags & MSG_CTRUNC) != 0 ||
+                        recv_fds.size() != 1 ||
+                        fmsg.magic != AEGIS_DMABUF_MAGIC) {
+                        for (int fd : recv_fds) close(fd);
+                        close(cfd);
+                        clients.erase(clients.begin() + static_cast<ptrdiff_t>(ci));
+                        continue;
+                    }
+                    int recv_fd = recv_fds[0];
+                    clients[ci].last_active_ms = tick_ms;
 
-                bool presented = false;
-                uint32_t out_seq = 0;
-                {
-                    // Signal active dmabuf stream only for plausible dimensions so invalid probes don't pause Xvfb
-                    if (fmsg.width >= 1 && fmsg.width <= 8192u && fmsg.height >= 1 && fmsg.height <= 8192u) {
-                        auto pre_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch()).count();
-                        last_dmabuf_ms.store(pre_ms, std::memory_order_relaxed);
-                    }
-
-                    std::lock_guard<std::mutex> plk(present_mtx);
-                    uint32_t slot = acquire_free_slot();
-                    if (fmsg.kind == AEGIS_DMABUF_KIND_DMABUF && presenter.has_dmabuf_import()) {
-                        presented = presenter.present_dmabuf_fd(
-                            slot, recv_fd, fmsg.width, fmsg.height, fmsg.stride, fmsg.format, fmsg.offset);
-                    }
-                    if (!presented) {
-                        presented = presenter.present_memfd_fd(
-                            slot, recv_fd, fmsg.kind, fmsg.width, fmsg.height, fmsg.stride,
-                            fmsg.format, fmsg.offset, dmabuf_scratch, dmabuf_io_buf);
-                    }
-                    if (presented) {
-                        out_seq = seq.fetch_add(1);
-                        inflight_mask.fetch_or(1u << slot, std::memory_order_release);
-                        AegisFrameToken tok{slot, out_seq};
-                        if (!send_packet(sock, sock_write_mtx, AEGIS_DMSG_FRAME_READY, &tok, sizeof(tok))) {
-                            g_stop.store(true, std::memory_order_relaxed);
+                    bool presented = false;
+                    uint32_t out_seq = 0;
+                    {
+                        if (fmsg.width >= 1 && fmsg.width <= 8192u && fmsg.height >= 1 && fmsg.height <= 8192u) {
+                            last_dmabuf_ms.store(tick_ms, std::memory_order_release);
                         }
-                        auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch()).count();
-                        last_dmabuf_ms.store(now_ms, std::memory_order_relaxed);
-                        dmabuf_client_active.store(true, std::memory_order_relaxed);
+
+                        std::lock_guard<std::mutex> plk(present_mtx);
+                        uint32_t slot = acquire_free_slot();
+                        if (fmsg.kind == AEGIS_DMABUF_KIND_DMABUF && presenter.has_dmabuf_import()) {
+                            presented = presenter.present_dmabuf_fd(
+                                slot, recv_fd, fmsg.width, fmsg.height, fmsg.stride, fmsg.format, fmsg.offset);
+                        }
+                        if (!presented) {
+                            presented = presenter.present_memfd_fd(
+                                slot, recv_fd, fmsg.kind, fmsg.width, fmsg.height, fmsg.stride,
+                                fmsg.format, fmsg.offset, dmabuf_scratch, dmabuf_io_buf);
+                        }
+                        if (presented) {
+                            out_seq = seq.fetch_add(1);
+                            inflight_mask.fetch_or(1u << slot, std::memory_order_release);
+                            AegisFrameToken tok{slot, out_seq};
+                            if (!send_packet(sock, sock_write_mtx, AEGIS_DMSG_FRAME_READY, &tok, sizeof(tok))) {
+                                g_stop.store(true, std::memory_order_relaxed);
+                            }
+                            int64_t done_ms = steady_ms();
+                            last_dmabuf_ms.store(done_ms, std::memory_order_release);
+                            dmabuf_src_w.store(fmsg.width, std::memory_order_release);
+                            dmabuf_src_h.store(fmsg.height, std::memory_order_release);
+                            clients[ci].has_presented = true;
+                            dmabuf_client_active.store(true, std::memory_order_release);
+                        }
                     }
+                    close(recv_fd);
+                    uint32_t ack = presented ? out_seq : 0u;
+                    if (!write_exact(cfd, &ack, sizeof(ack))) {
+                        close(cfd);
+                        clients.erase(clients.begin() + static_cast<ptrdiff_t>(ci));
+                    }
+                } else if (clients[ci].uid != 0 && (tick_ms - clients[ci].last_active_ms) > NONROOT_IDLE_TIMEOUT_MS) {
+                    // Evict silent non-root Lane A clients so they can never starve UID 0 Xlorie!
+                    close(clients[ci].fd);
+                    clients.erase(clients.begin() + static_cast<ptrdiff_t>(ci));
                 }
-                close(recv_fd);
-                uint32_t ack = presented ? out_seq : 0u;
-                (void)write_exact(cfd, &ack, sizeof(ack));
             }
-            dmabuf_client_active.store(false, std::memory_order_relaxed);
-            close(cfd);
+            update_client_active_flag();
         }
+        for (auto &c : clients) close(c.fd);
+        clients.clear();
+        dmabuf_client_active.store(false, std::memory_order_release);
         close(srv);
-        unlink(dmabuf_sock_path.c_str());
+        // Only unlink dmabuf.sock if path STILL points to our bound (st_dev, st_ino) inode!
+        if (has_bind_st) {
+            struct stat cur_st{};
+            if (lstat(dmabuf_sock_path.c_str(), &cur_st) == 0 &&
+                cur_st.st_dev == bind_st.st_dev &&
+                cur_st.st_ino == bind_st.st_ino) {
+                unlink(dmabuf_sock_path.c_str());
+            }
+        }
     });
 
     std::vector<uint8_t> cpu_scratch(static_cast<size_t>(sw_w) * sw_h * 4u);
@@ -1694,46 +1807,53 @@ int main(int argc, char **argv) {
         auto frame_start = std::chrono::steady_clock::now();
         auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             frame_start.time_since_epoch()).count();
-        bool dmabuf_active = dmabuf_client_active.load(std::memory_order_relaxed) ||
-                             (now_ms - last_dmabuf_ms.load(std::memory_order_relaxed)) < 2000;
+        bool dmabuf_active = dmabuf_client_active.load(std::memory_order_acquire) ||
+                             (now_ms - last_dmabuf_ms.load(std::memory_order_acquire)) < 2000;
 
         if (dmabuf_active) {
             x11.ensure_connected();
-        } else {
-            bool has_xvfb = !test_pattern && xvfb.refresh_mapping();
-            // Compose into cached RAM buffer OUTSIDE present_mtx so dmabuf_thread is NEVER starved!
-            uint8_t *dst_buf = cpu_scratch.data();
+            // Sleep 50ms when Xlorie owns presentation (avoids 120Hz busy wakeups on standby thread)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
 
-            bool should_present = false;
-            if (has_xvfb) {
-                x11.ensure_connected();
-                uint64_t hash = xvfb.sample_dirty_hash();
-                if (hash != last_fb_hash || idle_ticks >= 30 || seq.load() <= 3) {
-                    if (xvfb.copy_to_rgba(dst_buf, sw_w, sw_h)) {
-                        last_fb_hash = hash;
-                        idle_ticks = 0;
-                        should_present = true;
-                    }
-                } else {
-                    idle_ticks++;
+        bool has_xvfb = !test_pattern && xvfb.refresh_mapping();
+        // Compose into cached RAM buffer OUTSIDE present_mtx so dmabuf_thread is NEVER starved!
+        uint8_t *dst_buf = cpu_scratch.data();
+
+        bool should_present = false;
+        if (has_xvfb) {
+            x11.ensure_connected();
+            uint64_t hash = xvfb.sample_dirty_hash();
+            if (hash != last_fb_hash || idle_ticks >= 30 || seq.load() <= 3) {
+                if (xvfb.copy_to_rgba(dst_buf, sw_w, sw_h)) {
+                    last_fb_hash = hash;
+                    idle_ticks = 0;
+                    should_present = true;
                 }
             } else {
-                render_standby_pattern(dst_buf, sw_w, sw_h, seq.load(), presenter.is_vulkan_active());
-                should_present = true;
+                idle_ticks++;
             }
+        } else {
+            render_standby_pattern(dst_buf, sw_w, sw_h, seq.load(), presenter.is_vulkan_active());
+            should_present = true;
+        }
 
-            if (should_present) {
-                std::lock_guard<std::mutex> plk(present_mtx);
-                /* Re-check inside present_mtx so a stale standby/Xvfb frame NEVER clobbers a freshly arrived Xlorie frame! */
-                if (!dmabuf_client_active.load(std::memory_order_acquire)) {
-                    uint32_t slot = acquire_free_slot();
-                    if (presenter.present_rgba(slot, dst_buf)) {
-                        inflight_mask.fetch_or(1u << slot, std::memory_order_release);
-                        AegisFrameToken tok{slot, seq.fetch_add(1)};
-                        if (!send_packet(sock, sock_write_mtx, AEGIS_DMSG_FRAME_READY, &tok, sizeof(tok))) {
-                            g_stop.store(true, std::memory_order_relaxed);
-                            break;
-                        }
+        if (should_present) {
+            std::lock_guard<std::mutex> plk(present_mtx);
+            /* Re-check BOTH client_active and 2s window inside present_mtx so a stale standby/Xvfb
+             * frame NEVER clobbers a freshly arrived or reconnecting Xlorie frame! */
+            auto recheck_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (!dmabuf_client_active.load(std::memory_order_acquire) &&
+                (recheck_ms - last_dmabuf_ms.load(std::memory_order_acquire)) >= 2000) {
+                uint32_t slot = acquire_free_slot();
+                if (presenter.present_rgba(slot, dst_buf)) {
+                    inflight_mask.fetch_or(1u << slot, std::memory_order_release);
+                    AegisFrameToken tok{slot, seq.fetch_add(1)};
+                    if (!send_packet(sock, sock_write_mtx, AEGIS_DMSG_FRAME_READY, &tok, sizeof(tok))) {
+                        g_stop.store(true, std::memory_order_relaxed);
+                        break;
                     }
                 }
             }

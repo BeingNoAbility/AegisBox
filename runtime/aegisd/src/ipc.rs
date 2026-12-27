@@ -214,17 +214,22 @@ pub fn handle_request(
                 message: e,
             },
         },
-        ControlRequest::StartInstance(params) => {
+        ControlRequest::StartInstance(mut params) => {
             if let Some(port) = params.app_dns_port {
                 if let Some(d) = dns {
                     d.update_app_port(port);
                 }
             }
-            if let Err(e) = runtime.validate_helper_bin_dir(&params.helper_bin_dir) {
-                return ControlResponse::Err {
-                    code: "INVALID_HELPER_DIR".into(),
-                    message: e,
-                };
+            match runtime.validate_helper_bin_dir(&params.helper_bin_dir) {
+                Ok(canon_dir) => {
+                    params.helper_bin_dir = canon_dir.to_string_lossy().into_owned();
+                }
+                Err(e) => {
+                    return ControlResponse::Err {
+                        code: "INVALID_HELPER_DIR".into(),
+                        message: e,
+                    };
+                }
             }
             match runtime.start_instance(params) {
                 Ok(summary) => ControlResponse::Ok {
@@ -383,16 +388,19 @@ pub fn handle_request(
             test_pattern,
             refresh_hz,
         } => {
-            if let Err(e) = runtime.validate_presenter_bin(&presenter_bin) {
-                return ControlResponse::Err {
-                    code: "INVALID_PRESENTER_BIN".into(),
-                    message: e,
-                };
-            }
+            let canon_presenter = match runtime.validate_presenter_bin(&presenter_bin) {
+                Ok(p) => p,
+                Err(e) => {
+                    return ControlResponse::Err {
+                        code: "INVALID_PRESENTER_BIN".into(),
+                        message: e,
+                    };
+                }
+            };
             match runtime.launch_presenter(
                 id,
                 &display_sock_path,
-                &presenter_bin,
+                &canon_presenter.to_string_lossy(),
                 width,
                 height,
                 &token,

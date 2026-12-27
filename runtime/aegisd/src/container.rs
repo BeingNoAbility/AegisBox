@@ -222,45 +222,13 @@ impl ContainerRuntime {
         }
     }
 
-    /// Verify that a canonicalized directory is either `aegisd`'s own startup `nativeLibraryDir`
-    /// OR the PackageManager-owned `/data/app/.../<pkg>-.../lib/<abi>` directory created by a live
-    /// APK upgrade (`adb install -r`) while `aegisd` stayed alive.
-    fn is_trusted_pkg_native_lib_dir(&self, canon_dir: &Path) -> bool {
-        if let Some(ref own_dir) = self.native_lib_dir {
-            if canon_dir == own_dir.as_path() {
-                return true;
-            }
-        }
-        let pkg = Path::new(&self.app_data_dir)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if pkg.is_empty() || !canon_dir.starts_with("/data/app") {
-            return false;
-        }
-        // Expect .../com.aegisbox.app-<suffix>/lib/<abi>
-        let abi_ok = matches!(
-            canon_dir.file_name().and_then(|n| n.to_str()),
-            Some("arm64" | "arm64-v8a" | "x86_64")
-        );
-        let lib_parent = canon_dir.parent();
-        let pkg_parent = lib_parent.and_then(|p| p.parent());
-        let lib_ok = lib_parent.and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("lib");
-        let pkg_prefix = format!("{pkg}-");
-        let pkg_ok = pkg_parent
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .map(|n| n.starts_with(&pkg_prefix))
-            .unwrap_or(false);
-        if !abi_ok || !lib_ok || !pkg_ok {
-            return false;
-        }
-        // Must be owned by root (0) or system (1000) and NOT group/world writable!
-        let Ok(cpath) = CString::new(canon_dir.to_string_lossy().as_bytes()) else {
+    /// Verify a directory (non-symlink) is owned by root (0) or system (1000) and not group/world writable.
+    fn is_root_or_system_unwritable_dir(dir: &Path) -> bool {
+        let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
             return false;
         };
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::stat(cpath.as_ptr(), &mut st) } != 0 {
+        if unsafe { libc::lstat(cpath.as_ptr(), &mut st) } != 0 {
             return false;
         }
         (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
@@ -268,10 +236,78 @@ impl ContainerRuntime {
             && (st.st_mode & 0o022) == 0
     }
 
+    /// Verify a regular file (non-symlink) is owned by root (0) or system (1000) and not group/world writable.
+    fn is_root_or_system_unwritable_reg(file: &Path) -> bool {
+        let Ok(cpath) = CString::new(file.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::lstat(cpath.as_ptr(), &mut st) } != 0 {
+            return false;
+        }
+        (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && (st.st_uid == 0 || st.st_uid == 1000)
+            && (st.st_mode & 0o022) == 0
+    }
+
+    /// Verify that a canonicalized directory is either `aegisd`'s own startup `nativeLibraryDir`
+    /// OR the PackageManager-owned `/data/app/[~~<rand>/]<pkg>-<rand>/lib/<abi>` directory created
+    /// by a live APK upgrade (`adb install -r`) while `aegisd` stayed alive, with EVERY intermediate
+    /// directory verified as root/system-owned and non-group/world-writable.
+    fn is_trusted_pkg_native_lib_dir(&self, canon_dir: &Path) -> bool {
+        if let Some(ref own_dir) = self.native_lib_dir {
+            if canon_dir == own_dir.as_path() {
+                return Self::is_root_or_system_unwritable_dir(canon_dir);
+            }
+        }
+        let pkg = Path::new(&self.app_data_dir)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if pkg.is_empty() {
+            return false;
+        }
+        let Ok(rel) = canon_dir.strip_prefix("/data/app") else {
+            return false;
+        };
+        let comps: Vec<&str> = rel
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect();
+        // Exact PackageManager hierarchy:
+        // Android 11+: /data/app/~~<rand>/<pkg>-<rand>/lib/<abi>  (4 components under /data/app)
+        // Legacy:      /data/app/<pkg>-<rand>/lib/<abi>           (3 components under /data/app)
+        let (pkg_comp, lib_comp, abi_comp) = match comps.as_slice() {
+            [rand_dir, pkg_c, lib_c, abi_c] if rand_dir.starts_with("~~") => (*pkg_c, *lib_c, *abi_c),
+            [pkg_c, lib_c, abi_c] => (*pkg_c, *lib_c, *abi_c),
+            _ => return false,
+        };
+        if lib_comp != "lib" || !matches!(abi_comp, "arm64" | "arm64-v8a" | "x86_64") {
+            return false;
+        }
+        let pkg_prefix = format!("{pkg}-");
+        if !pkg_comp.starts_with(&pkg_prefix) {
+            return false;
+        }
+        // Verify /data/app and EVERY intermediate directory down to <abi>
+        let mut cur = PathBuf::from("/data/app");
+        if !Self::is_root_or_system_unwritable_dir(&cur) {
+            return false;
+        }
+        for comp in comps {
+            cur.push(comp);
+            if !Self::is_root_or_system_unwritable_dir(&cur) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Anchor `helper_bin_dir` to `aegisd`'s own (or live-upgraded PackageManager-owned) `nativeLibraryDir`.
-    pub fn validate_helper_bin_dir(&self, dir: &str) -> Result<(), String> {
+    /// Fail-Closed if `native_lib_dir` is unavailable, and returns the canonical `PathBuf` for downstream use!
+    pub fn validate_helper_bin_dir(&self, dir: &str) -> Result<PathBuf, String> {
         let Some(ref own_dir) = self.native_lib_dir else {
-            return Ok(());
+            return Err("fail-closed: aegisd startup native_lib_dir is unavailable".into());
         };
         let canon = fs::canonicalize(dir)
             .map_err(|e| format!("invalid helper_bin_dir {dir}: {e}"))?;
@@ -282,13 +318,14 @@ impl ContainerRuntime {
                 own_dir.display()
             ));
         }
-        Ok(())
+        Ok(canon)
     }
 
     /// Anchor `presenter_bin` strictly to `aegisd`'s own (or live-upgraded PackageManager-owned) `nativeLibraryDir`.
-    pub fn validate_presenter_bin(&self, bin: &str) -> Result<(), String> {
+    /// Fail-Closed if `native_lib_dir` is unavailable, and returns the canonical `PathBuf` for downstream use!
+    pub fn validate_presenter_bin(&self, bin: &str) -> Result<PathBuf, String> {
         let Some(ref own_dir) = self.native_lib_dir else {
-            return Ok(());
+            return Err("fail-closed: aegisd startup native_lib_dir is unavailable".into());
         };
         let canon = fs::canonicalize(bin)
             .map_err(|e| format!("invalid presenter_bin {bin}: {e}"))?;
@@ -297,15 +334,7 @@ impl ContainerRuntime {
             .parent()
             .map(|p| self.is_trusted_pkg_native_lib_dir(p))
             .unwrap_or(false);
-        let mut file_ok = false;
-        if let Ok(cpath) = CString::new(canon.to_string_lossy().as_bytes()) {
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::stat(cpath.as_ptr(), &mut st) } == 0 {
-                file_ok = (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-                    && (st.st_uid == 0 || st.st_uid == 1000)
-                    && (st.st_mode & 0o022) == 0;
-            }
-        }
+        let file_ok = Self::is_root_or_system_unwritable_reg(&canon);
         if !parent_ok
             || !file_ok
             || (fname != "libaegis_presenter.so" && fname != "aegis-presenter")
@@ -316,7 +345,25 @@ impl ContainerRuntime {
                 own_dir.display()
             ));
         }
-        Ok(())
+        Ok(canon)
+    }
+
+    /// Validate a trusted helper executable (e.g., libaegis_xlorie.so / libaegis_virgl.so) inside a canonical dir.
+    fn validate_trusted_helper_exe(&self, candidate: &Path, expected_name: &str) -> Result<PathBuf, String> {
+        let canon = fs::canonicalize(candidate)
+            .map_err(|e| format!("canonicalize {} failed: {e}", candidate.display()))?;
+        let fname = canon.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let parent_ok = canon
+            .parent()
+            .map(|p| self.is_trusted_pkg_native_lib_dir(p))
+            .unwrap_or(false);
+        if fname != expected_name || !parent_ok || !Self::is_root_or_system_unwritable_reg(&canon) {
+            return Err(format!(
+                "untrusted helper executable rejected: {}",
+                canon.display()
+            ));
+        }
+        Ok(canon)
     }
 
     pub fn list_instances(&self) -> Vec<InstanceSummary> {
@@ -395,21 +442,26 @@ impl ContainerRuntime {
             }
         }
 
-        // Resolve effective M2b GPU Track dynamically from hardware probe & requested mode
-        let virgl_bin = format!("{}/libaegis_virgl.so", params.helper_bin_dir);
+        let validated_proxy_url = sanitize_proxy_url(params.proxy_url.clone())?;
+
+        // Re-validate canonical helper_bin_dir & libaegis_virgl.so right before execution (zero TOCTOU!)
+        let canon_helper_dir = self.validate_helper_bin_dir(&params.helper_bin_dir)?;
+        let virgl_bin_canon = self
+            .validate_trusted_helper_exe(&canon_helper_dir.join("libaegis_virgl.so"), "libaegis_virgl.so")
+            .ok();
         let effective_gpu_mode = match params.gpu_mode {
             GpuMode::Track3Software => GpuMode::Track3Software,
             GpuMode::Track1AdrenoTurnip => {
                 if self.probe.has_kgsl {
                     GpuMode::Track1AdrenoTurnip
-                } else if Path::new(&virgl_bin).exists() {
+                } else if virgl_bin_canon.is_some() {
                     GpuMode::Track2VirglVenus
                 } else {
                     GpuMode::Track3Software
                 }
             }
             GpuMode::Track2VirglVenus => {
-                if Path::new(&virgl_bin).exists() {
+                if virgl_bin_canon.is_some() {
                     GpuMode::Track2VirglVenus
                 } else {
                     GpuMode::Track3Software
@@ -420,7 +472,7 @@ impl ContainerRuntime {
                     GpuMode::Track3Software
                 } else if self.probe.has_kgsl {
                     GpuMode::Track1AdrenoTurnip
-                } else if Path::new(&virgl_bin).exists() {
+                } else if virgl_bin_canon.is_some() {
                     GpuMode::Track2VirglVenus
                 } else {
                     GpuMode::Track3Software
@@ -433,16 +485,18 @@ impl ContainerRuntime {
         // inherit the slice and die atomically via cgroup.kill=1 on stop/uninstall!
         let mut virgl_pid: Option<i32> = None;
         if effective_gpu_mode == GpuMode::Track2VirglVenus {
-            let virgl_sock = format!("{}/virgl.sock", params.host_socket_dir);
-            let _ = fs::remove_file(&virgl_sock);
-            match spawn_virgl_server(&virgl_bin, &virgl_sock) {
-                Ok(vp) => {
-                    if let Err(e) = self.cgroups.attach_helper_pid(params.id, vp) {
-                        eprintln!("[aegisd] warning: attach virgl pid {vp} to helpers cgroup failed: {e}");
+            if let Some(ref vbin) = virgl_bin_canon {
+                let virgl_sock = format!("{}/virgl.sock", params.host_socket_dir);
+                let _ = fs::remove_file(&virgl_sock);
+                match spawn_virgl_server(&vbin.to_string_lossy(), &virgl_sock) {
+                    Ok(vp) => {
+                        if let Err(e) = self.cgroups.attach_helper_pid(params.id, vp) {
+                            eprintln!("[aegisd] warning: attach virgl pid {vp} to helpers cgroup failed: {e}");
+                        }
+                        virgl_pid = Some(vp);
                     }
-                    virgl_pid = Some(vp);
+                    Err(e) => eprintln!("[aegisd] Track 2 virgl_test_server warning: {e}"),
                 }
-                Err(e) => eprintln!("[aegisd] Track 2 virgl_test_server warning: {e}"),
             }
         }
 
@@ -662,7 +716,7 @@ impl ContainerRuntime {
             driver_has_dri_so,
             sudo_policy: params.sudo_policy,
             sudo_token: params.sudo_token.clone(),
-            proxy_url: params.proxy_url.clone().filter(|s| !s.trim().is_empty()),
+            proxy_url: validated_proxy_url,
             sudo_inflight: Arc::clone(&sudo_inflight),
             sudo_stop: Arc::clone(&sudo_stop),
             ov_upper_fd,
@@ -713,22 +767,10 @@ impl ContainerRuntime {
         let restore_delta = removed.as_ref().and_then(|i| i.overlay_delta_path.clone());
         if let Some(inst) = removed {
             if let Some(ppid) = inst.presenter_pid {
-                unsafe {
-                    let _ = libc::kill(ppid, libc::SIGTERM);
-                }
-                thread::sleep(Duration::from_millis(80));
-                unsafe {
-                    let _ = libc::kill(ppid, libc::SIGKILL);
-                }
+                terminate_pid_bounded(ppid, 500);
             }
             if let Some(xpid) = inst.xlorie_pid {
-                unsafe {
-                    let _ = libc::kill(xpid, libc::SIGTERM);
-                }
-                thread::sleep(Duration::from_millis(80));
-                unsafe {
-                    let _ = libc::kill(xpid, libc::SIGKILL);
-                }
+                terminate_pid_bounded(xpid, 500);
             }
             if let Some(vpid) = inst.virgl_pid {
                 kill_process_group(vpid);
@@ -745,8 +787,11 @@ impl ContainerRuntime {
             let _ = fs::remove_file(format!("{}/sudo.sock", inst.host_socket_dir));
             let _ = fs::remove_file(format!("{}/virgl.sock", inst.host_socket_dir));
             let _ = fs::remove_file(format!("{}/dmabuf.sock", inst.host_socket_dir));
-            let _ = fs::remove_file(format!("{}/X11-unix/X0", inst.host_socket_dir));
             let _ = fs::remove_file(format!("{}/.X0-lock", inst.host_socket_dir));
+            // Clean root-owned Xlorie helper dirs (`.xaux` 0700 and `X11-unix` 01777) so
+            // unprivileged App `deleteInstanceFiles` / `wipeAllVaultData` never hits EACCES!
+            remove_non_symlink_subdir(&inst.host_socket_dir, ".xaux");
+            remove_non_symlink_subdir(&inst.host_socket_dir, "X11-unix");
         }
         self.cgroups.atomic_kill_and_cleanup(id, graceful_ms)?;
         // Reap any direct child leader/presenter zombie
@@ -950,29 +995,31 @@ impl ContainerRuntime {
         refresh_hz: u32,
     ) -> Result<i32, String> {
         let hz = refresh_hz.clamp(30, 240);
-        let (host_socket_dir, lane_a_uid, leader_pid, existing_xlorie) = {
+        // Re-validate and canonicalize presenter_bin right before spawn (eliminates symlink RCE / TOCTOU)
+        let canon_presenter = self.validate_presenter_bin(presenter_bin)?;
+
+        let (host_socket_dir, lane_a_uid, leader_pid, existing_xlorie, old_presenter_pid) = {
             let mut guard = self.instances.lock().unwrap();
             let inst = guard
                 .get_mut(&id)
                 .ok_or_else(|| format!("instance {id} is not running"))?;
-            if let Some(old_pid) = inst.presenter_pid.take() {
-                unsafe {
-                    let _ = libc::kill(old_pid, libc::SIGTERM);
-                }
-            }
+            let old_pid = inst.presenter_pid.take();
             (
                 inst.host_socket_dir.clone(),
                 inst.lane_a_uid,
                 inst.leader_pid,
                 inst.xlorie_pid,
+                old_pid,
             )
         };
 
-        if !Path::new(presenter_bin).exists() {
-            return Err(format!("presenter binary missing: {presenter_bin}"));
+        // Wait boundedly for old presenter to exit BEFORE spawning new presenter so old presenter
+        // can NEVER unlink new presenter's freshly bound dmabuf.sock!
+        if let Some(old_pid) = old_presenter_pid {
+            terminate_pid_bounded(old_pid, 500);
         }
 
-        let mut cmd = std::process::Command::new(presenter_bin);
+        let mut cmd = std::process::Command::new(&canon_presenter);
         cmd.args([
             "--display-sock",
             display_sock_path,
@@ -1031,17 +1078,19 @@ impl ContainerRuntime {
             .map(|p| p > 1 && Path::new(&format!("/proc/{p}")).exists())
             .unwrap_or(false);
         if !xlorie_alive && !test_pattern {
-            // Prefer the freshly passed presenter_bin's directory (stays valid even after live APK upgrade!),
-            // falling back to aegisd's startup native_lib_dir.
-            let xlorie_bin_opt = Path::new(presenter_bin)
+            // Derive libaegis_xlorie.so STRICTLY from validated canonical presenter_bin's parent
+            // (with full S_IFREG + root/system uid + non-writable verification; falls back to startup dir).
+            let xlorie_bin_opt = canon_presenter
                 .parent()
-                .map(|d| d.join("libaegis_xlorie.so"))
-                .filter(|p| p.exists())
+                .and_then(|d| {
+                    self.validate_trusted_helper_exe(&d.join("libaegis_xlorie.so"), "libaegis_xlorie.so")
+                        .ok()
+                })
                 .or_else(|| {
-                    self.native_lib_dir
-                        .as_ref()
-                        .map(|d| d.join("libaegis_xlorie.so"))
-                        .filter(|p| p.exists())
+                    self.native_lib_dir.as_ref().and_then(|d| {
+                        self.validate_trusted_helper_exe(&d.join("libaegis_xlorie.so"), "libaegis_xlorie.so")
+                            .ok()
+                    })
                 });
             if let Some(xlorie_bin) = xlorie_bin_opt {
                 {
@@ -1099,11 +1148,12 @@ impl ContainerRuntime {
     }
 
     pub fn update_proxy_url(&self, id: u32, proxy_url: Option<String>) -> Result<(), String> {
+        let validated = sanitize_proxy_url(proxy_url)?;
         let mut guard = self.instances.lock().unwrap();
         let inst = guard
             .get_mut(&id)
             .ok_or_else(|| format!("instance {id} is not running"))?;
-        inst.proxy_url = proxy_url.filter(|s| !s.trim().is_empty());
+        inst.proxy_url = validated;
         Ok(())
     }
 
@@ -1113,15 +1163,7 @@ impl ContainerRuntime {
             guard.get_mut(&id).and_then(|i| i.presenter_pid.take())
         };
         if let Some(ppid) = old_pid {
-            unsafe {
-                let _ = libc::kill(ppid, libc::SIGTERM);
-            }
-            thread::sleep(Duration::from_millis(80));
-            unsafe {
-                let _ = libc::kill(ppid, libc::SIGKILL);
-                let mut st: libc::c_int = 0;
-                let _ = libc::waitpid(ppid, &mut st, libc::WNOHANG);
-            }
+            terminate_pid_bounded(ppid, 500);
         }
         Ok(())
     }
@@ -1349,17 +1391,12 @@ impl ContainerRuntime {
                 merged_env.push("MESA_LOADER_DRIVER_OVERRIDE=zink".into());
                 merged_env.push("GALLIUM_DRIVER=zink".into());
                 merged_env.push("TU_DEBUG=noconform".into());
+                // Only pin VK_DRIVER_FILES / VK_ICD_FILENAMES when an explicit KGSL external driver
+                // overlay is provided (stock distro freedreno_icd is built with msm-only and would
+                // mask lvp_icd -> 0 Vulkan devices!).
                 if let Some(ref icd) = driver_icd {
+                    merged_env.push(format!("VK_DRIVER_FILES={icd}"));
                     merged_env.push(format!("VK_ICD_FILENAMES={icd}"));
-                } else {
-                    let distro_turnip = format!(
-                        "/proc/{leader_pid}/root/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
-                    );
-                    if Path::new(&distro_turnip).exists() {
-                        merged_env.push(
-                            "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json".into(),
-                        );
-                    }
                 }
                 // ONLY override LIBGL_DRIVERS_PATH when /run/aegis/drivers actually contains *_dri.so;
                 // otherwise leave system zink_dri.so discoverable!
@@ -1376,6 +1413,7 @@ impl ContainerRuntime {
                 merged_env.push("MESA_GL_VERSION_OVERRIDE=4.3".into());
                 merged_env.push("MESA_GLSL_VERSION_OVERRIDE=430".into());
                 if let Some(ref icd) = driver_icd {
+                    merged_env.push(format!("VK_DRIVER_FILES={icd}"));
                     merged_env.push(format!("VK_ICD_FILENAMES={icd}"));
                 }
             }
@@ -3252,6 +3290,99 @@ fn spawn_virgl_server(virgl_bin: &str, virgl_sock: &str) -> Result<i32, String> 
         thread::sleep(Duration::from_millis(50));
     }
     Ok(pid)
+}
+
+fn terminate_pid_bounded(pid: i32, wait_ms: u64) {
+    if pid <= 1 {
+        return;
+    }
+    unsafe {
+        let _ = libc::kill(pid, libc::SIGTERM);
+    }
+    let steps = (wait_ms / 20).max(1);
+    for _ in 0..steps {
+        let mut st: libc::c_int = 0;
+        let wr = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
+        if wr == pid {
+            return;
+        }
+        if unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    unsafe {
+        let _ = libc::kill(pid, libc::SIGKILL);
+    }
+    for _ in 0..10 {
+        let mut st: libc::c_int = 0;
+        let wr = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
+        if wr == pid {
+            return;
+        }
+        if unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn remove_non_symlink_subdir(parent_dir: &str, name: &str) {
+    if parent_dir.is_empty() || name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return;
+    }
+    let path = Path::new(parent_dir).join(name);
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&path);
+        } else if meta.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Strictly validate proxy URLs injected into containers: must be `http://` or `socks5h://`
+/// pointing strictly to `127.0.0.1:<port>` with zero control characters / whitespace.
+fn sanitize_proxy_url(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 256 || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err("invalid proxy_url: control characters or excessive length".into());
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("socks5h://") {
+        r
+    } else {
+        return Err("invalid proxy_url: scheme must be http:// or socks5h://".into());
+    };
+    // Strip optional user:pass@ prefix and optional trailing /
+    let host_port = rest
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(rest)
+        .trim_end_matches('/');
+    let Some((host, port_str)) = host_port.split_once(':') else {
+        return Err("invalid proxy_url: missing 127.0.0.1:<port>".into());
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "invalid proxy_url: invalid port".to_string())?;
+    if host != "127.0.0.1" || port == 0 {
+        return Err("invalid proxy_url: host must strictly be 127.0.0.1:<nonzero_port>".into());
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn kill_process_group(pgid: i32) {

@@ -82,9 +82,13 @@ if (-not (Test-Path "$armDir\libaegis_virgl.so") -or -not (Test-Path "$x64Dir\li
 
 # 5. Ensure standalone headless GPLv3 Xlorie (libaegis_xlorie.so) 16KB binaries exist and are up to date
 $xlorieSrc = Join-Path $cppDir 'aegis_xlorie_main.c'
+$xlorieBuildScript = Join-Path $PSScriptRoot 'build_xlorie.ps1'
 $needXlorie = (-not (Test-Path "$armDir\libaegis_xlorie.so")) -or (-not (Test-Path "$x64Dir\libaegis_xlorie.so"))
 if (-not $needXlorie -and (Test-Path $xlorieSrc)) {
     $srcTime = (Get-Item $xlorieSrc).LastWriteTimeUtc
+    if ((Test-Path $xlorieBuildScript) -and (Get-Item $xlorieBuildScript).LastWriteTimeUtc -gt $srcTime) {
+        $srcTime = (Get-Item $xlorieBuildScript).LastWriteTimeUtc
+    }
     if ((Get-Item "$armDir\libaegis_xlorie.so").LastWriteTimeUtc -lt $srcTime -or
         (Get-Item "$x64Dir\libaegis_xlorie.so").LastWriteTimeUtc -lt $srcTime) {
         $needXlorie = $true
@@ -116,10 +120,22 @@ if ($Verify16KB) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Compression.ZipFile]::ExtractToDirectory($apk, $tmpUnzip)
     Get-ChildItem "$tmpUnzip\lib" -Recurse -Filter "*.so" | ForEach-Object {
-        $loads = & $readelf -l $_.FullName | Select-String '^\s*LOAD\s'
-        $bad = $loads | Where-Object { $_ -notmatch '0x(4000|8000|10000|20000)\s*$' }
-        Write-Host ("  ELF 16KB: {0}/{1} -> LOADs={2}, non-16KB={3}" -f $_.Directory.Name, $_.Name, $loads.Count, $bad.Count)
-        if ($bad.Count -gt 0) { throw "16KB alignment check failed on $($_.FullName)" }
+        $phdrs = & $readelf -l $_.FullName
+        $loads = $phdrs | Select-String '^\s*LOAD\s'
+        $badAlign = 0
+        $badCongruence = 0
+        foreach ($l in $loads) {
+            $cols = ($l.Line.Trim() -split '\s+')
+            $pOffset = [Convert]::ToUInt64($cols[1], 16)
+            $pVaddr = [Convert]::ToUInt64($cols[2], 16)
+            $pAlign = [Convert]::ToUInt64($cols[-1], 16)
+            if ($pAlign -lt 16384 -or ($pAlign % 16384) -ne 0) { $badAlign++ }
+            if (($pOffset % 16384) -ne ($pVaddr % 16384)) { $badCongruence++ }
+        }
+        Write-Host ("  ELF 16KB: {0}/{1} -> LOADs={2}, badAlign={3}, badMod16K={4}" -f $_.Directory.Name, $_.Name, $loads.Count, $badAlign, $badCongruence)
+        if ($badAlign -gt 0 -or $badCongruence -gt 0) {
+            throw "16KB alignment/congruence check failed on $($_.FullName) (badAlign=$badAlign, badMod16K=$badCongruence)"
+        }
         if ($_.Name -eq 'libaegis_sysvshm.so') {
             $needed = & $readelf -d $_.FullName | Select-String 'NEEDED'
             $dynSyms = & $readelf --dyn-syms $_.FullName
@@ -130,10 +146,18 @@ if ($Verify16KB) {
             if ($globalUnd.Count -gt 0) { throw "libaegis_sysvshm.so has unresolved GLOBAL UND symbols: $($globalUnd -join '; ')" }
             if ($badWeakUnd.Count -gt 0) { throw "libaegis_sysvshm.so has unexpected WEAK UND symbols: $($badWeakUnd -join '; ')" }
         }
-        if ($_.Name -eq 'libaegis_presenter.so' -or $_.Name -eq 'libaegis_virgl.so' -or $_.Name -eq 'libaegis_xlorie.so') {
-            $interp = & $readelf -l $_.FullName | Select-String 'INTERP'
+        if ($_.Name -in @('libaegisd.so', 'libaegis_presenter.so', 'libaegis_virgl.so', 'libaegis_xlorie.so')) {
+            $interp = $phdrs | Select-String 'INTERP'
             Write-Host ("    PIE executable check: {0}/{1} -> INTERP={2}" -f $_.Directory.Name, $_.Name, $interp.Count)
             if ($interp.Count -eq 0) { throw "$($_.Name) MUST be an executable PIE with PT_INTERP!" }
+        }
+        if ($_.Name -in @('libaegis_init.so', 'libaegis_sudo.so')) {
+            $interp = $phdrs | Select-String 'INTERP'
+            $needed = & $readelf -d $_.FullName | Select-String 'NEEDED'
+            Write-Host ("    Static 16KB Bionic check: {0}/{1} -> INTERP={2}, DT_NEEDED={3}" -f $_.Directory.Name, $_.Name, $interp.Count, $needed.Count)
+            if ($interp.Count -gt 0 -or $needed.Count -gt 0) {
+                throw "$($_.Name) MUST be 100% static (INTERP=0, DT_NEEDED=0)!"
+            }
         }
     }
     Remove-Item -Recurse -Force $tmpUnzip

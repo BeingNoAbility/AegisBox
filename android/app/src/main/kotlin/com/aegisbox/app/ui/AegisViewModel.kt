@@ -4,10 +4,15 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.view.Display
 import android.view.Surface
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -71,15 +76,27 @@ data class AegisUiState(
 )
 
 class AegisViewModel(application: Application) : AndroidViewModel(application) {
+    companion object {
+        private val cleanupExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "aegis-vm-cleanup").apply { isDaemon = true }
+        }
+    }
+
     private val _state = MutableStateFlow(AegisUiState())
     val state: StateFlow<AegisUiState> = _state.asStateFlow()
 
+    @Volatile
     private var activePty: PtySession? = null
     private val ansiRegex = Regex("\u001B\\[[;?0-9]*[a-zA-Z]")
 
     private val externalDisplayMgr = ExternalDisplayManager(application)
-    private val audioHandles = mutableMapOf<Int, Pair<Long, String>>() // instId -> (nativeHandle, token)
+    private val audioHandles = ConcurrentHashMap<Int, Pair<Long, String>>() // instId -> (nativeHandle, token)
     private val displayOpLock = Any()
+
+    @Volatile
+    private var daemonStatusCallback: ((Boolean, String) -> Unit)? = null
+
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
     private var displayHandle: Long = 0L
@@ -107,6 +124,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         refreshConfigs()
         _state.update { it.copy(displayRefreshHz = detectDeviceRefreshHz()) }
         externalDisplayMgr.startWatching()
+        registerVpnNetworkCallback()
         viewModelScope.launch {
             externalDisplayMgr.monitors.collect { mons ->
                 _state.update { it.copy(externalMonitors = mons) }
@@ -114,9 +132,44 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun detectDeviceRefreshHz(): Int {
+    private fun registerVpnNetworkCallback() {
+        val cm = getApplication<Application>().getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = syncVpnAutoState()
+            override fun onAvailable(network: Network) = syncVpnAutoState()
+            override fun onLost(network: Network) = syncVpnAutoState()
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun unregisterVpnNetworkCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        val cm = getApplication<Application>().getSystemService(ConnectivityManager::class.java) ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+
+    private fun syncVpnAutoState() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val proxy = AegisRuntimeHolder.vpnProxy
+            val vpnUp = proxy.isAndroidVpnActive()
+            val prevUp = _state.value.vpnActive
+            _state.update { it.copy(vpnActive = vpnUp, vpnProxyPort = proxy.boundPort) }
+            if (vpnUp != prevUp && _state.value.vpnProxyMode == "auto" && AegisRuntimeHolder.daemon.isConnected) {
+                val url = effectiveProxyUrl()
+                for (id in _state.value.liveStatuses.keys.toList()) {
+                    runCatching { AegisRuntimeHolder.daemon.updateProxyUrl(id, url) }
+                }
+            }
+        }
+    }
+
+    private fun detectDeviceRefreshHz(displayId: Int = Display.DEFAULT_DISPLAY): Int {
         val dm = getApplication<Application>().getSystemService(DisplayManager::class.java)
-        val disp = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        val disp = dm?.getDisplay(displayId) ?: dm?.getDisplay(Display.DEFAULT_DISPLAY)
         val hz = disp?.mode?.refreshRate?.roundToInt() ?: 60
         return hz.coerceIn(60, 144)
     }
@@ -187,7 +240,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             }
             runCatching { AegisForegroundService.start(ctx, "DNS :$port · Connecting aegisd...") }
 
-            AegisRuntimeHolder.daemon.startServerAndConnect(port) { connected, msg ->
+            val statusCb: (Boolean, String) -> Unit = { connected, msg ->
                 _state.update {
                     it.copy(
                         daemonConnected = connected,
@@ -199,6 +252,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     refreshDaemonState()
                 }
             }
+            daemonStatusCallback = statusCb
+            AegisRuntimeHolder.daemon.startServerAndConnect(port, statusCb)
         }
     }
 
@@ -209,11 +264,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 val live = AegisRuntimeHolder.daemon.listInstances().associateBy { it.id }
                 val cfgs = AegisRuntimeHolder.vault.listConfigs()
                 val drvs = AegisRuntimeHolder.vault.listDriverProfiles()
-                // Re-attach AAudio bridges for containers that survived an App restart or APK upgrade!
+                // Re-attach AAudio bridges & push fresh App-UID VPN proxy port/password for containers
+                // that survived an App restart or live APK upgrade!
+                val freshProxyUrl = effectiveProxyUrl()
                 for (runningId in live.keys) {
                     if (!audioHandles.containsKey(runningId)) {
                         ensureAudioBridgeForInstance(runningId)
                     }
+                    runCatching { AegisRuntimeHolder.daemon.updateProxyUrl(runningId, freshProxyUrl) }
                 }
                 val runningCount = live.values.count { it.state == "Running" }
                 runCatching {
@@ -464,7 +522,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(busy = true, statusBanner = "Stopping instance #$id (atomic cgroup.kill)...") }
             if (_state.value.activePtyInstanceId == id) closePty()
-            if (_state.value.desktopInstanceId == id) detachDesktopSurface()
+            if (_state.value.desktopInstanceId == id) detachDesktopSurfaceSync()
             stopAudioBridgeForInstance(id)
             try {
                 AegisRuntimeHolder.daemon.stopInstance(id)
@@ -506,7 +564,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(busy = true, statusBanner = "Creating OverlayFS checkpoint delta.img for '${cfg.name}'...") }
             try {
                 if (_state.value.liveStatuses.containsKey(cfg.id)) {
-                    if (_state.value.desktopInstanceId == cfg.id) detachDesktopSurface()
+                    if (_state.value.activePtyInstanceId == cfg.id) closePty()
+                    if (_state.value.desktopInstanceId == cfg.id) detachDesktopSurfaceSync()
+                    stopAudioBridgeForInstance(cfg.id)
                     AegisRuntimeHolder.daemon.stopInstance(cfg.id)
                 }
                 val deltaFile = AegisRuntimeHolder.vault.allocateCheckpointDelta(cfg.id, 2)
@@ -524,7 +584,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(busy = true, statusBanner = "Rolling back '${cfg.name}' to clean base.img (1s)...") }
             try {
                 if (_state.value.liveStatuses.containsKey(cfg.id)) {
-                    if (_state.value.desktopInstanceId == cfg.id) detachDesktopSurface()
+                    if (_state.value.activePtyInstanceId == cfg.id) closePty()
+                    if (_state.value.desktopInstanceId == cfg.id) detachDesktopSurfaceSync()
+                    stopAudioBridgeForInstance(cfg.id)
                     AegisRuntimeHolder.daemon.stopInstance(cfg.id)
                 }
                 AegisRuntimeHolder.vault.deleteCheckpointDelta(cfg.id)
@@ -540,7 +602,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(busy = true, statusBanner = "Cold-merging delta.img into base.img...") }
             try {
-                if (_state.value.desktopInstanceId == cfg.id) detachDesktopSurface()
+                if (_state.value.activePtyInstanceId == cfg.id) closePty()
+                if (_state.value.desktopInstanceId == cfg.id) detachDesktopSurfaceSync()
+                stopAudioBridgeForInstance(cfg.id)
                 AegisRuntimeHolder.daemon.commitCheckpoint(cfg.id, cfg.imagePath, cfg.deltaImagePath)
                 AegisRuntimeHolder.vault.deleteCheckpointDelta(cfg.id)
                 _state.update { it.copy(statusBanner = "Checkpoint committed into base.img cleanly!") }
@@ -601,6 +665,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         viewHeight: Int = height,
         testPattern: Boolean = false,
         allowCpuFallback: Boolean = false,
+        displayId: Int = Display.DEFAULT_DISPLAY,
     ) {
         activeSurface = surface
         lastSurfaceViewW = viewWidth.coerceAtLeast(1)
@@ -620,6 +685,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     viewHeight = viewHeight,
                     testPattern = testPattern,
                     allowCpuFallback = allowCpuFallback,
+                    displayId = displayId,
                 )
             }
         }
@@ -634,6 +700,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         viewHeight: Int,
         testPattern: Boolean,
         allowCpuFallback: Boolean,
+        displayId: Int = Display.DEFAULT_DISPLAY,
     ) {
         if (!surface.isValid) return
         detachDesktopSurfaceLocked()
@@ -672,6 +739,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                             viewHeight = lastSurfaceViewH,
                             testPattern = testPattern,
                             allowCpuFallback = true,
+                            displayId = displayId,
                         )
                         return
                     }
@@ -723,6 +791,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                                         viewHeight = lastSurfaceViewH,
                                         testPattern = testPattern,
                                         allowCpuFallback = allowCpuFallback,
+                                        displayId = displayId,
                                     )
                                 }
                             }
@@ -751,7 +820,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         displayInstId = instId
 
         try {
-            val hz = detectDeviceRefreshHz()
+            val hz = detectDeviceRefreshHz(displayId)
             _state.update { it.copy(displayRefreshHz = hz) }
             AegisRuntimeHolder.daemon.launchPresenter(instId, sockPath, targetW, targetH, token, testPattern, hz)
         } catch (e: Exception) {
@@ -784,6 +853,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             viewHeight = lastSurfaceViewH,
             testPattern = desktopTestPattern,
             allowCpuFallback = false,
+            displayId = _state.value.activeExternalDisplayId ?: Display.DEFAULT_DISPLAY,
         )
     }
 
@@ -984,7 +1054,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             val ok = externalDisplayMgr.showOnDisplay(
                 activityContext = activityContext,
                 displayId = displayId,
-                onSurfaceReady = { surface, w, h -> attachDesktopSurface(instId, surface, w, h, w, h) },
+                onSurfaceReady = { surface, w, h -> attachDesktopSurface(instId, surface, w, h, w, h, displayId = displayId) },
                 onSurfaceSizeChanged = { w, h -> updateDesktopSurfaceSize(w, h) },
                 onSurfaceDestroyed = { detachDesktopSurface() },
             )
@@ -1065,7 +1135,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteInstance(id: Int) {
         viewModelScope.launch(Dispatchers.IO) {
-            if (_state.value.desktopInstanceId == id) detachDesktopSurface()
+            if (_state.value.activePtyInstanceId == id) closePty()
+            if (_state.value.desktopInstanceId == id) detachDesktopSurfaceSync()
             stopAudioBridgeForInstance(id)
             runCatching { AegisRuntimeHolder.daemon.stopInstance(id) }
             AegisRuntimeHolder.vault.deleteInstanceFiles(id)
@@ -1199,10 +1270,21 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
-        closePty()
-        detachDesktopSurfaceSync()
+        // Strictly non-blocking on Main (UI) thread to prevent ANR: detach callbacks & display watcher,
+        // then offload blocking RPC/JNI teardown (rpcLock + pthread_join) to dedicated background executor!
+        AegisRuntimeHolder.daemon.clearStatusListener(daemonStatusCallback)
+        daemonStatusCallback = null
+        unregisterVpnNetworkCallback()
         externalDisplayMgr.stopWatching()
-        audioHandles.keys.toList().forEach { stopAudioBridgeForInstance(it) }
+        val ptyToClose = activePty
+        activePty = null
+        activeSurface = null
+        val audioSnapshot = audioHandles.keys.toList()
+        cleanupExecutor.execute {
+            runCatching { ptyToClose?.close() }
+            runCatching { detachDesktopSurfaceSync() }
+            audioSnapshot.forEach { runCatching { stopAudioBridgeForInstance(it) } }
+        }
         super.onCleared()
     }
 }

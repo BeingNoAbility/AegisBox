@@ -1089,7 +1089,7 @@ private fun DiagnosticsTab(
 
         Card(colors = CardDefaults.cardColors(containerColor = CardDark)) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Red-Line Security & M2b Self-Check", fontWeight = FontWeight.Bold, color = TextPrimary)
+                Text("Red-Line Security & M2.5 Self-Check", fontWeight = FontWeight.Bold, color = TextPrimary)
                 Button(
                     onClick = { runningId?.let(onRunSelfTest) },
                     enabled = runningId != null,

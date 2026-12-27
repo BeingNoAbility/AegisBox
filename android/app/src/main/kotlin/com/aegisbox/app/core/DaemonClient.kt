@@ -16,6 +16,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 data class DaemonExecResult(
     val exitCode: Int,
@@ -94,6 +95,10 @@ class DaemonClient(
     private val ptySeq = AtomicInteger(1)
     private val rpcLock = Any()
     private val acceptLoopRunning = AtomicBoolean(false)
+    private val loopGen = AtomicLong(0L)
+
+    @Volatile
+    private var statusListener: ((Boolean, String) -> Unit)? = null
 
     @Volatile
     private var serverSocket: UnixServerSocket? = null
@@ -111,10 +116,19 @@ class DaemonClient(
     var isConnected: Boolean = false
         private set
 
-    fun startServerAndConnect(dnsPort: Int, onStatusChanged: (Boolean, String) -> Unit) {
+    fun clearStatusListener(expected: ((Boolean, String) -> Unit)? = null) {
+        if (expected == null || statusListener === expected) {
+            statusListener = null
+        }
+    }
+
+    fun startServerAndConnect(dnsPort: Int, onStatusChanged: ((Boolean, String) -> Unit)? = null) {
+        if (onStatusChanged != null) {
+            statusListener = onStatusChanged
+        }
         if (!acceptLoopRunning.compareAndSet(false, true)) {
             if (isConnected) {
-                onStatusChanged(true, "Connected to aegisd (mutual auth + SO_PEERCRED verified)")
+                statusListener?.invoke(true, "Connected to aegisd (mutual auth + SO_PEERCRED verified)")
                 return
             }
             // Retry su launch if user tapped Connect Daemon again after granting KernelSU Root!
@@ -124,11 +138,12 @@ class DaemonClient(
                 val liveDnsPort = AegisRuntimeHolder.dnsServer.boundPort.takeIf { it > 0 } ?: dnsPort
                 val suError = launchDaemonViaSu(sockPath, token, liveDnsPort)
                 if (suError != null && !isConnected) {
-                    onStatusChanged(false, "Listening on ctrl.sock (waiting for root daemon: $suError)")
+                    statusListener?.invoke(false, "Listening on ctrl.sock (waiting for root daemon: $suError)")
                 }
             }
             return
         }
+        val myGen = loopGen.incrementAndGet()
         executor.execute {
             try {
                 val token = tokenManager.getOrCreateToken()
@@ -151,17 +166,17 @@ class DaemonClient(
                         debugTokenFile.setReadable(true, true)
                         debugTokenFile.setWritable(true, true)
                     }
-                    onStatusChanged(false, "Listening on ctrl.sock (waiting for root daemon: $suError)")
+                    statusListener?.invoke(false, "Listening on ctrl.sock (waiting for root daemon: $suError)")
                 } else {
                     runCatching { debugTokenFile.delete() }
                 }
 
                 // Accept loop (also cleanly re-accepts if aegisd reconnects after App restart!)
-                while (serverSocket != null) {
+                while (serverSocket != null && loopGen.get() == myGen) {
                     val client = try {
                         srv.accept(expectedPeerUid = 0)
                     } catch (e: IOException) {
-                        if (serverSocket == null) break
+                        if (serverSocket == null || loopGen.get() != myGen) break
                         Thread.sleep(300)
                         continue
                     }
@@ -202,23 +217,42 @@ class DaemonClient(
                         activeWriter = writer
                         isConnected = true
                     }
-                    onStatusChanged(true, "Connected to aegisd (mutual auth + SO_PEERCRED verified)")
 
-                    // Always read LIVE DNS boundPort on reconnect (never stale initial dnsPort!)
+                    // Always sync LIVE DNS boundPort + fresh App-UID VPN proxy port/password to surviving
+                    // containers immediately upon reconnect (including headless START_STICKY recovery)!
                     val liveDnsPort = AegisRuntimeHolder.dnsServer.boundPort.takeIf { it > 0 } ?: dnsPort
                     if (liveDnsPort > 0) {
                         runCatching { sendRpc(JSONObject().put("op", "update_dns_port").put("port", liveDnsPort)) }
                     }
+                    runCatching {
+                        val proxy = AegisRuntimeHolder.vpnProxy
+                        val liveUrl = if (proxy.isAndroidVpnActive()) {
+                            if (proxy.boundPort <= 0) proxy.start()
+                            proxy.httpProxyUrl().takeIf { it.isNotBlank() }
+                        } else {
+                            null
+                        }
+                        for (inst in listInstances()) {
+                            runCatching { updateProxyUrl(inst.id, liveUrl) }
+                        }
+                    }
+
+                    statusListener?.invoke(true, "Connected to aegisd (mutual auth + SO_PEERCRED verified)")
+
                     // Wait until this connection drops before accepting next reconnect
-                    while (isConnected && serverSocket != null) {
+                    while (isConnected && serverSocket != null && loopGen.get() == myGen) {
                         Thread.sleep(500)
                     }
                 }
             } catch (e: Exception) {
                 isConnected = false
-                onStatusChanged(false, "Daemon launch/connect failed: ${e.message}")
+                if (loopGen.get() == myGen) {
+                    statusListener?.invoke(false, "Daemon launch/connect failed: ${e.message}")
+                }
             } finally {
-                acceptLoopRunning.set(false)
+                if (loopGen.get() == myGen) {
+                    acceptLoopRunning.set(false)
+                }
             }
         }
     }
@@ -590,6 +624,7 @@ class DaemonClient(
 
     fun closeLocalServer() {
         isConnected = false
+        loopGen.incrementAndGet()
         synchronized(rpcLock) {
             runCatching { activeClient?.close() }
             activeClient = null

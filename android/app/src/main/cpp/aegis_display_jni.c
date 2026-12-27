@@ -329,6 +329,7 @@ static void *display_worker_thread(void *arg) {
                 ASurfaceTransaction *tx = ASurfaceTransaction_create();
                 if (tx) {
                     ASurfaceTransaction_setVisibility(tx, s->surface_ctrl, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+                    ASurfaceTransaction_setBufferTransparency(tx, s->surface_ctrl, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
                     ASurfaceTransaction_setBuffer(tx, s->surface_ctrl, s->buffers[tok.buffer_idx], -1);
                     ASurfaceTransaction_setGeometry(tx, s->surface_ctrl, &src_rect, &dst_rect, 0);
                     if (prev_idx >= 0) {

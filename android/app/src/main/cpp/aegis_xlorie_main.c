@@ -9,11 +9,11 @@
  * - Immediately sets `PR_SET_DUMPABLE = 0` and `PR_SET_PDEATHSIG = SIGKILL` on startup.
  * - Exposes full Xorg DDX (DRI3 + Present + MIT-SHM / XShmAttachFd + XTEST + RandR + GLX)
  *   on `<host_dir>/X11-unix/X<display>` (bind-mounted as `/tmp/.X11-unix` in container).
- * - Pushes frames over same-domain `<host_dir>/dmabuf.sock` to `aegis-presenter`:
- *   - Fast Path A: Imported DRI3 DMA-BUF FD (`AEGIS_DMABUF_KIND_DMABUF`) passed zero-copy.
- *   - Fast Path B: Double-buffered `F_SEAL_SHRINK | F_SEAL_GROW` sealed `memfd`
- *     (`AEGIS_DMABUF_KIND_MEMFD`) with hardware cursor compositing, zero-copy mmap'd by presenter.
- * - Dynamic 60 / 90 / 120 / 144 Hz vsync pacing via `clock_nanosleep(CLOCK_MONOTONIC)` -> `eventfd`.
+ * - Pushes frames over same-domain `<host_dir>/dmabuf.sock` to `aegis-presenter` via
+ *   double-buffered `F_SEAL_SHRINK | F_SEAL_GROW` sealed `memfd` (`AEGIS_DMABUF_KIND_MEMFD`)
+ *   with premultiplied Porter-Duff SrcOver cursor compositing, zero-copy mmap'd by presenter.
+ * - Dynamic 60 / 90 / 120 / 144 Hz vsync pacing via `clock_nanosleep(CLOCK_MONOTONIC)` -> `eventfd`
+ *   with post-freeze catch-up clamp.
  */
 
 #define _GNU_SOURCE
@@ -100,11 +100,12 @@ static LorieBuffer *g_reg_buffers[MAX_REG_BUFFERS];
 static struct lorie_shared_server_state *g_shared = NULL;
 static struct lorie_renderer_state g_rstate;
 static pthread_mutex_t g_wake_mtx = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_wake_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_wake_cond;
+static bool g_wake_cond_init = false;
 static bool g_wake_pending = false;
 static pthread_t g_bridge_thread;
 static pthread_t g_vsync_thread;
-static bool g_bridge_started = false;
+static atomic_int g_bridge_started = 0;
 
 static void handle_term_signal(int sig) {
     (void)sig;
@@ -148,7 +149,12 @@ static int connect_dmabuf_sock(const char *host_dir) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/dmabuf.sock", host_dir);
+    int pn = snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/dmabuf.sock", host_dir);
+    if (pn < 0 || (size_t)pn >= sizeof(addr.sun_path)) {
+        ALOGE("dmabuf.sock path exceeds sun_path limit (%zu): %s", sizeof(addr.sun_path), host_dir);
+        close(s);
+        return -1;
+    }
     if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(s);
         return -1;
@@ -174,15 +180,27 @@ static int send_dmabuf_frame(int sock, const struct AegisDmabufMsg *hdr, int fd)
     cm->cmsg_len = CMSG_LEN(sizeof(int));
     memcpy(CMSG_DATA(cm), &fd, sizeof(int));
 
-    if (sendmsg(sock, &msg, MSG_NOSIGNAL) != (ssize_t)sizeof(*hdr)) {
+    ssize_t sn;
+    do {
+        sn = sendmsg(sock, &msg, MSG_NOSIGNAL);
+    } while (sn < 0 && errno == EINTR);
+    if (sn != (ssize_t)sizeof(*hdr)) {
         return -1;
     }
+
     uint32_t ack = 0;
-    ssize_t r = recv(sock, &ack, sizeof(ack), MSG_WAITALL);
-    if (r != (ssize_t)sizeof(ack)) {
-        return -1;
+    uint8_t *ap = (uint8_t *)&ack;
+    size_t got = 0;
+    while (got < sizeof(ack)) {
+        ssize_t r = recv(sock, ap + got, sizeof(ack) - got, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        got += (size_t)r;
     }
-    return (int)ack;
+    return (ack != 0u) ? 0 : -1;
 }
 
 static LorieBuffer *find_and_acquire_buffer(uint64_t id) {
@@ -203,12 +221,14 @@ static LorieBuffer *find_and_acquire_buffer(uint64_t id) {
 }
 
 static void composite_cursor_rgba(uint32_t *dst, uint32_t dst_w, uint32_t dst_h, bool dst_is_bgra) {
-    if (!g_shared || !g_rstate.cursor.visible) return;
+    if (!g_shared || !__atomic_load_n(&g_rstate.cursor.visible, __ATOMIC_RELAXED)) return;
     pthread_mutex_lock(&g_rstate.cursor.lock);
     uint32_t cw = g_shared->cursor.width;
     uint32_t ch = g_shared->cursor.height;
-    int32_t cx = (int32_t)g_shared->cursor.x - (int32_t)g_shared->cursor.xhot;
-    int32_t cy = (int32_t)g_shared->cursor.y - (int32_t)g_shared->cursor.yhot;
+    int32_t raw_x = (int32_t)__atomic_load_n(&g_shared->cursor.x, __ATOMIC_RELAXED);
+    int32_t raw_y = (int32_t)__atomic_load_n(&g_shared->cursor.y, __ATOMIC_RELAXED);
+    int32_t cx = raw_x - (int32_t)g_shared->cursor.xhot;
+    int32_t cy = raw_y - (int32_t)g_shared->cursor.yhot;
     if (cw > 0 && ch > 0 && cw <= 512 && ch <= 512) {
         for (uint32_t y = 0; y < ch; y++) {
             int32_t dy = cy + (int32_t)y;
@@ -218,7 +238,7 @@ static void composite_cursor_rgba(uint32_t *dst, uint32_t dst_w, uint32_t dst_h,
             for (uint32_t x = 0; x < cw; x++) {
                 int32_t dx = cx + (int32_t)x;
                 if (dx < 0 || dx >= (int32_t)dst_w) continue;
-                uint32_t sp = src_row[x]; /* cursor.bits is stored in RGBA (R=low byte) */
+                uint32_t sp = src_row[x]; /* Xorg CursorBits::argb is premultiplied RGBA (R=low byte) */
                 uint32_t a = (sp >> 24) & 0xFFu;
                 if (a == 0) continue;
                 uint32_t sr = sp & 0xFFu;
@@ -230,14 +250,18 @@ static void composite_cursor_rgba(uint32_t *dst, uint32_t dst_w, uint32_t dst_h,
                         ? (0xFF000000u | (sr << 16) | (sg << 8) | sb)
                         : (0xFF000000u | (sb << 16) | (sg << 8) | sr);
                 } else {
+                    /* Standard premultiplied Porter-Duff SrcOver: out = src + dst * (1 - a) */
                     uint32_t dp = dst_row[dx];
                     uint32_t dr = dst_is_bgra ? ((dp >> 16) & 0xFFu) : (dp & 0xFFu);
                     uint32_t dg = (dp >> 8) & 0xFFu;
                     uint32_t db = dst_is_bgra ? (dp & 0xFFu) : ((dp >> 16) & 0xFFu);
                     uint32_t inv = 255u - a;
-                    uint32_t rr = (sr * a + dr * inv) / 255u;
-                    uint32_t rg = (sg * a + dg * inv) / 255u;
-                    uint32_t rb = (sb * a + db * inv) / 255u;
+                    uint32_t rr = sr + (dr * inv + 127u) / 255u;
+                    uint32_t rg = sg + (dg * inv + 127u) / 255u;
+                    uint32_t rb = sb + (db * inv + 127u) / 255u;
+                    if (rr > 255u) rr = 255u;
+                    if (rg > 255u) rg = 255u;
+                    if (rb > 255u) rb = 255u;
                     out_c = dst_is_bgra
                         ? (0xFF000000u | (rr << 16) | (rg << 8) | rb)
                         : (0xFF000000u | (rb << 16) | (rg << 8) | rr);
@@ -267,6 +291,16 @@ static void *vsync_thread_fn(void *arg) {
         }
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_tick, NULL);
         if (atomic_load(&g_stop)) break;
+
+        /* Clamp catch-up drift after cgroup.freeze thaw so we never burst-storm eventfd! */
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t drift_ns = (int64_t)(now.tv_sec - next_tick.tv_sec) * 1000000000LL
+                         + (int64_t)(now.tv_nsec - next_tick.tv_nsec);
+        if (drift_ns > 2LL * period_ns) {
+            next_tick = now;
+        }
+
         if (g_vsync_efd >= 0) {
             uint64_t one = 1;
             ssize_t r = write(g_vsync_efd, &one, sizeof(one));
@@ -289,8 +323,8 @@ static void *bridge_thread_fn(void *arg) {
         pthread_mutex_lock(&g_wake_mtx);
         while (!g_wake_pending && !atomic_load(&g_stop)) {
             struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 100000000L; /* 100ms keepalive wake for instant presenter reconnect */
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_nsec += 100000000L; /* 100ms monotonic keepalive wake for instant presenter reconnect */
             if (ts.tv_nsec >= 1000000000L) {
                 ts.tv_sec += 1;
                 ts.tv_nsec -= 1000000000L;
@@ -313,7 +347,7 @@ static void *bridge_thread_fn(void *arg) {
                     ((hp.revents & POLLIN) && recv(dmabuf_sock, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT) == 0)) {
                     close(dmabuf_sock);
                     dmabuf_sock = -1;
-                    g_rstate.drawRequested = 1;
+                    __atomic_store_n(&g_rstate.drawRequested, 1, __ATOMIC_RELEASE);
                 }
             }
         }
@@ -325,11 +359,14 @@ static void *bridge_thread_fn(void *arg) {
                 continue;
             }
             /* Force immediate full-frame push to freshly attached presenter! */
-            g_rstate.drawRequested = 1;
+            __atomic_store_n(&g_rstate.drawRequested, 1, __ATOMIC_RELEASE);
             ALOGI("Connected to aegis-presenter dmabuf.sock (%ux%u @ %uHz)", g_width, g_height, g_refresh_hz);
         }
 
-        if (!g_rstate.drawRequested && !g_rstate.cursor.moved && !g_rstate.cursor.updated) {
+        bool need_draw = __atomic_load_n(&g_rstate.drawRequested, __ATOMIC_ACQUIRE) != 0;
+        bool need_cmove = __atomic_load_n(&g_rstate.cursor.moved, __ATOMIC_ACQUIRE) != 0;
+        bool need_cupd = __atomic_load_n(&g_rstate.cursor.updated, __ATOMIC_ACQUIRE) != 0;
+        if (!need_draw && !need_cmove && !need_cupd) {
             continue;
         }
 
@@ -339,10 +376,10 @@ static void *bridge_thread_fn(void *arg) {
         __atomic_store_n(&g_rstate.rendererWaiting, 0, __ATOMIC_RELEASE);
         syscall(SYS_futex, &g_rstate.rendererWaiting, FUTEX_WAKE, INT32_MAX, NULL, NULL, 0);
 
-        uint64_t tex_id = g_rstate.rootWindowTextureID;
-        g_rstate.drawRequested = 0;
-        g_rstate.cursor.moved = 0;
-        g_rstate.cursor.updated = 0;
+        uint64_t tex_id = __atomic_load_n(&g_rstate.rootWindowTextureID, __ATOMIC_ACQUIRE);
+        (void)__atomic_exchange_n(&g_rstate.drawRequested, 0, __ATOMIC_ACQ_REL);
+        (void)__atomic_exchange_n(&g_rstate.cursor.moved, 0, __ATOMIC_ACQ_REL);
+        (void)__atomic_exchange_n(&g_rstate.cursor.updated, 0, __ATOMIC_ACQ_REL);
         memset(g_rstate.damagedRows, 0, sizeof(g_rstate.damagedRows));
 
         LorieBuffer *buf = find_and_acquire_buffer(tex_id);
@@ -357,41 +394,10 @@ static void *bridge_thread_fn(void *arg) {
         uint32_t bstride = (desc && desc->stride > 0) ? (uint32_t)desc->stride : bw;
         bool is_bgra = (desc && !desc->rgbaContent);
 
-        off_t buf_offset = 0;
-        bool buf_imported = false;
-        int raw_fd = LorieBuffer_getFd(buf, &buf_offset, &buf_imported);
-
-        /* Fast Path A: Direct zero-copy pass-through if DRI3 imported a real kernel DMA-BUF */
-        bool sent_direct = false;
-        if (buf_imported && raw_fd >= 0 && bw > 0 && bh > 0) {
-            struct dma_buf_sync probe_sync = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
-            if (ioctl(raw_fd, DMA_BUF_IOCTL_SYNC, &probe_sync) == 0) {
-                probe_sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
-                (void)ioctl(raw_fd, DMA_BUF_IOCTL_SYNC, &probe_sync);
-                pthread_mutex_unlock(&g_rstate.lock);
-
-                struct AegisDmabufMsg hdr = {
-                    .magic = AEGIS_DMABUF_MAGIC,
-                    .kind = AEGIS_DMABUF_KIND_DMABUF,
-                    .width = bw,
-                    .height = bh,
-                    .stride = bstride * 4u,
-                    .format = is_bgra ? 1u : 0u,
-                    .offset = (uint32_t)buf_offset,
-                };
-                if (send_dmabuf_frame(dmabuf_sock, &hdr, raw_fd) < 0) {
-                    close(dmabuf_sock);
-                    dmabuf_sock = -1;
-                } else {
-                    g_rstate.renderedFrames++;
-                }
-                LorieBuffer_release(buf);
-                sent_direct = true;
-            }
-        }
-        if (sent_direct) continue;
-
-        /* Fast Path B: Copy into double-buffered F_SEAL_SHRINK memfd (zero-copy mmap in presenter!) */
+        /* M2.5 verified transport: Double-buffered F_SEAL_SHRINK|F_SEAL_GROW sealed memfd
+         * (zero-copy mmap in aegis-presenter with full hardware cursor compositing).
+         * Direct DRI3 DMA-BUF pass-through is intentionally gated off until Turnip presenter
+         * exposes dmabuf=1 + LorieBuffer_waitFence + cursor plane overlay. */
         if (bw == 0 || bh == 0 || bw > 8192 || bh > 8192 || !desc->data) {
             pthread_mutex_unlock(&g_rstate.lock);
             LorieBuffer_release(buf);
@@ -445,8 +451,9 @@ static void *bridge_thread_fn(void *arg) {
         if (send_dmabuf_frame(dmabuf_sock, &hdr, ring_fd[slot]) < 0) {
             close(dmabuf_sock);
             dmabuf_sock = -1;
+            __atomic_store_n(&g_rstate.drawRequested, 1, __ATOMIC_RELEASE);
         } else {
-            g_rstate.renderedFrames++;
+            __atomic_fetch_add(&g_rstate.renderedFrames, 1, __ATOMIC_RELAXED);
             slot ^= 1;
         }
     }
@@ -469,14 +476,13 @@ bool lorieStartRenderer(struct lorie_shared_server_state *shared, struct lorie_r
     pthread_mutex_init(&g_rstate.lock, NULL);
     pthread_mutex_init(&g_rstate.cursor.lock, NULL);
     g_rstate.surfaceAvailable = 1;
-    g_rstate.drawRequested = 1;
+    g_rstate.cursor.visible = 1;
+    __atomic_store_n(&g_rstate.drawRequested, 1, __ATOMIC_RELEASE);
     *state = &g_rstate;
 
-    if (!g_bridge_started) {
-        g_bridge_started = true;
-        pthread_create(&g_bridge_thread, NULL, bridge_thread_fn, NULL);
-        pthread_create(&g_vsync_thread, NULL, vsync_thread_fn, NULL);
-    }
+    /* NOTE: Worker threads (g_bridge_thread & g_vsync_thread) are intentionally deferred
+     * to aegis_xlorie_on_ready() (ddxReady()), strictly AFTER InitAndStartDevices() finishes
+     * its single-threaded fork() + xkbcomp_main() without execve()! */
     /* Return true => legacyDrawing = TRUE => root pixmap backed by LORIEBUFFER_FD (memfd)! */
     return true;
 }
@@ -484,7 +490,9 @@ bool lorieStartRenderer(struct lorie_shared_server_state *shared, struct lorie_r
 void lorieWakeRenderer(void) {
     pthread_mutex_lock(&g_wake_mtx);
     g_wake_pending = true;
-    pthread_cond_signal(&g_wake_cond);
+    if (g_wake_cond_init) {
+        pthread_cond_signal(&g_wake_cond);
+    }
     pthread_mutex_unlock(&g_wake_mtx);
 }
 
@@ -497,14 +505,19 @@ void lorieRegisterBuffer(LorieBuffer *buffer) {
             return;
         }
     }
+    bool inserted = false;
     for (int i = 0; i < MAX_REG_BUFFERS; i++) {
         if (!g_reg_buffers[i]) {
             LorieBuffer_acquire(buffer);
             g_reg_buffers[i] = buffer;
+            inserted = true;
             break;
         }
     }
     pthread_mutex_unlock(&g_buf_mtx);
+    if (!inserted) {
+        ALOGW("LorieBuffer registry full (%d slots); buffer dropped", MAX_REG_BUFFERS);
+    }
     lorieWakeRenderer();
 }
 
@@ -704,21 +717,39 @@ static bool create_builtin_xkb_dir(const char *base_dir) {
     return ok;
 }
 
-/* Called from InitOutput.c ddxReady() right after X0 socket is bound */
+/* Called from InitOutput.c ddxReady() strictly AFTER InitAndStartDevices() finishes XKB fork()! */
 void aegis_xlorie_on_ready(void) {
     char sock_path[640];
     snprintf(sock_path, sizeof(sock_path), "%s/X11-unix/X%s", g_host_dir, g_display_num);
     (void)chmod(sock_path, 0666);
-    ALOGI("Xlorie ready on %s (%ux%u @ %uHz, DRI3+Present+XShm+XTEST+GLX)",
+
+    int expected = 0;
+    if (atomic_compare_exchange_strong(&g_bridge_started, &expected, 1)) {
+        pthread_create(&g_bridge_thread, NULL, bridge_thread_fn, NULL);
+        pthread_create(&g_vsync_thread, NULL, vsync_thread_fn, NULL);
+        lorieWakeRenderer();
+    }
+    ALOGI("Xlorie ready on %s (%ux%u @ %uHz, DRI3+Present+XShm+XTEST+GLX, cursor=visible)",
           sock_path, g_width, g_height, g_refresh_hz);
 }
 
 int main(int argc, char **argv) {
-    /* Security invariants: non-dumpable + auto-exit if parent aegisd dies! */
+    /* Security invariants: non-dumpable + auto-exit if parent aegisd died before or after prctl! */
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     pid_t orig_ppid = getppid();
     prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
-    if (getppid() != orig_ppid) _exit(1);
+    if (orig_ppid == 1 || getppid() != orig_ppid) _exit(1);
+
+    /* Restrictive default umask; X11 socket X0 is explicitly chmod(0666) in aegis_xlorie_on_ready() */
+    umask(0077);
+
+    /* Initialize monotonic condvar BEFORE dix_main() invokes any Lorie callbacks */
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_wake_cond, &cattr);
+    pthread_condattr_destroy(&cattr);
+    g_wake_cond_init = true;
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, handle_term_signal);
@@ -746,12 +777,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (g_host_dir[0] == '\0') {
-        fprintf(stderr, "Usage: aegis-xlorie --host-dir <dir> [--display :0] [--width 1280] [--height 720] [--refresh-hz 120] [--xkb-dir <dir>]\n");
+    if (g_host_dir[0] == '\0' || strlen(g_host_dir) >= 180) {
+        fprintf(stderr, "Usage: aegis-xlorie --host-dir <dir(<180B)> [--display :0] [--width 1280] [--height 720] [--refresh-hz 120] [--xkb-dir <dir>]\n");
         return 2;
     }
-
-    setenv("TMPDIR", g_host_dir, 1);
 
     char x11_dir[600], x11_path[620], aux_dir[600];
     snprintf(x11_dir, sizeof(x11_dir), "%s/X11-unix", g_host_dir);
@@ -760,13 +789,19 @@ int main(int argc, char **argv) {
     mkdir(x11_dir, 01777);
     chmod(x11_dir, 01777);
     mkdir(aux_dir, 0700);
+    chmod(aux_dir, 0700);
+
+    /* Keep Xorg temporary files & .X0-lock confined inside root-only 0700 .xaux! */
+    setenv("TMPDIR", aux_dir, 1);
 
     /* Remove stale lock & socket from any crashed prior session */
-    char old_sock[640], old_lock[640];
+    char old_sock[640], old_lock_aux[640], old_lock_host[640];
     snprintf(old_sock, sizeof(old_sock), "%s/X%s", x11_dir, g_display_num);
-    snprintf(old_lock, sizeof(old_lock), "%s/.X%s-lock", g_host_dir, g_display_num);
+    snprintf(old_lock_aux, sizeof(old_lock_aux), "%s/.X%s-lock", aux_dir, g_display_num);
+    snprintf(old_lock_host, sizeof(old_lock_host), "%s/.X%s-lock", g_host_dir, g_display_num);
     unlink(old_sock);
-    unlink(old_lock);
+    unlink(old_lock_aux);
+    unlink(old_lock_host);
 
     xtrans_unix_dir_x11 = strdup(x11_dir);
     xtrans_unix_path_x11 = strdup(x11_path);
@@ -777,13 +812,14 @@ int main(int argc, char **argv) {
     xtrans_unix_dir_ice = strdup(aux_dir);
     xtrans_unix_path_ice = strdup(aux_dir);
 
-    if (xkb_dir && access(xkb_dir, R_OK) == 0) {
+    /* Cap XkbBaseDirectory strictly < 200 bytes to guard upstream xserver.patch buf2[256] */
+    if (xkb_dir && strlen(xkb_dir) < 200 && access(xkb_dir, R_OK) == 0) {
         setenv("XKB_CONFIG_ROOT", xkb_dir, 1);
         XkbBaseDirectory = strdup(xkb_dir);
     } else {
         char builtin_xkb[640];
         snprintf(builtin_xkb, sizeof(builtin_xkb), "%s/xkb", aux_dir);
-        if (create_builtin_xkb_dir(builtin_xkb)) {
+        if (strlen(builtin_xkb) < 200 && create_builtin_xkb_dir(builtin_xkb)) {
             setenv("XKB_CONFIG_ROOT", builtin_xkb, 1);
             XkbBaseDirectory = strdup(builtin_xkb);
             ALOGI("Using built-in self-contained evdev/us XKB fallback at %s", builtin_xkb);
@@ -809,13 +845,11 @@ int main(int argc, char **argv) {
     };
     int xargc = 7;
 
-    /* Ensure created socket X0 is accessible by Lane A UID 60000+id inside /tmp/.X11-unix */
-    umask(0000);
     int rc = dix_main(xargc, xargv, (char *[]){ NULL });
 
     atomic_store(&g_stop, 1);
     lorieWakeRenderer();
-    if (g_bridge_started) {
+    if (atomic_load(&g_bridge_started)) {
         pthread_join(g_vsync_thread, NULL);
         pthread_join(g_bridge_thread, NULL);
     }

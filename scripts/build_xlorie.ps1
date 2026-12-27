@@ -32,6 +32,12 @@ if (-not (Test-Path $x11Src)) {
     git clone --depth 1 https://github.com/termux/termux-x11.git $x11Src
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
+# Ensure pinned commit is present even when upstream has moved past shallow --depth 1 HEAD!
+git -C $x11Src cat-file -e "$PinnedCommit^{commit}" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    git -C $x11Src fetch --depth 1 origin $PinnedCommit
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 git -C $x11Src checkout --force $PinnedCommit
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 git -C $x11Src submodule update --init --depth 1 --jobs 8

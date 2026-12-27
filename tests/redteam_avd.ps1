@@ -35,14 +35,15 @@ Write-Host "================================================================" -F
 # 1. Preconditions: SELinux Enforcing + baseline snapshots
 $pre = Invoke-AdbRootScript @'
 set -e
+pkill -9 -f libaegis_xlorie.so 2>/dev/null || true
 pkill -9 -f libaegis_presenter.so 2>/dev/null || true
 pkill -9 -f libaegis_virgl.so 2>/dev/null || true
 pkill -9 -f libaegisd.so 2>/dev/null || true
-for d in /sys/fs/cgroup/aegis/inst_* /sys/fs/cgroup/aegis/supervisor; do
+for d in /sys/fs/cgroup/aegis/inst_* /sys/fs/cgroup/aegis/helpers_* /sys/fs/cgroup/aegis/supervisor; do
   [ -f "$d/cgroup.kill" ] && echo 1 > "$d/cgroup.kill" 2>/dev/null || true
 done
 sleep 1
-rmdir /sys/fs/cgroup/aegis/inst_* /sys/fs/cgroup/aegis/supervisor /sys/fs/cgroup/aegis 2>/dev/null || true
+rmdir /sys/fs/cgroup/aegis/inst_* /sys/fs/cgroup/aegis/helpers_* /sys/fs/cgroup/aegis/supervisor /sys/fs/cgroup/aegis 2>/dev/null || true
 echo "KERNEL=$(uname -r)"
 echo "ARCH=$(uname -m)"
 echo "PAGESIZE=$(getconf PAGESIZE)"
@@ -131,8 +132,8 @@ if ($KeepCrossPageImg) {
     Write-Host "  [PASS] Saved 4KB ext4 -b 4096 image to $KeepCrossPageImg" -ForegroundColor Green
 }
 
-# Clean up temporary redteam harness before testing real App Upgrade vs Forced Uninstall!
-Invoke-AdbRootScript 'rm -rf /data/local/tmp/aegis-redteam /data/local/tmp/crosspage.img /data/local/tmp/overlay16k.tar.gz /data/local/tmp/aegis_rt' | Out-Null
+# Clean up temporary redteam harness & root-owned redteam lock before testing real App Upgrade vs Forced Uninstall!
+Invoke-AdbRootScript 'rm -rf /data/local/tmp/aegis-redteam /data/local/tmp/crosspage.img /data/local/tmp/overlay16k.tar.gz /data/local/tmp/aegis_rt /data/user/0/com.aegisbox.app/files/vault' | Out-Null
 
 # 4. Real Unprivileged App <-> aegisd Upgrade vs Forced Uninstall WHILE RUNNING (Test #9)
 Write-Host ">>> Running Test #9 (Live App: APK Upgrade preservation vs Forced Uninstall while running)..." -ForegroundColor Yellow
@@ -181,28 +182,33 @@ Tap-UiText "Quick Alpine"
 Start-Sleep -Seconds 6
 Tap-UiText "Start"
 Start-Sleep -Seconds 3
+# Open Desktop tab so live libaegis_presenter.so + libaegis_xlorie.so launch in helpers_1!
+Tap-UiText "Desktop"
+Start-Sleep -Seconds 3
 
 $beforeUpgrade = Invoke-AdbRootScript @'
 DPID=$(pgrep -f libaegisd.so | head -n1)
 CPID=$(head -n1 /sys/fs/cgroup/aegis/inst_1/cgroup.procs 2>/dev/null || true)
-echo "DPID=$DPID CPID=$CPID"
-test -n "$DPID" && test -n "$CPID"
+XPID=$(pgrep -f libaegis_xlorie.so | head -n1 || true)
+echo "DPID=$DPID CPID=$CPID XPID=$XPID"
+test -n "$DPID" && test -n "$CPID" && test -n "$XPID"
 '@
-Write-Host "  Before APK upgrade: $($beforeUpgrade -join ' ')"
+Write-Host "  Before APK upgrade (with live Xlorie): $($beforeUpgrade -join ' ')"
 
-# Test #9a: Upgrade install (`adb install -r`) MUST NOT kill running container!
+# Test #9a: Upgrade install (`adb install -r`) MUST NOT kill running container or live Xlorie!
 adb -s $Serial install -r $apk | Out-Null
 Start-Sleep -Seconds 3
 $afterUpgrade = Invoke-AdbRootScript @'
 DPID=$(pgrep -f libaegisd.so | head -n1)
 CPID=$(head -n1 /sys/fs/cgroup/aegis/inst_1/cgroup.procs 2>/dev/null || true)
-echo "DPID=$DPID CPID=$CPID"
+XPID=$(pgrep -f libaegis_xlorie.so | head -n1 || true)
+echo "DPID=$DPID CPID=$CPID XPID=$XPID"
 '@
-Write-Host "  After  APK upgrade: $($afterUpgrade -join ' ')"
+Write-Host "  After  APK upgrade (with live Xlorie): $($afterUpgrade -join ' ')"
 if (($beforeUpgrade -join '') -ne ($afterUpgrade -join '')) {
-    throw "RT9a FAILED: APK upgrade killed/changed running container! Before='$beforeUpgrade' After='$afterUpgrade'"
+    throw "RT9a FAILED: APK upgrade killed/changed running container or Xlorie! Before='$beforeUpgrade' After='$afterUpgrade'"
 }
-Write-Host "  [PASS] RT9a-UpgradePreservesRunningContainer: $($afterUpgrade -join ' ')" -ForegroundColor Green
+Write-Host "  [PASS] RT9a-UpgradePreservesRunningContainerAndXlorie: $($afterUpgrade -join ' ')" -ForegroundColor Green
 
 # Optional Test #10: Simulated hard reboot (`adb reboot`)
 if ($IncludeRebootTest) {
@@ -215,12 +221,13 @@ if ($IncludeRebootTest) {
 set -e
 test ! -d /sys/fs/cgroup/aegis
 test -z "$(pgrep -f libaegisd.so || true)"
+test -z "$(pgrep -f libaegis_xlorie.so || true)"
 grep -iE 'aegis|newroot' /proc/mounts && exit 1 || true
 echo "POST_REBOOT_ZERO_RESIDUE_OK"
 '@
     Write-Host "  [PASS] RT10-HardRebootZeroResidue: $($postReboot -join ' ')" -ForegroundColor Green
 
-    # Re-launch App & restart container so Test #9b tests forced uninstall WHILE RUNNING!
+    # Re-launch App & restart container + Desktop Xlorie so Test #9b tests forced uninstall WHILE RUNNING!
     Invoke-AdbUserScript 'am start -W -n com.aegisbox.app/.MainActivity' | Out-Null
     Start-Sleep -Seconds 2
     Tap-UiText "Connect Daemon"
@@ -229,10 +236,12 @@ echo "POST_REBOOT_ZERO_RESIDUE_OK"
     Start-Sleep -Seconds 2
     Tap-UiText "Start"
     Start-Sleep -Seconds 3
+    Tap-UiText "Desktop"
+    Start-Sleep -Seconds 3
 }
 
-# Test #9b: Forced `adb uninstall com.aegisbox.app` WHILE CONTAINER IS RUNNING!
-Write-Host ">>> Running Test #9b (Forced adb uninstall WHILE container is actively running)..." -ForegroundColor Yellow
+# Test #9b: Forced `adb uninstall com.aegisbox.app` WHILE CONTAINER & XLORIE ARE ACTIVELY RUNNING!
+Write-Host ">>> Running Test #9b (Forced adb uninstall WHILE container & Xlorie are actively running)..." -ForegroundColor Yellow
 adb -s $Serial uninstall com.aegisbox.app | Out-Null
 Start-Sleep -Seconds 3
 
@@ -240,6 +249,7 @@ $postUninstall = Invoke-AdbRootScript @'
 set -e
 FAIL=0
 if pgrep -f libaegisd.so >/dev/null 2>&1; then echo "LEAK: libaegisd still alive"; FAIL=1; fi
+if pgrep -f libaegis_xlorie.so >/dev/null 2>&1; then echo "LEAK: libaegis_xlorie still alive"; FAIL=1; fi
 if pgrep -f libaegis_presenter.so >/dev/null 2>&1; then echo "LEAK: libaegis_presenter still alive"; FAIL=1; fi
 if pgrep -f libaegis_virgl.so >/dev/null 2>&1; then echo "LEAK: libaegis_virgl still alive"; FAIL=1; fi
 if pgrep -f aegis-init >/dev/null 2>&1; then echo "LEAK: aegis-init still alive"; FAIL=1; fi
@@ -264,9 +274,16 @@ echo "TRACELESS_UNINSTALL_100PCT_VERIFIED"
 '@
 Write-Host "  [PASS] RT8+RT9b-TracelessUninstallWhileRunning: $($postUninstall -join ' ')" -ForegroundColor Green
 
-# Test #11: Zero SELinux AVC denials attributable to AegisBox!
+# Test #11: Zero SELinux AVC denials attributable to AegisBox (check BOTH dmesg AND logcat -d)!
 $avcs = Invoke-AdbRootScript @'
-dmesg | grep 'avc: denied' | grep -iE 'aegis|rootfs\.img|delta\.img|ctrl\.sock|display\.sock|pulse\.sock|virgl\.sock|dmabuf\.sock|pty_|sudo\.sock|presenter|virgl|sysvshm|Xvfb|X11|u:r:kernel:s0.*app_data_file' || echo "ZERO_AEGIS_AVCS"
+DMESG_AVC=$(dmesg | grep 'avc: denied' | grep -iE 'aegis|rootfs\.img|delta\.img|ctrl\.sock|display\.sock|pulse\.sock|virgl\.sock|dmabuf\.sock|pty_|sudo\.sock|presenter|virgl|xlorie|aegis_xlorie|sysvshm|Xvfb|X11|u:r:kernel:s0.*app_data_file' || true)
+LOGCAT_AVC=$(logcat -d 2>/dev/null | grep 'avc: denied' | grep -iE 'aegis|rootfs\.img|delta\.img|ctrl\.sock|display\.sock|pulse\.sock|virgl\.sock|dmabuf\.sock|pty_|sudo\.sock|presenter|virgl|xlorie|aegis_xlorie|sysvshm|Xvfb|X11|u:r:kernel:s0.*app_data_file' || true)
+if [ -n "$DMESG_AVC" ] || [ -n "$LOGCAT_AVC" ]; then
+  [ -n "$DMESG_AVC" ] && echo "DMESG_AVC: $DMESG_AVC"
+  [ -n "$LOGCAT_AVC" ] && echo "LOGCAT_AVC: $LOGCAT_AVC"
+else
+  echo "ZERO_AEGIS_AVCS"
+fi
 '@
 $avcStr = ($avcs -join "`n").Trim()
 if ($avcStr -ne "ZERO_AEGIS_AVCS") {

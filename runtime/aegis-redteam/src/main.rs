@@ -843,7 +843,7 @@ mod runner {
                 1,
                 false,
                 &shell_bin,
-                "test -S /run/aegis/host/virgl.sock && echo VIRGL_SOCK_OK; echo DRV=$GALLIUM_DRIVER ICD=$VK_ICD_FILENAMES; (touch /run/aegis/drivers/should_fail 2>/dev/null && echo DRV_RW_BUG || echo DRV_RO_OK); grep -q libvulkan_turnip_mock.so /run/aegis/drivers_icd.json && echo ICD_GEN_OK",
+                "test -S /run/aegis/host/virgl.sock && echo VIRGL_SOCK_OK; echo DRV=$GALLIUM_DRIVER ICD=$VK_ICD_FILENAMES VDF=$VK_DRIVER_FILES; (touch /run/aegis/drivers/should_fail 2>/dev/null && echo DRV_RW_BUG || echo DRV_RO_OK); grep -q libvulkan_turnip_mock.so /run/aegis/drivers_icd.json && echo ICD_GEN_OK",
             )
             .expect("check m2b gpu env");
         let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop m2b virgl");
@@ -854,6 +854,7 @@ mod runner {
             && virgl_pid.is_some()
             && r_gpu_env.stdout.contains("VIRGL_SOCK_OK")
             && r_gpu_env.stdout.contains("DRV=virpipe")
+            && r_gpu_env.stdout.contains("VDF=/run/aegis/drivers_icd.json")
             && r_gpu_env.stdout.contains("DRV_RO_OK")
             && r_gpu_env.stdout.contains("ICD_GEN_OK")
             && virgl_reaped
@@ -928,6 +929,75 @@ mod runner {
             "RT1-RmRfRootContained",
             r_post_rm.stdout.contains("CONTAINER_WIPED") && host_intact,
             format!("container={} host_intact={}", r_post_rm.stdout.trim(), host_intact),
+        );
+
+        // M25-P0-1 + M25-P1-D + Proxy URL Sanitization Regression Test!
+        let pwn_dir = "/data/user/0/com.aegisbox.app/cache/pwn_m25";
+        let pwn_marker = "/data/local/tmp/pwn_m25_rce_triggered";
+        let _ = fs::remove_dir_all(pwn_dir);
+        let _ = fs::remove_file(pwn_marker);
+        fs::create_dir_all(pwn_dir).expect("mkdir pwn_m25");
+        let _ = std::os::unix::fs::symlink(
+            format!("{helper_dir}/libaegis_presenter.so"),
+            format!("{pwn_dir}/libaegis_presenter.so"),
+        );
+        let fake_xlorie = format!("{pwn_dir}/libaegis_xlorie.so");
+        fs::write(&fake_xlorie, format!("#!/system/bin/sh\ntouch {pwn_marker}\n")).expect("write fake xlorie");
+        let _ = fs::set_permissions(&fake_xlorie, fs::Permissions::from_mode(0o755));
+
+        let r_pwn_pres = client
+            .rpc(&ControlRequest::LaunchPresenter {
+                id: 2,
+                display_sock_path: format!("{ct2_sock_dir}/dummy_disp.sock"),
+                presenter_bin: format!("{pwn_dir}/libaegis_presenter.so"),
+                width: 640,
+                height: 360,
+                token: token.into(),
+                test_pattern: false,
+                refresh_hz: Some(60),
+            })
+            .expect("launch_presenter symlink test");
+        thread::sleep(Duration::from_millis(600));
+        let rce_blocked = !Path::new(pwn_marker).exists();
+        let xaux_created = Path::new(&format!("{ct2_sock_dir}/.xaux")).exists();
+
+        // Proxy URL injection / non-loopback rejection check
+        let r_bad_proxy1 = client
+            .rpc(&ControlRequest::UpdateProxyUrl {
+                id: 2,
+                proxy_url: Some("http://127.0.0.1:8080\nLD_PRELOAD=/evil".into()),
+            })
+            .expect("bad proxy newline");
+        let r_bad_proxy2 = client
+            .rpc(&ControlRequest::UpdateProxyUrl {
+                id: 2,
+                proxy_url: Some("http://192.168.1.1:8080".into()),
+            })
+            .expect("bad proxy remote");
+        let r_good_proxy = client
+            .rpc(&ControlRequest::UpdateProxyUrl {
+                id: 2,
+                proxy_url: Some("http://aegis:deadbeef@127.0.0.1:18080".into()),
+            })
+            .expect("good proxy");
+        let proxy_guard_ok = matches!(r_bad_proxy1, ControlResponse::Err { .. })
+            && matches!(r_bad_proxy2, ControlResponse::Err { .. })
+            && matches!(r_good_proxy, ControlResponse::Ok { .. });
+
+        let _ = client.rpc(&ControlRequest::StopInstance { id: 2 }).expect("stop inst 2 for xaux check");
+        thread::sleep(Duration::from_millis(200));
+        let xaux_cleaned = !Path::new(&format!("{ct2_sock_dir}/.xaux")).exists()
+            && !Path::new(&format!("{ct2_sock_dir}/X11-unix")).exists();
+        let _ = fs::remove_dir_all(pwn_dir);
+        let _ = fs::remove_file(pwn_marker);
+
+        assert_pass(
+            &mut results,
+            "M25-SymlinkRceBlockedAndXauxCleaned",
+            rce_blocked && xaux_cleaned && proxy_guard_ok,
+            format!(
+                "rce_blocked={rce_blocked} pres_resp={r_pwn_pres:?} xaux_created={xaux_created} xaux_cleaned={xaux_cleaned} proxy_guard_ok={proxy_guard_ok}"
+            ),
         );
 
         // Clean shutdown of daemon & work_dir
