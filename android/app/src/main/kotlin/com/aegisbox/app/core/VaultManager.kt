@@ -970,17 +970,51 @@ class VaultManager(private val context: Context) {
         saveOciContainers(list)
     }
 
-    /** Re-allocate a fresh sparse rootfs.img for upgrading/recreating an OCI container while keeping Named Volumes intact! */
+    /**
+     * Atomically prepare a fresh sparse `rootfs.img` for upgrading/recreating an OCI container while
+     * keeping Named Volumes intact AND backing up the old `rootfs.img` -> `rootfs.img.bak` so any
+     * formatting/layer failure restores the original working image losslessly!
+     */
     @Synchronized
-    fun reallocateOciRootfs(id: Int, sizeGb: Int): File {
+    fun beginRecreateOciRootfs(id: Int, sizeGb: Int): Pair<File, File?> {
         val instDir = File(instancesRoot, "inst_$id").apply { mkdirs() }
         val imgFile = File(instDir, "rootfs.img")
-        if (imgFile.exists()) imgFile.delete()
-        val safeGb = sizeGb.coerceIn(1, 32)
-        RandomAccessFile(imgFile, "rw").use { raf ->
-            raf.setLength(safeGb.toLong() * 1024L * 1024L * 1024L)
+        val bakFile = File(instDir, "rootfs.img.bak")
+        if (bakFile.exists()) bakFile.delete()
+        val hasBak = if (imgFile.exists()) {
+            if (!imgFile.renameTo(bakFile)) {
+                throw java.io.IOException("Failed to stage backup of existing rootfs.img before recreate")
+            }
+            true
+        } else {
+            false
         }
-        return imgFile
+        val safeGb = sizeGb.coerceIn(1, 32)
+        try {
+            RandomAccessFile(imgFile, "rw").use { raf ->
+                raf.setLength(safeGb.toLong() * 1024L * 1024L * 1024L)
+            }
+        } catch (t: Throwable) {
+            runCatching { imgFile.delete() }
+            if (hasBak) runCatching { bakFile.renameTo(imgFile) }
+            throw t
+        }
+        return imgFile to (if (hasBak) bakFile else null)
+    }
+
+    @Synchronized
+    fun commitRecreateOciRootfs(bakFile: File?) {
+        runCatching { bakFile?.delete() }
+    }
+
+    @Synchronized
+    fun rollbackRecreateOciRootfs(id: Int, bakFile: File?) {
+        val instDir = File(instancesRoot, "inst_$id")
+        val imgFile = File(instDir, "rootfs.img")
+        runCatching { imgFile.delete() }
+        if (bakFile != null && bakFile.exists()) {
+            runCatching { bakFile.renameTo(imgFile) }
+        }
     }
 
     fun listOciMirrors(): List<String> {

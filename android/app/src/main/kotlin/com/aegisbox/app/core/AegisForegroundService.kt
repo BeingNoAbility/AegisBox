@@ -275,6 +275,9 @@ class AegisForegroundService : Service() {
             for (inst in AegisRuntimeHolder.daemon.listInstances()) {
                 if (inst.state == "Stopped") continue
                 runCatching {
+                    if (inst.isOci) {
+                        AegisRuntimeHolder.vault.setOciContainerManuallyStopped(inst.id, true)
+                    }
                     AegisRuntimeHolder.daemon.stopInstance(inst.id)
                     count++
                 }
@@ -342,10 +345,10 @@ class AegisForegroundService : Service() {
             }
         }
         // Start opted-in `unless_stopped` OCI containers (Keystore unlocked post-BOOT_COMPLETED)
+        // Uses shared Fail-Closed resolveContainerEnv() so missing Keystore secrets NEVER boot passwordless!
         for (oct in ociTargets) {
             runCatching {
-                val secretMap = AegisRuntimeHolder.ociSecrets.getContainerSecrets(oct.id)
-                val mergedEnv = oct.env + secretMap.map { (k, v) -> "$k=$v" }
+                val mergedEnv = AegisRuntimeHolder.ociSecrets.resolveContainerEnv(oct)
                 val effProxy = if (oct.networkMode == "isolated_net_ns") ociAlwaysProxyUrl else proxyUrl
                 AegisRuntimeHolder.daemon.startOciContainer(
                     cfg = oct,
@@ -360,13 +363,18 @@ class AegisForegroundService : Service() {
         val totalTargets = targets.size + ociTargets.size
         updateNotification("Boot auto-start: $started/$totalTargets container(s) online")
         AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
-        // ONLY confirm boot health after 15s if at least one target actually started AND remains alive!
+        // ONLY confirm boot health after 15s if at least one healthy (non-crash-looping, 0 restarts) target remains alive!
         if (started > 0) {
             worker.schedule({
                 runCatching {
                     if (AegisRuntimeHolder.daemon.isConnected) {
                         val live = AegisRuntimeHolder.daemon.listInstances()
-                        if (live.any { it.state == "Running" || it.state == "Frozen" }) {
+                        if (live.any {
+                                (it.state == "Running" || it.state == "Frozen") &&
+                                    !it.ociCrashLoop &&
+                                    it.ociRestartCount == 0
+                            }
+                        ) {
                             AegisRuntimeHolder.vault.markBootHealthy()
                         }
                     }

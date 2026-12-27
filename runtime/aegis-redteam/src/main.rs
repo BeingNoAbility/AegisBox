@@ -2158,6 +2158,13 @@ mod runner {
                 .rpc(&ControlRequest::TrimInstance { id: 102 })
                 .expect("trim oci 102");
 
+            // First send a UDP packet to closed container port 8089 to exercise POLLERR (ECONNREFUSED)
+            // non-spin eviction in OciNetBridge before launching the echo server!
+            if let Ok(probe_cli) = UdpSocket::bind("127.0.0.1:0") {
+                let _ = probe_cli.send_to(b"POLLERR_PROBE", "127.0.0.1:18089");
+            }
+            thread::sleep(Duration::from_millis(80));
+
             // Spawn a tiny pure-Rust UDP echo listener inside container #102's CLONE_NEWNET to verify
             // OciNetBridge's bounded single-thread UDP NAT end-to-end (host 127.0.0.1:18089 <-> ct :8089)!
             let mut udp_echo_ok = false;
@@ -2196,12 +2203,34 @@ mod runner {
                 }
             }
 
+            // M45-A1-P0-1 regression: compromised UID 0 OCI container replaces /run/aegis/host/oci.log
+            // with a symlink pointing at a host canary file — aegisd MUST NOT truncate or chmod/chown canary!
+            let canary_path = format!("{work_dir}/oci_log_canary.txt");
+            fs::write(&canary_path, b"CANARY_INTACT_M45\n").expect("write oci.log canary");
+            let _ = fs::set_permissions(&canary_path, fs::Permissions::from_mode(0o600));
+            let _ = client.exec(
+                102,
+                true,
+                &shell_bin,
+                &format!("rm -f /run/aegis/host/oci.log && ln -s {canary_path} /run/aegis/host/oci.log"),
+            );
+
             // Immediate Stop -> Start reusing SAME UDP+TCP port 18089 (zero sleep, zero EADDRINUSE!)
             let _ = client.rpc(&ControlRequest::StopInstance { id: 102 });
             let r_udp_rebind = client
                 .rpc(&ControlRequest::StartInstance(m45_params))
                 .expect("udp rebind start");
             let udp_rebind_ok = matches!(r_udp_rebind, ControlResponse::Ok { .. });
+            let canary_content = fs::read_to_string(&canary_path).unwrap_or_default();
+            let canary_mode = fs::metadata(&canary_path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0);
+            let oci_log_not_symlink = fs::symlink_metadata(format!("{ct102_dir}/oci.log"))
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false);
+            let oci_log_symlink_blocked =
+                canary_content == "CANARY_INTACT_M45\n" && canary_mode == 0o600 && oci_log_not_symlink;
+            let _ = fs::remove_file(&canary_path);
             let _ = client.rpc(&ControlRequest::StopInstance { id: 102 });
 
             // 6c. --restart=on-failure exponential backoff (1s+2s+4s+8s = 15s) + 5-crash/60s CrashLoopBackOff breaker!
@@ -2251,6 +2280,7 @@ mod runner {
                 && matches!(r_oci_trim, ControlResponse::Ok { .. })
                 && udp_echo_ok
                 && udp_rebind_ok
+                && oci_log_symlink_blocked
                 && matches!(r_crash_start, ControlResponse::Ok { .. })
                 && crash_loop_tripped
                 && observed_restarts == 4;
@@ -2259,7 +2289,7 @@ mod runner {
                 "M45-UdpMultiVolRoEnvAndRestartBreaker",
                 m45_ok,
                 format!(
-                    "bad_env_blk={bad_env_rejected} udp_echo={udp_echo_ok} udp_rebind={udp_rebind_ok} trim_ok={} crash_loop={crash_loop_tripped} restarts={observed_restarts} | {}",
+                    "bad_env_blk={bad_env_rejected} udp_echo={udp_echo_ok} udp_rebind={udp_rebind_ok} log_sym_blk={oci_log_symlink_blocked} trim_ok={} crash_loop={crash_loop_tripped} restarts={observed_restarts} | {}",
                     matches!(r_oci_trim, ControlResponse::Ok { .. }),
                     r_m45_chk.stdout.trim().replace('\n', " ")
                 ),

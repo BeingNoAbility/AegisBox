@@ -750,27 +750,49 @@ fn serve_published_udp_port(
         let now = Instant::now();
 
         // 1. Drain replies from container-netns UDP sockets back to their host clients
+        //    AND handle POLLERR / POLLHUP (e.g. ICMP Port Unreachable ECONNREFUSED on connected UDP)
+        //    so a closed container UDP port NEVER causes 100% CPU poll() busy-spin!
+        let mut drop_indices: Vec<usize> = Vec::new();
         if rc > 0 {
             for (idx, sess) in sessions.iter_mut().enumerate() {
-                if (pfds[idx + 2].revents & libc::POLLIN) != 0 {
-                    loop {
+                let rev = pfds[idx + 2].revents;
+                if (rev & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+                    let mut drained = 0usize;
+                    let mut dead = (rev & (libc::POLLERR | libc::POLLHUP)) != 0;
+                    while drained < 64 {
                         match sess.ct_sock.recv(&mut buf) {
                             Ok(n) if n > 0 => {
                                 let _ = host_udp.send_to(&buf[..n], sess.client_addr);
                                 sess.last_active = now;
+                                drained += 1;
+                                dead = false;
                             }
-                            _ => break,
+                            Ok(_) => break,
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => {
+                                // recv() cleared sk_err (e.g. ECONNREFUSED); evict broken session cleanly!
+                                dead = true;
+                                break;
+                            }
                         }
+                    }
+                    if dead {
+                        drop_indices.push(idx);
                     }
                 }
             }
         }
+        for idx in drop_indices.into_iter().rev() {
+            sessions.swap_remove(idx);
+        }
 
-        // 2. Drain incoming datagrams from host clients -> container-netns UDP sessions
+        // 2. Drain incoming datagrams from host clients -> container-netns UDP sessions (bounded per poll!)
         if rc > 0 && (pfds[0].revents & libc::POLLIN) != 0 {
-            loop {
+            let mut in_burst = 0usize;
+            while in_burst < 128 && !stop.load(Ordering::Relaxed) {
                 match host_udp.recv_from(&mut buf) {
                     Ok((n, src_addr)) => {
+                        in_burst += 1;
                         if let Some(sess) = sessions.iter_mut().find(|s| s.client_addr == src_addr) {
                             let _ = sess.ct_sock.send(&buf[..n]);
                             sess.last_active = now;

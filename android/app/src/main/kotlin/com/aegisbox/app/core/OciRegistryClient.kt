@@ -140,12 +140,12 @@ class OciRegistryClient(
         }
 
         /**
-         * CVE-2020-15157 & anti-SSRF guard for `WWW-Authenticate: Bearer realm="..."`:
-         * - Always blocks loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0`, `::`),
-         *   link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), multicast, and host NIC IPs.
+         * CVE-2020-15157 & anti-SSRF guard for auth `realm` AND every HTTPS redirect hop:
+         * - Always blocks loopback (`127.0.0.0/8`, `::1`), `0.0.0.0/8`, broadcast (`255.255.255.255`),
+         *   link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), multicast, host NIC IPs,
+         *   and IPv4-mapped IPv6 equivalents (`::ffff:x.x.x.x`).
          * - Blocks RFC1918 / IPv6 ULA (`fc00::/7`) / CGNAT (`100.64.0.0/10`) UNLESS `realmHost`
-         *   exactly matches `targetRegistryHost` (prevents an external registry or mirror from
-         *   bouncing auth/SSRF onto LAN devices while permitting self-hosted LAN registries).
+         *   exactly matches `targetRegistryHost`.
          */
         private fun isDisallowedAuthRealmHost(realmHost: String, targetRegistryHost: String): Boolean {
             val cleanRealm = realmHost.trim().lowercase().trim('[', ']')
@@ -168,11 +168,44 @@ class OciRegistryClient(
                     return true
                 }
                 val raw = addr.address
-                val isPrivateRange = addr.isSiteLocalAddress ||
-                    (raw.size == 4 && (raw[0].toInt() and 0xFF) == 100 && ((raw[1].toInt() and 0xC0) == 64)) ||
-                    (raw.size == 16 && ((raw[0].toInt() and 0xFE) == 0xFC))
-                if (isPrivateRange && !sameHost) {
-                    return true
+                // Unpack IPv4-mapped IPv6 (::ffff:a.b.c.d) so mapped loopback/metadata/private IPs are caught identically!
+                val v4: ByteArray? = when {
+                    raw.size == 4 -> raw
+                    raw.size == 16 &&
+                        (0..9).all { raw[it].toInt() == 0 } &&
+                        (raw[10].toInt() and 0xFF) == 0xFF &&
+                        (raw[11].toInt() and 0xFF) == 0xFF -> raw.copyOfRange(12, 16)
+                    else -> null
+                }
+                if (v4 != null) {
+                    val b0 = v4[0].toInt() and 0xFF
+                    val b1 = v4[1].toInt() and 0xFF
+                    val b2 = v4[2].toInt() and 0xFF
+                    val b3 = v4[3].toInt() and 0xFF
+                    // Unconditionally disallowed: 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 240.0.0.0/4 (incl. 255.255.255.255)
+                    if (b0 == 0 || b0 == 127 || (b0 == 169 && b1 == 254) || b0 >= 224) {
+                        return true
+                    }
+                    val mappedV4Addr = runCatching { InetAddress.getByAddress(v4) }.getOrNull()
+                    if (mappedV4Addr != null &&
+                        runCatching { NetworkInterface.getByInetAddress(mappedV4Addr) != null }.getOrDefault(false)
+                    ) {
+                        return true
+                    }
+                    val isPrivateV4 = (b0 == 10) ||
+                        (b0 == 172 && b1 in 16..31) ||
+                        (b0 == 192 && b1 == 168) ||
+                        (b0 == 100 && (b1 and 0xC0) == 64)
+                    if (isPrivateV4 && !sameHost) {
+                        return true
+                    }
+                    // Guard unused-variable lint cleanly
+                    if (b2 < 0 || b3 < 0) return true
+                } else if (raw.size == 16) {
+                    val isUla = (raw[0].toInt() and 0xFE) == 0xFC
+                    if (isUla && !sameHost) {
+                        return true
+                    }
                 }
             }
             return false
@@ -208,34 +241,45 @@ class OciRegistryClient(
         else -> "arm64"
     }
 
+    private data class HttpsOpenResult(
+        val conn: HttpURLConnection,
+        val sameOrigin: Boolean,
+    )
+
     /**
-     * Open an HTTPS URL following up to [MAX_REDIRECTS] redirects while enforcing CVE-2020-15157:
+     * Open an HTTPS URL following up to [MAX_REDIRECTS] redirects while enforcing CVE-2020-15157 & anti-SSRF:
      * - `Authorization: Basic` is sent ONLY on `hop == 0` (exact `(origHost, origPort)`, NEVER across redirects).
      * - `Authorization: Bearer` is stripped on any cross-host or cross-port redirect (S3/R2 blob URLs).
-     * - Every redirect hop must remain strictly HTTPS.
+     * - Every redirect hop must remain strictly HTTPS, have zero `userInfo`, and pass `isDisallowedAuthRealmHost()`.
+     * - Returns `sameOrigin` so callers NEVER answer a `401 WWW-Authenticate` challenge from a redirected host!
      */
     private fun openHttpsWithAuth(
         urlStr: String,
+        targetRegistryHost: String,
         bearerToken: String?,
         accept: String? = null,
         basicAuth: Pair<String, String>? = null,
         connectTimeoutMs: Int = 20_000,
-    ): HttpURLConnection {
+        allowRedirects: Boolean = true,
+    ): HttpsOpenResult {
         var currentUrl = URL(urlStr)
         if (!currentUrl.protocol.equals("https", ignoreCase = true)) {
             throw SecurityException("Only HTTPS OCI registries are permitted: $urlStr")
+        }
+        if (currentUrl.userInfo != null) {
+            throw SecurityException("Refusing URL with embedded userInfo: $urlStr")
         }
         val origHost = currentUrl.host.lowercase()
         val origPort = effectivePort(currentUrl)
 
         for (hop in 0..MAX_REDIRECTS) {
+            val sameOrigin = currentUrl.host.lowercase() == origHost && effectivePort(currentUrl) == origPort
             val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
                 connectTimeout = connectTimeoutMs
                 readTimeout = 60_000
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "AegisBox-OCI/1.1.1")
                 if (accept != null) setRequestProperty("Accept", accept)
-                val sameOrigin = currentUrl.host.lowercase() == origHost && effectivePort(currentUrl) == origPort
                 if (hop == 0 && basicAuth != null && sameOrigin) {
                     val encoded = Base64.encodeToString(
                         "${basicAuth.first}:${basicAuth.second}".toByteArray(Charsets.UTF_8),
@@ -250,15 +294,24 @@ class OciRegistryClient(
             if (code in listOf(301, 302, 303, 307, 308)) {
                 val loc = conn.getHeaderField("Location")
                 conn.disconnect()
+                if (!allowRedirects) {
+                    throw SecurityException("Refusing redirect (HTTP $code) on auth/restricted endpoint")
+                }
                 if (loc.isNullOrBlank()) throw IllegalStateException("Redirect HTTP $code missing Location")
                 val nextUrl = URL(currentUrl, loc)
                 if (!nextUrl.protocol.equals("https", ignoreCase = true)) {
                     throw SecurityException("Refusing downgrade to non-HTTPS redirect: $nextUrl")
                 }
+                if (nextUrl.userInfo != null) {
+                    throw SecurityException("Refusing redirect with embedded userInfo")
+                }
+                if (isDisallowedAuthRealmHost(nextUrl.host, targetRegistryHost)) {
+                    throw SecurityException("Blocked SSRF/disallowed redirect host: ${nextUrl.host}")
+                }
                 currentUrl = nextUrl
                 continue
             }
-            return conn
+            return HttpsOpenResult(conn = conn, sameOrigin = sameOrigin)
         }
         throw IllegalStateException("Too many redirects fetching $urlStr")
     }
@@ -280,6 +333,9 @@ class OciRegistryClient(
         if (!realmUrl.protocol.equals("https", ignoreCase = true)) {
             throw SecurityException("Refusing non-HTTPS auth realm: $realm")
         }
+        if (realmUrl.userInfo != null) {
+            throw SecurityException("Refusing auth realm with embedded userInfo")
+        }
         if (isDisallowedAuthRealmHost(realmUrl.host, targetRegistryHost)) {
             throw SecurityException("Blocked disallowed/SSRF auth realm host: ${realmUrl.host}")
         }
@@ -288,13 +344,17 @@ class OciRegistryClient(
             params["scope"]?.let { add("scope=${URLEncoder.encode(it, "UTF-8")}") }
         }.joinToString("&")
         val authUrl = if (qs.isEmpty()) realm else if (realm.contains('?')) "$realm&$qs" else "$realm?$qs"
-        val conn = openHttpsWithAuth(
+        // Strictly disable redirects on Bearer token endpoint (anti-SSRF + CVE-2020-15157!)
+        val res = openHttpsWithAuth(
             urlStr = authUrl,
+            targetRegistryHost = targetRegistryHost,
             bearerToken = null,
             accept = "application/json",
             basicAuth = basicCreds,
             connectTimeoutMs = connectTimeoutMs,
+            allowRedirects = false,
         )
+        val conn = res.conn
         try {
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("Registry token auth failed: HTTP ${conn.responseCode}")
@@ -317,21 +377,26 @@ class OciRegistryClient(
     ): JSONObject {
         val url = "https://${parsed.registry}/v2/${parsed.repository}/manifests/$refOrDigest"
         val (regHost, _) = registryHostAndPort(parsed.registry)
-        var conn = openHttpsWithAuth(url, tokenHolder.firstOrNull(), ACCEPT_MANIFESTS, null, connectTimeoutMs)
-        if (conn.responseCode == 401) {
-            val wwwAuth = conn.getHeaderField("WWW-Authenticate")
-                ?: conn.getHeaderField("www-authenticate")
+        var res = openHttpsWithAuth(url, regHost, tokenHolder.firstOrNull(), ACCEPT_MANIFESTS, null, connectTimeoutMs)
+        if (res.conn.responseCode == 401) {
+            if (!res.sameOrigin) {
+                val redirHost = res.conn.url.host
+                res.conn.disconnect()
+                throw SecurityException("CVE-2020-15157 guard: refusing 401 auth challenge from cross-origin redirect host '$redirHost'")
+            }
+            val wwwAuth = res.conn.getHeaderField("WWW-Authenticate")
+                ?: res.conn.getHeaderField("www-authenticate")
                 ?: ""
-            conn.disconnect()
-            conn = when {
+            res.conn.disconnect()
+            res = when {
                 wwwAuth.startsWith("Bearer ", ignoreCase = true) -> {
                     val newTok = fetchBearerToken(wwwAuth, regHost, basicCreds, connectTimeoutMs)
                     tokenHolder.clear()
                     tokenHolder.add(newTok)
-                    openHttpsWithAuth(url, newTok, ACCEPT_MANIFESTS, null, connectTimeoutMs)
+                    openHttpsWithAuth(url, regHost, newTok, ACCEPT_MANIFESTS, null, connectTimeoutMs)
                 }
                 wwwAuth.startsWith("Basic ", ignoreCase = true) && basicCreds != null -> {
-                    openHttpsWithAuth(url, null, ACCEPT_MANIFESTS, basicCreds, connectTimeoutMs)
+                    openHttpsWithAuth(url, regHost, null, ACCEPT_MANIFESTS, basicCreds, connectTimeoutMs)
                 }
                 else -> throw IllegalStateException(
                     if (basicCreds == null && wwwAuth.startsWith("Basic ", ignoreCase = true))
@@ -340,9 +405,12 @@ class OciRegistryClient(
                 )
             }
         }
+        val conn = res.conn
         try {
             if (conn.responseCode !in 200..299) {
-                val errBody = runCatching { conn.errorStream?.bufferedReader()?.readText()?.take(200) }.getOrNull().orEmpty()
+                val errBody = runCatching {
+                    conn.errorStream?.use { readBoundedUtf8(it, 4096) }?.take(200)
+                }.getOrNull().orEmpty()
                 throw IllegalStateException("Manifest fetch failed (HTTP ${conn.responseCode}): $errBody")
             }
             val text = conn.inputStream.use { readBoundedUtf8(it) }
@@ -390,25 +458,31 @@ class OciRegistryClient(
 
         val url = "https://${parsed.registry}/v2/${parsed.repository}/blobs/sha256:$hex"
         val (regHost, _) = registryHostAndPort(parsed.registry)
-        var conn = openHttpsWithAuth(url, tokenHolder.firstOrNull(), null, null, connectTimeoutMs)
-        if (conn.responseCode == 401) {
-            val wwwAuth = conn.getHeaderField("WWW-Authenticate")
-                ?: conn.getHeaderField("www-authenticate")
+        var res = openHttpsWithAuth(url, regHost, tokenHolder.firstOrNull(), null, null, connectTimeoutMs)
+        if (res.conn.responseCode == 401) {
+            if (!res.sameOrigin) {
+                val redirHost = res.conn.url.host
+                res.conn.disconnect()
+                throw SecurityException("CVE-2020-15157 guard: refusing 401 auth challenge from cross-origin blob redirect host '$redirHost'")
+            }
+            val wwwAuth = res.conn.getHeaderField("WWW-Authenticate")
+                ?: res.conn.getHeaderField("www-authenticate")
                 ?: ""
-            conn.disconnect()
-            conn = when {
+            res.conn.disconnect()
+            res = when {
                 wwwAuth.startsWith("Bearer ", ignoreCase = true) -> {
                     val newTok = fetchBearerToken(wwwAuth, regHost, basicCreds, connectTimeoutMs)
                     tokenHolder.clear()
                     tokenHolder.add(newTok)
-                    openHttpsWithAuth(url, newTok, null, null, connectTimeoutMs)
+                    openHttpsWithAuth(url, regHost, newTok, null, null, connectTimeoutMs)
                 }
                 wwwAuth.startsWith("Basic ", ignoreCase = true) && basicCreds != null -> {
-                    openHttpsWithAuth(url, null, null, basicCreds, connectTimeoutMs)
+                    openHttpsWithAuth(url, regHost, null, null, basicCreds, connectTimeoutMs)
                 }
                 else -> throw IllegalStateException("Registry requires unsupported auth scheme for blob: $wwwAuth")
             }
         }
+        val conn = res.conn
 
         val tmpFile = File(vault.ociBlobsDir, "$hex.part")
         try {

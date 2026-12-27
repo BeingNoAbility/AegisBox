@@ -58,7 +58,7 @@ const OCI_CRASH_LOOP_MAX_CRASHES: usize = 5;
 const OCI_SHORT_RUN_SECS: u64 = 15;
 
 /// Volatile-overwrite every byte of a secret string in RAM before drop (`PR_SET_DUMPABLE=0` defense-in-depth).
-fn zeroize_string(s: &mut String) {
+pub(crate) fn zeroize_string(s: &mut String) {
     // SAFETY: Overwriting UTF-8 bytes with 0x00 leaves valid UTF-8 (all NULs) before clear().
     let bytes = unsafe { s.as_bytes_mut() };
     for b in bytes.iter_mut() {
@@ -68,7 +68,7 @@ fn zeroize_string(s: &mut String) {
     s.clear();
 }
 
-fn zeroize_start_params(params: &mut StartInstanceParams) {
+pub(crate) fn zeroize_start_params(params: &mut StartInstanceParams) {
     if let Some(ref mut s) = params.audio_token {
         zeroize_string(s);
     }
@@ -162,6 +162,18 @@ struct PreparedExec {
     c_args: Vec<CString>,
     c_envs: Vec<CString>,
     candidates: Vec<CString>,
+}
+
+impl Drop for PreparedExec {
+    fn drop(&mut self) {
+        for cs in self.c_envs.drain(..) {
+            let mut bytes = cs.into_bytes_with_nul();
+            for b in &mut bytes {
+                unsafe { std::ptr::write_volatile(b, 0u8); }
+            }
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        }
+    }
 }
 
 fn prepare_exec(
@@ -395,6 +407,8 @@ pub struct ContainerRuntime {
     exited_oci_codes: Mutex<HashMap<u32, ExitedOciRecord>>,
     /// Active backoff sleepers for OCI `--restart` so `stop_instance` / `stop_all` cancel immediately.
     pending_restarts: Mutex<HashMap<u32, Arc<AtomicBool>>>,
+    /// Set to `true` on daemon shutdown/uninstall so racing `--restart` threads NEVER revive a container!
+    shutting_down: AtomicBool,
     /// Single-writer / single-mount Named Volume locks (`canonical_path -> (owner_inst_id, owner_gen, flock File)`).
     pub mounted_volumes: Mutex<HashMap<PathBuf, (u32, u64, fs::File)>>,
 }
@@ -423,6 +437,7 @@ impl ContainerRuntime {
             instances: Mutex::new(HashMap::new()),
             exited_oci_codes: Mutex::new(HashMap::new()),
             pending_restarts: Mutex::new(HashMap::new()),
+            shutting_down: AtomicBool::new(false),
             mounted_volumes: Mutex::new(HashMap::new()),
         }
     }
@@ -795,15 +810,16 @@ impl ContainerRuntime {
         if let Some(flag) = self.pending_restarts.lock().unwrap().remove(&params.id) {
             flag.store(true, Ordering::SeqCst);
         }
-        self.start_instance_with_restart(params, OciRestartTracker::default())
+        self.start_instance_with_restart(params, OciRestartTracker::default(), None)
     }
 
     fn start_instance_with_restart(
         self: &Arc<Self>,
         mut params: StartInstanceParams,
         restart_tracker: OciRestartTracker,
+        pending_cancel: Option<Arc<AtomicBool>>,
     ) -> Result<InstanceSummary, String> {
-        let res = self.start_instance_inner(&mut params, restart_tracker);
+        let res = self.start_instance_inner(&mut params, restart_tracker, pending_cancel);
         zeroize_start_params(&mut params);
         res
     }
@@ -812,9 +828,31 @@ impl ContainerRuntime {
         self: &Arc<Self>,
         params: &mut StartInstanceParams,
         restart_tracker: OciRestartTracker,
+        pending_cancel: Option<Arc<AtomicBool>>,
     ) -> Result<InstanceSummary, String> {
         let lc_mu = self.lifecycle_mutex(params.id);
         let _lc_guard = lc_mu.lock().unwrap();
+
+        // Race-free shutdown & restart-cancellation check strictly UNDER lifecycle lock!
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("daemon is shutting down".into());
+        }
+        if let Some(ref cf) = pending_cancel {
+            {
+                let mut pr = self.pending_restarts.lock().unwrap();
+                if pr.get(&params.id).map(|f| Arc::ptr_eq(f, cf)).unwrap_or(false) {
+                    pr.remove(&params.id);
+                }
+            }
+            if cf.load(Ordering::SeqCst) {
+                return Err("automatic restart cancelled".into());
+            }
+        } else {
+            // External start_instance: cancel any stale sleeper that raced before we grabbed _lc_guard
+            if let Some(flag) = self.pending_restarts.lock().unwrap().remove(&params.id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
 
         {
             let guard = self.instances.lock().unwrap();
@@ -822,7 +860,6 @@ impl ContainerRuntime {
                 return Err(format!("instance {} is already running", params.id));
             }
         }
-        self.exited_oci_codes.lock().unwrap().remove(&params.id);
         let inst_gen = self.next_inst_gen.fetch_add(1, Ordering::Relaxed);
 
         check_host_data_reserve()?;
@@ -926,24 +963,49 @@ impl ContainerRuntime {
             oci_uid_range = Some((uid_base, uid_max));
 
             // Pre-create App-readable oci.log inside ct_<id>/ with native App UID + app_data_file MCS label!
-            // On automatic `--restart` (restart_count > 0), preserve existing log inode so crash history remains visible!
+            // Hardened against container symlink attack (`M45-A1-P0-1`):
+            // - Never use Path::exists() or path-based chown/chmod (all follow symlinks!).
+            // - Inspect via symlink_metadata; unlink any symlink or non-regular file;
+            // - Open strictly with O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, verify S_ISREG via fstat,
+            //   and operate strictly on the verified FD (`ftruncate`, `fchown`, `fchmod`)!
             let oci_log_host = format!("{}/oci.log", params.host_socket_dir);
-            if restart_tracker.restart_count == 0 || !Path::new(&oci_log_host).exists() {
-                if Path::new(&oci_log_host).exists() {
-                    if let Ok(f) = fs::OpenOptions::new().write(true).open(&oci_log_host) {
-                        let _ = f.set_len(0);
-                    }
-                } else {
-                    let _ = fs::write(&oci_log_host, b"");
+            if let Ok(md) = fs::symlink_metadata(&oci_log_host) {
+                if !md.file_type().is_file() {
+                    let _ = fs::remove_file(&oci_log_host);
                 }
-                if let Ok(lc) = CString::new(oci_log_host.as_str()) {
-                    unsafe {
-                        let _ = libc::chown(lc.as_ptr(), self.expected_app_uid, self.expected_app_uid);
-                        let _ = libc::chmod(lc.as_ptr(), 0o666);
-                    }
-                }
-                restore_parent_selinux_context(&oci_log_host);
             }
+            let lc = CString::new(oci_log_host.as_str())
+                .map_err(|_| "invalid oci.log path".to_string())?;
+            let log_fd = unsafe {
+                libc::open(
+                    lc.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o666,
+                )
+            };
+            if log_fd < 0 {
+                return Err(format!(
+                    "open oci.log (O_NOFOLLOW) refused: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let is_reg = unsafe { libc::fstat(log_fd, &mut st) } == 0
+                && (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+            if !is_reg {
+                unsafe { libc::close(log_fd); }
+                return Err("oci.log is not a regular file (symlink/special rejected)".into());
+            }
+            // On fresh manual start (restart_count == 0), truncate log; preserve across auto-restarts!
+            if restart_tracker.restart_count == 0 {
+                unsafe { let _ = libc::ftruncate(log_fd, 0); }
+            }
+            unsafe {
+                let _ = libc::fchown(log_fd, self.expected_app_uid, self.expected_app_uid);
+                let _ = libc::fchmod(log_fd, 0o666);
+                libc::close(log_fd);
+            }
+            restore_parent_selinux_context(&oci_log_host);
         }
 
         // Re-validate canonical helper_bin_dir & libaegis_virgl.so right before execution (zero TOCTOU!)
@@ -1580,6 +1642,7 @@ impl ContainerRuntime {
         let summary_power = params.power_profile;
 
         {
+            self.exited_oci_codes.lock().unwrap().remove(&summary_id);
             let mut guard = self.instances.lock().unwrap();
             guard.insert(summary_id, inst);
         }
@@ -1769,25 +1832,37 @@ impl ContainerRuntime {
                     if let Some((delay_secs, mut saved_params, cflag)) = pending_restart {
                         let ticks = delay_secs * 10;
                         for _ in 0..ticks {
-                            if cflag.load(Ordering::SeqCst) {
+                            if cflag.load(Ordering::SeqCst)
+                                || rt_reap.shutting_down.load(Ordering::SeqCst)
+                            {
                                 break;
                             }
                             thread::sleep(Duration::from_millis(100));
                         }
+                        if cflag.load(Ordering::SeqCst)
+                            || rt_reap.shutting_down.load(Ordering::SeqCst)
                         {
                             let mut pr = rt_reap.pending_restarts.lock().unwrap();
                             if pr.get(&inst_id).map(|f| Arc::ptr_eq(f, &cflag)).unwrap_or(false) {
                                 pr.remove(&inst_id);
                             }
-                        }
-                        if cflag.load(Ordering::SeqCst) {
                             zeroize_start_params(&mut saved_params);
                             return;
                         }
-                        let restart_res =
-                            rt_reap.start_instance_with_restart(*saved_params, tracker);
-                        if restart_res.is_err() {
-                            if let Some(rec) = rt_reap.exited_oci_codes.lock().unwrap().get_mut(&inst_id) {
+                        // Keep `cflag` inside `pending_restarts` until `start_instance_inner` acquires
+                        // `_lc_guard` and re-checks `cflag` + `shutting_down` (zero TOCTOU race!).
+                        let restart_res = rt_reap.start_instance_with_restart(
+                            *saved_params,
+                            tracker,
+                            Some(Arc::clone(&cflag)),
+                        );
+                        if restart_res.is_err()
+                            && !cflag.load(Ordering::SeqCst)
+                            && !rt_reap.shutting_down.load(Ordering::SeqCst)
+                        {
+                            if let Some(rec) =
+                                rt_reap.exited_oci_codes.lock().unwrap().get_mut(&inst_id)
+                            {
                                 rec.crash_loop = true;
                             }
                         }
@@ -1833,6 +1908,10 @@ impl ContainerRuntime {
         let lc_mu = self.lifecycle_mutex(id);
         let _lc_guard = lc_mu.lock().unwrap();
 
+        // Re-cancel under lifecycle lock so no racing reap-oci sleeper can slip through!
+        if let Some(flag) = self.pending_restarts.lock().unwrap().remove(&id) {
+            flag.store(true, Ordering::SeqCst);
+        }
         self.exited_oci_codes.lock().unwrap().remove(&id);
         let removed = {
             let mut guard = self.instances.lock().unwrap();
@@ -2255,6 +2334,9 @@ impl ContainerRuntime {
                 .get_mut(&id)
                 .ok_or_else(|| format!("instance {id} is not running"))?;
             inst.power_profile = profile;
+            if let Some(ref mut rp) = inst.oci_restart_params {
+                rp.power_profile = profile;
+            }
         }
         self.cgroups.apply_power_profile(id, profile)
     }
@@ -2271,7 +2353,8 @@ impl ContainerRuntime {
     }
 
     pub fn stop_all(&self, graceful_ms: u64) {
-        // Cancel ALL pending automatic restarts first so none fire during shutdown/uninstall!
+        // Flip global shutdown flag FIRST and cancel ALL live & pending restarts so none can revive!
+        self.shutting_down.store(true, Ordering::SeqCst);
         {
             let mut pr = self.pending_restarts.lock().unwrap();
             for (_, flag) in pr.drain() {
@@ -2280,6 +2363,9 @@ impl ContainerRuntime {
         }
         let ids: Vec<u32> = {
             let guard = self.instances.lock().unwrap();
+            for inst in guard.values() {
+                inst.cancel_restart.store(true, Ordering::SeqCst);
+            }
             guard.keys().copied().collect()
         };
         for id in ids {

@@ -96,7 +96,10 @@ fn serve_connection(
                 if trimmed.is_empty() {
                     continue;
                 }
-                let req: ControlRequest = match serde_json::from_str(trimmed) {
+                let req_res: Result<ControlRequest, _> = serde_json::from_str(trimmed);
+                // Zeroize raw JSON line immediately (may contain Keystore OCI secret `-e` values!)
+                crate::container::zeroize_string(&mut line);
+                let req: ControlRequest = match req_res {
                     Ok(r) => r,
                     Err(e) => {
                         let _ = send_resp(
@@ -246,6 +249,7 @@ pub fn handle_request(
                     params.helper_bin_dir = canon_dir.to_string_lossy().into_owned();
                 }
                 Err(e) => {
+                    crate::container::zeroize_start_params(&mut params);
                     return ControlResponse::Err {
                         code: "INVALID_HELPER_DIR".into(),
                         message: e,

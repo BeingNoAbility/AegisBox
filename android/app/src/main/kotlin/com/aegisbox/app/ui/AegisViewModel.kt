@@ -1429,23 +1429,13 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         return proxy.httpProxyUrl().takeIf { it.isNotBlank() }
     }
 
-    private fun mergeOciEnvWithSecrets(cfg: OciContainerConfig): List<String> {
-        val secretMap = AegisRuntimeHolder.ociSecrets.getContainerSecrets(cfg.id)
-        val missingSecrets = cfg.secretEnvKeys.filter { it !in secretMap }
-        if (missingSecrets.isNotEmpty()) {
-            throw IllegalStateException(
-                "Missing Keystore secret(s) for '${cfg.name}': ${missingSecrets.joinToString(", ")} (re-enter in Edit)"
-            )
-        }
-        val plainFiltered = cfg.env.filterNot { entry ->
-            val k = entry.substringBefore('=')
-            k in secretMap
-        }
-        return plainFiltered + secretMap.map { (k, v) -> "$k=$v" }
-    }
+    private fun mergeOciEnvWithSecrets(cfg: OciContainerConfig): List<String> =
+        AegisRuntimeHolder.ociSecrets.resolveContainerEnv(cfg)
 
-    fun getOciContainerSecrets(containerId: Int): Map<String, String> =
-        runCatching { AegisRuntimeHolder.ociSecrets.getContainerSecrets(containerId) }.getOrDefault(emptyMap())
+    suspend fun loadOciContainerSecretsResult(containerId: Int): Result<Map<String, String>> =
+        withContext(Dispatchers.IO) {
+            runCatching { AegisRuntimeHolder.ociSecrets.getContainerSecrets(containerId) }
+        }
 
     fun saveOciMirrors(mirrors: List<String>) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -1690,8 +1680,13 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 AegisRuntimeHolder.vault.updateOciContainerConfig(cleanCfg)
                 if (restartNow && AegisRuntimeHolder.daemon.isConnected) {
                     if (_state.value.activePtyInstanceId == cleanCfg.id) closePty()
-                    runCatching { AegisRuntimeHolder.daemon.stopInstance(cleanCfg.id) }
-                    AegisRuntimeHolder.vault.setOciContainerManuallyStopped(cleanCfg.id, false)
+                    if (_state.value.liveStatuses[cleanCfg.id]?.state != null &&
+                        _state.value.liveStatuses[cleanCfg.id]?.state != "Stopped"
+                    ) {
+                        AegisRuntimeHolder.daemon.stopInstance(cleanCfg.id)
+                    } else {
+                        runCatching { AegisRuntimeHolder.daemon.stopInstance(cleanCfg.id) }
+                    }
                     val proxyUrl = if (cleanCfg.networkMode == "isolated_net_ns") ensureOciEgressProxyUrl() else effectiveProxyUrl()
                     val resolvedEnv = mergeOciEnvWithSecrets(cleanCfg)
                     AegisRuntimeHolder.daemon.startOciContainer(
@@ -1701,6 +1696,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                         vaultMgr = AegisRuntimeHolder.vault,
                         resolvedEnv = resolvedEnv,
                     )
+                    // Only clear manuallyStopped AFTER daemon start succeeds!
+                    AegisRuntimeHolder.vault.setOciContainerManuallyStopped(cleanCfg.id, false)
                     _state.update { it.copy(statusBanner = "Updated & restarted '${cleanCfg.name}' (rootfs & volumes preserved)") }
                     refreshDaemonState()
                 } else {
@@ -1716,6 +1713,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun recreateOciContainerRootfs(
         cfg: OciContainerConfig,
         newImage: OciImageRecord,
+        keepCustomCmd: Boolean = false,
         restartAfter: Boolean = true,
     ) {
         if (!AegisRuntimeHolder.daemon.isConnected) {
@@ -1729,10 +1727,11 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     statusBanner = "Recreating rootfs of '${cfg.name}' from ${newImage.reference} (keeping Named Volumes)..."
                 )
             }
+            val vault = AegisRuntimeHolder.vault
+            var backupFile: File? = null
+            var rootfsStaged = false
             try {
-                if (_state.value.activePtyInstanceId == cfg.id) closePty()
-                runCatching { AegisRuntimeHolder.daemon.stopInstance(cfg.id) }
-                val vault = AegisRuntimeHolder.vault
+                // 1. Validate all cached layer blobs exist BEFORE touching running container or rootfs.img!
                 val layerPairs = newImage.layerDigests.map { dig ->
                     val blobFile = vault.ociBlobFile(dig)
                     if (!blobFile.exists()) {
@@ -1740,11 +1739,35 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     dig to blobFile.absolutePath
                 }
-                vault.reallocateOciRootfs(cfg.id, cfg.sizeGb)
+                // 2. Fail-closed stop: NEVER delete or replace rootfs.img if stopInstance fails!
+                if (_state.value.activePtyInstanceId == cfg.id) closePty()
+                AegisRuntimeHolder.daemon.stopInstance(cfg.id)
+
+                // 3. Stage old rootfs.img -> rootfs.img.bak so any format/layer failure restores cleanly!
+                val (_, bak) = vault.beginRecreateOciRootfs(cfg.id, cfg.sizeGb)
+                backupFile = bak
+                rootfsStaged = true
+
                 AegisRuntimeHolder.daemon.formatExt4(cfg.imagePath, cfg.name)
                 AegisRuntimeHolder.daemon.applyOciLayers(cfg.imagePath, layerPairs, cfg.id, cfg.ociUidBase)
-                val updated = cfg.copy(imageRef = newImage.reference, manuallyStopped = !restartAfter)
+                vault.commitRecreateOciRootfs(backupFile)
+                backupFile = null
+                rootfsStaged = false
+
+                // 4. Refresh imageRef + image entrypoint/cmd/workingDir/user unless user explicitly chose to keep custom cmd
+                val updated = if (keepCustomCmd) {
+                    cfg.copy(imageRef = newImage.reference)
+                } else {
+                    cfg.copy(
+                        imageRef = newImage.reference,
+                        entrypoint = newImage.entrypoint,
+                        cmd = newImage.cmd,
+                        workingDir = newImage.workingDir,
+                        user = newImage.user,
+                    )
+                }
                 vault.updateOciContainerConfig(updated)
+
                 if (restartAfter) {
                     val proxyUrl = if (updated.networkMode == "isolated_net_ns") ensureOciEgressProxyUrl() else effectiveProxyUrl()
                     val resolvedEnv = mergeOciEnvWithSecrets(updated)
@@ -1755,18 +1778,24 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                         vaultMgr = vault,
                         resolvedEnv = resolvedEnv,
                     )
+                    vault.setOciContainerManuallyStopped(updated.id, false)
                     _state.update {
                         it.copy(statusBanner = "Upgraded '${updated.name}' -> ${newImage.reference} (Named Volumes preserved!)")
                     }
                     refreshDaemonState()
                 } else {
+                    vault.setOciContainerManuallyStopped(updated.id, true)
                     refreshConfigs()
                     _state.update {
                         it.copy(busy = false, statusBanner = "Recreated rootfs for '${updated.name}' (${newImage.reference})")
                     }
                 }
             } catch (e: Exception) {
-                _state.update { it.copy(busy = false, statusBanner = "OCI recreate failed: ${e.message}") }
+                if (rootfsStaged) {
+                    vault.rollbackRecreateOciRootfs(cfg.id, backupFile)
+                }
+                refreshDaemonState()
+                _state.update { it.copy(busy = false, statusBanner = "OCI recreate failed (original rootfs preserved): ${e.message}") }
             }
         }
     }
@@ -1782,9 +1811,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 // Stop live running/frozen record if present in daemon before clean restart
                 val prev = _state.value.liveStatuses[cfg.id]
                 if (prev != null && prev.state != "Stopped") {
-                    runCatching { AegisRuntimeHolder.daemon.stopInstance(cfg.id) }
+                    AegisRuntimeHolder.daemon.stopInstance(cfg.id)
                 }
-                AegisRuntimeHolder.vault.setOciContainerManuallyStopped(cfg.id, false)
                 val proxyUrl = if (cfg.networkMode == "isolated_net_ns") ensureOciEgressProxyUrl() else effectiveProxyUrl()
                 val resolvedEnv = mergeOciEnvWithSecrets(cfg)
                 AegisRuntimeHolder.daemon.startOciContainer(
@@ -1794,6 +1822,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     vaultMgr = AegisRuntimeHolder.vault,
                     resolvedEnv = resolvedEnv,
                 )
+                // Only clear manuallyStopped AFTER daemon start succeeds!
+                AegisRuntimeHolder.vault.setOciContainerManuallyStopped(cfg.id, false)
                 _state.update { it.copy(statusBanner = "OCI container '${cfg.name}' started") }
                 refreshDaemonState()
             } catch (e: Exception) {

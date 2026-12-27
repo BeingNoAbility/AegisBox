@@ -94,6 +94,7 @@ import com.aegisbox.app.core.OciVolumeMountConfig
 import com.aegisbox.app.core.RegistryCredSummary
 import com.aegisbox.app.core.VaultManager
 import kotlinx.coroutines.delay
+import java.security.SecureRandom
 
 private val BgDark = Color(0xFF0B0F14)
 private val CardDark = Color(0xFF131A24)
@@ -223,6 +224,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
             image = targetImg,
             existing = null,
             existingSecrets = emptyMap(),
+            secretsLoadError = null,
             volumes = state.ociVolumes,
             allImages = state.ociImages,
             daemonConnected = state.daemonConnected,
@@ -248,30 +250,37 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                 )
             },
             onSaveEdit = { _, _, _ -> },
-            onRecreateRootfs = { _, _ -> },
+            onRecreateRootfs = { _, _, _ -> },
         )
     }
 
     editOciContainerTarget?.let { targetCt ->
-        val loadedSecrets = remember(targetCt.id) { vm.getOciContainerSecrets(targetCt.id) }
-        OciContainerFormDialog(
-            image = null,
-            existing = targetCt,
-            existingSecrets = loadedSecrets,
-            volumes = state.ociVolumes,
-            allImages = state.ociImages,
-            daemonConnected = state.daemonConnected,
-            onDismiss = { editOciContainerTarget = null },
-            onCreateAndRun = { },
-            onSaveEdit = { updated, secretEnv, restartNow ->
-                editOciContainerTarget = null
-                vm.updateOciContainer(updated, secretEnv, restartNow)
-            },
-            onRecreateRootfs = { cfg, newImg ->
-                editOciContainerTarget = null
-                vm.recreateOciContainerRootfs(cfg, newImg, restartAfter = true)
-            },
-        )
+        var secretsResult by remember(targetCt.id) { mutableStateOf<Result<Map<String, String>>?>(null) }
+        LaunchedEffect(targetCt.id) {
+            secretsResult = vm.loadOciContainerSecretsResult(targetCt.id)
+        }
+        val res = secretsResult
+        if (res != null) {
+            OciContainerFormDialog(
+                image = null,
+                existing = targetCt,
+                existingSecrets = res.getOrDefault(emptyMap()),
+                secretsLoadError = res.exceptionOrNull()?.message,
+                volumes = state.ociVolumes,
+                allImages = state.ociImages,
+                daemonConnected = state.daemonConnected,
+                onDismiss = { editOciContainerTarget = null },
+                onCreateAndRun = { },
+                onSaveEdit = { updated, secretEnv, restartNow ->
+                    editOciContainerTarget = null
+                    vm.updateOciContainer(updated, secretEnv, restartNow)
+                },
+                onRecreateRootfs = { cfg, newImg, keepCmd ->
+                    editOciContainerTarget = null
+                    vm.recreateOciContainerRootfs(cfg, newImg, keepCustomCmd = keepCmd, restartAfter = true)
+                },
+            )
+        }
     }
 
     state.ociLogContainerId?.let { logId ->
@@ -1856,6 +1865,8 @@ private fun OciTab(
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
+                            val backingOff = !running && !crashLoop && live != null &&
+                                ct.restartPolicy != "no" && live.ociRestartCount > 0
                             if (!running) {
                                 Button(
                                     onClick = { onStartContainer(ct) },
@@ -1863,6 +1874,11 @@ private fun OciTab(
                                     colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
                                 ) {
                                     Text("Start", fontWeight = FontWeight.Bold)
+                                }
+                                if (backingOff) {
+                                    OutlinedButton(onClick = { onStopContainer(ct.id) }) {
+                                        Text("Cancel Restart", color = Amber)
+                                    }
                                 }
                             } else {
                                 OutlinedButton(onClick = { onStopContainer(ct.id) }) {
@@ -2149,6 +2165,7 @@ private fun OciRegistrySettingsDialog(
 ) {
     var mirrorList by remember(mirrors) { mutableStateOf(mirrors) }
     var mirrorInput by remember { mutableStateOf("") }
+    var mirrorError by remember { mutableStateOf<String?>(null) }
     var credHost by remember { mutableStateOf("") }
     var credUser by remember { mutableStateOf("") }
     var credPass by remember { mutableStateOf("") }
@@ -2214,7 +2231,10 @@ private fun OciRegistrySettingsDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = mirrorInput,
-                        onValueChange = { mirrorInput = it },
+                        onValueChange = {
+                            mirrorInput = it
+                            mirrorError = null
+                        },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                         label = { Text("Add mirror host", fontSize = 11.sp) },
@@ -2222,11 +2242,24 @@ private fun OciRegistrySettingsDialog(
                     )
                     Button(
                         onClick = {
-                            val clean = mirrorInput.trim().removePrefix("https://").removePrefix("http://").trimEnd('/')
-                            if (clean.isNotEmpty() && clean !in mirrorList) {
+                            val clean = mirrorInput.trim()
+                                .removePrefix("https://")
+                                .removePrefix("http://")
+                                .trimEnd('/')
+                                .lowercase()
+                            if (clean.isEmpty()) {
+                                mirrorError = "Enter a mirror hostname (e.g. docker.1ms.run)"
+                            } else if (clean.contains('/') || clean.contains('?') || clean.contains('#') ||
+                                clean.contains('@') || clean.contains('\\') || clean.any { it <= ' ' }
+                            ) {
+                                mirrorError = "Invalid mirror host '$clean' (hostname[:port] only, no path/query)"
+                            } else if (clean in mirrorList) {
+                                mirrorError = "Mirror '$clean' already added"
+                            } else {
                                 val next = mirrorList + clean
                                 mirrorList = next
                                 mirrorInput = ""
+                                mirrorError = null
                                 onSaveMirrors(next)
                             }
                         },
@@ -2235,6 +2268,9 @@ private fun OciRegistrySettingsDialog(
                     ) {
                         Text("Add", fontWeight = FontWeight.Bold, fontSize = 11.sp)
                     }
+                }
+                mirrorError?.let { err ->
+                    Text(err, color = Crimson, fontSize = 11.sp)
                 }
 
                 HorizontalDivider(color = Color(0xFF1E293B))
@@ -2349,18 +2385,97 @@ private data class EnvRowDraft(
     val isSecret: Boolean,
 )
 
+private fun generateStrongPresetPassword(length: Int = 20): String {
+    val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%^*_-"
+    val rng = SecureRandom()
+    return buildString(length) {
+        repeat(length) { append(alphabet[rng.nextInt(alphabet.length)]) }
+    }
+}
+
+/** Losslessly format a POSIX argv list using double quotes for arguments containing spaces/quotes. */
+private fun formatPosixArgv(args: List<String>): String = args.joinToString(" ") { arg ->
+    if (arg.isEmpty() || arg.any { it.isWhitespace() || it == '"' || it == '\'' || it == '\\' }) {
+        "\"" + arg.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+    } else {
+        arg
+    }
+}
+
+/** Losslessly parse a POSIX-quoted argv string (supports `'...'`, `"..."`, and `\` escapes). */
+private fun parsePosixArgv(input: String): List<String> {
+    val out = mutableListOf<String>()
+    val cur = StringBuilder()
+    var inSingle = false
+    var inDouble = false
+    var escaping = false
+    var hasToken = false
+    for (ch in input) {
+        when {
+            escaping -> {
+                cur.append(ch)
+                escaping = false
+                hasToken = true
+            }
+            inSingle -> {
+                if (ch == '\'') inSingle = false else cur.append(ch)
+                hasToken = true
+            }
+            inDouble -> {
+                when (ch) {
+                    '"' -> inDouble = false
+                    '\\' -> escaping = true
+                    else -> cur.append(ch)
+                }
+                hasToken = true
+            }
+            else -> when {
+                ch.isWhitespace() -> {
+                    if (hasToken) {
+                        out.add(cur.toString())
+                        cur.setLength(0)
+                        hasToken = false
+                    }
+                }
+                ch == '\'' -> {
+                    inSingle = true
+                    hasToken = true
+                }
+                ch == '"' -> {
+                    inDouble = true
+                    hasToken = true
+                }
+                ch == '\\' -> {
+                    escaping = true
+                    hasToken = true
+                }
+                else -> {
+                    cur.append(ch)
+                    hasToken = true
+                }
+            }
+        }
+    }
+    if (escaping || inSingle || inDouble) {
+        throw IllegalArgumentException("Unclosed quote or trailing escape in Entrypoint/Cmd")
+    }
+    if (hasToken) out.add(cur.toString())
+    return out
+}
+
 @Composable
 private fun OciContainerFormDialog(
     image: OciImageRecord?,
     existing: OciContainerConfig?,
     existingSecrets: Map<String, String>,
+    secretsLoadError: String?,
     volumes: List<OciVolumeConfig>,
     allImages: List<OciImageRecord>,
     daemonConnected: Boolean,
     onDismiss: () -> Unit,
     onCreateAndRun: (OciContainerFormResult) -> Unit,
     onSaveEdit: (OciContainerConfig, Map<String, String>, Boolean) -> Unit,
-    onRecreateRootfs: (OciContainerConfig, OciImageRecord) -> Unit,
+    onRecreateRootfs: (OciContainerConfig, OciImageRecord, Boolean) -> Unit,
 ) {
     val isEdit = existing != null
     val initialName = remember(image?.id, existing?.id) {
@@ -2410,15 +2525,22 @@ private fun OciContainerFormDialog(
     var workingDir by remember { mutableStateOf(existing?.workingDir ?: image?.workingDir.orEmpty()) }
     var userStr by remember { mutableStateOf(existing?.user ?: image?.user.orEmpty()) }
     var entrypointStr by remember {
-        mutableStateOf((existing?.entrypoint ?: image?.entrypoint.orEmpty()).joinToString(" "))
+        mutableStateOf(if (existing != null) formatPosixArgv(existing.entrypoint) else "")
     }
+    var entrypointEdited by remember { mutableStateOf(false) }
     var cmdStr by remember {
-        mutableStateOf(if (existing != null) existing.cmd.joinToString(" ") else "")
+        mutableStateOf(if (existing != null) formatPosixArgv(existing.cmd) else "")
     }
+    var cmdEdited by remember { mutableStateOf(false) }
     var showRecreatePicker by remember { mutableStateOf(false) }
+    var keepCustomCmdOnRecreate by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
 
     fun validateAndBuild(): OciContainerFormResult? {
+        if (secretsLoadError != null) {
+            validationError = "Refusing to save: Keystore secrets failed to decrypt ($secretsLoadError)"
+            return null
+        }
         val ports = mutableListOf<OciPortConfig>()
         if (networkMode == "isolated_net_ns") {
             val seen = HashSet<Pair<Int, String>>()
@@ -2457,10 +2579,17 @@ private fun OciContainerFormDialog(
             }
             cleanVols.add(vm.copy(targetPath = t))
         }
+        // Auto-include pending KEY/VALUE draft if the user typed into the inputs without tapping '+ Add -e'
+        val effectiveEnvRows = if (newEnvKey.isNotBlank()) {
+            val pendingKey = newEnvKey.trim()
+            envRows.filterNot { it.key == pendingKey } + EnvRowDraft(pendingKey, newEnvVal, newEnvSecret)
+        } else {
+            envRows
+        }
         val keyRegex = Regex("^[A-Za-z_][A-Za-z0-9_]*$")
         val plainEnv = mutableListOf<String>()
         val secretEnv = LinkedHashMap<String, String>()
-        for (er in envRows) {
+        for (er in effectiveEnvRows) {
             val k = er.key.trim()
             if (k.isEmpty()) continue
             if (!keyRegex.matches(k)) {
@@ -2473,11 +2602,25 @@ private fun OciContainerFormDialog(
                 plainEnv.add("$k=${er.value}")
             }
         }
-        val epTokens = entrypointStr.trim().takeIf { it.isNotEmpty() }?.split(Regex("\\s+"))
-        val cmdTokens = if (isEdit) {
-            cmdStr.trim().takeIf { it.isNotEmpty() }?.split(Regex("\\s+")) ?: emptyList()
-        } else {
-            cmdStr.trim().takeIf { it.isNotEmpty() }?.let { listOf("/bin/sh", "-c", it) } ?: emptyList()
+        val parsedEp: List<String>? = try {
+            if (existing != null) {
+                if (!entrypointEdited) existing.entrypoint else parsePosixArgv(entrypointStr.trim())
+            } else {
+                if (!entrypointEdited || entrypointStr.isBlank()) null else parsePosixArgv(entrypointStr.trim())
+            }
+        } catch (e: IllegalArgumentException) {
+            validationError = e.message
+            return null
+        }
+        val parsedCmd: List<String> = try {
+            if (existing != null) {
+                if (!cmdEdited) existing.cmd else parsePosixArgv(cmdStr.trim())
+            } else {
+                if (!cmdEdited || cmdStr.isBlank()) emptyList() else listOf("/bin/sh", "-c", cmdStr.trim())
+            }
+        } catch (e: IllegalArgumentException) {
+            validationError = e.message
+            return null
         }
         validationError = null
         return OciContainerFormResult(
@@ -2489,8 +2632,8 @@ private fun OciContainerFormDialog(
             secretEnv = secretEnv,
             workingDir = workingDir.trim(),
             user = userStr.trim(),
-            entrypointOverride = if (isEdit) (epTokens ?: emptyList()) else epTokens,
-            cmdOverride = cmdTokens,
+            entrypointOverride = parsedEp,
+            cmdOverride = parsedCmd,
             memoryLimitMb = memoryLimitMb,
             powerProfile = powerProfile,
             restartPolicy = restartPolicy,
@@ -2513,6 +2656,14 @@ private fun OciContainerFormDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (secretsLoadError != null) {
+                    Text(
+                        "Keystore decrypt error: $secretsLoadError — Saving is disabled to protect existing secrets.",
+                        color = Crimson,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
                 if (!isEdit) {
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -2524,7 +2675,7 @@ private fun OciContainerFormDialog(
                             onClick = {
                                 portRows = listOf(PortRowDraft("15432", "5432", "tcp", false))
                                 if (envRows.none { it.key == "POSTGRES_PASSWORD" }) {
-                                    envRows = envRows + EnvRowDraft("POSTGRES_PASSWORD", "aegis_pg_pass", true)
+                                    envRows = envRows + EnvRowDraft("POSTGRES_PASSWORD", generateStrongPresetPassword(), true)
                                 }
                                 memoryLimitMb = 1024
                                 restartPolicy = "unless_stopped"
@@ -2555,7 +2706,7 @@ private fun OciContainerFormDialog(
                                 )
                                 if (envRows.none { it.key == "MINIO_ROOT_PASSWORD" }) {
                                     envRows = envRows + EnvRowDraft("MINIO_ROOT_USER", "aegisadmin", false) +
-                                        EnvRowDraft("MINIO_ROOT_PASSWORD", "aegis_minio_secret", true)
+                                        EnvRowDraft("MINIO_ROOT_PASSWORD", generateStrongPresetPassword(), true)
                                 }
                                 memoryLimitMb = 1024
                             },
@@ -2910,18 +3061,40 @@ private fun OciContainerFormDialog(
                     )
                     OutlinedTextField(
                         value = entrypointStr,
-                        onValueChange = { entrypointStr = it },
+                        onValueChange = {
+                            entrypointStr = it
+                            entrypointEdited = true
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
-                        label = { Text("Entrypoint (space-separated, optional)", fontSize = 11.sp) },
+                        label = { Text("Entrypoint (POSIX quoted, optional)", fontSize = 11.sp) },
+                        placeholder = {
+                            val hint = if (image != null && image.entrypoint.isNotEmpty())
+                                formatPosixArgv(image.entrypoint) else "default"
+                            Text(hint, fontSize = 11.sp, color = TextSecondary)
+                        },
                         colors = aegisTextFieldColors(),
                     )
                     OutlinedTextField(
                         value = cmdStr,
-                        onValueChange = { cmdStr = it },
+                        onValueChange = {
+                            cmdStr = it
+                            cmdEdited = true
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
-                        label = { Text("Command Override (optional)", fontSize = 11.sp) },
+                        label = {
+                            Text(
+                                if (isEdit) "Cmd (POSIX quoted, e.g. nginx -g \"daemon off;\")"
+                                else "Command Override (optional shell cmd)",
+                                fontSize = 11.sp,
+                            )
+                        },
+                        placeholder = {
+                            val hint = if (image != null && image.cmd.isNotEmpty())
+                                formatPosixArgv(image.cmd) else "image default"
+                            Text(hint, fontSize = 11.sp, color = TextSecondary)
+                        },
                         colors = aegisTextFieldColors(),
                     )
                 }
@@ -2942,13 +3115,28 @@ private fun OciContainerFormDialog(
                     }
                     if (showRecreatePicker) {
                         Text(
-                            "Rebuilds rootfs.img & idmap from selected image while preserving 100% of Named Volumes and secrets:",
+                            "Atomically rebuilds rootfs.img & idmap (auto-rolls back on error) while preserving 100% of Named Volumes & secrets.",
                             color = TextSecondary,
                             fontSize = 11.sp,
                         )
+                        Text(
+                            "Note: Switching across distros (e.g. Alpine <-> Debian) may map service UIDs differently on existing Named Volumes.",
+                            color = Amber,
+                            fontSize = 10.sp,
+                        )
+                        OutlinedButton(
+                            onClick = { keepCustomCmdOnRecreate = !keepCustomCmdOnRecreate },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                if (keepCustomCmdOnRecreate) "Keep custom Entrypoint/Cmd: ON" else "Refresh Entrypoint/Cmd from new image",
+                                fontSize = 10.sp,
+                                color = if (keepCustomCmdOnRecreate) Amber else Emerald,
+                            )
+                        }
                         allImages.forEach { img ->
                             OutlinedButton(
-                                onClick = { onRecreateRootfs(existing, img) },
+                                onClick = { onRecreateRootfs(existing, img, keepCustomCmdOnRecreate) },
                                 modifier = Modifier.fillMaxWidth(),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             ) {
@@ -2974,6 +3162,7 @@ private fun OciContainerFormDialog(
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(
+                        enabled = secretsLoadError == null,
                         onClick = {
                             validateAndBuild()?.let { f ->
                                 onSaveEdit(
@@ -2997,7 +3186,7 @@ private fun OciContainerFormDialog(
                                 )
                             }
                         },
-                    ) { Text("Save", color = CyanAccent) }
+                    ) { Text("Save", color = if (secretsLoadError == null) CyanAccent else TextSecondary) }
                     Button(
                         onClick = {
                             validateAndBuild()?.let { f ->
@@ -3022,7 +3211,7 @@ private fun OciContainerFormDialog(
                                 )
                             }
                         },
-                        enabled = daemonConnected,
+                        enabled = daemonConnected && secretsLoadError == null,
                         colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
                     ) { Text("Save & Restart", fontWeight = FontWeight.Bold) }
                 }

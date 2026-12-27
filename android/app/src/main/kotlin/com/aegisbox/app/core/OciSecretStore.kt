@@ -1,8 +1,9 @@
 package com.aegisbox.app.core
 
-import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.system.Os
+import android.system.OsConstants
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -49,7 +50,10 @@ class OciSecretStore(private val vault: VaultManager) {
                 .removePrefix("http://")
                 .substringBefore('/')
                 .lowercase()
-            if (cleaned.isEmpty() || cleaned.any { it <= ' ' || it == '?' || it == '#' || it == '@' }) {
+            if (cleaned.isEmpty() || cleaned.any {
+                    it <= ' ' || it == '?' || it == '#' || it == '@' || it == '\\' || it.code == 0x7F
+                }
+            ) {
                 throw IllegalArgumentException("Invalid registry host: '$rawHost'")
             }
             val normalizedHost = when (cleaned) {
@@ -131,19 +135,50 @@ class OciSecretStore(private val vault: VaultManager) {
 
         vault.vaultRoot.mkdirs()
         val tmp = File(vault.vaultRoot, "$FILE_NAME.tmp")
-        FileOutputStream(tmp).use { fos ->
-            fos.write(blob)
-            fos.flush()
-            runCatching { fos.fd.sync() }
+        if (tmp.exists()) tmp.delete()
+        val rawFd = Os.open(
+            tmp.absolutePath,
+            OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_TRUNC,
+            0b110_000_000, // 0600 from creation (zero 0644 window!)
+        )
+        try {
+            FileOutputStream(rawFd).use { fos ->
+                fos.write(blob)
+                fos.flush()
+                runCatching { Os.fsync(rawFd) }
+            }
+        } catch (t: Throwable) {
+            runCatching { Os.close(rawFd) }
+            runCatching { tmp.delete() }
+            throw t
         }
-        tmp.setReadable(false, false)
-        tmp.setWritable(false, false)
-        tmp.setReadable(true, true)
-        tmp.setWritable(true, true)
         if (!tmp.renameTo(secretFile)) {
             tmp.delete()
             throw IOException("Failed to atomically install Keystore-encrypted oci_secrets.enc")
         }
+    }
+
+    /**
+     * Single shared Fail-Closed OCI secret resolver used by BOTH `AegisViewModel` AND
+     * `AegisForegroundService.runBootAutoStart()`:
+     * - Propagates Hardware Keystore decryption errors when `oci_secrets.enc` exists.
+     * - Rejects launch if ANY key listed in `cfg.secretEnvKeys` is missing from Keystore (prevents
+     *   silently booting passwordless services!).
+     * - Deduplicates plaintext `cfg.env` keys overridden by Keystore secrets.
+     */
+    @Synchronized
+    fun resolveContainerEnv(cfg: OciContainerConfig): List<String> {
+        val secretMap = getContainerSecrets(cfg.id)
+        val missing = cfg.secretEnvKeys.filter { it !in secretMap }
+        if (missing.isNotEmpty()) {
+            throw IllegalStateException(
+                "Missing Keystore secret(s) for '${cfg.name}': ${missing.joinToString(", ")} (re-enter in Edit)"
+            )
+        }
+        val plainFiltered = cfg.env.filterNot { entry ->
+            entry.substringBefore('=') in secretMap
+        }
+        return plainFiltered + secretMap.map { (k, v) -> "$k=$v" }
     }
 
     /* ==================== Encrypted Container Secret `-e` Variables ==================== */
@@ -210,9 +245,11 @@ class OciSecretStore(private val vault: VaultManager) {
 
     @Synchronized
     fun getRegistryCredential(host: String, effectivePort: Int): Pair<String, String>? {
+        if (!secretFile.exists()) return null
         val key = runCatching { normalizeHostPort("$host:$effectivePort", effectivePort) }.getOrNull()
             ?: return null
-        val root = runCatching { loadRootLocked() }.getOrNull() ?: return null
+        // Fail-Closed when oci_secrets.enc exists: NEVER swallow Keystore decrypt errors and fall back to public mirrors!
+        val root = loadRootLocked()
         val o = root.optJSONObject("registry_creds")?.optJSONObject(key) ?: return null
         val user = o.optString("user", "")
         val pass = o.optString("pass", "")
@@ -227,7 +264,7 @@ class OciSecretStore(private val vault: VaultManager) {
         if (u.isEmpty() || password.isEmpty()) {
             throw IllegalArgumentException("Username and token/password must not be empty")
         }
-        if (u.contains(':') || u.any { it < ' ' } || password.any { it < ' ' }) {
+        if (u.contains(':') || u.any { it < ' ' || it.code == 0x7F } || password.any { it < ' ' || it.code == 0x7F }) {
             throw IllegalArgumentException("Invalid control characters or ':' in username")
         }
         val root = loadRootLocked()
