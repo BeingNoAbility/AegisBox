@@ -3367,12 +3367,15 @@ fn sanitize_proxy_url(raw: Option<String>) -> Result<Option<String>, String> {
     } else {
         return Err("invalid proxy_url: scheme must be http:// or socks5h://".into());
     };
-    // Strip optional user:pass@ prefix and optional trailing /
-    let host_port = rest
-        .rsplit_once('@')
-        .map(|(_, hp)| hp)
-        .unwrap_or(rest)
-        .trim_end_matches('/');
+    // Split optional user:pass@ prefix (rejecting '/', '?', '#', '@' in userinfo to prevent authority confusion)
+    let host_port = if let Some((userinfo, hp)) = rest.rsplit_once('@') {
+        if userinfo.bytes().any(|b| matches!(b, b'/' | b'?' | b'#' | b'@')) {
+            return Err("invalid proxy_url: illegal authority delimiter in userinfo".into());
+        }
+        hp.trim_end_matches('/')
+    } else {
+        rest.trim_end_matches('/')
+    };
     let Some((host, port_str)) = host_port.split_once(':') else {
         return Err("invalid proxy_url: missing 127.0.0.1:<port>".into());
     };

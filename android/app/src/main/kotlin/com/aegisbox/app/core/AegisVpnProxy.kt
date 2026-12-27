@@ -18,6 +18,7 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -25,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Unprivileged App-UID Local VPN Proxy (HTTP CONNECT + HTTP Forward + SOCKS5 RFC 1928/1929).
@@ -56,7 +58,8 @@ class AegisVpnProxy(private val context: Context) {
         private const val MAX_HEADER_BYTES = 16 * 1024
         private const val MAX_HEADER_LINES = 128
         private const val CONNECT_TIMEOUT_MS = 10_000
-        private const val TUNNEL_IDLE_TIMEOUT_MS = 120_000
+        private const val TUNNEL_POLL_TIMEOUT_MS = 30_000
+        private const val TUNNEL_IDLE_TIMEOUT_MS = 120_000L
         private const val LOCAL_IFACE_CACHE_MS = 2_000L
 
         private fun isValidHttpToken(s: String): Boolean {
@@ -410,8 +413,8 @@ class AegisVpnProxy(private val context: Context) {
             try {
                 out.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                 out.flush()
-                client.soTimeout = TUNNEL_IDLE_TIMEOUT_MS
-                upstream.soTimeout = TUNNEL_IDLE_TIMEOUT_MS
+                client.soTimeout = TUNNEL_POLL_TIMEOUT_MS
+                upstream.soTimeout = TUNNEL_POLL_TIMEOUT_MS
                 relayBidirectional(client, inp, out, upstream)
             } finally {
                 activeSockets.remove(upstream)
@@ -471,8 +474,8 @@ class AegisVpnProxy(private val context: Context) {
                 rebuilt.append("Connection: close\r\n\r\n")
                 upOut.write(rebuilt.toString().toByteArray(Charsets.ISO_8859_1))
                 upOut.flush()
-                client.soTimeout = TUNNEL_IDLE_TIMEOUT_MS
-                upstream.soTimeout = TUNNEL_IDLE_TIMEOUT_MS
+                client.soTimeout = TUNNEL_POLL_TIMEOUT_MS
+                upstream.soTimeout = TUNNEL_POLL_TIMEOUT_MS
                 relayBidirectional(client, inp, out, upstream)
             } finally {
                 activeSockets.remove(upstream)
@@ -608,8 +611,8 @@ class AegisVpnProxy(private val context: Context) {
         }
         try {
             sendSocks5Reply(out, 0x00)
-            client.soTimeout = TUNNEL_IDLE_TIMEOUT_MS
-            upstream.soTimeout = TUNNEL_IDLE_TIMEOUT_MS
+            client.soTimeout = TUNNEL_POLL_TIMEOUT_MS
+            upstream.soTimeout = TUNNEL_POLL_TIMEOUT_MS
             relayBidirectional(client, inp, out, upstream)
         } finally {
             activeSockets.remove(upstream)
@@ -641,12 +644,19 @@ class AegisVpnProxy(private val context: Context) {
     ) {
         val uIn = upSock.getInputStream()
         val uOut = upSock.getOutputStream()
+        val lastActivityMs = AtomicLong(System.currentTimeMillis())
         val f = workerExec.submit {
             val buf = ByteArray(16384)
             try {
                 while (running.get()) {
-                    val n = cIn.read(buf)
+                    val n = try {
+                        cIn.read(buf)
+                    } catch (_: SocketTimeoutException) {
+                        if (System.currentTimeMillis() - lastActivityMs.get() >= TUNNEL_IDLE_TIMEOUT_MS) break
+                        continue
+                    }
                     if (n <= 0) break
+                    lastActivityMs.set(System.currentTimeMillis())
                     uOut.write(buf, 0, n)
                     uOut.flush()
                 }
@@ -658,8 +668,14 @@ class AegisVpnProxy(private val context: Context) {
         val buf = ByteArray(16384)
         try {
             while (running.get()) {
-                val n = uIn.read(buf)
+                val n = try {
+                    uIn.read(buf)
+                } catch (_: SocketTimeoutException) {
+                    if (System.currentTimeMillis() - lastActivityMs.get() >= TUNNEL_IDLE_TIMEOUT_MS) break
+                    continue
+                }
                 if (n <= 0) break
+                lastActivityMs.set(System.currentTimeMillis())
                 cOut.write(buf, 0, n)
                 cOut.flush()
             }

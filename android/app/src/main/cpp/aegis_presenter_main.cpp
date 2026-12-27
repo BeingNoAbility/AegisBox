@@ -1644,49 +1644,8 @@ int main(int argc, char **argv) {
                 break;
             }
 
-            // 1. Handle incoming connections (UID 0 Xlorie can always preempt idle non-root clients!)
-            if (pr > 0 && (pfds[0].revents & POLLIN) != 0) {
-                int cfd = accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
-                if (cfd >= 0) {
-                    struct ucred dcred{};
-                    socklen_t dclen = sizeof(dcred);
-                    bool uid_ok = (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &dcred, &dclen) == 0) &&
-                                  (dcred.uid == 0 || (lane_a_uid > 0 ? dcred.uid == lane_a_uid : dcred.uid >= 60000));
-                    if (!uid_ok) {
-                        LOGE("Rejected unauthorized dmabuf.sock peer uid=%u (expected 0 or %u)", dcred.uid, lane_a_uid);
-                        close(cfd);
-                    } else {
-                        if (clients.size() >= MAX_DMABUF_CLIENTS) {
-                            if (dcred.uid == 0) {
-                                // Evict oldest non-root client (or oldest client if all are root)
-                                size_t evict_idx = 0;
-                                bool found_nonroot = false;
-                                for (size_t i = 0; i < clients.size(); i++) {
-                                    if (clients[i].uid != 0) {
-                                        if (!found_nonroot || clients[i].last_active_ms < clients[evict_idx].last_active_ms) {
-                                            evict_idx = i;
-                                            found_nonroot = true;
-                                        }
-                                    }
-                                }
-                                close(clients[evict_idx].fd);
-                                clients.erase(clients.begin() + static_cast<ptrdiff_t>(evict_idx));
-                            } else {
-                                close(cfd);
-                                cfd = -1;
-                            }
-                        }
-                        if (cfd >= 0) {
-                            struct timeval tv{2, 0};
-                            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-                            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-                            clients.push_back(DmabufClient{cfd, dcred.uid, tick_ms, false});
-                        }
-                    }
-                }
-            }
-
-            // 2. Service readable clients & evict disconnected or idle non-root clients
+            // 1. Service existing readable clients in reverse order FIRST so pfds[1 + ci] is
+            //    strictly 1:1 aligned with clients[ci] (erasing ci never shifts indices < ci!).
             for (size_t idx = clients.size(); idx > 0; idx--) {
                 size_t ci = idx - 1;
                 short rev = (1 + ci < pfds.size()) ? pfds[1 + ci].revents : 0;
@@ -1779,6 +1738,49 @@ int main(int argc, char **argv) {
                     // Evict silent non-root Lane A clients so they can never starve UID 0 Xlorie!
                     close(clients[ci].fd);
                     clients.erase(clients.begin() + static_cast<ptrdiff_t>(ci));
+                }
+            }
+
+            // 2. Accept incoming connections AFTER servicing pfds[1..n] so eviction/push_back
+            //    can NEVER misalign pfds indices; UID 0 Xlorie can always preempt non-root clients!
+            if (pr > 0 && (pfds[0].revents & POLLIN) != 0) {
+                int cfd = accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
+                if (cfd >= 0) {
+                    struct ucred dcred{};
+                    socklen_t dclen = sizeof(dcred);
+                    bool uid_ok = (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &dcred, &dclen) == 0) &&
+                                  (dcred.uid == 0 || (lane_a_uid > 0 ? dcred.uid == lane_a_uid : dcred.uid >= 60000));
+                    if (!uid_ok) {
+                        LOGE("Rejected unauthorized dmabuf.sock peer uid=%u (expected 0 or %u)", dcred.uid, lane_a_uid);
+                        close(cfd);
+                    } else {
+                        if (clients.size() >= MAX_DMABUF_CLIENTS) {
+                            if (dcred.uid == 0) {
+                                // Evict oldest non-root client (or oldest client if all are root)
+                                size_t evict_idx = 0;
+                                bool found_nonroot = false;
+                                for (size_t i = 0; i < clients.size(); i++) {
+                                    if (clients[i].uid != 0) {
+                                        if (!found_nonroot || clients[i].last_active_ms < clients[evict_idx].last_active_ms) {
+                                            evict_idx = i;
+                                            found_nonroot = true;
+                                        }
+                                    }
+                                }
+                                close(clients[evict_idx].fd);
+                                clients.erase(clients.begin() + static_cast<ptrdiff_t>(evict_idx));
+                            } else {
+                                close(cfd);
+                                cfd = -1;
+                            }
+                        }
+                        if (cfd >= 0) {
+                            struct timeval tv{2, 0};
+                            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                            clients.push_back(DmabufClient{cfd, dcred.uid, tick_ms, false});
+                        }
+                    }
                 }
             }
             update_client_active_flag();
