@@ -1724,13 +1724,16 @@ int main(int argc, char **argv) {
 
             if (should_present) {
                 std::lock_guard<std::mutex> plk(present_mtx);
-                uint32_t slot = acquire_free_slot();
-                if (presenter.present_rgba(slot, dst_buf)) {
-                    inflight_mask.fetch_or(1u << slot, std::memory_order_release);
-                    AegisFrameToken tok{slot, seq.fetch_add(1)};
-                    if (!send_packet(sock, sock_write_mtx, AEGIS_DMSG_FRAME_READY, &tok, sizeof(tok))) {
-                        g_stop.store(true, std::memory_order_relaxed);
-                        break;
+                /* Re-check inside present_mtx so a stale standby/Xvfb frame NEVER clobbers a freshly arrived Xlorie frame! */
+                if (!dmabuf_client_active.load(std::memory_order_acquire)) {
+                    uint32_t slot = acquire_free_slot();
+                    if (presenter.present_rgba(slot, dst_buf)) {
+                        inflight_mask.fetch_or(1u << slot, std::memory_order_release);
+                        AegisFrameToken tok{slot, seq.fetch_add(1)};
+                        if (!send_packet(sock, sock_write_mtx, AEGIS_DMSG_FRAME_READY, &tok, sizeof(tok))) {
+                            g_stop.store(true, std::memory_order_relaxed);
+                            break;
+                        }
                     }
                 }
             }

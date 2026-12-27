@@ -290,12 +290,14 @@ static void *bridge_thread_fn(void *arg) {
         while (!g_wake_pending && !atomic_load(&g_stop)) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 250000000L; /* 250ms keepalive wake */
+            ts.tv_nsec += 100000000L; /* 100ms keepalive wake for instant presenter reconnect */
             if (ts.tv_nsec >= 1000000000L) {
                 ts.tv_sec += 1;
                 ts.tv_nsec -= 1000000000L;
             }
-            pthread_cond_timedwait(&g_wake_cond, &g_wake_mtx, &ts);
+            if (pthread_cond_timedwait(&g_wake_cond, &g_wake_mtx, &ts) == ETIMEDOUT) {
+                break;
+            }
         }
         g_wake_pending = false;
         pthread_mutex_unlock(&g_wake_mtx);

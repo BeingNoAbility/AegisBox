@@ -115,6 +115,17 @@ class DaemonClient(
         if (!acceptLoopRunning.compareAndSet(false, true)) {
             if (isConnected) {
                 onStatusChanged(true, "Connected to aegisd (mutual auth + SO_PEERCRED verified)")
+                return
+            }
+            // Retry su launch if user tapped Connect Daemon again after granting KernelSU Root!
+            executor.execute {
+                val token = tokenManager.getOrCreateToken()
+                val sockPath = vault.controlSocketPath()
+                val liveDnsPort = AegisRuntimeHolder.dnsServer.boundPort.takeIf { it > 0 } ?: dnsPort
+                val suError = launchDaemonViaSu(sockPath, token, liveDnsPort)
+                if (suError != null && !isConnected) {
+                    onStatusChanged(false, "Listening on ctrl.sock (waiting for root daemon: $suError)")
+                }
             }
             return
         }

@@ -233,6 +233,35 @@ fn main() {
     enter_global_mount_namespace();
     reap_stale_uninstalled_daemons(app_uid);
 
+    // 0b. Singleton daemon lock strictly inside App's cache/run dir (100% traceless on uninstall).
+    //     If an existing aegisd survived App restart or APK upgrade, exit 0 cleanly so it reconnects
+    //     to ctrl.sock with all running containers intact instead of causing split-brain!
+    let _singleton_lock_fd = {
+        let lock_dir = std::path::Path::new(&ctrl_sock)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("/data/user/0"));
+        let lock_path = lock_dir.join(".aegisd.lock");
+        let lock_c = std::ffi::CString::new(lock_path.to_string_lossy().as_bytes()).ok();
+        let mut lfd = -1i32;
+        if let Some(lc) = lock_c {
+            lfd = unsafe {
+                libc::open(
+                    lc.as_ptr(),
+                    libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if lfd >= 0 {
+                if unsafe { libc::flock(lfd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                    eprintln!("[aegisd] active daemon already holds {}; exiting cleanly so existing daemon reconnects", lock_path.display());
+                    unsafe { libc::close(lfd); }
+                    std::process::exit(0);
+                }
+            }
+        }
+        lfd
+    };
+
     // 1. Dynamic runtime kernel/hardware probe (never infers kernel features from Android SDK!)
     let sys_probe = probe::probe_system();
 

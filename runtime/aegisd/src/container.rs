@@ -222,16 +222,62 @@ impl ContainerRuntime {
         }
     }
 
-    /// Anchor `helper_bin_dir` to `aegisd`'s own read-only executable directory (`nativeLibraryDir`).
+    /// Verify that a canonicalized directory is either `aegisd`'s own startup `nativeLibraryDir`
+    /// OR the PackageManager-owned `/data/app/.../<pkg>-.../lib/<abi>` directory created by a live
+    /// APK upgrade (`adb install -r`) while `aegisd` stayed alive.
+    fn is_trusted_pkg_native_lib_dir(&self, canon_dir: &Path) -> bool {
+        if let Some(ref own_dir) = self.native_lib_dir {
+            if canon_dir == own_dir.as_path() {
+                return true;
+            }
+        }
+        let pkg = Path::new(&self.app_data_dir)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if pkg.is_empty() || !canon_dir.starts_with("/data/app") {
+            return false;
+        }
+        // Expect .../com.aegisbox.app-<suffix>/lib/<abi>
+        let abi_ok = matches!(
+            canon_dir.file_name().and_then(|n| n.to_str()),
+            Some("arm64" | "arm64-v8a" | "x86_64")
+        );
+        let lib_parent = canon_dir.parent();
+        let pkg_parent = lib_parent.and_then(|p| p.parent());
+        let lib_ok = lib_parent.and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("lib");
+        let pkg_prefix = format!("{pkg}-");
+        let pkg_ok = pkg_parent
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with(&pkg_prefix))
+            .unwrap_or(false);
+        if !abi_ok || !lib_ok || !pkg_ok {
+            return false;
+        }
+        // Must be owned by root (0) or system (1000) and NOT group/world writable!
+        let Ok(cpath) = CString::new(canon_dir.to_string_lossy().as_bytes()) else {
+            return false;
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::stat(cpath.as_ptr(), &mut st) } != 0 {
+            return false;
+        }
+        (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+            && (st.st_uid == 0 || st.st_uid == 1000)
+            && (st.st_mode & 0o022) == 0
+    }
+
+    /// Anchor `helper_bin_dir` to `aegisd`'s own (or live-upgraded PackageManager-owned) `nativeLibraryDir`.
     pub fn validate_helper_bin_dir(&self, dir: &str) -> Result<(), String> {
         let Some(ref own_dir) = self.native_lib_dir else {
             return Ok(());
         };
         let canon = fs::canonicalize(dir)
             .map_err(|e| format!("invalid helper_bin_dir {dir}: {e}"))?;
-        if canon != *own_dir {
+        if !self.is_trusted_pkg_native_lib_dir(&canon) {
             return Err(format!(
-                "helper_bin_dir {} must match daemon nativeLibraryDir {}",
+                "helper_bin_dir {} must match trusted package nativeLibraryDir (startup: {})",
                 canon.display(),
                 own_dir.display()
             ));
@@ -239,7 +285,7 @@ impl ContainerRuntime {
         Ok(())
     }
 
-    /// Anchor `presenter_bin` strictly to `aegisd`'s own read-only `nativeLibraryDir`.
+    /// Anchor `presenter_bin` strictly to `aegisd`'s own (or live-upgraded PackageManager-owned) `nativeLibraryDir`.
     pub fn validate_presenter_bin(&self, bin: &str) -> Result<(), String> {
         let Some(ref own_dir) = self.native_lib_dir else {
             return Ok(());
@@ -247,11 +293,25 @@ impl ContainerRuntime {
         let canon = fs::canonicalize(bin)
             .map_err(|e| format!("invalid presenter_bin {bin}: {e}"))?;
         let fname = canon.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if canon.parent() != Some(own_dir.as_path())
+        let parent_ok = canon
+            .parent()
+            .map(|p| self.is_trusted_pkg_native_lib_dir(p))
+            .unwrap_or(false);
+        let mut file_ok = false;
+        if let Ok(cpath) = CString::new(canon.to_string_lossy().as_bytes()) {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::stat(cpath.as_ptr(), &mut st) } == 0 {
+                file_ok = (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                    && (st.st_uid == 0 || st.st_uid == 1000)
+                    && (st.st_mode & 0o022) == 0;
+            }
+        }
+        if !parent_ok
+            || !file_ok
             || (fname != "libaegis_presenter.so" && fname != "aegis-presenter")
         {
             return Err(format!(
-                "presenter_bin {} must reside in daemon nativeLibraryDir {}",
+                "presenter_bin {} must reside in trusted package nativeLibraryDir (startup: {})",
                 canon.display(),
                 own_dir.display()
             ));
@@ -971,9 +1031,20 @@ impl ContainerRuntime {
             .map(|p| p > 1 && Path::new(&format!("/proc/{p}")).exists())
             .unwrap_or(false);
         if !xlorie_alive && !test_pattern {
-            if let Some(ref own_dir) = self.native_lib_dir {
-                let xlorie_bin = own_dir.join("libaegis_xlorie.so");
-                if xlorie_bin.exists() {
+            // Prefer the freshly passed presenter_bin's directory (stays valid even after live APK upgrade!),
+            // falling back to aegisd's startup native_lib_dir.
+            let xlorie_bin_opt = Path::new(presenter_bin)
+                .parent()
+                .map(|d| d.join("libaegis_xlorie.so"))
+                .filter(|p| p.exists())
+                .or_else(|| {
+                    self.native_lib_dir
+                        .as_ref()
+                        .map(|d| d.join("libaegis_xlorie.so"))
+                        .filter(|p| p.exists())
+                });
+            if let Some(xlorie_bin) = xlorie_bin_opt {
+                {
                     let mut xcmd = std::process::Command::new(&xlorie_bin);
                     xcmd.args([
                         "--host-dir",
