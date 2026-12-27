@@ -137,10 +137,12 @@ class AegisNetRelay(
                 } catch (e: Exception) {
                     if (!running.get()) break
                     val msg = e.message.orEmpty()
-                    val isFatalClosed = msg.contains("invalid server fd") ||
-                        msg.contains("errno=9:") ||
-                        msg.contains("errno=22:") ||
-                        msg.contains("errno=88:")
+                    val isFatalClosed = !msg.contains("SO_PEERCRED") && (
+                        msg.contains("invalid server fd") ||
+                            msg.contains("errno=9:") ||
+                            msg.contains("errno=22:") ||
+                            msg.contains("errno=88:")
+                        )
                     if (isFatalClosed) break
                     // SO_PEERCRED rejection or transient accept4 errors (EINTR/EAGAIN/ECONNABORTED/EMFILE)
                     // MUST NOT permanently kill the relay accept loop!
@@ -155,13 +157,11 @@ class AegisNetRelay(
                 }
                 activeClients.add(client)
                 workerExec.execute {
-                    var acquiredInstId: Int? = null
                     try {
-                        acquiredInstId = handleRelayClient(client, expectedToken)
+                        handleRelayClient(client, expectedToken)
                     } catch (_: Exception) {
                         // Disconnected / invalid auth / closed
                     } finally {
-                        acquiredInstId?.let { releaseContainerSlot(it) }
                         activeClients.remove(client)
                         runCatching { client.close() }
                         globalSlots.release()
@@ -201,13 +201,13 @@ class AegisNetRelay(
         }
     }
 
-    private fun handleRelayClient(client: UnixClientSocket, expectedToken: ByteArray): Int? {
+    private fun handleRelayClient(client: UnixClientSocket, expectedToken: ByteArray) {
         // Read 64-byte token + 11-byte command header = 75 bytes
         val hdr = ByteArray(75)
         client.readExact(hdr, 0, 75)
         val recvToken = hdr.copyOfRange(0, 64)
         if (!MessageDigest.isEqual(recvToken, expectedToken)) {
-            return null
+            return
         }
 
         val op = hdr[64]
@@ -220,21 +220,23 @@ class AegisNetRelay(
 
         if (!tryAcquireContainerSlot(instId)) {
             sendReply(client, expectedToken, STATUS_QUOTA_EXCEEDED)
-            return null
+            return
         }
+        try {
+            if (dstPort !in 1..65535 || isDisallowedIpv4(ipBytes)) {
+                sendReply(client, expectedToken, STATUS_SSRF_BLOCKED)
+                return
+            }
 
-        if (dstPort !in 1..65535 || isDisallowedIpv4(ipBytes)) {
-            sendReply(client, expectedToken, STATUS_SSRF_BLOCKED)
-            return instId
+            val targetAddr = InetAddress.getByAddress(ipBytes)
+            when (op) {
+                OP_TCP_OPEN -> serveTcpTunnel(client, expectedToken, targetAddr, dstPort)
+                OP_UDP_SESSION -> serveUdpSession(client, expectedToken, targetAddr, dstPort)
+                else -> sendReply(client, expectedToken, STATUS_CONNECT_ERR)
+            }
+        } finally {
+            releaseContainerSlot(instId)
         }
-
-        val targetAddr = InetAddress.getByAddress(ipBytes)
-        when (op) {
-            OP_TCP_OPEN -> serveTcpTunnel(client, expectedToken, targetAddr, dstPort)
-            OP_UDP_SESSION -> serveUdpSession(client, expectedToken, targetAddr, dstPort)
-            else -> sendReply(client, expectedToken, STATUS_CONNECT_ERR)
-        }
-        return instId
     }
 
     private fun sendReply(client: UnixClientSocket, token: ByteArray, status: Byte) {
@@ -303,52 +305,52 @@ class AegisNetRelay(
         port: Int,
     ) {
         val upstream = Socket()
+        var upToClient: java.util.concurrent.Future<*>? = null
         try {
-            activeNetwork()?.let { net -> runCatching { net.bindSocket(upstream) } }
-            upstream.tcpNoDelay = true
-            upstream.connect(InetSocketAddress(target, port), CONNECT_TIMEOUT_MS)
-            upstream.soTimeout = TCP_POLL_TIMEOUT_MS
-            activeTcpSockets.add(upstream)
-            if (!running.get()) {
-                sendReply(client, token, STATUS_CONNECT_ERR)
+            try {
+                activeNetwork()?.let { net -> runCatching { net.bindSocket(upstream) } }
+                upstream.tcpNoDelay = true
+                upstream.connect(InetSocketAddress(target, port), CONNECT_TIMEOUT_MS)
+                upstream.soTimeout = TCP_POLL_TIMEOUT_MS
+                activeTcpSockets.add(upstream)
+                if (!running.get()) {
+                    runCatching { sendReply(client, token, STATUS_CONNECT_ERR) }
+                    return
+                }
+                sendReply(client, token, STATUS_OK)
+            } catch (_: Exception) {
+                runCatching { sendReply(client, token, STATUS_CONNECT_ERR) }
                 return
             }
-            sendReply(client, token, STATUS_OK)
-        } catch (_: Exception) {
-            activeTcpSockets.remove(upstream)
-            runCatching { upstream.close() }
-            runCatching { sendReply(client, token, STATUS_CONNECT_ERR) }
-            return
-        }
 
-        val lastActiveMs = AtomicLong(System.currentTimeMillis())
-        val uIn = upstream.getInputStream()
-        val uOut = upstream.getOutputStream()
-        val cIn = client.inputStream
-        val cOut = client.outputStream
+            val lastActiveMs = AtomicLong(System.currentTimeMillis())
+            val uIn = upstream.getInputStream()
+            val uOut = upstream.getOutputStream()
+            val cIn = client.inputStream
+            val cOut = client.outputStream
 
-        val upToClient = workerExec.submit {
-            val buf = ByteArray(16384)
-            try {
-                while (running.get()) {
-                    val n = try {
-                        uIn.read(buf)
-                    } catch (_: SocketTimeoutException) {
-                        if (System.currentTimeMillis() - lastActiveMs.get() >= TCP_IDLE_TIMEOUT_MS) break
-                        continue
+            val pumpFuture = workerExec.submit {
+                val buf = ByteArray(16384)
+                try {
+                    while (running.get()) {
+                        val n = try {
+                            uIn.read(buf)
+                        } catch (_: SocketTimeoutException) {
+                            if (System.currentTimeMillis() - lastActiveMs.get() >= TCP_IDLE_TIMEOUT_MS) break
+                            continue
+                        }
+                        if (n <= 0) break
+                        lastActiveMs.set(System.currentTimeMillis())
+                        cOut.write(buf, 0, n)
                     }
-                    if (n <= 0) break
-                    lastActiveMs.set(System.currentTimeMillis())
-                    cOut.write(buf, 0, n)
+                } catch (_: Exception) {
+                } finally {
+                    runCatching { client.close() }
                 }
-            } catch (_: Exception) {
-            } finally {
-                runCatching { client.close() }
             }
-        }
+            upToClient = pumpFuture
 
-        var clientEofClean = false
-        try {
+            var clientEofClean = false
             val buf = ByteArray(16384)
             while (running.get()) {
                 val n = cIn.read(buf)
@@ -364,7 +366,7 @@ class AegisNetRelay(
             // to finish streaming its full response before closing sockets!
             if (clientEofClean && running.get()) {
                 runCatching { upstream.shutdownOutput() }
-                runCatching { upToClient.get(30L, TimeUnit.SECONDS) }
+                runCatching { pumpFuture.get(30L, TimeUnit.SECONDS) }
             }
         } catch (_: Exception) {
         } finally {
@@ -373,7 +375,7 @@ class AegisNetRelay(
             runCatching { upstream.close() }
             runCatching { client.close() }
             // Synchronously join child pump thread BEFORE returning so quota slots never release early!
-            runCatching { upToClient.get(5L, TimeUnit.SECONDS) }
+            upToClient?.let { runCatching { it.get(5L, TimeUnit.SECONDS) } }
         }
     }
 
@@ -384,57 +386,56 @@ class AegisNetRelay(
         port: Int,
     ) {
         val dgramSock = DatagramSocket()
+        val closed = AtomicBoolean(false)
+        var rxThread: java.util.concurrent.Future<*>? = null
         try {
-            activeNetwork()?.let { net -> runCatching { net.bindSocket(dgramSock) } }
-            dgramSock.connect(InetSocketAddress(target, port))
-            dgramSock.soTimeout = 5_000
-            activeUdpSockets.add(dgramSock)
-            if (!running.get()) {
-                sendReply(client, token, STATUS_CONNECT_ERR)
+            try {
+                activeNetwork()?.let { net -> runCatching { net.bindSocket(dgramSock) } }
+                dgramSock.connect(InetSocketAddress(target, port))
+                dgramSock.soTimeout = 5_000
+                activeUdpSockets.add(dgramSock)
+                if (!running.get()) {
+                    runCatching { sendReply(client, token, STATUS_CONNECT_ERR) }
+                    return
+                }
+                sendReply(client, token, STATUS_OK)
+            } catch (_: Exception) {
+                runCatching { sendReply(client, token, STATUS_CONNECT_ERR) }
                 return
             }
-            sendReply(client, token, STATUS_OK)
-        } catch (_: Exception) {
-            activeUdpSockets.remove(dgramSock)
-            runCatching { dgramSock.close() }
-            runCatching { sendReply(client, token, STATUS_CONNECT_ERR) }
-            return
-        }
 
-        val lastActiveMs = AtomicLong(System.currentTimeMillis())
-        val cOut = client.outputStream
-        val closed = AtomicBoolean(false)
+            val lastActiveMs = AtomicLong(System.currentTimeMillis())
+            val cOut = client.outputStream
 
-        val rxThread = workerExec.submit {
-            val rxBuf = ByteArray(65535)
-            val pkt = DatagramPacket(rxBuf, rxBuf.size)
-            val frameHdr = ByteArray(2)
-            try {
-                while (running.get() && !closed.get()) {
-                    try {
-                        dgramSock.receive(pkt)
-                    } catch (_: SocketTimeoutException) {
-                        if (System.currentTimeMillis() - lastActiveMs.get() >= UDP_IDLE_TIMEOUT_MS) break
-                        continue
+            rxThread = workerExec.submit {
+                val rxBuf = ByteArray(65535)
+                val pkt = DatagramPacket(rxBuf, rxBuf.size)
+                val frameHdr = ByteArray(2)
+                try {
+                    while (running.get() && !closed.get()) {
+                        try {
+                            dgramSock.receive(pkt)
+                        } catch (_: SocketTimeoutException) {
+                            if (System.currentTimeMillis() - lastActiveMs.get() >= UDP_IDLE_TIMEOUT_MS) break
+                            continue
+                        }
+                        val len = pkt.length
+                        if (len <= 0 || len > 65507) continue
+                        lastActiveMs.set(System.currentTimeMillis())
+                        frameHdr[0] = ((len ushr 8) and 0xFF).toByte()
+                        frameHdr[1] = (len and 0xFF).toByte()
+                        synchronized(cOut) {
+                            cOut.write(frameHdr, 0, 2)
+                            cOut.write(rxBuf, 0, len)
+                        }
                     }
-                    val len = pkt.length
-                    if (len <= 0 || len > 65507) continue
-                    lastActiveMs.set(System.currentTimeMillis())
-                    frameHdr[0] = ((len ushr 8) and 0xFF).toByte()
-                    frameHdr[1] = (len and 0xFF).toByte()
-                    synchronized(cOut) {
-                        cOut.write(frameHdr, 0, 2)
-                        cOut.write(rxBuf, 0, len)
-                    }
+                } catch (_: Exception) {
+                } finally {
+                    closed.set(true)
+                    runCatching { client.close() }
                 }
-            } catch (_: Exception) {
-            } finally {
-                closed.set(true)
-                runCatching { client.close() }
             }
-        }
 
-        try {
             val lenBuf = ByteArray(2)
             while (running.get() && !closed.get()) {
                 client.readExact(lenBuf, 0, 2)
@@ -454,7 +455,7 @@ class AegisNetRelay(
             runCatching { dgramSock.close() }
             runCatching { client.close() }
             // Synchronously join UDP RX thread BEFORE returning so quota slots never release early!
-            runCatching { rxThread.get(5L, TimeUnit.SECONDS) }
+            rxThread?.let { runCatching { it.get(5L, TimeUnit.SECONDS) } }
         }
     }
 }

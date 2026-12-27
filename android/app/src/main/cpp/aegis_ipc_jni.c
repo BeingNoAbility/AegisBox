@@ -106,9 +106,9 @@ Java_com_aegisbox_app_core_NativeUnixSocket_nativeAccept(
     if (expectedUid >= 0) {
         struct ucred cred;
         socklen_t len = sizeof(cred);
-        if (getsockopt(clientFd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0 ||
-            (int)cred.uid != expectedUid) {
-            int e = errno;
+        int gsrc = getsockopt(clientFd, SOL_SOCKET, SO_PEERCRED, &cred, &len);
+        if (gsrc != 0 || (int)cred.uid != expectedUid) {
+            int e = (gsrc != 0) ? errno : EACCES;
             close(clientFd);
             throw_io(env, "peer SO_PEERCRED uid rejected", e ? e : EACCES);
             return -1;
