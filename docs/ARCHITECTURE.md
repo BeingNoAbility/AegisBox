@@ -199,7 +199,9 @@ flowchart TB
 - **路径 1（推荐：App 内一键彻底清理并卸载）**：优雅 `SIGTERM`（5s）→ `cgroup.freeze=1` → `cgroup.kill=1` → 验证 `cgroup.events populated=0` → 退出私有 Mount NS（内核自动递归 `umount` + `LO_FLAGS_AUTOCLEAR` 释放 loop）→ 删除 v2 及全部 v1 cgroup 切片目录 → 清空 `/data/user/0/<pkg>/files/vault/` → 拉起系统 `ACTION_DELETE` 卸载自身，并提示可选在 KernelSU Manager 清理 App Profile 记录。
 - **路径 2（极端：Linux 满载运行时直接从桌面长按卸载 APK）**：
   1. 因所有挂载点均驻留于 `aegisd` 私有 Mount NS 的内存 `tmpfs` 中，Android `installd` 删除 `/data/user/0/<pkg>` 时**永不触发 `EBUSY`**，且因文件全为原生 App 属主与 MCS 标签，清空无阻；
-  2. **双条件 AND 卸载哨兵（根治覆盖安装/升级 APK 误杀 Bug）**：因用户更新新版 APK 时 Android 会杀掉 App 进程导致心跳瞬间断开但保留 `/data/user/0/<pkg>`，故强制规定**严禁仅凭心跳断开触发自毁**；唯有同时满足 **`(stat("/data/user/0/<pkg>") == ENOENT || IN_DELETE_SELF)` 且复核包名已彻底卸载（`pm path <pkg>` 为空 / `/data/app` 不存在）** 时，哨兵才触发应急自毁：`cgroup.kill=1` → 删空 v2/v1 cgroup → 退出 Mount NS（内核自动卸载、释放 loop 并回收已 unlink 镜像占用的全部 F2FS 物理块）→ 自我退出。
+  2. **双条件 AND 卸载哨兵与 KernelSU Zygote `IsolateAppData` 破壳（红魔 8S Pro Android 15 真机实证加固）**：
+     - 真机实证：KernelSU 默认 `Inherited` 挂载命名空间会让 `aegisd` 继承 Android Zygote 的 `IsolateAppData` 私有 `tmpfs` bind-mount，导致 `installd` 删除 `/data/user/0/<pkg>` 后私有命名空间内 `stat()` 仍返回 `0`（仅 `st_nlink == 0`）。因此 `aegisd` 启动时必须在单线程阶段立即执行 `setns(open("/proc/1/ns/mnt"), CLONE_NEWNS)` 切出 Zygote 私有命名空间（不硬编码 `--mount-master`，容器仍严格在独立子 `unshare(CLONE_NEWNS) + MS_PRIVATE` 内挂载），既避免钉死僵尸 bind-mount，又确保卸载瞬间立见全局 `ENOENT`；
+     - 因用户覆盖升级新版 APK 时 Android 会杀掉 App 进程导致心跳瞬间断开但保留 `/data/user/0/<pkg>`，故强制规定**严禁仅凭心跳断开触发自毁**；唯有同时满足 **`(lstat("/data/user/0/<pkg>") == ENOENT || st_nlink == 0 || /proc/self/exe deleted)` 且复核包名已彻底卸载（`cmd package path <pkg>` 为空且 `/data/app` 不存在）** 时，哨兵才触发应急自毁：`cgroup.kill=1` → 删空 v2/v1 cgroup → 退出 Mount NS（内核自动卸载、释放 loop 并回收已 unlink 镜像占用的全部 F2FS 物理块）→ 自我退出。
   - **最终状态**：系统分区 0 改动、`/data/adb/` 0 残留、`/sdcard/` 0 残留、`device_config`/`settings` 0 改动、后台进程/cgroup/loop 0 残留。
 
 ---
@@ -281,21 +283,23 @@ flowchart LR
 
 ## 8. 聚焦工程交付路线图与 v1.0 范围边界
 
-### 8.1 v1.0 聚焦里程碑（可执行、可验收、不烂尾）
+### 8.1 修订后工程里程碑（经委员会与首席架构师联合复审收敛）
 
-| 里程碑 | 核心交付范围 | 硬性验收红线（实机必过） |
+| 里程碑 | 核心交付范围 | 硬性验收红线（AVD 先过，再受控真机复验） |
 | :--- | :--- | :--- |
-| **M1：安全基座与极速终端（MVP）** | `aegisd`（Rust `aarch64-linux-android` + `PR_SET_DUMPABLE=0`）+ 双执行通道（Lane A `UID 60000+` / Lane B `sudo` 代理 + `setsid` + `hidepid=2,gid=65533` + L1/L2/L3 三段防逃逸 + 全分支 `USER_NOTIF` + `close_range`）+ Hybrid Cgroup v1/v2（含 v1 `cpuset` 父拷贝与三级内存兜底）+ 稀疏 `ext4 -b 4096`（`AUTOCLEAR`/`fstrim`/禁 `O_DIRECT`）+ 反转建连鉴权 + 关机与双条件卸载看门狗 + 内置终端 + `127.0.53.1:53` 二级 DNS + Debian/Ubuntu 一键装机。 | 在红魔 8S Pro（Android 13 / GKI 5.15）与 Android 15/16 16KB 页机型上通过全部 **12 项红队破坏性测试**（含运行中强行桌面卸载 0 残留、覆盖升级不掉线、SELinux `Enforcing` 0 AVC 报错）。 |
-| **M2a：高刷零拷贝桌面与高通满血闭环（Beta 1）** | 独立进程 `aegis-presenter`（`Xlorie` 独立进程 + App 三缓冲 `AHardwareBuffer` + 域内 `vkWaitForFences`）+ Oboe/AAudio 音频桥（`/run/aegis/host/pulse.sock`）+ Track 1 高通 Turnip KGSL（Turnip Blit 零拷贝 + 金丝雀 + 驱动切换 + `XShmAttachFd` 兜底）+ `llvmpipe` + `memfd` 版 `libaegis-sysvshm.so` + 键鼠捕获/触控/中文 IME/剪贴板 + **USB-C DP Alt Mode 外接屏 `Presentation`（手机变触控板）** + SAF 文件交换。 | 在红魔 8S Pro（Adreno 740）及骁龙 8 Gen 3 / 8 Elite 上打通 **120Hz 无撕裂桌面**、外接显示器工作站、Chromium/Firefox GPU 加速与 VS Code 流畅运行。 |
-| **M2b：全品牌 GPU 硬件加速补齐（Beta 2）** | 在 `aegis-presenter` 中接入**单一上游标准栈 `virglrenderer`（Venus AHB 直渲至 App AHB + 同套 VirGL/ANGLE 旧驱动兜底）**，配套容器内 Mesa Venus/Virpipe + Zink 覆盖层。 | 在联发科天玑（Mali/Immortalis）、三星 Exynos（Xclipse）及 Google Pixel（Mali/PowerVR）主流非高通机型上稳定跑通桌面与浏览器硬件加速。 |
-| **M3：运维闭环与 1.0 正式版（v1.0 GA）** | 单层 OverlayFS 检查点 1 秒回滚 + `.abox` 流式 `zstd` SAF 备份/跨机还原 + App-UID VPN 代理 + 息屏 `cgroup.freeze` 省电策略 + 多实例并发 + Arch/Fedora/16KB 兼容源 + Tier 2 原生 `systemd` 自动升档 + 外部驱动插件槽规范。 | 连续 72 小时后台稳态零被杀、官方大版本 OTA 零冲突、跨 4KB/16KB 手机镜像备份双向无损迁移。 |
+| **M1：安全基座与极速终端（已完成）** | `aegisd`（Rust `aarch64-linux-android` + `PR_SET_DUMPABLE=0`）+ 双执行通道（Lane A `UID 60000+` / Lane B `sudo` 代理 + `setsid` + `hidepid=2,gid=65533` + L1/L2/L3 三段防逃逸 + 全分支 `USER_NOTIF` + `close_range`）+ Hybrid Cgroup v1/v2 + 稀疏 `ext4 -b 4096`（`media_rw_data_file` 零 AVC 挂载闭环）+ 反转建连鉴权 + 关机与双条件卸载看门狗（含 Zygote `IsolateAppData` 切出 `/proc/1/ns/mnt`）+ 内置终端 + `127.0.53.1:53` 二级 DNS。 | 通过三档 AVD 全部 **12 项红队破坏性测试** + 覆盖升级保活 + 运行中强卸 0 残留 + `SELinux Enforcing` 0 AVC。 |
+| **M2a / M2b / M2b-Phys：GPU/显示/音频/快照底座与红魔 8S Pro 真机首秀（已完成）** | 独立进程 `aegis-presenter`（App 三缓冲 `AHardwareBuffer` + 域内 `vkWaitForFences` + `ASurfaceTransaction_setGeometry` 零裁切 + `DmaBufSyncGuard` + `VK_KHR_image_format_list`）+ Oboe/AAudio 音频桥 + 单层 OverlayFS (`override_creds=on`) 检查点/冷合并/`FITRIM` + 零 libc `libaegis_sysvshm.so`（ARM64/x86_64 `GLOBAL_UND=0`）+ Track 2 上游 `virglrenderer`（VirGL EGL/GLES 实测 `254–315 FPS`）+ Track 1 Adreno KGSL 节点与驱动槽 + USB-C DP `Presentation` + SAF 文件交换。<br>**M2b-Phys 已实机通过**：红魔 8S Pro（Android 15 SDK 35 / GKI `5.15.167` / KernelSU `u:r:ksu:s0` / Adreno 740）完成非破坏性全项验收与 100% 无痕卸载零残留审计（实证闭源 `vulkan.adreno.so` `AHB` 可用、`dmabuf=0`）。 | 获三方架构委员会全票 **`[SIGN-OFF: PASS]`**（0 P0 / 0 P1 / 0 AVC），红魔 8S Pro 实机 12 项安全自检、ARM64 `libaegis_sysvshm.so`、Adreno 740 `62 FPS` Vulkan AHB 与强卸零残留全绿。 |
+| **M2.5：高刷显示收口、Turnip Compute 与 App-UID VPN 代理（当前阶段）** | 1. **独立无头 16KB PIE `Xlorie`**（DRI3 + Present + `XShmAttachFd` + 动态 `Display.mode.refreshRate` 60/120Hz）：GPLv3 独立进程驻留特权 `helpers_<id>` 域（严禁放进 `untrusted_app` 避 `su:fd` AVC），剥离 JNI/`ANativeWindow` 接入 `aegis-presenter` `dmabuf.sock` → App 三缓冲 AHB，保留 `Xvfb` 作兜底；<br>2. **Track 1 标准 Linux ARM64 Turnip KGSL 驱动叠加与 Vulkan Compute**（免费支持 `llama.cpp` Vulkan，零 APK 体积膨胀）；<br>3. **App-UID VPN 本地代理（~200–300 LOC）**：非特权 App 监听 `127.0.0.1:<port>`（强制随机令牌鉴权 + SSRF 拦截 `127.0.0.0/8`/`::1`/`169.254.0.0/16`），经 Android `ConnectivityManager.activeNetwork` 透明走 `VpnService`（`tun0`），零改宿主 `iptables`。 | 在 4KB（A13 `-gpu host`）与 16KB（A16）AVD 通过全部 16KB 对齐、60/120Hz 显示、VPN 代理鉴权与防 SSRF、全量红队回归与 0 AVC 验收后，方可受控上真机复验。 |
+| **M3：运维闭环与 v1.0 正式版（v1.0 GA）** | Debian / Ubuntu / Arch 多发行版一键装机（含 16KB 兼容源与客体自装 `mesa-opencl-icd` + `RUSTICL_ENABLE=zink` 指南）+ `.abox` 流式 `zstd` SAF 备份/跨 4KB–16KB 还原 + 三档能耗与息屏 `cgroup.freeze` 省电 + 多实例完善 + 带 Landlock 真机补测 L2/L3 + Tier 2 原生 `systemd` 自动升档。 | 连续 72 小时后台稳态零被杀、官方大版本 OTA 零冲突、跨 4KB/16KB 手机 `.abox` 备份双向无损迁移。 |
+| **M4：硬化原生无 `dockerd` OCI 运行器（v1.1）** | 非特权 App OCI Registry v2 拉取（`vault/oci_cache/` 按 digest 去重缓存）+ `docker save .tar` SAF 导入 + `aegisd` 进程内 **Rust `tar+gzip+zstd` 层应用器**（`.wh.*`/`.wh..wh..opq` 白化、逐层 SHA-256、去设备节点与非白名单 SUID/SGID、防 tar-slip、落盘重写 `1..=59999` → 安全 `60000+` UID/GID）+ **`LaneBOciService` 安全模型**（Seccomp 覆盖全部 `set*uid`/`set*gid`/`setgroups` 含 `-1` 哨兵并硬封 `1..=59999`/`65533`/`>=90000`）+ **默认 `CLONE_NEWNET`**（前置 AVD `Enforcing` 探针验证独立进程 `pasta --netns-only` + `/dev/tun->/dev/net/tun` 绑定与穿网接入 `dns_fwd`/VPN 代理，受阻退回 `aegisd` `setns(net)` 代理，`--network=host` 仅作带警告 opt-in）+ 单写锁/单挂载 Named Volumes（`vault/volumes/<name>.img`）+ 扩展静态 16KB `aegis-init`（`Entrypoint`/`Cmd`/日志流/`SIGTERM`）+ 按需 `libaegis-sysvshm.so`。 | 严守三条红线与 0 AVC，实测无 `PID_NS` 下主流开发/服务镜像稳定运行、Named Volumes 并发安全无毁盘、跨容器零 UID 碰撞与抽象 Socket 物理隔离。 |
 
 ### 8.2 明确 v1.0 非承诺边界（Out of Scope — v2.0+ 远期预留扩展接口）
 为防止架构发散与工程烂尾，以下能力在架构层面仅保留标准化接口，**明确不纳入 v1.0 交付范围**：
 1. 自研宽松协议 **Native Android Wayland Compositor**（预留复用于同一 `ASurfaceControl` + App `AHardwareBuffer` 交换链底座）；
 2. **Tier 3 `AvfBackend`** 硬件虚拟机插件（预留于统一 `RuntimeBackend` 抽象之后）；
-3. 实验性 **`AMediaCodec`** 跨界硬件视频解码桥接；
-4. **`Box64` / `FEX-Emu`** x86_64 指令集翻译插件与社区 **`PanVK-kbase`** 实验驱动（仅通过外部只读插件槽接入）。
+3. **跨品牌 VPU 硬编解码桥（`AMediaCodec`）**：经委员会 6 重实证否决自定义 slice 级 `libva` 插件方案（协议错配、无 `/dev/dri/renderD128`、浏览器要求 `DRM_PRIME_2` DMA-BUF、glibc/musl `libva` ABI 割裂、SELinux `tclass=fd` 与 `media.codec` 攻击面、UBWC 解压带宽劣势）；v2.0+ 若重访仅考虑**帧级解复用代理**（如 FFmpeg/MPV 外部解码器），永不做 slice 级 `libva` 码流重建；
+4. **实验性 `virglrenderer --venus` 全量 Vulkan 透传**（留实验开关，不阻断 v1.0 VirGL EGL/GLES 基线）与 **OpenCL `Rusticl` 打入 APK**（Gallium `freedreno` 不支持 KGSL；客体可自行安装 `mesa-opencl-icd` 并启用 `RUSTICL_ENABLE=zink`）；
+5. **厂商私有 NPU / Hexagon SDK** 与 **`Box64` / `FEX-Emu`** x86_64 翻译插件（仅保留外部只读插件槽规范，严禁写入宿主全局 `binfmt_misc`）。
 
 ---
 
