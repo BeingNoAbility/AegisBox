@@ -23,16 +23,26 @@ $pkgCfgBat = Join-Path $ThirdPartyDir 'cross_pkg_config.bat'
 $pkgCfgPy = Join-Path $root 'scripts\cross_pkg_config.py'
 Set-Content -Path $pkgCfgBat -Encoding ASCII -Value "@echo off`r`npython `"$pkgCfgPy`" %*"
 
-# 1. Ensure upstream repos exist
+# 1. Ensure upstream repos exist at pinned verified commits (reproducible supply chain)
+$EpoxyCommit = 'd1f952c4565c389d82fd1657153e84e050f35b27'
+$VirglCommit = '0ac77b273e0ae134a215a870962a7685865c49c3'
 New-Item -ItemType Directory -Force -Path $ThirdPartyDir | Out-Null
 $epoxySrc = Join-Path $ThirdPartyDir 'libepoxy'
 $virglSrc = Join-Path $ThirdPartyDir 'virglrenderer'
 if (-not (Test-Path $epoxySrc)) {
-    git clone --depth 1 https://github.com/anholt/libepoxy.git $epoxySrc
+    git clone https://github.com/anholt/libepoxy.git $epoxySrc
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
+git -C $epoxySrc checkout --force $EpoxyCommit
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 if (-not (Test-Path $virglSrc)) {
-    git clone --depth 1 https://gitlab.freedesktop.org/virgl/virglrenderer.git $virglSrc
+    git clone https://gitlab.freedesktop.org/virgl/virglrenderer.git $virglSrc
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
+# Reset virglrenderer tracked files to clean pinned commit before re-applying idempotent Android patches
+git -C $virglSrc checkout --force $VirglCommit
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 2. Apply minimal idempotent Android NDK patches to upstream virglrenderer:
 #    (a) Enable Android surfaceless EGL without requiring Linux libgbm
@@ -48,11 +58,36 @@ if ($mb -match 'if with_host_windows or with_host_darwin\r?\n') {
 $vtestSrvPath = Join-Path $virglSrc 'vtest\vtest_server.c'
 $vs = Get-Content -Raw $vtestSrvPath
 if ($vs -notmatch 'PR_SET_DUMPABLE') {
-    $vs = $vs -replace '#include <string\.h>', "#include <string.h>`n#include <sys/stat.h>`n#ifdef __ANDROID__`n#include <sys/prctl.h>`n#endif"
+    $vs = $vs -replace '#include <string\.h>', "#include <string.h>`n#include <errno.h>`n#include <sys/stat.h>`n#ifdef __ANDROID__`n#include <sys/prctl.h>`n#endif"
     $vs = $vs -replace 'vtest_server_getenv\(\);', "#ifdef __ANDROID__`n   prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);`n#endif`n   vtest_server_getenv();"
     $vs = $vs -replace 'if \(listen\(server\.socket, 1\) < 0\)\{', "chmod(un.sun_path, 0666);`n   if (listen(server.socket, 16) < 0){"
+    # Handle transient EINTR/EAGAIN/ECONNABORTED on accept() without crashing the VirGL server!
+    $vs = $vs -replace '(?s)int new_fd = accept\(server\.socket, NULL, NULL\);\r?\n\s*if \(new_fd < 0\) \{\r?\n\s*perror\("Failed to accept socket\."\);\r?\n\s*exit\(1\);\r?\n\s*\}', @"
+int new_fd = accept(server.socket, NULL, NULL);
+      if (new_fd < 0) {
+         if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED)
+            return;
+         perror("Failed to accept socket.");
+         exit(1);
+      }
+"@
+    # Re-arm PR_SET_PDEATHSIG(SIGKILL) + orig_ppid race check inside every forked worker child!
+    # (PR_SET_PDEATHSIG is cleared across fork(), so without this `kill -9 aegisd` leaves orphaned Root workers!)
+    $vs = $vs -replace '(?s)static pid_t vtest_server_fork\(void\)\r?\n\{\r?\n\s*pid_t pid = fork\(\);\r?\n\r?\n\s*if \(pid == 0\) \{', @"
+static pid_t vtest_server_fork(void)
+{
+   pid_t orig_ppid = getpid();
+   pid_t pid = fork();
+
+   if (pid == 0) {
+#ifdef __ANDROID__
+      prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+      prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+      if (getppid() != orig_ppid) _exit(1);
+#endif
+"@
     Set-Content -Path $vtestSrvPath -Value $vs -NoNewline
-    Write-Host ">>> Patched virglrenderer/vtest/vtest_server.c (PR_SET_DUMPABLE=0 + 0666 socket + backlog 16)" -ForegroundColor Cyan
+    Write-Host ">>> Patched virglrenderer/vtest/vtest_server.c (PR_SET_DUMPABLE=0, post-fork PDEATHSIG, transient accept, 0666/16)" -ForegroundColor Cyan
 }
 
 #    (c) Allow Android surfaceless EGL (HAVE_EPOXY_EGL_H without ENABLE_GBM) in vrend_winsys.c
@@ -72,7 +107,8 @@ if ($ws -notmatch 'defined\(HAVE_EPOXY_EGL_H\)\s*\r?\n\s*\(void\)preferred_fd') 
 $eglWinsysPath = Join-Path $virglSrc 'src\vrend\vrend_winsys_egl.c'
 $ew = Get-Content -Raw $eglWinsysPath
 if ($ew -notmatch 'dummy_surface') {
-    $ew = $ew -replace 'EGLContext egl_ctx;', "EGLContext egl_ctx;`n   EGLSurface dummy_surface;"
+    # Anchor strictly to `struct virgl_egl` so we NEVER inject a dead local variable into `virgl_egl_create_context`!
+    $ew = $ew -replace '(EGLConfig egl_conf;\r?\n\s*EGLContext egl_ctx;)', "`$1`n   EGLSurface dummy_surface;"
     $ew = $ew -replace '(static bool virgl_egl_check_extensions\(struct virgl_egl \*egl\)\r?\n\{)', "`$1`n#ifdef __ANDROID__`n   (void)egl;`n   return true;`n#endif"
     $ew = $ew -replace 'egl->egl_ctx = eglCreateContext\(egl->egl_display, egl->egl_conf, EGL_NO_CONTEXT,\r?\n\s*ctx_att\);', @"
 static const EGLint ctx_att_gles3[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };

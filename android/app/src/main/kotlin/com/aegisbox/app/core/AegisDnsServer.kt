@@ -20,10 +20,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Unprivileged local DNS backend (`aegis-dnsd`) bound to 127.0.0.1:<ephemeral_port> (UDP + TCP).
  * Uses Android's official DnsResolver.rawQuery() so container DNS automatically follows Wi-Fi <-> 5G,
  * IPv6 464XLAT, Private DNS (DoT), and Android VpnService routing with zero iptables modification.
+ * Uses bounded worker threads (anti-thread-exhaustion DoS) and RFC 1035-compliant SERVFAIL responses.
  */
 class AegisDnsServer(private val context: Context) {
     private val running = AtomicBoolean(false)
-    private val executor = Executors.newCachedThreadPool()
+    private val listenerExecutor = Executors.newFixedThreadPool(2)
+    private val workerExecutor = Executors.newFixedThreadPool(16)
     private var udpSocket: DatagramSocket? = null
     private var tcpSocket: ServerSocket? = null
 
@@ -46,8 +48,8 @@ class AegisDnsServer(private val context: Context) {
             null
         }
 
-        executor.execute { serveUdp(udp) }
-        tcpSocket?.let { tcp -> executor.execute { serveTcp(tcp) } }
+        listenerExecutor.execute { serveUdp(udp) }
+        tcpSocket?.let { tcp -> listenerExecutor.execute { serveTcp(tcp) } }
         return port
     }
 
@@ -69,7 +71,7 @@ class AegisDnsServer(private val context: Context) {
                 val query = pkt.data.copyOf(pkt.length)
                 val clientAddr = pkt.address
                 val clientPort = pkt.port
-                executor.execute {
+                workerExecutor.execute {
                     val answer = resolveRaw(query)
                     if (answer != null && !socket.isClosed) {
                         runCatching {
@@ -87,7 +89,7 @@ class AegisDnsServer(private val context: Context) {
         while (running.get() && !server.isClosed) {
             try {
                 val client: Socket = server.accept()
-                executor.execute {
+                workerExecutor.execute {
                     client.use { sock ->
                         sock.soTimeout = 4000
                         val din = DataInputStream(sock.getInputStream())
@@ -120,7 +122,7 @@ class AegisDnsServer(private val context: Context) {
                 network,
                 query,
                 DnsResolver.FLAG_EMPTY,
-                executor,
+                workerExecutor,
                 cancel,
                 object : DnsResolver.Callback<ByteArray> {
                     override fun onAnswer(answer: ByteArray, rcode: Int) {
@@ -139,10 +141,50 @@ class AegisDnsServer(private val context: Context) {
         }
     }
 
+    /**
+     * Build an RFC 1035 compliant SERVFAIL response preserving the original Question section
+     * when valid, or setting QDCOUNT=0 when malformed, with ANCOUNT=NSCOUNT=ARCOUNT=0.
+     */
     private fun buildServFail(query: ByteArray): ByteArray {
-        val resp = query.copyOf(12)
-        resp[2] = (resp[2].toInt() or 0x80).toByte()
-        resp[3] = ((resp[3].toInt() and 0xF0) or 0x02).toByte()
+        val qdcount = ((query[4].toInt() and 0xFF) shl 8) or (query[5].toInt() and 0xFF)
+        var pos = 12
+        var questionsOk = qdcount in 1..4
+        if (questionsOk) {
+            var q = 0
+            while (q < qdcount && questionsOk) {
+                var hops = 0
+                while (true) {
+                    if (pos >= query.size || hops > 128) {
+                        questionsOk = false
+                        break
+                    }
+                    val len = query[pos].toInt() and 0xFF
+                    if (len == 0) {
+                        pos += 1
+                        break
+                    }
+                    if ((len and 0xC0) != 0) {
+                        questionsOk = false
+                        break
+                    }
+                    pos += 1 + len
+                    hops++
+                }
+                if (!questionsOk || pos + 4 > query.size) {
+                    questionsOk = false
+                    break
+                }
+                pos += 4
+                q++
+            }
+        }
+        val resp = if (questionsOk) query.copyOf(pos) else query.copyOf(12).apply {
+            this[4] = 0
+            this[5] = 0
+        }
+        resp[2] = ((query[2].toInt() and 0x01) or 0x80).toByte() // QR=1, preserve RD
+        resp[3] = (0x80 or 0x02).toByte() // RA=1, RCODE=SERVFAIL
+        for (i in 6 until 12) resp[i] = 0
         return resp
     }
 }

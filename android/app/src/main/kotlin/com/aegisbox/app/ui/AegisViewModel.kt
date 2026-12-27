@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
@@ -71,12 +72,28 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     private val externalDisplayMgr = ExternalDisplayManager(application)
     private val audioHandles = mutableMapOf<Int, Pair<Long, String>>() // instId -> (nativeHandle, token)
+    private val displayOpLock = Any()
 
     @Volatile
     private var displayHandle: Long = 0L
 
     @Volatile
     private var displayInstId: Int? = null
+
+    @Volatile
+    private var activeSurface: Surface? = null
+
+    @Volatile
+    private var lastSurfaceViewW: Int = 1280
+
+    @Volatile
+    private var lastSurfaceViewH: Int = 720
+
+    @Volatile
+    private var desktopTestPattern: Boolean = false
+
+    @Volatile
+    private var presenterReconnectAttempts: Int = 0
 
     init {
         AegisRuntimeHolder.init(application)
@@ -214,12 +231,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 val audioToken = startAudioBridgeForInstance(cfg.id)
                 val enableGpu = cfg.gpuMode != "track3_software"
                 val drvDir = AegisRuntimeHolder.vault.driverProfileDir(cfg.driverProfile)?.absolutePath
+                val sudoTok = if (cfg.sudoPolicy == "require_token") deriveSudoToken(cfg.id) else null
                 AegisRuntimeHolder.daemon.startInstance(
                     cfg = cfg,
                     dnsPort = AegisRuntimeHolder.dnsServer.boundPort,
                     enableGpu = enableGpu,
                     audioToken = audioToken,
                     driverOverlayDir = drvDir,
+                    sudoToken = sudoTok,
                 )
                 _state.update { it.copy(statusBanner = "Instance '${cfg.name}' running (UID ${60000 + cfg.id})") }
                 refreshDaemonState()
@@ -246,6 +265,21 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         refreshConfigs()
         val label = next.ifBlank { "System Mesa (No Overlay)" }
         _state.update { it.copy(statusBanner = "Driver overlay for '${cfg.name}' -> $label") }
+    }
+
+    fun cycleInstanceSudoPolicy(cfg: InstanceConfig) {
+        val order = listOf("passwordless", "require_token", "disabled")
+        val next = order[(order.indexOf(cfg.sudoPolicy) + 1) % order.size]
+        AegisRuntimeHolder.vault.updateInstanceSudoPolicy(cfg.id, next)
+        refreshConfigs()
+        _state.update { it.copy(statusBanner = "Sudo policy for '${cfg.name}' -> $next (takes effect on next Start)") }
+    }
+
+    private fun deriveSudoToken(instId: Int): String {
+        val base = AegisRuntimeHolder.tokenManager.getOrCreateToken()
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$base:sudo:$instId".toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }.take(32)
     }
 
     fun importDriverOverlayViaSaf(uri: Uri) {
@@ -290,6 +324,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
                     if ! command -v glxgears >/dev/null 2>&1 || [ ! -f /usr/lib/xorg/modules/dri/swrast_dri.so ]; then
                       apk update && apk add --no-cache mesa-demos mesa-dri-gallium mesa-gl mesa-gles
+                      apk add --no-cache mesa-vulkan-freedreno 2>/dev/null || true
                     fi
                 """.trimIndent()
                 val ins = AegisRuntimeHolder.daemon.execCommand(instId, true, listOf("/bin/sh", "-c", installScript))
@@ -469,81 +504,211 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         surface: Surface,
         width: Int,
         height: Int,
+        viewWidth: Int = width,
+        viewHeight: Int = height,
         testPattern: Boolean = false,
+        allowCpuFallback: Boolean = false,
     ) {
+        activeSurface = surface
+        lastSurfaceViewW = viewWidth.coerceAtLeast(1)
+        lastSurfaceViewH = viewHeight.coerceAtLeast(1)
+        desktopTestPattern = testPattern
+        if (!allowCpuFallback) {
+            presenterReconnectAttempts = 0
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            detachDesktopSurfaceSync()
-            // Cap initial framebuffer dimensions cleanly to 1280x720 (or monitor aspect) for crisp 60fps
-            val targetW = width.coerceIn(640, 1920) and 0xFFFE
-            val targetH = height.coerceIn(360, 1200) and 0xFFFE
-            val sockPath = AegisRuntimeHolder.vault.displaySocketPath(instId)
-            val token = AegisRuntimeHolder.vault.newSessionToken64()
-
-            _state.update {
-                it.copy(
-                    desktopInstanceId = instId,
-                    desktopWidth = targetW,
-                    desktopHeight = targetH,
-                    desktopStatus = "Allocating 3x AHardwareBuffer ($targetW x $targetH) & launching aegis-presenter..."
+            synchronized(displayOpLock) {
+                attachDesktopSurfaceLocked(
+                    instId = instId,
+                    surface = surface,
+                    width = width,
+                    height = height,
+                    viewWidth = viewWidth,
+                    viewHeight = viewHeight,
+                    testPattern = testPattern,
+                    allowCpuFallback = allowCpuFallback,
                 )
-            }
-
-            val cb = object : DisplaySessionCallback {
-                override fun onGpuStatus(trackId: Int, hasDmabuf: Boolean, gpuName: String) {
-                    val label = when (trackId) {
-                        1 -> "Track 1: Adreno KGSL"
-                        2 -> "Track 2: Vulkan AHB"
-                        else -> "Track 3: CPU AHB"
-                    }
-                    _state.update {
-                        it.copy(
-                            desktopConnected = true,
-                            gpuTrackLabel = label,
-                            gpuName = gpuName,
-                            desktopStatus = "$label · $gpuName (${targetW}x${targetH})"
-                        )
-                    }
-                }
-
-                override fun onFrameStats(fps: Int, totalFrames: Int) {
-                    _state.update {
-                        it.copy(
-                            desktopConnected = true,
-                            desktopFps = fps,
-                            desktopTotalFrames = totalFrames,
-                        )
-                    }
-                }
-
-                override fun onError(message: String) {
-                    _state.update { it.copy(desktopConnected = false, desktopStatus = "Display error: $message") }
-                }
-            }
-
-            val handle = NativeDisplayBridge.nativeCreateSession(surface, sockPath, token, targetW, targetH, cb)
-            if (handle == 0L) {
-                _state.update { it.copy(desktopStatus = "Failed to create ASurfaceControl + AHB swapchain") }
-                return@launch
-            }
-            displayHandle = handle
-            displayInstId = instId
-
-            try {
-                AegisRuntimeHolder.daemon.launchPresenter(instId, sockPath, targetW, targetH, token, testPattern)
-            } catch (e: Exception) {
-                detachDesktopSurfaceSync()
-                _state.update { it.copy(desktopStatus = "Presenter launch failed: ${e.message}") }
             }
         }
     }
 
+    private fun attachDesktopSurfaceLocked(
+        instId: Int,
+        surface: Surface,
+        width: Int,
+        height: Int,
+        viewWidth: Int,
+        viewHeight: Int,
+        testPattern: Boolean,
+        allowCpuFallback: Boolean,
+    ) {
+        if (!surface.isValid) return
+        detachDesktopSurfaceLocked()
+        val targetW = width.coerceIn(640, 1920) and 0xFFFE
+        val targetH = height.coerceIn(360, 1200) and 0xFFFE
+        val sockPath = AegisRuntimeHolder.vault.displaySocketPath(instId)
+        val token = AegisRuntimeHolder.vault.newSessionToken64()
+
+        _state.update {
+            it.copy(
+                desktopInstanceId = instId,
+                desktopWidth = targetW,
+                desktopHeight = targetH,
+                desktopStatus = "Allocating 3x AHardwareBuffer ($targetW x $targetH) & launching aegis-presenter..."
+            )
+        }
+
+        val cb = object : DisplaySessionCallback {
+            override fun onGpuStatus(trackId: Int, hasDmabuf: Boolean, gpuName: String) {
+                presenterReconnectAttempts = 0
+                val label = when (trackId) {
+                    1 -> "Track 1: Adreno KGSL"
+                    2 -> "Track 2: Vulkan AHB"
+                    else -> "Track 3: CPU AHB"
+                }
+                // If Vulkan canary fell back to CPU AHB on a GPU-only swapchain, recreate once with CPU_WRITE_OFTEN!
+                if (trackId == 3 && !allowCpuFallback) {
+                    val surf = activeSurface
+                    if (surf != null && surf.isValid) {
+                        attachDesktopSurface(
+                            instId = instId,
+                            surface = surf,
+                            width = targetW,
+                            height = targetH,
+                            viewWidth = lastSurfaceViewW,
+                            viewHeight = lastSurfaceViewH,
+                            testPattern = testPattern,
+                            allowCpuFallback = true,
+                        )
+                        return
+                    }
+                }
+                _state.update {
+                    it.copy(
+                        desktopConnected = true,
+                        gpuTrackLabel = label,
+                        gpuName = gpuName,
+                        desktopStatus = "$label · $gpuName (${targetW}x${targetH})"
+                    )
+                }
+            }
+
+            override fun onFrameStats(fps: Int, totalFrames: Int) {
+                _state.update {
+                    it.copy(
+                        desktopConnected = fps > 0 || totalFrames > 0,
+                        desktopFps = fps,
+                        desktopTotalFrames = totalFrames,
+                    )
+                }
+            }
+
+            override fun onError(message: String) {
+                _state.update {
+                    it.copy(
+                        desktopConnected = false,
+                        desktopFps = 0,
+                        desktopStatus = if (message == "PRESENTER_DISCONNECTED")
+                            "Presenter disconnected — attempting auto-reconnect..."
+                        else "Display error: $message"
+                    )
+                }
+                if (message == "PRESENTER_DISCONNECTED" && displayInstId == instId && presenterReconnectAttempts < 3) {
+                    val attempt = ++presenterReconnectAttempts
+                    val surf = activeSurface
+                    if (surf != null && surf.isValid) {
+                        viewModelScope.launch(Dispatchers.IO) {
+                            Thread.sleep(350L * attempt)
+                            if (displayInstId == instId && surf.isValid && AegisRuntimeHolder.daemon.isConnected) {
+                                synchronized(displayOpLock) {
+                                    attachDesktopSurfaceLocked(
+                                        instId = instId,
+                                        surface = surf,
+                                        width = targetW,
+                                        height = targetH,
+                                        viewWidth = lastSurfaceViewW,
+                                        viewHeight = lastSurfaceViewH,
+                                        testPattern = testPattern,
+                                        allowCpuFallback = allowCpuFallback,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val handle = NativeDisplayBridge.nativeCreateSession(
+            surface,
+            sockPath,
+            token,
+            targetW,
+            targetH,
+            viewWidth.coerceAtLeast(1),
+            viewHeight.coerceAtLeast(1),
+            allowCpuFallback,
+            cb,
+        )
+        if (handle == 0L) {
+            _state.update { it.copy(desktopStatus = "Failed to create ASurfaceControl + AHB swapchain") }
+            return
+        }
+        displayHandle = handle
+        displayInstId = instId
+
+        try {
+            AegisRuntimeHolder.daemon.launchPresenter(instId, sockPath, targetW, targetH, token, testPattern)
+        } catch (e: Exception) {
+            detachDesktopSurfaceLocked()
+            _state.update { it.copy(desktopStatus = "Presenter launch failed: ${e.message}") }
+        }
+    }
+
+    fun updateDesktopSurfaceSize(viewWidth: Int, viewHeight: Int) {
+        if (viewWidth <= 0 || viewHeight <= 0) return
+        lastSurfaceViewW = viewWidth
+        lastSurfaceViewH = viewHeight
+        val h = displayHandle
+        if (h != 0L) {
+            NativeDisplayBridge.nativeUpdateSurfaceSize(h, viewWidth, viewHeight)
+        }
+    }
+
+    fun reconnectDesktopPresenter() {
+        val instId = _state.value.desktopInstanceId ?: _state.value.liveStatuses.keys.firstOrNull() ?: return
+        val surf = activeSurface ?: return
+        if (!surf.isValid) return
+        presenterReconnectAttempts = 0
+        attachDesktopSurface(
+            instId = instId,
+            surface = surf,
+            width = _state.value.desktopWidth,
+            height = _state.value.desktopHeight,
+            viewWidth = lastSurfaceViewW,
+            viewHeight = lastSurfaceViewH,
+            testPattern = desktopTestPattern,
+            allowCpuFallback = false,
+        )
+    }
+
     fun detachDesktopSurface() {
+        activeSurface = null
         viewModelScope.launch(Dispatchers.IO) {
-            detachDesktopSurfaceSync()
+            synchronized(displayOpLock) {
+                detachDesktopSurfaceLocked()
+            }
         }
     }
 
     private fun detachDesktopSurfaceSync() {
+        activeSurface = null
+        synchronized(displayOpLock) {
+            detachDesktopSurfaceLocked()
+        }
+    }
+
+    private fun detachDesktopSurfaceLocked() {
         val h = displayHandle
         val id = displayInstId
         displayHandle = 0L
@@ -609,12 +774,29 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Send a serialized modifier+key chord (e.g. Ctrl+C) inside ONE coroutine so Press/Release NEVER race! */
+    fun tapX11Chord(modifierKeySym: Int, keySym: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val handle = displayHandle
+            if (handle != 0L) {
+                NativeDisplayBridge.nativeSendKeyEvent(handle, modifierKeySym, true, true)
+                Thread.sleep(20)
+                NativeDisplayBridge.nativeSendKeyEvent(handle, keySym, true, true)
+                Thread.sleep(25)
+                NativeDisplayBridge.nativeSendKeyEvent(handle, keySym, false, true)
+                Thread.sleep(20)
+                NativeDisplayBridge.nativeSendKeyEvent(handle, modifierKeySym, false, true)
+            }
+        }
+    }
+
     fun sendDesktopText(text: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val handle = displayHandle
             if (handle == 0L) return@launch
-            for (ch in text) {
-                val sym = NativeDisplayBridge.charToX11KeySym(ch) ?: continue
+            val cps = text.codePoints().toArray()
+            for (cp in cps) {
+                val sym = NativeDisplayBridge.codePointToX11KeySym(cp) ?: continue
                 NativeDisplayBridge.nativeSendKeyEvent(handle, sym, true, true)
                 Thread.sleep(10)
                 NativeDisplayBridge.nativeSendKeyEvent(handle, sym, false, true)
@@ -698,7 +880,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             val ok = externalDisplayMgr.showOnDisplay(
                 activityContext = activityContext,
                 displayId = displayId,
-                onSurfaceReady = { surface, w, h -> attachDesktopSurface(instId, surface, w, h) },
+                onSurfaceReady = { surface, w, h -> attachDesktopSurface(instId, surface, w, h, w, h) },
+                onSurfaceSizeChanged = { w, h -> updateDesktopSurfaceSize(w, h) },
                 onSurfaceDestroyed = { detachDesktopSurface() },
             )
             if (ok) {
@@ -876,18 +1059,35 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun prepareTracelessUninstall(): Intent {
-        closePty()
-        detachDesktopSurfaceSync()
-        externalDisplayMgr.stopWatching()
-        audioHandles.keys.toList().forEach { stopAudioBridgeForInstance(it) }
-        runCatching { AegisRuntimeHolder.daemon.shutdownDaemon() }
-        runCatching { AegisRuntimeHolder.dnsServer.stop() }
-        runCatching { AegisForegroundService.stop(getApplication()) }
-        runCatching { AegisRuntimeHolder.vault.wipeAllVaultData() }
-        val pkg = getApplication<Application>().packageName
-        return Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg")).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    /**
+     * Async ANR-free traceless uninstall preparation:
+     * Runs strictly on Dispatchers.IO and shuts down `aegisd` / containers FIRST (closing container audio/display
+     * sockets immediately) before stopping local bridges, wiping vault, and launching Android Uninstall on Main!
+     */
+    fun prepareTracelessUninstall(onReady: (Intent) -> Unit) {
+        _state.update { it.copy(busy = true, statusBanner = "Stopping daemon & cleaning up tracelessly...") }
+        viewModelScope.launch(Dispatchers.IO) {
+            // 1. Shut down privileged daemon & all containers FIRST so connected audio/PTY/display clients exit!
+            runCatching { AegisRuntimeHolder.daemon.shutdownDaemon() }
+            // 2. Clean up local App-side bridges (non-blocking & deadlock-free)
+            runCatching { closePty() }
+            runCatching { detachDesktopSurfaceSync() }
+            withContext(Dispatchers.Main) {
+                runCatching { externalDisplayMgr.stopWatching() }
+            }
+            audioHandles.keys.toList().forEach { runCatching { stopAudioBridgeForInstance(it) } }
+            runCatching { AegisRuntimeHolder.dnsServer.stop() }
+            runCatching { AegisForegroundService.stop(getApplication()) }
+            runCatching { AegisRuntimeHolder.vault.wipeAllVaultData() }
+
+            val pkg = getApplication<Application>().packageName
+            val delIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            withContext(Dispatchers.Main) {
+                _state.update { it.copy(busy = false, daemonConnected = false) }
+                onReady(delIntent)
+            }
         }
     }
 

@@ -97,6 +97,7 @@ mod unix_impl {
             argv: args,
             cwd,
             env: safe_env,
+            token: env::var("AEGIS_SUDO_TOKEN").ok().filter(|t| !t.is_empty()),
         };
         let mut line = match serde_json::to_string(&req) {
             Ok(s) => s,

@@ -21,8 +21,14 @@ object NativeDisplayBridge {
         token: String,
         width: Int,
         height: Int,
+        viewWidth: Int,
+        viewHeight: Int,
+        allowCpuFallback: Boolean,
         callback: DisplaySessionCallback,
     ): Long
+
+    @JvmStatic
+    external fun nativeUpdateSurfaceSize(handle: Long, viewWidth: Int, viewHeight: Int)
 
     @JvmStatic
     external fun nativeSendPointerMove(handle: Long, x: Int, y: Int)
@@ -36,7 +42,7 @@ object NativeDisplayBridge {
     @JvmStatic
     external fun nativeDestroySession(handle: Long)
 
-    /** Map common Android KeyCodes & Unicode chars to X11 KeySyms for XTEST injection. */
+    /** Map Android KeyCodes & Unicode chars (including CJK / non-ASCII via 0x01000000 | codepoint) to X11 KeySyms. */
     fun androidKeyToX11KeySym(event: KeyEvent): Int? {
         return when (event.keyCode) {
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0xFF0D
@@ -73,15 +79,22 @@ object NativeDisplayBridge {
             KeyEvent.KEYCODE_F12 -> 0xFFC9
             else -> {
                 val u = event.unicodeChar
-                if (u in 0x20..0x7E) u else null
+                when {
+                    u in 0x20..0x7E -> u
+                    u >= 0x100 && u <= 0x10FFFF -> 0x01000000 or u
+                    else -> null
+                }
             }
         }
     }
 
-    fun charToX11KeySym(ch: Char): Int? = when {
-        ch == '\n' -> 0xFF0D
-        ch == '\t' -> 0xFF09
-        ch.code in 0x20..0x7E -> ch.code
+    /** Convert any Unicode codepoint (ASCII + CJK / IME) to standard X11 KeySym. */
+    fun codePointToX11KeySym(cp: Int): Int? = when {
+        cp == '\n'.code -> 0xFF0D
+        cp == '\t'.code -> 0xFF09
+        cp in 0x20..0x7E -> cp
+        cp in 0xA0..0xFF -> cp // Latin-1 direct X11 KeySyms
+        cp in 0x100..0x10FFFF -> 0x01000000 or cp
         else -> null
     }
 }

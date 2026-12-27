@@ -21,12 +21,14 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/dma-buf.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -159,11 +161,19 @@ public:
             keycode = static_cast<uint8_t>(code);
         } else {
             auto it = keysym_map_.find(code);
-            if (it == keysym_map_.end()) {
+            if (it != keysym_map_.end()) {
+                keycode = it->second.first;
+                need_shift = it->second.second;
+            } else if (code >= 0x01000000u && code <= 0x0110FFFFu && unicode_scratch_keycode_ != 0) {
+                /* Dynamically map Unicode KeySym (e.g. CJK / IME) onto scratch keycode via ChangeKeyboardMapping (opcode 100) */
+                if (pressed) {
+                    bind_unicode_scratch_locked(code);
+                }
+                keycode = unicode_scratch_keycode_;
+                need_shift = false;
+            } else {
                 return;
             }
-            keycode = it->second.first;
-            need_shift = it->second.second;
         }
         if (keycode == 0) return;
 
@@ -185,7 +195,23 @@ private:
     uint8_t max_keycode_ = 255;
     uint8_t xtest_opcode_ = 0;
     uint8_t shift_keycode_ = 50;
+    uint8_t unicode_scratch_keycode_ = 0;
     std::unordered_map<uint32_t, std::pair<uint8_t, bool>> keysym_map_;
+
+    void bind_unicode_scratch_locked(uint32_t keysym) {
+        if (fd_ < 0 || unicode_scratch_keycode_ == 0) return;
+        // X11 ChangeKeyboardMapping (opcode=100, keycode_count=1, length=3 words=12 bytes, first=scratch, syms_per_kc=1)
+        uint8_t req[12];
+        memset(req, 0, sizeof(req));
+        req[0] = 100;
+        req[1] = 1; // keycode-count = 1
+        uint16_t len_words = 3;
+        memcpy(req + 2, &len_words, 2);
+        req[4] = unicode_scratch_keycode_;
+        req[5] = 1; // keysyms-per-keycode = 1
+        memcpy(req + 8, &keysym, 4);
+        (void)write_exact(fd_, req, sizeof(req));
+    }
 
     void send_fake_input_locked(uint8_t ev_type, uint8_t detail, int16_t rx, int16_t ry) {
         // XTestFakeInput request (36 bytes = 9 32-bit words):
@@ -302,10 +328,13 @@ private:
                 std::vector<uint32_t> syms(words);
                 if (words > 0 && read_exact(s, syms.data(), words * 4)) {
                     keysym_map_.clear();
+                    unicode_scratch_keycode_ = 0;
                     for (uint8_t i = 0; i < count; i++) {
                         uint8_t kc = static_cast<uint8_t>(min_keycode_ + i);
                         size_t base = static_cast<size_t>(i) * syms_per_code;
+                        bool any_mapped = false;
                         if (base < syms.size() && syms[base] != 0) {
+                            any_mapped = true;
                             uint32_t k0 = syms[base];
                             if (k0 == 0xFFE1) shift_keycode_ = kc; // XK_Shift_L
                             if (keysym_map_.find(k0) == keysym_map_.end()) {
@@ -313,11 +342,18 @@ private:
                             }
                         }
                         if (syms_per_code >= 2 && base + 1 < syms.size() && syms[base + 1] != 0) {
+                            any_mapped = true;
                             uint32_t k1 = syms[base + 1];
                             if (keysym_map_.find(k1) == keysym_map_.end()) {
                                 keysym_map_[k1] = {kc, true};
                             }
                         }
+                        if (!any_mapped && kc >= 8) {
+                            unicode_scratch_keycode_ = kc;
+                        }
+                    }
+                    if (unicode_scratch_keycode_ == 0 && max_keycode_ >= 247) {
+                        unicode_scratch_keycode_ = max_keycode_;
                     }
                 }
             }
@@ -339,6 +375,7 @@ struct VulkanSlot {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     bool initialized_layout = false;
+    bool released_to_foreign = false;
 };
 
 class AegisVulkanPresenter {
@@ -385,12 +422,28 @@ public:
         return upload_via_cpu_ahb(idx, rgba_pixels);
     }
 
-    /* Zero-copy DMA-BUF -> App AHB Vulkan GPU blit (vkCmdBlitImage + vkWaitForFences strictly inside u:r:su:s0!) */
+    /* Zero-copy DMA-BUF -> App AHB Vulkan GPU blit (Khronos-compliant VUID-00993/VUID-02816/FOREIGN_EXT) */
     bool present_dmabuf_fd(uint32_t idx, int dmabuf_fd, uint32_t src_w, uint32_t src_h,
                            uint32_t src_stride, uint32_t src_format, uint32_t src_offset) {
         if (idx >= slots_.size() || !vulkan_active_ || !has_dmabuf_import_ || !pfnGetMemFdProps_ || dmabuf_fd < 0) {
             return false;
         }
+        if (src_w == 0 || src_h == 0 || src_w > 8192u || src_h > 8192u) return false;
+        uint64_t min_row = static_cast<uint64_t>(src_w) * 4ULL;
+        uint64_t row_bytes = src_stride ? static_cast<uint64_t>(src_stride) : min_row;
+        if (row_bytes < min_row || row_bytes > 8192ULL * 16ULL) return false;
+        uint64_t img_bytes = row_bytes * static_cast<uint64_t>(src_h);
+        if (img_bytes == 0 || img_bytes > 256ULL * 1024ULL * 1024ULL) return false;
+        uint64_t total_need = static_cast<uint64_t>(src_offset) + img_bytes;
+        if (total_need < img_bytes || total_need > 256ULL * 1024ULL * 1024ULL) return false;
+
+        VkFormat vk_fmt = (src_format == 1u) ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+        VkFormatProperties fmt_props{};
+        vkGetPhysicalDeviceFormatProperties(phys_dev_, vk_fmt, &fmt_props);
+        if (!has_drm_modifier_ && !(fmt_props.linearTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
+            return false;
+        }
+
         int dup_fd = dup(dmabuf_fd);
         if (dup_fd < 0) return false;
 
@@ -403,35 +456,69 @@ public:
 
         VkSubresourceLayout plane_layout{};
         plane_layout.offset = src_offset;
-        plane_layout.rowPitch = src_stride ? src_stride : (src_w * 4u);
-        plane_layout.size = static_cast<VkDeviceSize>(plane_layout.rowPitch) * src_h;
+        plane_layout.rowPitch = row_bytes;
+        plane_layout.size = 0; // Must be 0 for VkImageDrmFormatModifierExplicitCreateInfoEXT
+        plane_layout.arrayPitch = 0;
+        plane_layout.depthPitch = 0;
 
         VkExternalMemoryImageCreateInfo emi{};
         emi.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
         emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
 
+        VkImageDrmFormatModifierExplicitCreateInfoEXT drm_mod_ci{};
+        drm_mod_ci.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+        drm_mod_ci.drmFormatModifier = 0ULL; // DRM_FORMAT_MOD_LINEAR
+        drm_mod_ci.drmFormatModifierPlaneCount = 1;
+        drm_mod_ci.pPlaneLayouts = &plane_layout;
+
         VkImageCreateInfo imci{};
         imci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        imci.pNext = &emi;
         imci.imageType = VK_IMAGE_TYPE_2D;
-        imci.format = (src_format == 1u) ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+        imci.format = vk_fmt;
         imci.extent = {src_w, src_h, 1};
         imci.mipLevels = 1;
         imci.arrayLayers = 1;
         imci.samples = VK_SAMPLE_COUNT_1_BIT;
-        imci.tiling = VK_IMAGE_TILING_LINEAR;
         imci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         imci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        imci.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+        // VUID-VkImageCreateInfo-initialLayout-00993: MUST be UNDEFINED for external memory images!
+        imci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        bool using_drm_mod = false;
+        if (has_drm_modifier_) {
+            emi.pNext = &drm_mod_ci;
+            imci.pNext = &emi;
+            imci.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+            using_drm_mod = true;
+        } else {
+            imci.pNext = &emi;
+            imci.tiling = VK_IMAGE_TILING_LINEAR;
+        }
 
         VkImage src_img = VK_NULL_HANDLE;
         if (vkCreateImage(device_, &imci, nullptr, &src_img) != VK_SUCCESS) {
-            close(dup_fd);
-            return false;
+            if (using_drm_mod && (fmt_props.linearTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
+                emi.pNext = nullptr;
+                imci.tiling = VK_IMAGE_TILING_LINEAR;
+                using_drm_mod = false;
+                if (vkCreateImage(device_, &imci, nullptr, &src_img) != VK_SUCCESS) {
+                    close(dup_fd);
+                    return false;
+                }
+            } else {
+                close(dup_fd);
+                return false;
+            }
         }
 
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(device_, src_img, &req);
+        VkDeviceSize bind_offset = using_drm_mod ? 0 : static_cast<VkDeviceSize>(src_offset);
+        if (!using_drm_mod && req.alignment > 0 && (bind_offset % req.alignment) != 0) {
+            vkDestroyImage(device_, src_img, nullptr);
+            close(dup_fd);
+            return false;
+        }
         uint32_t mtype = find_mem_type(req.memoryTypeBits & fd_props.memoryTypeBits, 0);
         if (mtype == UINT32_MAX) {
             vkDestroyImage(device_, src_img, nullptr);
@@ -451,8 +538,9 @@ public:
 
         VkMemoryAllocateInfo mai{};
         mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        mai.pNext = &ded;
-        mai.allocationSize = (req.size > plane_layout.size) ? req.size : plane_layout.size;
+        mai.pNext = (bind_offset == 0) ? static_cast<void *>(&ded) : static_cast<void *>(&imp);
+        VkDeviceSize min_alloc = bind_offset + req.size;
+        mai.allocationSize = (min_alloc > total_need) ? min_alloc : total_need;
         mai.memoryTypeIndex = mtype;
 
         VkDeviceMemory src_mem = VK_NULL_HANDLE;
@@ -462,7 +550,7 @@ public:
             return false;
         }
         // Vulkan owns dup_fd after successful vkAllocateMemory!
-        if (vkBindImageMemory(device_, src_img, src_mem, 0) != VK_SUCCESS) {
+        if (vkBindImageMemory(device_, src_img, src_mem, bind_offset) != VK_SUCCESS) {
             vkFreeMemory(device_, src_mem, nullptr);
             vkDestroyImage(device_, src_img, nullptr);
             return false;
@@ -474,28 +562,85 @@ public:
         return ok;
     }
 
-    /* Zero-copy memfd / SHM FD -> mmap -> Vulkan staging -> App AHB (universal fallback when driver lacks DMA-BUF ext) */
-    bool present_memfd_fd(uint32_t idx, int mem_fd, uint32_t src_w, uint32_t src_h,
+    /* Hardened memfd / DMA-BUF CPU fallback:
+     * - 64-bit overflow & bounds checks (<= 8192x8192, row_bytes >= src_w*4, S_ISREG, st_size >= 0)
+     * - Zero SIGBUS risk: mmap() ONLY when F_SEAL_SHRINK is set; otherwise safe pread() into RAM!
+     * - Calls DMA_BUF_IOCTL_SYNC around CPU read when fd is a DMA-BUF!
+     * - Always scales/swizzles into cached RAM scratch FIRST, then single sequential memcpy into Vulkan staging! */
+    bool present_memfd_fd(uint32_t idx, int mem_fd, uint32_t kind, uint32_t src_w, uint32_t src_h,
                           uint32_t src_stride, uint32_t src_format, uint32_t src_offset,
-                          std::vector<uint8_t> &scratch) {
-        if (idx >= slots_.size() || mem_fd < 0 || src_w == 0 || src_h == 0) return false;
-        uint32_t row_bytes = src_stride ? src_stride : (src_w * 4u);
-        size_t need = static_cast<size_t>(src_offset) + static_cast<size_t>(row_bytes) * src_h;
-        struct stat st{};
-        if (fstat(mem_fd, &st) != 0 || static_cast<size_t>(st.st_size) < need) return false;
-
-        void *p = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, mem_fd, 0);
-        if (p == MAP_FAILED) return false;
-
-        uint8_t *dst = vulkan_active_ && staging_mapped_ ? staging_mapped_ : nullptr;
-        if (!dst) {
-            scratch.resize(static_cast<size_t>(width_) * height_ * 4u);
-            dst = scratch.data();
+                          std::vector<uint8_t> &scratch, std::vector<uint8_t> &io_buf) {
+        if (idx >= slots_.size() || mem_fd < 0 || src_w == 0 || src_h == 0 || src_w > 8192u || src_h > 8192u) {
+            return false;
         }
-        const uint8_t *src = static_cast<const uint8_t *>(p) + src_offset;
+        uint64_t min_row = static_cast<uint64_t>(src_w) * 4ULL;
+        uint64_t row_bytes = src_stride ? static_cast<uint64_t>(src_stride) : min_row;
+        if (row_bytes < min_row || row_bytes > 8192ULL * 16ULL) return false;
+        uint64_t img_bytes = row_bytes * static_cast<uint64_t>(src_h);
+        if (img_bytes == 0 || img_bytes > 256ULL * 1024ULL * 1024ULL) return false;
+        uint64_t need = static_cast<uint64_t>(src_offset) + img_bytes;
+        if (need < img_bytes || need > 256ULL * 1024ULL * 1024ULL) return false;
+
+        struct stat st{};
+        if (fstat(mem_fd, &st) != 0 || st.st_size < 0) return false;
+        // For memfd require regular file; for DMA-BUF fd inode is anon_inode (also passes S_ISREG on Android, or allow kind==DMABUF)
+        if (kind != AEGIS_DMABUF_KIND_DMABUF && !S_ISREG(st.st_mode)) return false;
+        if (static_cast<uint64_t>(st.st_size) < need) return false;
+
+        bool did_dmabuf_sync = false;
+        if (kind == AEGIS_DMABUF_KIND_DMABUF) {
+            struct dma_buf_sync sync_start{};
+            sync_start.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+            if (ioctl(mem_fd, DMA_BUF_IOCTL_SYNC, &sync_start) == 0) {
+                did_dmabuf_sync = true;
+            }
+        }
+
+        const uint8_t *src = nullptr;
+        void *mapped = MAP_FAILED;
+        size_t map_len = 0;
+
+        int seals = fcntl(mem_fd, F_GET_SEALS);
+        bool sealed_no_shrink = (seals >= 0) && ((seals & F_SEAL_SHRINK) != 0);
+        if (sealed_no_shrink || kind == AEGIS_DMABUF_KIND_DMABUF) {
+            map_len = static_cast<size_t>(need);
+            mapped = mmap(nullptr, map_len, PROT_READ, MAP_SHARED, mem_fd, 0);
+            if (mapped != MAP_FAILED) {
+                src = static_cast<const uint8_t *>(mapped) + src_offset;
+            }
+        }
+
+        if (!src) {
+            // Safe pread() path: 100% immune to SIGBUS even if an unsealed memfd is truncated mid-read!
+            io_buf.resize(static_cast<size_t>(img_bytes));
+            size_t got = 0;
+            while (got < static_cast<size_t>(img_bytes)) {
+                ssize_t r = pread(mem_fd, io_buf.data() + got, static_cast<size_t>(img_bytes) - got,
+                                  static_cast<off_t>(src_offset + got));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (r == 0) break;
+                got += static_cast<size_t>(r);
+            }
+            if (got < static_cast<size_t>(img_bytes)) {
+                if (did_dmabuf_sync) {
+                    struct dma_buf_sync sync_end{};
+                    sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+                    (void)ioctl(mem_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
+                }
+                return false;
+            }
+            src = io_buf.data();
+        }
+
+        // Always compose/scale into cached RAM `scratch` first (avoids 15x uncached Vulkan WC staging penalty!)
+        scratch.resize(static_cast<size_t>(width_) * height_ * 4u);
+        uint8_t *dst = scratch.data();
         for (uint32_t y = 0; y < height_; y++) {
             uint32_t sy = (src_h == height_) ? y : static_cast<uint32_t>((static_cast<uint64_t>(y) * src_h) / height_);
-            const uint8_t *srow = src + static_cast<size_t>(sy) * row_bytes;
+            const uint8_t *srow = src + static_cast<size_t>(sy) * static_cast<size_t>(row_bytes);
             uint8_t *drow = dst + static_cast<size_t>(y) * width_ * 4u;
             if (src_w == width_ && src_format == 0u) {
                 memcpy(drow, srow, static_cast<size_t>(width_) * 4u);
@@ -516,7 +661,15 @@ public:
                 }
             }
         }
-        munmap(p, static_cast<size_t>(st.st_size));
+
+        if (mapped != MAP_FAILED) {
+            munmap(mapped, map_len);
+        }
+        if (did_dmabuf_sync) {
+            struct dma_buf_sync sync_end{};
+            sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+            (void)ioctl(mem_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
+        }
         return present_rgba(idx, dst);
     }
 
@@ -529,6 +682,8 @@ private:
     uint32_t height_ = 0;
     bool vulkan_active_ = false;
     bool has_dmabuf_import_ = false;
+    bool has_queue_foreign_ = false;
+    bool has_drm_modifier_ = false;
     PFN_vkGetMemoryFdPropertiesKHR pfnGetMemFdProps_ = nullptr;
     std::vector<VulkanSlot> slots_;
 
@@ -595,6 +750,9 @@ private:
         bool has_dedicated = false;
         bool has_ext_mem = false;
         bool has_queue_foreign = false;
+        bool has_drm_modifier = false;
+        bool has_bind_mem2 = false;
+        bool has_sampler_ycbcr = false;
         for (const auto &e : exts) {
             if (strcmp(e.extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0) has_ahb = true;
             if (strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0) has_dmabuf = true;
@@ -602,6 +760,9 @@ private:
             if (strcmp(e.extensionName, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME) == 0) has_dedicated = true;
             if (strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) == 0) has_ext_mem = true;
             if (strcmp(e.extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0) has_queue_foreign = true;
+            if (strcmp(e.extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0) has_drm_modifier = true;
+            if (strcmp(e.extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0) has_bind_mem2 = true;
+            if (strcmp(e.extensionName, VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME) == 0) has_sampler_ycbcr = true;
         }
         status.has_dmabuf_ext = (has_dmabuf && has_ext_mem_fd) ? 1u : 0u;
         if (!has_ahb) {
@@ -609,9 +770,9 @@ private:
             return false;
         }
 
-        // Check Adreno KGSL Track 1 vs Track 2 Vulkan AHB
+        // Report TURNIP_KGSL ONLY when Adreno KGSL AND VK_EXT_external_memory_dma_buf are actually present
         bool has_kgsl = (access("/dev/kgsl-3d0", F_OK) == 0);
-        if (has_kgsl && strstr(props.deviceName, "Adreno") != nullptr) {
+        if (has_kgsl && strstr(props.deviceName, "Adreno") != nullptr && has_dmabuf && has_ext_mem_fd) {
             status.track_id = AEGIS_GPU_TRACK_TURNIP_KGSL;
         } else {
             status.track_id = AEGIS_GPU_TRACK_VULKAN_AHB;
@@ -646,6 +807,11 @@ private:
         if (has_dmabuf && has_ext_mem_fd) dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
         if (has_dedicated) dev_exts.push_back(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
         if (has_queue_foreign) dev_exts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+        if (has_drm_modifier && has_bind_mem2 && has_sampler_ycbcr) {
+            dev_exts.push_back(VK_KHR_BIND_MEMORY_2_EXTENSION_NAME);
+            dev_exts.push_back(VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME);
+            dev_exts.push_back(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+        }
 
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -657,6 +823,8 @@ private:
             return false;
         }
         vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+        has_queue_foreign_ = has_queue_foreign;
+        has_drm_modifier_ = (has_drm_modifier && has_bind_mem2 && has_sampler_ycbcr);
 
         if (has_dmabuf && has_ext_mem_fd) {
             pfnGetMemFdProps_ = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
@@ -797,10 +965,15 @@ private:
         to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         to_dst.srcAccessMask = 0;
         to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        to_dst.oldLayout = slots_[idx].initialized_layout ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        if (has_queue_foreign_ && slots_[idx].released_to_foreign) {
+            to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            to_dst.dstQueueFamilyIndex = queue_family_;
+        } else {
+            to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        }
         to_dst.image = slots_[idx].image;
         to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -816,14 +989,20 @@ private:
         vkCmdCopyBufferToImage(cmd_buf_, staging_buf_, slots_[idx].image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
+        /* VUID-02816: dstAccessMask MUST be 0 on BOTTOM_OF_PIPE_BIT; release to FOREIGN_EXT for Adreno UBWC / Mali AFBC coherency! */
         VkImageMemoryBarrier to_gen{};
         to_gen.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         to_gen.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        to_gen.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        to_gen.dstAccessMask = 0;
         to_gen.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         to_gen.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        to_gen.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        to_gen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        if (has_queue_foreign_) {
+            to_gen.srcQueueFamilyIndex = queue_family_;
+            to_gen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        } else {
+            to_gen.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_gen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        }
         to_gen.image = slots_[idx].image;
         to_gen.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -840,6 +1019,7 @@ private:
         /* CRITICAL INVARIANT: wait vkWaitForFences STRICTLY INSIDE u:r:su:s0 (zero sync_file FD sent to App!) */
         if (vkWaitForFences(device_, 1, &fence_, VK_TRUE, timeout_ns) != VK_SUCCESS) return false;
         slots_[idx].initialized_layout = true;
+        slots_[idx].released_to_foreign = has_queue_foreign_;
         return true;
     }
 
@@ -854,22 +1034,27 @@ private:
 
         VkImageMemoryBarrier barriers[2]{};
         barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        barriers[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        barriers[0].srcAccessMask = 0;
         barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         barriers[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barriers[0].srcQueueFamilyIndex = has_queue_foreign_ ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
+        barriers[0].dstQueueFamilyIndex = has_queue_foreign_ ? queue_family_ : VK_QUEUE_FAMILY_IGNORED;
         barriers[0].image = src_img;
         barriers[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
         barriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         barriers[1].srcAccessMask = 0;
         barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barriers[1].oldLayout = slots_[idx].initialized_layout ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        barriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        if (has_queue_foreign_ && slots_[idx].released_to_foreign) {
+            barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            barriers[1].dstQueueFamilyIndex = queue_family_;
+        } else {
+            barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        }
         barriers[1].image = slots_[idx].image;
         barriers[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
@@ -890,11 +1075,16 @@ private:
         VkImageMemoryBarrier to_gen{};
         to_gen.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         to_gen.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        to_gen.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        to_gen.dstAccessMask = 0;
         to_gen.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         to_gen.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        to_gen.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        to_gen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        if (has_queue_foreign_) {
+            to_gen.srcQueueFamilyIndex = queue_family_;
+            to_gen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        } else {
+            to_gen.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_gen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        }
         to_gen.image = slots_[idx].image;
         to_gen.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -910,6 +1100,7 @@ private:
 
         if (vkWaitForFences(device_, 1, &fence_, VK_TRUE, timeout_ns) != VK_SUCCESS) return false;
         slots_[idx].initialized_layout = true;
+        slots_[idx].released_to_foreign = has_queue_foreign_;
         return true;
     }
 
@@ -1136,6 +1327,9 @@ int main(int argc, char **argv) {
     /* HARD INVARIANT: prevent ptrace / /proc/pid/mem inspection & auto-exit if parent aegisd dies */
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+    if (getppid() == 1) {
+        return 1;
+    }
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
@@ -1143,6 +1337,7 @@ int main(int argc, char **argv) {
     std::string display_sock;
     std::string host_dir;
     uint32_t app_uid = 0;
+    uint32_t lane_a_uid = 0;
     uint32_t req_w = 1280;
     uint32_t req_h = 720;
     bool token_stdin = false;
@@ -1152,6 +1347,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--display-sock") == 0 && i + 1 < argc) display_sock = argv[++i];
         else if (strcmp(argv[i], "--host-dir") == 0 && i + 1 < argc) host_dir = argv[++i];
         else if (strcmp(argv[i], "--app-uid") == 0 && i + 1 < argc) app_uid = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--lane-a-uid") == 0 && i + 1 < argc) lane_a_uid = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) req_w = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) req_h = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--token-stdin") == 0) token_stdin = true;
@@ -1310,11 +1506,29 @@ int main(int argc, char **argv) {
         }
     });
 
-    /* 6. Main 60Hz render / presentation loop + zero-copy DMA-BUF/memfd receiver thread */
+    /* 6. Main 60Hz render / presentation loop + hardened zero-copy DMA-BUF/memfd receiver thread */
     std::mutex present_mtx;
     std::atomic<uint32_t> next_slot{0};
     std::atomic<uint32_t> seq{1};
     std::atomic<int64_t> last_dmabuf_ms{0};
+
+    /* Acquire a free swapchain buffer slot respecting SurfaceFlinger OnComplete inflight_mask backpressure! */
+    auto acquire_free_slot = [&]() -> uint32_t {
+        for (int wait_it = 0; wait_it < 16; wait_it++) {
+            uint32_t mask = inflight_mask.load(std::memory_order_acquire);
+            uint32_t start = next_slot.load(std::memory_order_relaxed);
+            for (uint32_t off = 0; off < sw_cnt; off++) {
+                uint32_t cand = (start + off) % sw_cnt;
+                if ((mask & (1u << cand)) == 0) {
+                    next_slot.store((cand + 1u) % sw_cnt, std::memory_order_relaxed);
+                    return cand;
+                }
+            }
+            if (g_stop.load(std::memory_order_relaxed)) break;
+            usleep(1000);
+        }
+        return next_slot.fetch_add(1, std::memory_order_relaxed) % sw_cnt;
+    };
 
     std::string dmabuf_sock_path = host_dir.empty() ? "" : (host_dir + "/dmabuf.sock");
     std::thread dmabuf_thread([&]() {
@@ -1331,57 +1545,91 @@ int main(int argc, char **argv) {
         }
         chmod(dmabuf_sock_path.c_str(), 0666);
         listen(srv, 8);
-        LOGI("Listening for zero-copy DMA-BUF/memfd frames on %s (vk_dmabuf=%d)",
-             dmabuf_sock_path.c_str(), presenter.has_dmabuf_import() ? 1 : 0);
+        LOGI("Listening for zero-copy DMA-BUF/memfd frames on %s (vk_dmabuf=%d, lane_a_uid=%u)",
+             dmabuf_sock_path.c_str(), presenter.has_dmabuf_import() ? 1 : 0, lane_a_uid);
 
         std::vector<uint8_t> dmabuf_scratch;
+        std::vector<uint8_t> dmabuf_io_buf;
         while (!g_stop.load(std::memory_order_relaxed)) {
             struct pollfd pfd{srv, POLLIN, 0};
             if (poll(&pfd, 1, 200) <= 0) continue;
             int cfd = accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
             if (cfd < 0) continue;
+
+            /* Enforce SO_PEERCRED: ONLY allow this container's lane_a_uid (or UID 0) */
+            struct ucred dcred{};
+            socklen_t dclen = sizeof(dcred);
+            bool uid_ok = (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &dcred, &dclen) == 0) &&
+                          (dcred.uid == 0 || (lane_a_uid > 0 ? dcred.uid == lane_a_uid : dcred.uid >= 60000));
+            if (!uid_ok) {
+                LOGE("Rejected unauthorized dmabuf.sock peer uid=%u (expected 0 or %u)", dcred.uid, lane_a_uid);
+                close(cfd);
+                continue;
+            }
+
             struct timeval tv{2, 0};
             setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
             while (!g_stop.load(std::memory_order_relaxed)) {
                 AegisDmabufFrameMsg fmsg{};
                 struct iovec iov{&fmsg, sizeof(fmsg)};
-                alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))];
+                alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 4)];
                 struct msghdr msg{};
                 msg.msg_iov = &iov;
                 msg.msg_iovlen = 1;
                 msg.msg_control = cbuf;
                 msg.msg_controllen = sizeof(cbuf);
 
-                ssize_t n = recvmsg(cfd, &msg, 0);
-                if (n != static_cast<ssize_t>(sizeof(fmsg))) break;
-                int recv_fd = -1;
+                ssize_t n = recvmsg(cfd, &msg, MSG_CMSG_CLOEXEC);
+                std::vector<int> recv_fds;
                 for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
                     if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
-                        memcpy(&recv_fd, CMSG_DATA(cm), sizeof(int));
-                        break;
+                        if (cm->cmsg_len >= CMSG_LEN(0)) {
+                            size_t dbytes = cm->cmsg_len - CMSG_LEN(0);
+                            size_t cnt = dbytes / sizeof(int);
+                            const uint8_t *dp = CMSG_DATA(cm);
+                            for (size_t k = 0; k < cnt; k++) {
+                                int fd = -1;
+                                memcpy(&fd, dp + k * sizeof(int), sizeof(int));
+                                if (fd >= 0) recv_fds.push_back(fd);
+                            }
+                        }
                     }
                 }
-                if (recv_fd < 0 || fmsg.magic != AEGIS_DMABUF_MAGIC) {
-                    if (recv_fd >= 0) close(recv_fd);
+                if (n != static_cast<ssize_t>(sizeof(fmsg)) ||
+                    (msg.msg_flags & MSG_CTRUNC) != 0 ||
+                    recv_fds.size() != 1 ||
+                    fmsg.magic != AEGIS_DMABUF_MAGIC) {
+                    for (int fd : recv_fds) close(fd);
                     break;
                 }
+                int recv_fd = recv_fds[0];
 
                 bool presented = false;
                 uint32_t out_seq = 0;
                 {
+                    // Signal active dmabuf stream only for plausible dimensions so invalid probes don't pause Xvfb
+                    if (fmsg.width >= 1 && fmsg.width <= 8192u && fmsg.height >= 1 && fmsg.height <= 8192u) {
+                        auto pre_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                        last_dmabuf_ms.store(pre_ms, std::memory_order_relaxed);
+                    }
+
+                    uint32_t slot = acquire_free_slot();
                     std::lock_guard<std::mutex> plk(present_mtx);
-                    uint32_t slot = next_slot.fetch_add(1) % sw_cnt;
                     if (fmsg.kind == AEGIS_DMABUF_KIND_DMABUF && presenter.has_dmabuf_import()) {
                         presented = presenter.present_dmabuf_fd(
                             slot, recv_fd, fmsg.width, fmsg.height, fmsg.stride, fmsg.format, fmsg.offset);
                     }
                     if (!presented) {
                         presented = presenter.present_memfd_fd(
-                            slot, recv_fd, fmsg.width, fmsg.height, fmsg.stride, fmsg.format, fmsg.offset, dmabuf_scratch);
+                            slot, recv_fd, fmsg.kind, fmsg.width, fmsg.height, fmsg.stride,
+                            fmsg.format, fmsg.offset, dmabuf_scratch, dmabuf_io_buf);
                     }
                     if (presented) {
                         out_seq = seq.fetch_add(1);
+                        inflight_mask.fetch_or(1u << slot, std::memory_order_release);
                         AegisFrameToken tok{slot, out_seq};
                         if (!send_packet(sock, sock_write_mtx, AEGIS_DMSG_FRAME_READY, &tok, sizeof(tok))) {
                             g_stop.store(true, std::memory_order_relaxed);
@@ -1401,10 +1649,7 @@ int main(int argc, char **argv) {
         unlink(dmabuf_sock_path.c_str());
     });
 
-    std::vector<uint8_t> cpu_scratch;
-    if (!presenter.is_vulkan_active()) {
-        cpu_scratch.resize(static_cast<size_t>(sw_w) * sw_h * 4u);
-    }
+    std::vector<uint8_t> cpu_scratch(static_cast<size_t>(sw_w) * sw_h * 4u);
 
     uint64_t last_fb_hash = 0;
     uint32_t idle_ticks = 0;
@@ -1416,13 +1661,9 @@ int main(int argc, char **argv) {
         bool dmabuf_active = (now_ms - last_dmabuf_ms.load(std::memory_order_relaxed)) < 2000;
 
         if (!dmabuf_active) {
-            std::lock_guard<std::mutex> plk(present_mtx);
             bool has_xvfb = !test_pattern && xvfb.refresh_mapping();
-            uint8_t *dst_buf = presenter.is_vulkan_active() ? presenter.staging_ptr() : cpu_scratch.data();
-            if (!dst_buf) {
-                cpu_scratch.resize(static_cast<size_t>(sw_w) * sw_h * 4u);
-                dst_buf = cpu_scratch.data();
-            }
+            // Compose into cached RAM buffer OUTSIDE present_mtx so dmabuf_thread is NEVER starved!
+            uint8_t *dst_buf = cpu_scratch.data();
 
             bool should_present = false;
             if (has_xvfb) {
@@ -1443,8 +1684,10 @@ int main(int argc, char **argv) {
             }
 
             if (should_present) {
-                uint32_t slot = next_slot.fetch_add(1) % sw_cnt;
+                uint32_t slot = acquire_free_slot();
+                std::lock_guard<std::mutex> plk(present_mtx);
                 if (presenter.present_rgba(slot, dst_buf)) {
+                    inflight_mask.fetch_or(1u << slot, std::memory_order_release);
                     AegisFrameToken tok{slot, seq.fetch_add(1)};
                     if (!send_packet(sock, sock_write_mtx, AEGIS_DMSG_FRAME_READY, &tok, sizeof(tok))) {
                         g_stop.store(true, std::memory_order_relaxed);

@@ -49,13 +49,16 @@ $ndkBin = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin"
 $cppDir = Join-Path $root 'android\app\src\main\cpp'
 
 # Zero-libc DT_NEEDED-free SysV SHM shim (runs inside musl/glibc Linux containers on CONFIG_SYSVIPC=n GKI!)
-& "$ndkBin\aarch64-linux-android33-clang.cmd" -O2 -shared -fPIC -nostdlib -fno-stack-protector `
-    "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384" "-Wl,--soname,libaegis-sysvshm.so" `
+# -mno-outline-atomics prevents libgcc/compiler-rt __aarch64_ldadd4/swp4 UND references on ARM64!
+# -fno-builtin prevents -O2 loop idiom recognizer from emitting memset/memcpy calls.
+# -Wl,--no-undefined fails the build immediately if ANY non-weak symbol is left unresolved!
+& "$ndkBin\aarch64-linux-android33-clang.cmd" -O2 -shared -fPIC -nostdlib -fno-stack-protector -fno-builtin -mno-outline-atomics `
+    "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384" "-Wl,--soname,libaegis-sysvshm.so" "-Wl,--no-undefined" `
     "$cppDir\aegis_sysvshm.c" -o "$armDir\libaegis_sysvshm.so"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-& "$ndkBin\x86_64-linux-android33-clang.cmd" -O2 -shared -fPIC -nostdlib -fno-stack-protector `
-    "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384" "-Wl,--soname,libaegis-sysvshm.so" `
+& "$ndkBin\x86_64-linux-android33-clang.cmd" -O2 -shared -fPIC -nostdlib -fno-stack-protector -fno-builtin `
+    "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384" "-Wl,--soname,libaegis-sysvshm.so" "-Wl,--no-undefined" `
     "$cppDir\aegis_sysvshm.c" -o "$x64Dir\libaegis_sysvshm.so"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -98,13 +101,18 @@ if ($Verify16KB) {
     [System.IO.Compression.ZipFile]::ExtractToDirectory($apk, $tmpUnzip)
     Get-ChildItem "$tmpUnzip\lib" -Recurse -Filter "*.so" | ForEach-Object {
         $loads = & $readelf -l $_.FullName | Select-String '^\s*LOAD\s'
-        $bad = $loads | Where-Object { $_ -notmatch '0x4000\s*$' }
+        $bad = $loads | Where-Object { $_ -notmatch '0x(4000|8000|10000|20000)\s*$' }
         Write-Host ("  ELF 16KB: {0}/{1} -> LOADs={2}, non-16KB={3}" -f $_.Directory.Name, $_.Name, $loads.Count, $bad.Count)
         if ($bad.Count -gt 0) { throw "16KB alignment check failed on $($_.FullName)" }
         if ($_.Name -eq 'libaegis_sysvshm.so') {
             $needed = & $readelf -d $_.FullName | Select-String 'NEEDED'
-            Write-Host ("    Zero-libc check: {0}/{1} -> DT_NEEDED={2}" -f $_.Directory.Name, $_.Name, $needed.Count)
+            $dynSyms = & $readelf --dyn-syms $_.FullName
+            $globalUnd = $dynSyms | Select-String '\bUND\b' | Where-Object { $_ -notmatch '\bWEAK\b' -and $_ -notmatch '^\s*0:' }
+            $badWeakUnd = $dynSyms | Select-String '\bWEAK\b.*\bUND\b' | Where-Object { $_ -notmatch '(__errno_location|__errno)\s*$' }
+            Write-Host ("    Zero-libc check: {0}/{1} -> DT_NEEDED={2}, GLOBAL_UND={3}, UNEXPECTED_WEAK_UND={4}" -f $_.Directory.Name, $_.Name, $needed.Count, $globalUnd.Count, $badWeakUnd.Count)
             if ($needed.Count -gt 0) { throw "libaegis_sysvshm.so MUST have zero DT_NEEDED entries!" }
+            if ($globalUnd.Count -gt 0) { throw "libaegis_sysvshm.so has unresolved GLOBAL UND symbols: $($globalUnd -join '; ')" }
+            if ($badWeakUnd.Count -gt 0) { throw "libaegis_sysvshm.so has unexpected WEAK UND symbols: $($badWeakUnd -join '; ')" }
         }
         if ($_.Name -eq 'libaegis_presenter.so' -or $_.Name -eq 'libaegis_virgl.so') {
             $interp = & $readelf -l $_.FullName | Select-String 'INTERP'

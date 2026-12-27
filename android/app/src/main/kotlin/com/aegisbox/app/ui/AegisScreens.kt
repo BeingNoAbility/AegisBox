@@ -2,6 +2,7 @@ package com.aegisbox.app.ui
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.res.Configuration
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -65,6 +67,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -214,6 +217,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         onCommitCheckpoint = { vm.commitCheckpoint(it) },
                         onCycleGpuMode = { vm.cycleInstanceGpuMode(it) },
                         onCycleDriverProfile = { vm.cycleInstanceDriverProfile(it) },
+                        onCycleSudoPolicy = { vm.cycleInstanceSudoPolicy(it) },
                         onSendSafFile = { id ->
                             exchangeTargetInstId = id
                             safExchangePicker.launch(arrayOf("*/*"))
@@ -231,8 +235,9 @@ fun AegisBoxRoot(vm: AegisViewModel) {
                         onImportDriver = { safDriverPicker.launch(arrayOf("*/*")) },
                         onDeleteDriver = { vm.deleteDriverProfile(it) },
                         onTracelessUninstall = {
-                            val delIntent = vm.prepareTracelessUninstall()
-                            context.startActivity(delIntent)
+                            vm.prepareTracelessUninstall { delIntent ->
+                                context.startActivity(delIntent)
+                            }
                         }
                     )
                 }
@@ -260,6 +265,7 @@ private fun DashboardTab(
     onCommitCheckpoint: (InstanceConfig) -> Unit,
     onCycleGpuMode: (InstanceConfig) -> Unit,
     onCycleDriverProfile: (InstanceConfig) -> Unit,
+    onCycleSudoPolicy: (InstanceConfig) -> Unit,
     onSendSafFile: (Int) -> Unit,
 ) {
     LazyColumn(
@@ -349,6 +355,7 @@ private fun DashboardTab(
                 onCommitCheckpoint = { onCommitCheckpoint(cfg) },
                 onCycleGpuMode = { onCycleGpuMode(cfg) },
                 onCycleDriverProfile = { onCycleDriverProfile(cfg) },
+                onCycleSudoPolicy = { onCycleSudoPolicy(cfg) },
                 onSendSafFile = { onSendSafFile(cfg.id) },
             )
         }
@@ -373,6 +380,7 @@ private fun InstanceCard(
     onCommitCheckpoint: () -> Unit,
     onCycleGpuMode: () -> Unit,
     onCycleDriverProfile: () -> Unit,
+    onCycleSudoPolicy: () -> Unit,
     onSendSafFile: () -> Unit,
 ) {
     val running = live != null
@@ -500,6 +508,22 @@ private fun InstanceCard(
                         color = TextSecondary
                     )
                 }
+                val sudoChip = when (cfg.sudoPolicy) {
+                    "require_token" -> "Sudo: Token Gate"
+                    "disabled" -> "Sudo: Disabled"
+                    else -> "Sudo: Passwordless"
+                }
+                OutlinedButton(
+                    onClick = onCycleSudoPolicy,
+                    enabled = !running && !busy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        sudoChip,
+                        fontSize = 11.sp,
+                        color = if (cfg.sudoPolicy == "disabled") Crimson else Amber
+                    )
+                }
                 if (!cfg.hasCheckpoint) {
                     OutlinedButton(
                         onClick = onCreateCheckpoint,
@@ -532,8 +556,13 @@ private fun InstanceCard(
 @Composable
 private fun DesktopTab(vm: AegisViewModel, state: AegisUiState) {
     val context = LocalContext.current
+    val config = LocalConfiguration.current
+    val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
     val instId = state.desktopInstanceId ?: state.liveStatuses.keys.firstOrNull()
     var imeInput by remember { mutableStateOf("") }
+    // Auto-collapse HUD in landscape so SurfaceView NEVER squashes to 0px when rotating or opening IME!
+    var hudExpanded by remember(isLandscape) { mutableStateOf(!isLandscape) }
+    var shortcutBarVisible by remember(isLandscape) { mutableStateOf(!isLandscape) }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -547,99 +576,133 @@ private fun DesktopTab(vm: AegisViewModel, state: AegisUiState) {
         modifier = Modifier
             .fillMaxSize()
             .imePadding()
-            .padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+            .padding(if (isLandscape) 4.dp else 8.dp),
+        verticalArrangement = Arrangement.spacedBy(if (isLandscape) 4.dp else 8.dp)
     ) {
-        // HUD header card: GPU Track, FPS, X11 Desktop launch, AAudio test, External DP Monitor
-        Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(12.dp)) {
-            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = state.desktopStatus,
-                    color = TextPrimary,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp
-                )
+        // Collapsible HUD header card (compact 1-row bar in landscape, full controls on expand)
+        Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(10.dp)) {
+            Column(Modifier.padding(if (isLandscape) 6.dp else 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    StatusPill(state.gpuTrackLabel, if (state.desktopConnected) Emerald else Amber)
-                    StatusPill("${state.desktopFps} FPS · ${state.desktopTotalFrames}f", CyanAccent)
-                    StatusPill(if (state.touchpadMode) "TRACKPAD" else "TOUCH", CyanAccent)
-                    if (state.audioBytesPlayed > 0) {
-                        StatusPill("AAudio ${state.audioBytesPlayed / 1024}KB", Emerald)
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StatusPill(state.gpuTrackLabel, if (state.desktopConnected) Emerald else Amber)
+                        StatusPill("${state.desktopFps} FPS · ${state.desktopTotalFrames}f", CyanAccent)
+                        StatusPill(if (state.touchpadMode) "TRACKPAD" else "TOUCH", CyanAccent)
+                        if (state.audioBytesPlayed > 0) {
+                            StatusPill("AAudio ${state.audioBytesPlayed / 1024}KB", Emerald)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (!state.desktopConnected && instId != null) {
+                            OutlinedButton(
+                                onClick = { vm.reconnectDesktopPresenter() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("Reconnect", fontSize = 10.sp, color = Amber)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { hudExpanded = !hudExpanded },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text(if (hudExpanded) "HUD ▴" else "HUD ▾", fontSize = 10.sp, color = CyanAccent)
+                        }
+                        OutlinedButton(
+                            onClick = { shortcutBarVisible = !shortcutBarVisible },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text(if (shortcutBarVisible) "Keys ▴" else "Keys ▾", fontSize = 10.sp, color = TextSecondary)
+                        }
                     }
                 }
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Button(
-                        onClick = { instId?.let { vm.launchRealX11Desktop(it) } },
-                        enabled = instId != null && !state.x11Booting,
-                        colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                if (hudExpanded) {
+                    Text(
+                        text = state.desktopStatus,
+                        color = TextPrimary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text("Start X11 Desktop", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                    }
-                    Button(
-                        onClick = { instId?.let { vm.launch3dGpuDemo(it) } },
-                        enabled = instId != null && !state.x11Booting,
-                        colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgDark),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                    ) {
-                        Text("3D GPU Gears", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                    }
-                    OutlinedButton(
-                        onClick = { vm.toggleTouchpadMode() },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Text(if (state.touchpadMode) "Touch Mode" else "Trackpad", fontSize = 12.sp)
-                    }
-                    OutlinedButton(
-                        onClick = { instId?.let { vm.testContainerAudio(it) } },
-                        enabled = instId != null,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Text("Test AAudio", fontSize = 12.sp)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                            if (!clip.isNullOrEmpty()) vm.sendDesktopText(clip)
-                        },
-                        enabled = state.desktopConnected,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Text("Paste Clipboard", fontSize = 12.sp)
-                    }
-                    state.externalMonitors.forEach { mon ->
-                        val active = state.activeExternalDisplayId == mon.displayId
                         Button(
-                            onClick = { vm.toggleExternalMonitor(context, mon.displayId) },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (active) Amber else CyanAccent,
-                                contentColor = BgDark
-                            ),
+                            onClick = { instId?.let { vm.launchRealX11Desktop(it) } },
+                            enabled = instId != null && !state.x11Booting,
+                            colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Text("Start X11 Desktop", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = { instId?.let { vm.launch3dGpuDemo(it) } },
+                            enabled = instId != null && !state.x11Booting,
+                            colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgDark),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Text("3D GPU Gears", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { vm.toggleTouchpadMode() },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                         ) {
-                            Text(
-                                if (active) "Disconnect DP" else "DP ${mon.width}x${mon.height}",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Text(if (state.touchpadMode) "Touch Mode" else "Trackpad", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { instId?.let { vm.testContainerAudio(it) } },
+                            enabled = instId != null,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("Test AAudio", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                                if (!clip.isNullOrEmpty()) vm.sendDesktopText(clip)
+                            },
+                            enabled = state.desktopConnected,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("Paste Clipboard", fontSize = 12.sp)
+                        }
+                        state.externalMonitors.forEach { mon ->
+                            val active = state.activeExternalDisplayId == mon.displayId
+                            Button(
+                                onClick = { vm.toggleExternalMonitor(context, mon.displayId) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (active) Amber else CyanAccent,
+                                    contentColor = BgDark
+                                ),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    if (active) "Disconnect DP" else "DP ${mon.width}x${mon.height}",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Main Zero-Copy ASurfaceControl SurfaceView (or Full-Screen Precision Trackpad when projecting to DP!)
+        // Main Zero-Copy ASurfaceControl SurfaceView (minimum height guaranteed so IME/landscape never collapses it!)
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .heightIn(min = 160.dp)
                 .background(TerminalBg, RoundedCornerShape(10.dp))
                 .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(10.dp)),
             contentAlignment = Alignment.Center
@@ -694,10 +757,16 @@ private fun DesktopTab(vm: AegisViewModel, state: AegisUiState) {
                             isFocusableInTouchMode = true
                             holder.addCallback(object : SurfaceHolder.Callback {
                                 override fun surfaceCreated(holder: SurfaceHolder) {
-                                    vm.attachDesktopSurface(instId, holder.surface, 1280, 720, testPattern = false)
+                                    val vw = width.takeIf { it > 0 } ?: 1280
+                                    val vh = height.takeIf { it > 0 } ?: 720
+                                    vm.attachDesktopSurface(instId, holder.surface, 1280, 720, vw, vh, testPattern = false)
                                 }
 
-                                override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {}
+                                override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
+                                    if (w > 0 && h > 0) {
+                                        vm.updateDesktopSurfaceSize(w, h)
+                                    }
+                                }
 
                                 override fun surfaceDestroyed(holder: SurfaceHolder) {
                                     vm.detachDesktopSurface()
@@ -771,58 +840,56 @@ private fun DesktopTab(vm: AegisViewModel, state: AegisUiState) {
             }
         }
 
-        // Virtual workstation shortcut bar + mouse buttons
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            listOf(
-                "L-Click" to { vm.sendPointerClick(1) },
-                "R-Click" to { vm.sendPointerClick(3) },
-                "Wheel+" to { vm.sendPointerClick(4) },
-                "Wheel-" to { vm.sendPointerClick(5) },
-                "ESC" to { vm.tapX11KeySym(0xFF1B) },
-                "TAB" to { vm.tapX11KeySym(0xFF09) },
-                "ENTER" to { vm.tapX11KeySym(0xFF0D) },
-                "CTRL+C" to {
-                    vm.sendX11KeySym(0xFFE3, true)
-                    vm.tapX11KeySym('c'.code)
-                    vm.sendX11KeySym(0xFFE3, false)
-                },
-                "SUPER" to { vm.tapX11KeySym(0xFFEB) },
-            ).forEach { (label, act) ->
-                OutlinedButton(
-                    onClick = act,
-                    enabled = state.desktopConnected,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    Text(label, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+        if (shortcutBarVisible) {
+            // Virtual workstation shortcut bar + mouse buttons (collapsible in landscape)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    "L-Click" to { vm.sendPointerClick(1) },
+                    "R-Click" to { vm.sendPointerClick(3) },
+                    "Wheel+" to { vm.sendPointerClick(4) },
+                    "Wheel-" to { vm.sendPointerClick(5) },
+                    "ESC" to { vm.tapX11KeySym(0xFF1B) },
+                    "TAB" to { vm.tapX11KeySym(0xFF09) },
+                    "ENTER" to { vm.tapX11KeySym(0xFF0D) },
+                    "CTRL+C" to { vm.tapX11Chord(0xFFE3, 'c'.code) },
+                    "SUPER" to { vm.tapX11KeySym(0xFFEB) },
+                ).forEach { (label, act) ->
+                    OutlinedButton(
+                        onClick = act,
+                        enabled = state.desktopConnected,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(label, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                    }
                 }
             }
-        }
 
-        // Android IME text bridge -> X11 XTEST
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            OutlinedTextField(
-                value = imeInput,
-                onValueChange = { imeInput = it },
-                modifier = Modifier.weight(1f),
-                singleLine = true,
-                placeholder = { Text("Type text to X11 (IME bridge)...", fontFamily = FontFamily.Monospace, fontSize = 12.sp) }
-            )
-            Button(
-                onClick = {
-                    vm.sendDesktopText(imeInput + "\n")
-                    imeInput = ""
-                },
-                enabled = state.desktopConnected,
-                colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark)
+            // Android IME text bridge -> X11 XTEST (ASCII + Unicode / CJK)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Send", fontWeight = FontWeight.Bold)
+                OutlinedTextField(
+                    value = imeInput,
+                    onValueChange = { imeInput = it },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    placeholder = { Text("Type text / Unicode to X11 (IME bridge)...", fontFamily = FontFamily.Monospace, fontSize = 12.sp) }
+                )
+                Button(
+                    onClick = {
+                        vm.sendDesktopText(imeInput + "\n")
+                        imeInput = ""
+                    },
+                    enabled = state.desktopConnected,
+                    colors = ButtonDefaults.buttonColors(containerColor = Emerald, contentColor = BgDark)
+                ) {
+                    Text("Send", fontWeight = FontWeight.Bold)
+                }
             }
         }
     }
@@ -952,7 +1019,7 @@ private fun DiagnosticsTab(
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("External GPU Driver Overlay Slot (Track 1 Turnip / Vulkan)", fontWeight = FontWeight.Bold, color = TextPrimary)
                 Text(
-                    "Import Turnip KGSL / AdrenoTools .zip, .so, or ICD .json via SAF into read-only /run/aegis/drivers — never pollutes Linux distro apt/apk packages.",
+                    "Import Linux glibc/musl Turnip KGSL Vulkan .so + Khronos ICD .json (or .zip) via SAF into read-only /run/aegis/drivers — never pollutes Linux distro apt/apk packages. Note: Android Bionic AdrenoTools .so binaries are incompatible with glibc/musl Linux containers.",
                     color = TextSecondary,
                     fontSize = 12.sp
                 )

@@ -12,6 +12,7 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.aegisbox.app.MainActivity
 
 /**
@@ -48,11 +49,25 @@ class AegisForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        AegisRuntimeHolder.init(applicationContext)
         ensureChannel()
-        registerReceiver(shutdownReceiver, IntentFilter(Intent.ACTION_SHUTDOWN))
+        ContextCompat.registerReceiver(
+            this,
+            shutdownReceiver,
+            IntentFilter(Intent.ACTION_SHUTDOWN),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        AegisRuntimeHolder.init(applicationContext)
+        if (intent == null) {
+            // Self-recovery after Android START_STICKY process restart (keeps DNS & daemon IPC alive!)
+            val port = AegisRuntimeHolder.dnsServer.start()
+            if (!AegisRuntimeHolder.daemon.isConnected) {
+                AegisRuntimeHolder.daemon.startServerAndConnect(port) { _, _ -> }
+            }
+        }
         val text = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: "AegisBox daemon & DNS bridge ready"
         val notif = buildNotification(text)
         startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)

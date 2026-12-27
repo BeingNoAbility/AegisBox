@@ -79,7 +79,7 @@ build_16k_tree() {
   for lib in libcrypto.so liblog.so libselinux.so libz.so libpcre2.so libpackagelistparser.so libc++.so; do
     [ -f "/system/lib64/$lib" ] && cp "/system/lib64/$lib" "$S/system/lib64/" || true
   done
-  for cmd in id ls dd rm cat wc kill sleep mknod mount reboot insmod test echo grep mkdir touch head tail true false; do
+  for cmd in id ls dd rm cat wc kill sleep mknod mount reboot insmod test echo grep mkdir touch head tail true false env ln stat; do
     ln -sf toybox "$S/$BDIR/$cmd"
   done
 }
@@ -165,15 +165,16 @@ Start-Sleep -Seconds 2
 & (Join-Path $root 'scripts\avd_connect_daemon.ps1') -Serial $Serial | Out-Null
 Start-Sleep -Seconds 2
 
-# Pre-seed rootfs cache inside App vault so Quick Alpine is instant & 16KB-compatible!
+# Pre-seed real SHA-256-verified Alpine 3.21.3 tarball into App vault cache (aegis-init is 16KB static Bionic, so it runs on both 4KB and 16KB!)
+adb -s $Serial push $alpineTar /data/local/tmp/alpine_real.tar.gz | Out-Null
 $appUid = (Invoke-AdbRootScript "stat -c %u /data/user/0/com.aegisbox.app") | Select-Object -First 1
 Invoke-AdbRootScript @"
 set -e
 mkdir -p /data/user/0/com.aegisbox.app/files/vault/cache
-cp /data/local/tmp/alpine.tar.gz /data/user/0/com.aegisbox.app/files/vault/cache/alpine-minirootfs-3.21.3-x86_64.tar.gz
+cp /data/local/tmp/alpine_real.tar.gz /data/user/0/com.aegisbox.app/files/vault/cache/alpine-minirootfs-3.21.3-x86_64.tar.gz
 chown -R ${appUid}:${appUid} /data/user/0/com.aegisbox.app/files/vault/cache
 chcon -R --reference=/data/user/0/com.aegisbox.app/files /data/user/0/com.aegisbox.app/files/vault/cache 2>/dev/null || true
-rm -f /data/local/tmp/alpine.tar.gz
+rm -f /data/local/tmp/alpine.tar.gz /data/local/tmp/alpine_real.tar.gz
 "@ | Out-Null
 
 Tap-UiText "Quick Alpine"

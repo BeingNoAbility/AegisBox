@@ -110,6 +110,18 @@ pub struct InstanceSummary {
     pub virgl_pid: Option<i32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SudoPolicy {
+    /// Allow container-internal `aegis-sudo` elevation after SO_PEERCRED + cgroup + env allowlist checks.
+    #[default]
+    Passwordless,
+    /// Require a matching per-session authorization token (`AEGIS_SUDO_TOKEN`) in `SudoProxyRequest.token`.
+    RequireToken,
+    /// Disable Lane A -> Lane B elevation via `/run/aegis/sudo.sock` entirely.
+    Disabled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartInstanceParams {
     pub id: u32,
@@ -137,6 +149,12 @@ pub struct StartInstanceParams {
     /// Optional session token for container -> App AAudio bridge (/run/aegis/host/pulse.sock)
     #[serde(default)]
     pub audio_token: Option<String>,
+    /// Elevation policy for `/run/aegis/sudo.sock`
+    #[serde(default)]
+    pub sudo_policy: SudoPolicy,
+    /// Optional authorization token required when `sudo_policy == SudoPolicy::RequireToken`
+    #[serde(default)]
+    pub sudo_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +274,8 @@ pub struct SudoProxyRequest {
     pub argv: Vec<String>,
     pub cwd: String,
     pub env: Vec<String>,
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

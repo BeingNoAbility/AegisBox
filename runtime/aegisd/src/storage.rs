@@ -4,10 +4,12 @@
 //! - Preserves App-owned inode UID/GID and app_data_file MCS SELinux label on vault/*.img.
 
 use aegis_proto::{instance_uid, HOST_DATA_MIN_RESERVE_BYTES, HOST_DATA_MIN_RESERVE_PCT};
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{AsRawFd, IntoRawFd, RawFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::probe::statvfs_data;
@@ -52,7 +54,7 @@ pub fn check_host_data_reserve() -> Result<(), String> {
     if total == 0 {
         return Ok(());
     }
-    let pct_reserve = total / (100 / HOST_DATA_MIN_RESERVE_PCT);
+    let pct_reserve = (total / 100).saturating_mul(HOST_DATA_MIN_RESERVE_PCT);
     let min_fixed = if total >= 32 * 1024 * 1024 * 1024 {
         HOST_DATA_MIN_RESERVE_BYTES
     } else {
@@ -335,12 +337,22 @@ pub fn mount_ext4_loop(dev_path: &str, target_dir: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// RAII guard ensuring an image's SELinux label is ALWAYS restored to its parent's native
+/// `app_data_file` MCS context even when an early `?` error path unwinds!
+pub struct SelinuxRestoreGuard(pub String);
+impl Drop for SelinuxRestoreGuard {
+    fn drop(&mut self) {
+        restore_parent_selinux_context(&self.0);
+    }
+}
+
 /// Mount ext4 image read-only (used for single-layer OverlayFS `base.img` lowerdir).
+/// Caller MUST run `run_e2fsck()` beforehand so the journal is clean; mounts without `noload`
+/// first and falls back to `noload` only if the kernel rejects a plain RO mount.
 pub fn mount_ext4_loop_ro(dev_path: &str, target_dir: &str) -> Result<(), String> {
     let src = CString::new(dev_path).unwrap();
     let dst = CString::new(target_dir).unwrap();
     let fstype = CString::new("ext4").unwrap();
-    let data = CString::new("noload").unwrap();
 
     let rc = unsafe {
         libc::mount(
@@ -348,17 +360,18 @@ pub fn mount_ext4_loop_ro(dev_path: &str, target_dir: &str) -> Result<(), String
             dst.as_ptr(),
             fstype.as_ptr(),
             libc::MS_RDONLY | libc::MS_NOATIME,
-            data.as_ptr() as *const libc::c_void,
+            std::ptr::null(),
         )
     };
     if rc != 0 {
+        let data = CString::new("noload").unwrap();
         let rc2 = unsafe {
             libc::mount(
                 src.as_ptr(),
                 dst.as_ptr(),
                 fstype.as_ptr(),
                 libc::MS_RDONLY | libc::MS_NOATIME,
-                std::ptr::null(),
+                data.as_ptr() as *const libc::c_void,
             )
         };
         if rc2 != 0 {
@@ -391,6 +404,7 @@ pub fn prepare_overlay_delta(delta_path: &str, label: &str) -> Result<(), String
     if pid == 0 {
         unsafe { libc::close(pipe_fds[0]); }
         let res = (|| -> Result<(), String> {
+            let _restore_guard = SelinuxRestoreGuard(delta_path.to_string());
             isolate_private_staging_mnt()?;
             let mnt = "/mnt/ov_init";
             fs::create_dir_all(mnt).map_err(|e| format!("mkdir ov_init: {e}"))?;
@@ -402,7 +416,6 @@ pub fn prepare_overlay_delta(delta_path: &str, label: &str) -> Result<(), String
             unsafe { libc::sync(); }
             let mnt_c = CString::new(mnt).unwrap();
             let _ = unsafe { libc::umount2(mnt_c.as_ptr(), 0) };
-            restore_parent_selinux_context(delta_path);
             Ok(())
         })();
         let msg = match res {
@@ -419,7 +432,8 @@ pub fn prepare_overlay_delta(delta_path: &str, label: &str) -> Result<(), String
 }
 
 /// Cold-merge a single-layer OverlayFS `delta.img` (`upper/`) into `base.img` inside a private Mount NS,
-/// honoring Linux OverlayFS whiteouts (0/0 char devices) and opaque directory xattrs (`trusted.overlay.opaque`).
+/// replaying ext4 journals first via `e2fsck -p`, honoring OverlayFS whiteouts & opaque dirs,
+/// and preserving FIFOs, hardlinks, ownership, permissions, timestamps (utimensat), and xattrs (`security.capability`).
 pub fn commit_overlay_delta(base_image_path: &str, delta_path: &str) -> Result<(), String> {
     check_host_data_reserve()?;
     if !Path::new(base_image_path).exists() {
@@ -428,6 +442,10 @@ pub fn commit_overlay_delta(base_image_path: &str, delta_path: &str) -> Result<(
     if !Path::new(delta_path).exists() {
         return Err(format!("delta image not found: {delta_path}"));
     }
+
+    // Replay ext4 journals BEFORE mounting delta RO or merging into base!
+    run_e2fsck(base_image_path)?;
+    run_e2fsck(delta_path)?;
 
     let mut pipe_fds = [0i32; 2];
     if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -444,6 +462,9 @@ pub fn commit_overlay_delta(base_image_path: &str, delta_path: &str) -> Result<(
     if pid == 0 {
         unsafe { libc::close(pipe_fds[0]); }
         let res = (|| -> Result<(), String> {
+            let _guard_base = SelinuxRestoreGuard(base_image_path.to_string());
+            let _guard_delta = SelinuxRestoreGuard(delta_path.to_string());
+
             isolate_private_staging_mnt()?;
             let base_mnt = "/mnt/ov_base";
             let delta_mnt = "/mnt/ov_delta";
@@ -459,18 +480,19 @@ pub fn commit_overlay_delta(base_image_path: &str, delta_path: &str) -> Result<(
             unsafe { libc::close(d_fd); }
 
             let upper_root = Path::new(delta_mnt).join("upper");
-            if upper_root.is_dir() {
-                merge_overlay_dir(&upper_root, Path::new(base_mnt))?;
-            }
+            let mut hardlinks: HashMap<(u64, u64), PathBuf> = HashMap::new();
+            let merge_res = if upper_root.is_dir() {
+                merge_overlay_dir(&upper_root, Path::new(base_mnt), &mut hardlinks)
+            } else {
+                Ok(())
+            };
 
             unsafe { libc::sync(); }
             let dm_c = CString::new(delta_mnt).unwrap();
             let bm_c = CString::new(base_mnt).unwrap();
             let _ = unsafe { libc::umount2(dm_c.as_ptr(), 0) };
             let _ = unsafe { libc::umount2(bm_c.as_ptr(), 0) };
-            restore_parent_selinux_context(base_image_path);
-            restore_parent_selinux_context(delta_path);
-            Ok(())
+            merge_res
         })();
         let msg = match res {
             Ok(()) => "OK".to_string(),
@@ -564,79 +586,236 @@ fn is_opaque_overlay_dir(path: &Path) -> bool {
     false
 }
 
-fn merge_overlay_dir(upper: &Path, base: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let entries = fs::read_dir(upper).map_err(|e| format!("read_dir {}: {e}", upper.display()))?;
-    for ent in entries.flatten() {
-        let name = ent.file_name();
-        let src = ent.path();
-        let dst = base.join(&name);
-        let meta = match fs::symlink_metadata(&src) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let ft = meta.file_type();
-
-        // Linux OverlayFS whiteout: character device with major=0, minor=0 -> delete target in base!
-        if ft.is_char_device() && meta.rdev() == 0 {
-            if let Ok(dm) = fs::symlink_metadata(&dst) {
-                if dm.is_dir() {
-                    let _ = fs::remove_dir_all(&dst);
-                } else {
-                    let _ = fs::remove_file(&dst);
-                }
-            }
-            continue;
-        }
-
-        if ft.is_dir() {
-            if is_opaque_overlay_dir(&src) && dst.exists() {
-                let _ = fs::remove_dir_all(&dst);
-            }
-            if let Ok(dm) = fs::symlink_metadata(&dst) {
-                if !dm.is_dir() {
-                    let _ = fs::remove_file(&dst);
-                }
-            }
-            fs::create_dir_all(&dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
-            apply_owner_mode(&dst, meta.uid(), meta.gid(), meta.mode(), false);
-            merge_overlay_dir(&src, &dst)?;
-        } else if ft.is_symlink() {
-            if let Ok(dm) = fs::symlink_metadata(&dst) {
-                if dm.is_dir() {
-                    let _ = fs::remove_dir_all(&dst);
-                } else {
-                    let _ = fs::remove_file(&dst);
-                }
-            }
-            if let Ok(target) = fs::read_link(&src) {
-                let _ = std::os::unix::fs::symlink(&target, &dst);
-                apply_owner_mode(&dst, meta.uid(), meta.gid(), meta.mode(), true);
-            }
-        } else if ft.is_file() {
-            if let Ok(dm) = fs::symlink_metadata(&dst) {
-                if dm.is_dir() {
-                    let _ = fs::remove_dir_all(&dst);
-                } else {
-                    let _ = fs::remove_file(&dst);
-                }
-            }
-            fs::copy(&src, &dst).map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
-            apply_owner_mode(&dst, meta.uid(), meta.gid(), meta.mode(), false);
+fn remove_existing_target(dst: &Path) -> Result<(), String> {
+    if let Ok(dm) = fs::symlink_metadata(dst) {
+        if dm.is_dir() {
+            fs::remove_dir_all(dst).map_err(|e| format!("remove_dir_all {}: {e}", dst.display()))?;
+        } else {
+            fs::remove_file(dst).map_err(|e| format!("remove_file {}: {e}", dst.display()))?;
         }
     }
     Ok(())
 }
 
-fn apply_owner_mode(path: &Path, uid: u32, gid: u32, mode: u32, is_symlink: bool) {
-    if let Some(c) = path.to_str().and_then(|s| CString::new(s).ok()) {
+fn path_to_cstring(path: &Path) -> Result<CString, String> {
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("invalid NUL in path {}", path.display()))
+}
+
+fn apply_timestamps(path: &Path, atime_sec: i64, atime_nsec: i64, mtime_sec: i64, mtime_nsec: i64) {
+    if let Ok(c) = path_to_cstring(path) {
+        let times = [
+            libc::timespec {
+                tv_sec: atime_sec as _,
+                tv_nsec: atime_nsec as _,
+            },
+            libc::timespec {
+                tv_sec: mtime_sec as _,
+                tv_nsec: mtime_nsec as _,
+            },
+        ];
         unsafe {
-            let _ = libc::lchown(c.as_ptr(), uid, gid);
-            if !is_symlink {
-                let _ = libc::chmod(c.as_ptr(), (mode & 0o7777) as _);
+            let _ = libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW);
+        }
+    }
+}
+
+fn copy_xattrs(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_c = path_to_cstring(src)?;
+    let dst_c = path_to_cstring(dst)?;
+
+    let list_len = unsafe { libc::llistxattr(src_c.as_ptr(), std::ptr::null_mut(), 0) };
+    if list_len <= 0 {
+        return Ok(());
+    }
+    let mut list_buf = vec![0u8; list_len as usize];
+    let actual_len = unsafe {
+        libc::llistxattr(
+            src_c.as_ptr(),
+            list_buf.as_mut_ptr() as *mut libc::c_char,
+            list_buf.len(),
+        )
+    };
+    if actual_len <= 0 {
+        return Ok(());
+    }
+    for name_bytes in list_buf[..actual_len as usize].split(|&b| b == 0) {
+        if name_bytes.is_empty() {
+            continue;
+        }
+        let name_str = String::from_utf8_lossy(name_bytes);
+        // Never copy OverlayFS internal markers or host SELinux labels into ext4 base
+        if name_str.starts_with("trusted.overlay.")
+            || name_str.starts_with("user.overlay.")
+            || name_str == "security.selinux"
+        {
+            continue;
+        }
+        let Ok(name_c) = CString::new(name_bytes) else {
+            continue;
+        };
+        let vlen = unsafe {
+            libc::lgetxattr(src_c.as_ptr(), name_c.as_ptr(), std::ptr::null_mut(), 0)
+        };
+        if vlen < 0 {
+            continue;
+        }
+        let mut val_buf = vec![0u8; vlen as usize];
+        let got = unsafe {
+            libc::lgetxattr(
+                src_c.as_ptr(),
+                name_c.as_ptr(),
+                val_buf.as_mut_ptr() as *mut libc::c_void,
+                val_buf.len(),
+            )
+        };
+        if got >= 0 {
+            let rc = unsafe {
+                libc::lsetxattr(
+                    dst_c.as_ptr(),
+                    name_c.as_ptr(),
+                    val_buf.as_ptr() as *const libc::c_void,
+                    got as usize,
+                    0,
+                )
+            };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOTSUP) && err.raw_os_error() != Some(libc::EOPNOTSUPP) {
+                    return Err(format!("lsetxattr({name_str}) on {} failed: {err}", dst.display()));
+                }
             }
         }
     }
+    Ok(())
+}
+
+fn merge_overlay_dir(
+    upper: &Path,
+    base: &Path,
+    hardlinks: &mut HashMap<(u64, u64), PathBuf>,
+) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let entries = fs::read_dir(upper).map_err(|e| format!("read_dir {}: {e}", upper.display()))?;
+    for ent_res in entries {
+        let ent = ent_res.map_err(|e| format!("read_dir entry in {}: {e}", upper.display()))?;
+        let name = ent.file_name();
+        let src = ent.path();
+        let dst = base.join(&name);
+        let meta = fs::symlink_metadata(&src)
+            .map_err(|e| format!("symlink_metadata {}: {e}", src.display()))?;
+        let ft = meta.file_type();
+
+        // Linux OverlayFS whiteout: character device with major=0, minor=0 -> delete target in base!
+        if ft.is_char_device() && meta.rdev() == 0 {
+            remove_existing_target(&dst)?;
+            continue;
+        }
+
+        if ft.is_dir() {
+            if is_opaque_overlay_dir(&src) && fs::symlink_metadata(&dst).is_ok() {
+                remove_existing_target(&dst)?;
+            } else if let Ok(dm) = fs::symlink_metadata(&dst) {
+                if !dm.is_dir() {
+                    fs::remove_file(&dst)
+                        .map_err(|e| format!("remove non-dir {}: {e}", dst.display()))?;
+                }
+            }
+            fs::create_dir_all(&dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+            // Recurse BEFORE restoring directory timestamps & read-only mode bits!
+            merge_overlay_dir(&src, &dst, hardlinks)?;
+            apply_owner_mode(&dst, meta.uid(), meta.gid(), meta.mode(), false)?;
+            copy_xattrs(&src, &dst)?;
+            apply_timestamps(&dst, meta.atime(), meta.atime_nsec(), meta.mtime(), meta.mtime_nsec());
+        } else if ft.is_symlink() {
+            remove_existing_target(&dst)?;
+            let target = fs::read_link(&src)
+                .map_err(|e| format!("read_link {}: {e}", src.display()))?;
+            std::os::unix::fs::symlink(&target, &dst)
+                .map_err(|e| format!("symlink {} -> {}: {e}", dst.display(), target.display()))?;
+            apply_owner_mode(&dst, meta.uid(), meta.gid(), meta.mode(), true)?;
+            apply_timestamps(&dst, meta.atime(), meta.atime_nsec(), meta.mtime(), meta.mtime_nsec());
+        } else if ft.is_fifo() {
+            remove_existing_target(&dst)?;
+            let dst_c = path_to_cstring(&dst)?;
+            if unsafe { libc::mkfifo(dst_c.as_ptr(), (meta.mode() & 0o7777) as _) } != 0 {
+                return Err(format!(
+                    "mkfifo {} failed: {}",
+                    dst.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            apply_owner_mode(&dst, meta.uid(), meta.gid(), meta.mode(), false)?;
+            copy_xattrs(&src, &dst)?;
+            apply_timestamps(&dst, meta.atime(), meta.atime_nsec(), meta.mtime(), meta.mtime_nsec());
+        } else if ft.is_file() {
+            remove_existing_target(&dst)?;
+            let ino_key = (meta.dev(), meta.ino());
+            if meta.nlink() > 1 {
+                if let Some(existing_dst) = hardlinks.get(&ino_key) {
+                    fs::hard_link(existing_dst, &dst).map_err(|e| {
+                        format!(
+                            "hard_link {} -> {}: {e}",
+                            existing_dst.display(),
+                            dst.display()
+                        )
+                    })?;
+                    continue;
+                }
+            }
+            fs::copy(&src, &dst)
+                .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+            // Preserve owner first (chown clears setuid/setgid & file capabilities), then mode, then xattrs!
+            apply_owner_mode(&dst, meta.uid(), meta.gid(), meta.mode(), false)?;
+            copy_xattrs(&src, &dst)?;
+            apply_timestamps(&dst, meta.atime(), meta.atime_nsec(), meta.mtime(), meta.mtime_nsec());
+            if meta.nlink() > 1 {
+                hardlinks.insert(ino_key, dst);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_owner_mode(
+    path: &Path,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    is_symlink: bool,
+) -> Result<(), String> {
+    let c = path_to_cstring(path)?;
+    unsafe {
+        if libc::lchown(c.as_ptr(), uid, gid) != 0 {
+            return Err(format!(
+                "lchown {} failed: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if !is_symlink && libc::chmod(c.as_ptr(), (mode & 0o7777) as _) != 0 {
+            return Err(format!(
+                "chmod {} failed: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Issue FITRIM ioctl directly on an open directory FD belonging to a mounted ext4 filesystem.
+pub fn fstrim_fd(fd: RawFd) -> Result<u64, String> {
+    let mut range = FstrimRange {
+        start: 0,
+        len: u64::MAX,
+        minlen: 0,
+    };
+    let rc = unsafe { libc::ioctl(fd, FITRIM as _, &mut range) };
+    if rc != 0 {
+        return Err(format!("FITRIM ioctl failed: {}", std::io::Error::last_os_error()));
+    }
+    Ok(range.len)
 }
 
 /// Issue FITRIM ioctl on a mounted ext4 filesystem to punch holes back to host F2FS.
@@ -645,16 +824,7 @@ pub fn fstrim_path(mount_path: &str) -> Result<u64, String> {
         .read(true)
         .open(mount_path)
         .map_err(|e| format!("open {mount_path} for FITRIM failed: {e}"))?;
-    let mut range = FstrimRange {
-        start: 0,
-        len: u64::MAX,
-        minlen: 0,
-    };
-    let rc = unsafe { libc::ioctl(f.as_raw_fd(), FITRIM as _, &mut range) };
-    if rc != 0 {
-        return Err(format!("FITRIM ioctl failed: {}", std::io::Error::last_os_error()));
-    }
-    Ok(range.len)
+    fstrim_fd(f.as_raw_fd())
 }
 
 /// Extract a rootfs tarball into an ext4 image inside an isolated child Mount NS
@@ -748,6 +918,7 @@ fn extract_child_in_private_ns(
     uid: u32,
     user: &str,
 ) -> Result<(), String> {
+    let _restore_guard = SelinuxRestoreGuard(image_path.to_string());
     // Isolate mount namespace completely
     if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
         return Err(format!("unshare(CLONE_NEWNS) failed: {}", std::io::Error::last_os_error()));
@@ -885,11 +1056,10 @@ fn extract_child_in_private_ns(
     let _ = fs::remove_file(&sudo_link);
     let _ = std::os::unix::fs::symlink("/run/aegis/bin/aegis-sudo", &sudo_link);
 
-    // Sync & cleanly unmount, then restore native app_data_file MCS label
+    // Sync & cleanly unmount (_restore_guard restores native app_data_file MCS label on drop)
     unsafe { libc::sync(); }
     let mnt_c = CString::new(mnt).unwrap();
     let _ = unsafe { libc::umount2(mnt_c.as_ptr(), 0) };
-    restore_parent_selinux_context(image_path);
     Ok(())
 }
 

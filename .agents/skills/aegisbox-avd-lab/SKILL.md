@@ -11,9 +11,9 @@ Always test on `google_apis` (userdebug, supports `adb root`) AVDs — never `go
 
 | AVD Name | System Image | Kernel / Tier Covered | Key Verification Target |
 | :--- | :--- | :--- | :--- |
-| `aegis_a13_api33` | `system-images/android-33/google_apis/x86_64` | Android 13 / GKI 5.15 (**L1**, mirrors RedMagic 8S Pro) | Hybrid Cgroup v1/v2, `hidepid=2,gid=65533`, `SECCOMP_RET_USER_NOTIF`, RO procfs + static host UID 0 mask |
-| `aegis_a15_api35` | `system-images/android-35/google_apis/x86_64` | Android 15 / GKI 6.6 (**L2**) | Landlock FS (`readdir("/") \ {"proc","sys"}`), SELinux `Enforcing` reverse socket + AHB swapchain |
-| `aegis_a16_ps16k` | `system-images/android-36/google_apis_ps16k/x86_64` | Android 16 / GKI 6.12 (**L3 + 16KB Page Size**) | Landlock ABI v6 (`SCOPE_SIGNAL` + `SCOPE_ABSTRACT_UNIX_SOCKET`), 16KB ELF alignment & `ext4 -b 4096` portability |
+| `aegis_a13_api33` | `system-images/android-33/google_apis/x86_64` | Android 13 / GKI 5.15 (`CONFIG_SECURITY_LANDLOCK=n`, **L1**, mirrors RedMagic 8S Pro) | Hybrid Cgroup v1/v2, `hidepid=2,gid=65533`, `SECCOMP_RET_USER_NOTIF`, RO procfs + static host UID 0 mask |
+| `aegis_a15_api35` | `system-images/android-35/google_apis/x86_64` | Android 15 / GKI 6.6.50 (Note: stock AOSP goldfish kernel has `CONFIG_SECURITY_LANDLOCK=n` -> exercises **L1** fallback on API 35) | SELinux `Enforcing` reverse socket + AHB swapchain, Android 15 API 35 compatibility (L2 Landlock requires a Landlock-enabled GKI 6.1–6.6 kernel) |
+| `aegis_a16_ps16k` | `system-images/android-36/google_apis_ps16k/x86_64` | Android 16 / GKI 6.6.66 **16KB Page Size** (Note: stock AOSP goldfish kernel has `CONFIG_SECURITY_LANDLOCK=n` -> exercises **L1 + 16KB**) | 16KB ELF alignment, static 16KB Bionic helpers, `ext4 -b 4096` portability, OverlayFS `override_creds=on` (L3 Landlock v6 requires a Landlock-enabled GKI 6.12+ kernel) |
 
 ## Starting & Stopping AVDs (Headless CI or Visible GPU)
 

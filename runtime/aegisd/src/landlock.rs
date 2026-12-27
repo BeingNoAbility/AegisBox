@@ -9,6 +9,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileTypeExt;
 
 // Landlock syscall numbers are identical on aarch64 and x86_64 (Linux 5.13+)
 const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
@@ -97,10 +98,11 @@ fn add_path_rule(ruleset_fd: i32, path: &str, allowed: u64) -> Result<(), String
     let cpath = CString::new(path).map_err(|_| format!("invalid path {path}"))?;
     let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
     if fd < 0 {
-        return Err(format!(
-            "open O_PATH {path} failed: {}",
-            std::io::Error::last_os_error()
-        ));
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(());
+        }
+        return Err(format!("open O_PATH {path} failed: {err}"));
     }
     let attr = LandlockPathBeneathAttr {
         allowed_access: allowed,
@@ -187,32 +189,38 @@ pub fn apply_container_landlock(abi: i32, enable_v6_scopes: bool) -> Result<(), 
     let res = (|| -> Result<(), String> {
         add_path_rule(ruleset_fd, "/", root_rights)?;
 
-        if let Ok(entries) = fs::read_dir("/") {
-            for ent in entries.flatten() {
-                let name_os = ent.file_name();
-                let name_bytes = name_os.as_bytes();
-                let name_str = String::from_utf8_lossy(name_bytes);
-                let full_path = format!("/{name_str}");
-                if name_str == "proc" || name_str == "sys" {
-                    let _ = add_path_rule(ruleset_fd, &full_path, ro_rights);
+        let entries = fs::read_dir("/").map_err(|e| format!("read_dir(/) for landlock failed: {e}"))?;
+        for ent in entries.flatten() {
+            let name_os = ent.file_name();
+            let name_bytes = name_os.as_bytes();
+            let name_str = String::from_utf8_lossy(name_bytes);
+            let full_path = format!("/{name_str}");
+            if name_str == "proc" || name_str == "sys" {
+                add_path_rule(ruleset_fd, &full_path, ro_rights)?;
+            } else {
+                // Follow symlinks (e.g. merged-usr /bin -> usr/bin) so file-type rights match O_PATH target.
+                // Note: Landlock ABI v5+ returns EINVAL if LANDLOCK_ACCESS_FS_IOCTL_DEV is requested on a regular file!
+                let meta = match fs::metadata(&full_path) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                let ft = meta.file_type();
+                let rights = if ft.is_dir() {
+                    rw_rights
+                } else if ft.is_char_device() || ft.is_block_device() {
+                    rw_rights
+                        & (LANDLOCK_ACCESS_FS_WRITE_FILE
+                            | LANDLOCK_ACCESS_FS_READ_FILE
+                            | LANDLOCK_ACCESS_FS_TRUNCATE
+                            | LANDLOCK_ACCESS_FS_IOCTL_DEV)
                 } else {
-                    // Follow symlinks (e.g. merged-usr /bin -> usr/bin) so directory rights match O_PATH target
-                    let is_dir = match fs::metadata(&full_path) {
-                        Ok(m) => m.is_dir(),
-                        Err(_) => continue,
-                    };
-                    let rights = if is_dir {
-                        rw_rights
-                    } else {
-                        rw_rights
-                            & (LANDLOCK_ACCESS_FS_EXECUTE
-                                | LANDLOCK_ACCESS_FS_WRITE_FILE
-                                | LANDLOCK_ACCESS_FS_READ_FILE
-                                | LANDLOCK_ACCESS_FS_TRUNCATE
-                                | LANDLOCK_ACCESS_FS_IOCTL_DEV)
-                    };
-                    let _ = add_path_rule(ruleset_fd, &full_path, rights);
-                }
+                    rw_rights
+                        & (LANDLOCK_ACCESS_FS_EXECUTE
+                            | LANDLOCK_ACCESS_FS_WRITE_FILE
+                            | LANDLOCK_ACCESS_FS_READ_FILE
+                            | LANDLOCK_ACCESS_FS_TRUNCATE)
+                };
+                add_path_rule(ruleset_fd, &full_path, rights)?;
             }
         }
 

@@ -8,6 +8,7 @@
 mod runner {
     use aegis_proto::{
         ControlRequest, ControlResponse, ExecResult, GpuMode, ProbeReport, StartInstanceParams,
+        SudoPolicy,
     };
     use std::env;
     use std::fs::{self, OpenOptions};
@@ -77,6 +78,22 @@ mod runner {
 
     fn pid_alive(pid: i32) -> bool {
         Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    fn count_aegisd_seccomp_fds(aegisd_pid: i32) -> (usize, usize) {
+        let mut total = 0usize;
+        let mut seccomp = 0usize;
+        if let Ok(entries) = fs::read_dir(format!("/proc/{aegisd_pid}/fd")) {
+            for ent in entries.flatten() {
+                total += 1;
+                if let Ok(target) = fs::read_link(ent.path()) {
+                    if target.to_string_lossy().contains("seccomp") {
+                        seccomp += 1;
+                    }
+                }
+            }
+        }
+        (total, seccomp)
     }
 
     fn make_sparse_file(path: &str, bytes: u64) -> Result<(), String> {
@@ -239,6 +256,8 @@ mod runner {
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
                 audio_token: None,
+                sudo_policy: SudoPolicy::Passwordless,
+                sudo_token: None,
             }))
             .expect("start_instance");
         assert!(matches!(start_r, ControlResponse::Ok { .. }), "start failed: {start_r:?}");
@@ -286,8 +305,22 @@ mod runner {
             format!("rc={} out={} err={}", r_shm.exit_code, r_shm.stdout.trim(), r_shm.stderr.trim()),
         );
 
-        // M2a: SAF Exchange copy into /home/aegis/Exchange (UID 60001 owned, zero /sdcard!)
-        let host_xchg = format!("{work_dir}/host_sample.txt");
+        // M2a + Audit #4: SAF Exchange path confinement + symlink privilege escalation defense!
+        // (a) Outside /data/user/0/com.aegisbox.app MUST be rejected!
+        let host_outside = format!("{work_dir}/outside_sample.txt");
+        fs::write(&host_outside, b"OUTSIDE_MUST_REJECT\n").expect("write outside");
+        let r_xchg_outside = client
+            .rpc(&ControlRequest::CopyExchangeFile {
+                id: 1,
+                host_src_path: host_outside,
+                guest_filename: "outside.txt".into(),
+            })
+            .expect("copy_exchange_file outside rpc");
+
+        // (b) Valid file strictly inside /data/user/0/com.aegisbox.app/cache/ MUST succeed!
+        let app_cache_dir = "/data/user/0/com.aegisbox.app/cache";
+        let _ = fs::create_dir_all(app_cache_dir);
+        let host_xchg = format!("{app_cache_dir}/rt_sample_m2a.txt");
         fs::write(&host_xchg, b"AEGIS_SAF_EXCHANGE_M2A_OK\n").expect("write host_sample");
         let r_xchg_rpc = client
             .rpc(&ControlRequest::CopyExchangeFile {
@@ -299,13 +332,112 @@ mod runner {
         let r_xchg_read = client
             .exec(1, false, &shell_bin, "cat /home/aegis/Exchange/sample_m2a.txt 2>&1")
             .expect("read exchange");
+
+        // (c) Symlink privilege escalation attack inside Lane A MUST be rejected!
+        let _ = client.exec(
+            1,
+            false,
+            &shell_bin,
+            "mkdir -p /home/aegis/Exchange && ln -sf /etc/aegis_symlink_poc /home/aegis/Exchange/evil.txt",
+        );
+        let r_xchg_sym = client
+            .rpc(&ControlRequest::CopyExchangeFile {
+                id: 1,
+                host_src_path: host_xchg.clone(),
+                guest_filename: "evil.txt".into(),
+            })
+            .expect("copy_exchange_file symlink rpc");
+        let r_sym_check = client
+            .exec(1, true, &shell_bin, "test -e /etc/aegis_symlink_poc && echo PWNED || echo SAFE")
+            .expect("check symlink poc");
+        let _ = fs::remove_file(&host_xchg);
+
         assert_pass(
             &mut results,
-            "M2A-SafExchangeToHomeDir",
-            matches!(r_xchg_rpc, ControlResponse::Ok { .. })
-                && r_xchg_read.stdout.contains("AEGIS_SAF_EXCHANGE_M2A_OK"),
-            format!("rpc_ok={} content={}", matches!(r_xchg_rpc, ControlResponse::Ok { .. }), r_xchg_read.stdout.trim()),
+            "M2A+AUDIT4-SafExchangeConfinedAndNoSymlinkEscalation",
+            matches!(r_xchg_outside, ControlResponse::Err { .. })
+                && matches!(r_xchg_rpc, ControlResponse::Ok { .. })
+                && r_xchg_read.stdout.contains("AEGIS_SAF_EXCHANGE_M2A_OK")
+                && matches!(r_xchg_sym, ControlResponse::Err { .. })
+                && r_sym_check.stdout.contains("SAFE"),
+            format!(
+                "outside_err={} ok_copy={} sym_err={} sym_check={}",
+                matches!(r_xchg_outside, ControlResponse::Err { .. }),
+                matches!(r_xchg_rpc, ControlResponse::Ok { .. }),
+                matches!(r_xchg_sym, ControlResponse::Err { .. }),
+                r_sym_check.stdout.trim()
+            ),
         );
+
+        // Audit #2: SECCOMP_RET_USER_NOTIF zero FD/thread leak after 10 consecutive sudo calls!
+        let (fds_before, sec_before) = count_aegisd_seccomp_fds(aegisd_pid);
+        for _ in 0..10 {
+            let r = client.exec(1, false, &shell_bin, "sudo true").expect("sudo loop");
+            assert_eq!(r.exit_code, 0, "sudo true failed");
+        }
+        thread::sleep(Duration::from_millis(200));
+        let (fds_after, sec_after) = count_aegisd_seccomp_fds(aegisd_pid);
+        assert_pass(
+            &mut results,
+            "AUDIT2-SeccompUserNotifZeroFdLeak",
+            sec_after == 0 && fds_after <= fds_before + 2,
+            format!("seccomp_fds: {sec_before}->{sec_after}, total_fds: {fds_before}->{fds_after}"),
+        );
+
+        // Audit #3 & #5: Malformed sudo.sock payloads (1-FD SCM_RIGHTS, empty argv, LD_PRELOAD env injection)
+        {
+            // Direct raw UnixStream test from host side into ct1_sock_dir/sudo.sock as root (or container)
+            // Also test via helper inside container for real Lane A peer!
+            // 1) Empty argv from direct client -> must NOT panic aegisd!
+            let sudo_host_sock = format!("{ct1_sock_dir}/sudo.sock");
+            if let Ok(mut s) = UnixStream::connect(&sudo_host_sock) {
+                // Deliberately send ONLY 1 FD in SCM_RIGHTS to test Audit #3!
+                let mut iov = libc::iovec {
+                    iov_base: b"S".as_ptr() as *mut libc::c_void,
+                    iov_len: 1,
+                };
+                let cspace = unsafe { libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32) } as usize;
+                let mut cbuf = vec![0u8; cspace];
+                let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+                msg.msg_iov = &mut iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+                msg.msg_controllen = cspace as _;
+                unsafe {
+                    let cm = libc::CMSG_FIRSTHDR(&msg);
+                    (*cm).cmsg_level = libc::SOL_SOCKET;
+                    (*cm).cmsg_type = libc::SCM_RIGHTS;
+                    (*cm).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as _;
+                    let fd0: i32 = 0;
+                    std::ptr::copy_nonoverlapping(
+                        &fd0 as *const i32 as *const u8,
+                        libc::CMSG_DATA(cm),
+                        std::mem::size_of::<i32>(),
+                    );
+                    let _ = libc::sendmsg(std::os::unix::io::AsRawFd::as_raw_fd(&s), &msg, 0);
+                }
+                let _ = s.write_all(b"{\"argv\":[],\"cwd\":\"/\",\"env\":[]}\n");
+            }
+            // Verify aegisd FD 0 is still open AND sudo still works cleanly!
+            let fd0_ok = Path::new(&format!("/proc/{aegisd_pid}/fd/0")).exists();
+            let r_after_attack = client
+                .exec(1, false, &shell_bin, "LD_PRELOAD=/tmp/fake.so BASH_ENV=/tmp/fake.sh sudo env")
+                .expect("sudo after attack");
+            let env_clean = !r_after_attack.stdout.contains("LD_PRELOAD")
+                && !r_after_attack.stdout.contains("BASH_ENV");
+            assert_pass(
+                &mut results,
+                "AUDIT3+5-ScmRightsAndSudoEnvHardened",
+                pid_alive(aegisd_pid) && fd0_ok && r_after_attack.exit_code == 0 && env_clean,
+                format!(
+                    "aegisd_alive={} fd0_intact={} sudo_rc={} env_clean={}",
+                    pid_alive(aegisd_pid),
+                    fd0_ok,
+                    r_after_attack.exit_code,
+                    env_clean
+                ),
+            );
+        }
 
         // Red-Team #2: Lane B /proc boundary (zero u0_a* apps visible; /proc/<aegisd>/mem write denied; /proc/1/root blocked)
         let r_hidepid = client
@@ -464,6 +596,34 @@ mod runner {
             println!(">>> Saved portable ext4 -b 4096 image to {dst_keep}");
         }
 
+        // Prepare lower-layer fixture files in base.img BEFORE creating OverlayFS snapshot
+        // so Audit #9 (override_creds=on) & #11 (cold-merge whiteout/opaque/FIFO/hardlink) are empirically tested!
+        let _ = client
+            .rpc(&ControlRequest::StartInstance(StartInstanceParams {
+                id: 1,
+                name: "rt-ov-prep".into(),
+                image_path: img1.clone(),
+                overlay_delta_path: None,
+                host_socket_dir: ct1_sock_dir.clone(),
+                memory_limit_mb: Some(512),
+                enable_gpu_passthrough: false,
+                gpu_mode: GpuMode::Track3Software,
+                driver_overlay_dir: None,
+                app_dns_port: None,
+                helper_bin_dir: helper_dir.clone(),
+                audio_token: None,
+                sudo_policy: SudoPolicy::Passwordless,
+                sudo_token: None,
+            }))
+            .expect("start ov prep");
+        let _ = client.exec(
+            1,
+            true,
+            &shell_bin,
+            "echo LOWER_ORIG > /etc/aegis_lower_copyup && echo LOWER_DEL > /etc/aegis_lower_del && mkdir -p /etc/aegis_lower_dir && echo OLD_ITEM > /etc/aegis_lower_dir/old.txt",
+        );
+        let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop ov prep");
+
         // M2a: Single-layer OverlayFS Checkpoint -> 1s Rollback -> Cold Commit (pure ext4 lower + ext4 upper!)
         let delta1 = format!("{work_dir}/delta1.img");
         make_sparse_file(&delta1, 128 * 1024 * 1024).expect("make delta1");
@@ -487,13 +647,24 @@ mod runner {
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
                 audio_token: None,
+                sudo_policy: SudoPolicy::Passwordless,
+                sudo_token: None,
             }))
             .expect("start overlay 1");
         let ov1_active = matches!(
             &s_ov1,
             ControlResponse::Ok { instances: Some(v), .. } if v.first().map(|i| i.overlay_active).unwrap_or(false)
         );
-        let _ = client.exec(1, true, &shell_bin, "echo EPHEMERAL_DATA > /etc/aegis_ov_rollback_test");
+        // Audit #9 + #11: Lower copy-up, whiteout unlink, opaque dir replace, AND live FITRIM on OverlayFS!
+        let r_ov_ops = client
+            .exec(
+                1,
+                true,
+                &shell_bin,
+                "echo EPHEMERAL_DATA > /etc/aegis_ov_rollback_test && echo APPENDED >> /etc/aegis_lower_copyup && rm -f /etc/aegis_lower_del && rm -rf /etc/aegis_lower_dir && mkdir /etc/aegis_lower_dir && echo NEW_ITEM > /etc/aegis_lower_dir/new.txt && echo OV_OPS_OK",
+            )
+            .expect("overlay lower ops");
+        let r_ov_trim = client.rpc(&ControlRequest::TrimInstance { id: 1 }).expect("overlay trim");
         let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop ov 1");
         let _ = fs::remove_file(&delta1); // Instant 1-second rollback!
         let _ = client
@@ -510,6 +681,8 @@ mod runner {
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
                 audio_token: None,
+                sudo_policy: SudoPolicy::Passwordless,
+                sudo_token: None,
             }))
             .expect("start post rollback");
         let r_rb = client
@@ -518,9 +691,18 @@ mod runner {
         let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop post rollback");
         assert_pass(
             &mut results,
-            "M2A-OverlayFsInstantRollback",
-            matches!(r_ck1, ControlResponse::Ok { .. }) && ov1_active && r_rb.stdout.contains("ROLLBACK_CLEAN"),
-            format!("overlay_active={ov1_active} check={}", r_rb.stdout.trim()),
+            "M2A+AUDIT9-OverlayFsOverrideCredsRollbackAndTrim",
+            matches!(r_ck1, ControlResponse::Ok { .. })
+                && ov1_active
+                && r_ov_ops.stdout.contains("OV_OPS_OK")
+                && matches!(r_ov_trim, ControlResponse::Ok { .. })
+                && r_rb.stdout.contains("ROLLBACK_CLEAN"),
+            format!(
+                "overlay_active={ov1_active} ov_ops={} ov_trim={} rollback={}",
+                r_ov_ops.stdout.trim(),
+                matches!(r_ov_trim, ControlResponse::Ok { .. }),
+                r_rb.stdout.trim()
+            ),
         );
 
         let delta2 = format!("{work_dir}/delta2.img");
@@ -545,9 +727,17 @@ mod runner {
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
                 audio_token: None,
+                sudo_policy: SudoPolicy::Passwordless,
+                sudo_token: None,
             }))
             .expect("start ov commit");
-        let _ = client.exec(1, true, &shell_bin, "echo COMMITTED_OK > /etc/aegis_ov_committed_test");
+        // Audit #11: Test commit of regular file, copy-up, whiteout, opaque dir, FIFO, and hardlinks!
+        let _ = client.exec(
+            1,
+            true,
+            &shell_bin,
+            "echo COMMITTED_OK > /etc/aegis_ov_committed_test && rm -f /etc/aegis_lower_del && rm -rf /etc/aegis_lower_dir && mkdir /etc/aegis_lower_dir && echo OPAQUE_OK > /etc/aegis_lower_dir/fresh.txt && mknod /etc/aegis_fifo_test p && echo HL_DATA > /etc/aegis_hl1 && ln /etc/aegis_hl1 /etc/aegis_hl2",
+        );
         let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop ov commit");
         let r_cm = client
             .rpc(&ControlRequest::CommitCheckpoint {
@@ -571,22 +761,39 @@ mod runner {
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
                 audio_token: None,
+                sudo_policy: SudoPolicy::Passwordless,
+                sudo_token: None,
             }))
             .expect("start post commit");
         let r_cm_chk = client
-            .exec(1, false, &shell_bin, "cat /etc/aegis_ov_committed_test 2>&1")
+            .exec(
+                1,
+                false,
+                &shell_bin,
+                "cat /etc/aegis_ov_committed_test; test ! -e /etc/aegis_lower_del && echo WHITEOUT_OK; test ! -e /etc/aegis_lower_dir/old.txt && test -f /etc/aegis_lower_dir/fresh.txt && echo OPAQUE_OK; test -p /etc/aegis_fifo_test && echo FIFO_OK; [ /etc/aegis_hl1 -ef /etc/aegis_hl2 ] && echo HARDLINK_OK",
+            )
             .expect("verify commit");
         let _ = client.rpc(&ControlRequest::StopInstance { id: 1 }).expect("stop post commit");
         assert_pass(
             &mut results,
-            "M2A-OverlayFsColdCommit",
-            matches!(r_cm, ControlResponse::Ok { .. }) && r_cm_chk.stdout.contains("COMMITTED_OK"),
-            format!("commit_ok={} content={}", matches!(r_cm, ControlResponse::Ok { .. }), r_cm_chk.stdout.trim()),
+            "M2A+AUDIT11-OverlayFsColdCommitMetadata",
+            matches!(r_cm, ControlResponse::Ok { .. })
+                && r_cm_chk.stdout.contains("COMMITTED_OK")
+                && r_cm_chk.stdout.contains("WHITEOUT_OK")
+                && r_cm_chk.stdout.contains("OPAQUE_OK")
+                && r_cm_chk.stdout.contains("FIFO_OK")
+                && r_cm_chk.stdout.contains("HARDLINK_OK"),
+            format!(
+                "commit_ok={} checks={}",
+                matches!(r_cm, ControlResponse::Ok { .. }),
+                r_cm_chk.stdout.trim().replace('\n', " ")
+            ),
         );
 
-        // M2b: Track 2 upstream virglrenderer (libaegis_virgl.so) + Read-Only External Driver Overlay Slot + Atomic PGID Teardown
+        // M2b + Audit #14: Track 2 upstream virglrenderer (libaegis_virgl.so) + Read-Only Driver Slot (skips meta.json!) + Helpers Cgroup Cleanup
         let mock_drv = format!("{work_dir}/mock_drv");
         fs::create_dir_all(&mock_drv).expect("mkdir mock_drv");
+        fs::write(format!("{mock_drv}/meta.json"), b"{\"name\":\"AdrenoTools meta\"}").expect("write meta.json");
         fs::write(format!("{mock_drv}/libvulkan_turnip_mock.so"), b"ELF_MOCK").expect("write mock drv");
         let s_gpu = client
             .rpc(&ControlRequest::StartInstance(StartInstanceParams {
@@ -602,6 +809,8 @@ mod runner {
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
                 audio_token: None,
+                sudo_policy: SudoPolicy::Passwordless,
+                sudo_token: None,
             }))
             .expect("start m2b virgl");
         let (gpu_active_ok, virgl_pid) = match &s_gpu {
@@ -671,6 +880,8 @@ mod runner {
                 app_dns_port: None,
                 helper_bin_dir: helper_dir.clone(),
                 audio_token: None,
+                sudo_policy: SudoPolicy::Passwordless,
+                sudo_token: None,
             }))
             .expect("start inst 2");
         assert!(matches!(s2, ControlResponse::Ok { .. }), "start 2 failed: {s2:?}");

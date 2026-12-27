@@ -1,19 +1,22 @@
 /*
  * App-side SELinux-Enforcing Zero-Copy Display JNI (`ASurfaceControl` + triple-buffered `AHardwareBuffer`).
- * - Allocates 3x AHardwareBuffer inside unprivileged untrusted_app process.
- * - Listens on filesystem-path AF_UNIX socket (0600), accepts reverse-connect from aegis-presenter (uid=0).
- * - Sends handles via AHardwareBuffer_sendHandleToUnixSocket().
- * - Receives ONLY 8-byte FrameReady{buffer_idx, seq} (ZERO FDs from su domain!) and calls
- *   ASurfaceTransaction_setBuffer(tx, sc, ahb[idx], -1) -> zero AVC denials in Enforcing mode!
+ * - Global mutex + refcounted handle table eliminates cross-thread raw-pointer UAF.
+ * - Allocates 3x AHardwareBuffer inside unprivileged untrusted_app process (GPU-only by default to
+ *   preserve Adreno UBWC / Mali AFBC, with optional CPU_WRITE_OFTEN fallback mode).
+ * - Scales framebuffer cleanly to actual SurfaceView pixel dimensions via ASurfaceTransaction_setGeometry().
+ * - Implements true triple-buffer backpressure via ASurfaceTransaction_setOnComplete() + previousReleaseFenceFd.
+ * - Reports real measured FPS and immediately notifies Kotlin when aegis-presenter disconnects unexpectedly.
  */
 
 #include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
+#include <android/rect.h>
 #include <android/surface_control.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -31,7 +34,10 @@
 #define DLOGI(...) __android_log_print(ANDROID_LOG_INFO, "AegisDisplayJNI", __VA_ARGS__)
 #define DLOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AegisDisplayJNI", __VA_ARGS__)
 
+#define MAX_DISP_SESSIONS 16
+
 typedef struct {
+    uint64_t handle_id;
     JavaVM *jvm;
     jobject callback_ref;
     jmethodID on_gpu_status_mid;
@@ -43,7 +49,10 @@ typedef struct {
     AHardwareBuffer *buffers[AEGIS_SWAPCHAIN_MAX_BUFFERS];
     uint32_t width;
     uint32_t height;
+    atomic_uint view_width;
+    atomic_uint view_height;
     uint32_t buf_count;
+    int32_t presented_buf_idx;
 
     int server_fd;
     int client_fd;
@@ -54,6 +63,65 @@ typedef struct {
     pthread_mutex_t write_mtx;
     atomic_int running;
 } AegisDisplaySession;
+
+typedef struct {
+    uint64_t id;
+    AegisDisplaySession *session;
+    int refcount;
+    int closing;
+} DisplayHandleSlot;
+
+static pthread_mutex_t g_disp_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_disp_cond = PTHREAD_COND_INITIALIZER;
+static DisplayHandleSlot g_disp_slots[MAX_DISP_SESSIONS];
+static uint64_t g_next_disp_id = 1;
+
+static uint64_t register_display_session(AegisDisplaySession *s) {
+    pthread_mutex_lock(&g_disp_mtx);
+    for (int i = 0; i < MAX_DISP_SESSIONS; i++) {
+        if (g_disp_slots[i].session == NULL) {
+            uint64_t id = g_next_disp_id++;
+            if (id == 0) id = g_next_disp_id++;
+            s->handle_id = id;
+            g_disp_slots[i].id = id;
+            g_disp_slots[i].session = s;
+            g_disp_slots[i].refcount = 0;
+            g_disp_slots[i].closing = 0;
+            pthread_mutex_unlock(&g_disp_mtx);
+            return id;
+        }
+    }
+    pthread_mutex_unlock(&g_disp_mtx);
+    return 0;
+}
+
+static AegisDisplaySession *acquire_display_session(uint64_t handle_id, int *out_slot) {
+    if (handle_id == 0) return NULL;
+    pthread_mutex_lock(&g_disp_mtx);
+    for (int i = 0; i < MAX_DISP_SESSIONS; i++) {
+        if (g_disp_slots[i].session != NULL && g_disp_slots[i].id == handle_id && !g_disp_slots[i].closing) {
+            g_disp_slots[i].refcount++;
+            if (out_slot) *out_slot = i;
+            AegisDisplaySession *s = g_disp_slots[i].session;
+            pthread_mutex_unlock(&g_disp_mtx);
+            return s;
+        }
+    }
+    pthread_mutex_unlock(&g_disp_mtx);
+    return NULL;
+}
+
+static void release_display_session(int slot_idx) {
+    if (slot_idx < 0 || slot_idx >= MAX_DISP_SESSIONS) return;
+    pthread_mutex_lock(&g_disp_mtx);
+    if (g_disp_slots[slot_idx].refcount > 0) {
+        g_disp_slots[slot_idx].refcount--;
+        if (g_disp_slots[slot_idx].refcount == 0 && g_disp_slots[slot_idx].closing) {
+            pthread_cond_broadcast(&g_disp_cond);
+        }
+    }
+    pthread_mutex_unlock(&g_disp_mtx);
+}
 
 static int read_exact_fd(int fd, void *buf, size_t len) {
     uint8_t *p = (uint8_t *)buf;
@@ -125,6 +193,33 @@ static void notify_error(JNIEnv *env, AegisDisplaySession *s, const char *msg) {
     }
 }
 
+typedef struct {
+    uint64_t handle_id;
+    int32_t prev_buf_idx;
+    uint32_t seq;
+} TxCompleteCtx;
+
+static void on_tx_complete(void *context, ASurfaceTransactionStats *stats) {
+    TxCompleteCtx *ctx = (TxCompleteCtx *)context;
+    if (!ctx) return;
+    int slot_idx = -1;
+    AegisDisplaySession *s = acquire_display_session(ctx->handle_id, &slot_idx);
+    if (s) {
+        if (ctx->prev_buf_idx >= 0 && s->surface_ctrl && stats) {
+            int rel_fd = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, s->surface_ctrl);
+            if (rel_fd >= 0) {
+                struct pollfd pfd = {rel_fd, POLLIN, 0};
+                (void)poll(&pfd, 1, 50);
+                close(rel_fd);
+            }
+            AegisFrameToken tok = {(uint32_t)ctx->prev_buf_idx, ctx->seq};
+            send_display_msg(s, AEGIS_DMSG_FRAME_CONSUMED, &tok, sizeof(tok));
+        }
+        release_display_session(slot_idx);
+    }
+    free(ctx);
+}
+
 static void *display_worker_thread(void *arg) {
     AegisDisplaySession *s = (AegisDisplaySession *)arg;
     JNIEnv *env = NULL;
@@ -132,6 +227,7 @@ static void *display_worker_thread(void *arg) {
         env = NULL;
     }
 
+    int unexpected_disconnect = 0;
     int cfd = accept4(s->server_fd, NULL, NULL, SOCK_CLOEXEC);
     if (cfd < 0) {
         if (atomic_load(&s->running)) {
@@ -185,11 +281,17 @@ static void *display_worker_thread(void *arg) {
     while (atomic_load(&s->running)) {
         AegisDisplayHdr hdr;
         if (!read_exact_fd(cfd, &hdr, sizeof(hdr))) {
+            if (atomic_load(&s->running)) {
+                unexpected_disconnect = 1;
+            }
             break;
         }
         if (hdr.type == AEGIS_DMSG_GPU_STATUS && hdr.payload_len == sizeof(AegisGpuStatus)) {
             AegisGpuStatus st;
-            if (!read_exact_fd(cfd, &st, sizeof(st))) break;
+            if (!read_exact_fd(cfd, &st, sizeof(st))) {
+                if (atomic_load(&s->running)) unexpected_disconnect = 1;
+                break;
+            }
             st.gpu_name[sizeof(st.gpu_name) - 1] = '\0';
             DLOGI("Presenter GPU ready: track=%u dmabuf=%u gpu=%s", st.track_id, st.has_dmabuf_ext, st.gpu_name);
             if (env && s->callback_ref && s->on_gpu_status_mid) {
@@ -203,25 +305,54 @@ static void *display_worker_thread(void *arg) {
             }
         } else if (hdr.type == AEGIS_DMSG_FRAME_READY && hdr.payload_len == sizeof(AegisFrameToken)) {
             AegisFrameToken tok;
-            if (!read_exact_fd(cfd, &tok, sizeof(tok))) break;
+            if (!read_exact_fd(cfd, &tok, sizeof(tok))) {
+                if (atomic_load(&s->running)) unexpected_disconnect = 1;
+                break;
+            }
             if (tok.buffer_idx < s->buf_count && s->surface_ctrl) {
-                /* ZERO-COPY HWC PRESENTATION: App owns buffers[idx], acquireFenceFd = -1! */
+                uint32_t vw = atomic_load(&s->view_width);
+                uint32_t vh = atomic_load(&s->view_height);
+                if (vw == 0 || vh == 0) {
+                    vw = s->width;
+                    vh = s->height;
+                }
+                ARect src_rect = {0, 0, (int32_t)s->width, (int32_t)s->height};
+                ARect dst_rect = {0, 0, (int32_t)vw, (int32_t)vh};
+
+                int32_t prev_idx = s->presented_buf_idx;
+                s->presented_buf_idx = (int32_t)tok.buffer_idx;
+
+                /* ZERO-COPY HWC PRESENTATION: App owns buffers[idx], acquireFenceFd = -1!
+                 * ASurfaceTransaction_setGeometry scales buffer cleanly to SurfaceView (eliminates portrait crop).
+                 * ASurfaceTransaction_setOnComplete releases previous buffer ONLY after HWC finishes scanning it out! */
                 ASurfaceTransaction *tx = ASurfaceTransaction_create();
                 if (tx) {
                     ASurfaceTransaction_setVisibility(tx, s->surface_ctrl, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
                     ASurfaceTransaction_setBuffer(tx, s->surface_ctrl, s->buffers[tok.buffer_idx], -1);
+                    ASurfaceTransaction_setGeometry(tx, s->surface_ctrl, &src_rect, &dst_rect, 0);
+                    if (prev_idx >= 0) {
+                        TxCompleteCtx *cctx = (TxCompleteCtx *)malloc(sizeof(TxCompleteCtx));
+                        if (cctx) {
+                            cctx->handle_id = s->handle_id;
+                            cctx->prev_buf_idx = prev_idx;
+                            cctx->seq = tok.seq;
+                            ASurfaceTransaction_setOnComplete(tx, cctx, on_tx_complete);
+                        }
+                    }
                     ASurfaceTransaction_apply(tx);
                     ASurfaceTransaction_delete(tx);
                 }
-                send_display_msg(s, AEGIS_DMSG_FRAME_CONSUMED, &tok, sizeof(tok));
+
                 fps_frames++;
                 total_frames++;
                 uint64_t tnow = now_ms();
-                if (tnow - fps_window_start >= 1000 || total_frames == 1) {
-                    uint64_t dt = (tnow > fps_window_start) ? (tnow - fps_window_start) : 1000;
-                    int fps = (total_frames == 1) ? 60 : (int)((fps_frames * 1000ULL) / dt);
-                    fps_frames = 0;
-                    fps_window_start = tnow;
+                uint64_t dt = (tnow > fps_window_start) ? (tnow - fps_window_start) : 0;
+                if (dt >= 1000 || (total_frames == 1 && dt >= 1)) {
+                    int fps = (dt >= 250) ? (int)((fps_frames * 1000ULL) / dt) : 1;
+                    if (dt >= 1000) {
+                        fps_frames = 0;
+                        fps_window_start = tnow;
+                    }
                     if (env && s->callback_ref && s->on_frame_stats_mid) {
                         (*env)->CallVoidMethod(env, s->callback_ref, s->on_frame_stats_mid,
                                                (jint)fps, (jint)total_frames);
@@ -234,13 +365,24 @@ static void *display_worker_thread(void *arg) {
             uint32_t rem = hdr.payload_len;
             while (rem > 0) {
                 uint32_t chunk = rem > sizeof(discard) ? sizeof(discard) : rem;
-                if (!read_exact_fd(cfd, discard, chunk)) goto done;
+                if (!read_exact_fd(cfd, discard, chunk)) {
+                    if (atomic_load(&s->running)) unexpected_disconnect = 1;
+                    goto done;
+                }
                 rem -= chunk;
             }
         }
     }
 
 done:
+    if (unexpected_disconnect) {
+        if (env && s->callback_ref && s->on_frame_stats_mid) {
+            (*env)->CallVoidMethod(env, s->callback_ref, s->on_frame_stats_mid, (jint)0, (jint)0);
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        }
+        notify_error(env, s, "PRESENTER_DISCONNECTED");
+    }
+
     pthread_mutex_lock(&s->write_mtx);
     if (s->client_fd >= 0) {
         close(s->client_fd);
@@ -257,7 +399,8 @@ done:
 JNIEXPORT jlong JNICALL
 Java_com_aegisbox_app_core_NativeDisplayBridge_nativeCreateSession(
         JNIEnv *env, jclass clazz, jobject jsurface, jstring jsockPath, jstring jtoken,
-        jint width, jint height, jobject jcallback) {
+        jint width, jint height, jint viewWidth, jint viewHeight, jboolean allowCpuFallback,
+        jobject jcallback) {
     (void)clazz;
     if (!jsurface || !jsockPath || !jtoken || width <= 0 || height <= 0) return 0;
 
@@ -265,6 +408,7 @@ Java_com_aegisbox_app_core_NativeDisplayBridge_nativeCreateSession(
     if (!s) return 0;
     s->server_fd = -1;
     s->client_fd = -1;
+    s->presented_buf_idx = -1;
     s->width = (uint32_t)width;
     s->height = (uint32_t)height;
     s->buf_count = AEGIS_SWAPCHAIN_MAX_BUFFERS;
@@ -277,6 +421,7 @@ Java_com_aegisbox_app_core_NativeDisplayBridge_nativeCreateSession(
     if (!sock_c || !tok_c || strlen(tok_c) != AEGIS_DISPLAY_TOKEN_LEN || strlen(sock_c) >= sizeof(s->sock_path)) {
         if (sock_c) (*env)->ReleaseStringUTFChars(env, jsockPath, sock_c);
         if (tok_c) (*env)->ReleaseStringUTFChars(env, jtoken, tok_c);
+        pthread_mutex_destroy(&s->write_mtx);
         free(s);
         return 0;
     }
@@ -302,13 +447,19 @@ Java_com_aegisbox_app_core_NativeDisplayBridge_nativeCreateSession(
         DLOGE("ANativeWindow_fromSurface failed");
         goto fail;
     }
+    int32_t nw = viewWidth > 0 ? viewWidth : ANativeWindow_getWidth(s->window);
+    int32_t nh = viewHeight > 0 ? viewHeight : ANativeWindow_getHeight(s->window);
+    atomic_init(&s->view_width, (uint32_t)(nw > 0 ? nw : width));
+    atomic_init(&s->view_height, (uint32_t)(nh > 0 ? nh : height));
+
     s->surface_ctrl = ASurfaceControl_createFromWindow(s->window, "AegisDesktop");
     if (!s->surface_ctrl) {
         DLOGE("ASurfaceControl_createFromWindow failed");
         goto fail;
     }
 
-    /* 2. Pre-allocate triple-buffered AHardwareBuffer swapchain inside App process */
+    /* 2. Pre-allocate triple-buffered AHardwareBuffer swapchain inside App process.
+     * Omit CPU_WRITE_OFTEN by default so Qualcomm UBWC & Mali AFBC framebuffer compression stay active! */
     AHardwareBuffer_Desc desc;
     memset(&desc, 0, sizeof(desc));
     desc.width = s->width;
@@ -317,12 +468,13 @@ Java_com_aegisbox_app_core_NativeDisplayBridge_nativeCreateSession(
     desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
     desc.usage = AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
                  AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
-                 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
-                 AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+                 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+    if (allowCpuFallback) {
+        desc.usage |= AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+    }
 
     for (uint32_t i = 0; i < s->buf_count; i++) {
         if (AHardwareBuffer_allocate(&desc, &s->buffers[i]) != 0 || !s->buffers[i]) {
-            /* Retry without CPU_WRITE_OFTEN if GPU-only allocator requires it */
             desc.usage = AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
                          AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
                          AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
@@ -333,7 +485,7 @@ Java_com_aegisbox_app_core_NativeDisplayBridge_nativeCreateSession(
         }
     }
 
-    /* 3. Bind & listen on filesystem-path AF_UNIX display.sock (0600) */
+    /* 3. Bind & listen on filesystem-path AF_UNIX display.sock (0600, umask-protected) */
     s->server_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (s->server_fd < 0) goto fail;
     unlink(s->sock_path);
@@ -341,17 +493,35 @@ Java_com_aegisbox_app_core_NativeDisplayBridge_nativeCreateSession(
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, s->sock_path, sizeof(addr.sun_path) - 1);
-    if (bind(s->server_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    mode_t old_mask = umask(0177);
+    int bind_rc = bind(s->server_fd, (struct sockaddr *)&addr, sizeof(addr));
+    umask(old_mask);
+    if (bind_rc != 0) {
         DLOGE("bind(%s) failed: %s", s->sock_path, strerror(errno));
         goto fail;
     }
     chmod(s->sock_path, 0600);
     if (listen(s->server_fd, 4) != 0) goto fail;
 
-    if (pthread_create(&s->worker, NULL, display_worker_thread, s) != 0) {
+    uint64_t handle_id = register_display_session(s);
+    if (handle_id == 0) {
+        DLOGE("display session table full");
         goto fail;
     }
-    return (jlong)(intptr_t)s;
+
+    if (pthread_create(&s->worker, NULL, display_worker_thread, s) != 0) {
+        pthread_mutex_lock(&g_disp_mtx);
+        for (int i = 0; i < MAX_DISP_SESSIONS; i++) {
+            if (g_disp_slots[i].id == handle_id) {
+                g_disp_slots[i].session = NULL;
+                g_disp_slots[i].id = 0;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_disp_mtx);
+        goto fail;
+    }
+    return (jlong)handle_id;
 
 fail:
     if (s->server_fd >= 0) close(s->server_fd);
@@ -367,14 +537,40 @@ fail:
 }
 
 JNIEXPORT void JNICALL
+Java_com_aegisbox_app_core_NativeDisplayBridge_nativeUpdateSurfaceSize(
+        JNIEnv *env, jclass clazz, jlong handle, jint viewWidth, jint viewHeight) {
+    (void)env;
+    (void)clazz;
+    if (viewWidth <= 0 || viewHeight <= 0) return;
+    int slot = -1;
+    AegisDisplaySession *s = acquire_display_session((uint64_t)handle, &slot);
+    if (!s) return;
+    atomic_store(&s->view_width, (uint32_t)viewWidth);
+    atomic_store(&s->view_height, (uint32_t)viewHeight);
+    if (s->surface_ctrl) {
+        ARect src = {0, 0, (int32_t)s->width, (int32_t)s->height};
+        ARect dst = {0, 0, viewWidth, viewHeight};
+        ASurfaceTransaction *tx = ASurfaceTransaction_create();
+        if (tx) {
+            ASurfaceTransaction_setGeometry(tx, s->surface_ctrl, &src, &dst, 0);
+            ASurfaceTransaction_apply(tx);
+            ASurfaceTransaction_delete(tx);
+        }
+    }
+    release_display_session(slot);
+}
+
+JNIEXPORT void JNICALL
 Java_com_aegisbox_app_core_NativeDisplayBridge_nativeSendPointerMove(
         JNIEnv *env, jclass clazz, jlong handle, jint x, jint y) {
     (void)env;
     (void)clazz;
-    AegisDisplaySession *s = (AegisDisplaySession *)(intptr_t)handle;
+    int slot = -1;
+    AegisDisplaySession *s = acquire_display_session((uint64_t)handle, &slot);
     if (!s) return;
     AegisPointerMove mv = {(int32_t)x, (int32_t)y};
     send_display_msg(s, AEGIS_DMSG_POINTER_MOVE, &mv, sizeof(mv));
+    release_display_session(slot);
 }
 
 JNIEXPORT void JNICALL
@@ -382,10 +578,12 @@ Java_com_aegisbox_app_core_NativeDisplayBridge_nativeSendPointerButton(
         JNIEnv *env, jclass clazz, jlong handle, jint button, jboolean pressed) {
     (void)env;
     (void)clazz;
-    AegisDisplaySession *s = (AegisDisplaySession *)(intptr_t)handle;
+    int slot = -1;
+    AegisDisplaySession *s = acquire_display_session((uint64_t)handle, &slot);
     if (!s) return;
     AegisPointerButton btn = {(uint32_t)button, pressed ? 1u : 0u};
     send_display_msg(s, AEGIS_DMSG_POINTER_BUTTON, &btn, sizeof(btn));
+    release_display_session(slot);
 }
 
 JNIEXPORT void JNICALL
@@ -393,17 +591,32 @@ Java_com_aegisbox_app_core_NativeDisplayBridge_nativeSendKeyEvent(
         JNIEnv *env, jclass clazz, jlong handle, jint code, jboolean pressed, jboolean isKeysym) {
     (void)env;
     (void)clazz;
-    AegisDisplaySession *s = (AegisDisplaySession *)(intptr_t)handle;
+    int slot = -1;
+    AegisDisplaySession *s = acquire_display_session((uint64_t)handle, &slot);
     if (!s) return;
     AegisKeyEvent kev = {(uint32_t)code, pressed ? 1u : 0u, isKeysym ? 1u : 0u};
     send_display_msg(s, AEGIS_DMSG_KEY_EVENT, &kev, sizeof(kev));
+    release_display_session(slot);
 }
 
 JNIEXPORT void JNICALL
 Java_com_aegisbox_app_core_NativeDisplayBridge_nativeDestroySession(
         JNIEnv *env, jclass clazz, jlong handle) {
     (void)clazz;
-    AegisDisplaySession *s = (AegisDisplaySession *)(intptr_t)handle;
+    if (handle == 0) return;
+
+    int slot_idx = -1;
+    AegisDisplaySession *s = NULL;
+    pthread_mutex_lock(&g_disp_mtx);
+    for (int i = 0; i < MAX_DISP_SESSIONS; i++) {
+        if (g_disp_slots[i].session != NULL && g_disp_slots[i].id == (uint64_t)handle && !g_disp_slots[i].closing) {
+            g_disp_slots[i].closing = 1;
+            s = g_disp_slots[i].session;
+            slot_idx = i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_disp_mtx);
     if (!s) return;
 
     atomic_store(&s->running, 0);
@@ -422,6 +635,16 @@ Java_com_aegisbox_app_core_NativeDisplayBridge_nativeDestroySession(
 
     pthread_join(s->worker, NULL);
     unlink(s->sock_path);
+
+    /* Wait until ALL concurrent UI/OnComplete callers have exited before freeing! */
+    pthread_mutex_lock(&g_disp_mtx);
+    while (g_disp_slots[slot_idx].refcount > 0) {
+        pthread_cond_wait(&g_disp_cond, &g_disp_mtx);
+    }
+    g_disp_slots[slot_idx].session = NULL;
+    g_disp_slots[slot_idx].id = 0;
+    g_disp_slots[slot_idx].closing = 0;
+    pthread_mutex_unlock(&g_disp_mtx);
 
     if (s->surface_ctrl) {
         ASurfaceTransaction *tx = ASurfaceTransaction_create();

@@ -33,8 +33,13 @@ class AegisExternalPresentation(
     context: Context,
     display: Display,
     private val onSurfaceReady: (Surface, Int, Int) -> Unit,
+    private val onSurfaceSizeChanged: (Int, Int) -> Unit,
     private val onSurfaceDestroyed: () -> Unit,
 ) : Presentation(context, display) {
+
+    private var surfaceAttached = false
+    private var lastWidth = 0
+    private var lastHeight = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -44,19 +49,30 @@ class AegisExternalPresentation(
         val sv = SurfaceView(context)
         sv.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
-                val mode = display.mode
-                val w = mode?.physicalWidth ?: 1920
-                val h = mode?.physicalHeight ?: 1080
-                onSurfaceReady(holder.surface, w, h)
+                // Wait for the authoritative surfaceChanged(width, height) callback so we attach ONCE!
+                surfaceAttached = false
+                lastWidth = 0
+                lastHeight = 0
             }
 
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                if (width > 0 && height > 0) {
+                if (width <= 0 || height <= 0) return
+                if (!surfaceAttached) {
+                    surfaceAttached = true
+                    lastWidth = width
+                    lastHeight = height
                     onSurfaceReady(holder.surface, width, height)
+                } else if (width != lastWidth || height != lastHeight) {
+                    lastWidth = width
+                    lastHeight = height
+                    onSurfaceSizeChanged(width, height)
                 }
             }
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
+                surfaceAttached = false
+                lastWidth = 0
+                lastHeight = 0
                 onSurfaceDestroyed()
             }
         })
@@ -119,11 +135,18 @@ class ExternalDisplayManager(private val context: Context) {
         activityContext: Context,
         displayId: Int,
         onSurfaceReady: (Surface, Int, Int) -> Unit,
+        onSurfaceSizeChanged: (Int, Int) -> Unit,
         onSurfaceDestroyed: () -> Unit,
     ): Boolean {
         dismiss()
         val display = dm?.getDisplay(displayId) ?: return false
-        val pres = AegisExternalPresentation(activityContext, display, onSurfaceReady, onSurfaceDestroyed)
+        val pres = AegisExternalPresentation(
+            activityContext,
+            display,
+            onSurfaceReady,
+            onSurfaceSizeChanged,
+            onSurfaceDestroyed,
+        )
         pres.show()
         activePresentation = pres
         return true

@@ -220,6 +220,12 @@ pub fn handle_request(
                     d.update_app_port(port);
                 }
             }
+            if let Err(e) = runtime.validate_helper_bin_dir(&params.helper_bin_dir) {
+                return ControlResponse::Err {
+                    code: "INVALID_HELPER_DIR".into(),
+                    message: e,
+                };
+            }
             match runtime.start_instance(params) {
                 Ok(summary) => ControlResponse::Ok {
                     message: "started".into(),
@@ -375,15 +381,22 @@ pub fn handle_request(
             height,
             token,
             test_pattern,
-        } => match runtime.launch_presenter(
-            id,
-            &display_sock_path,
-            &presenter_bin,
-            width,
-            height,
-            &token,
-            test_pattern,
-        ) {
+        } => {
+            if let Err(e) = runtime.validate_presenter_bin(&presenter_bin) {
+                return ControlResponse::Err {
+                    code: "INVALID_PRESENTER_BIN".into(),
+                    message: e,
+                };
+            }
+            match runtime.launch_presenter(
+                id,
+                &display_sock_path,
+                &presenter_bin,
+                width,
+                height,
+                &token,
+                test_pattern,
+            ) {
             Ok(pid) => ControlResponse::Ok {
                 message: format!("presenter started (pid={pid})"),
                 probe: None,
@@ -394,7 +407,8 @@ pub fn handle_request(
                 code: "PRESENTER_ERR".into(),
                 message: e,
             },
-        },
+            }
+        }
         ControlRequest::StopPresenter { id } => match runtime.stop_presenter(id) {
             Ok(()) => ControlResponse::Ok {
                 message: "presenter stopped".into(),

@@ -9,12 +9,15 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#define IPC_STACK_BUF_SIZE 16384
+
 static void throw_io(JNIEnv *env, const char *msg, int err) {
     jclass cls = (*env)->FindClass(env, "java/io/IOException");
     if (!cls) return;
     char buf[256];
     snprintf(buf, sizeof(buf), "%s (errno=%d: %s)", msg, err, strerror(err));
     (*env)->ThrowNew(env, cls, buf);
+    (*env)->DeleteLocalRef(env, cls);
 }
 
 /* Bind and listen on a filesystem-path AF_UNIX socket (NOT abstract @socket, compatible with
@@ -23,9 +26,13 @@ JNIEXPORT jint JNICALL
 Java_com_aegisbox_app_core_NativeUnixSocket_nativeBindListen(
         JNIEnv *env, jclass clazz, jstring jpath, jint mode) {
     (void)clazz;
+    if (!jpath) {
+        throw_io(env, "null socket path", EINVAL);
+        return -1;
+    }
     const char *path = (*env)->GetStringUTFChars(env, jpath, NULL);
     if (!path) {
-        throw_io(env, "null socket path", EINVAL);
+        throw_io(env, "GetStringUTFChars failed", EINVAL);
         return -1;
     }
 
@@ -49,15 +56,19 @@ Java_com_aegisbox_app_core_NativeUnixSocket_nativeBindListen(
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
 
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        int e = errno;
+    /* Restrict creation umask to 0177 so socket is NEVER created world-readable before chmod */
+    mode_t old_mask = umask(0177);
+    int rc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int bind_err = errno;
+    umask(old_mask);
+    if (rc != 0) {
         close(fd);
         (*env)->ReleaseStringUTFChars(env, jpath, path);
-        throw_io(env, "bind(AF_UNIX) failed", e);
+        throw_io(env, "bind(AF_UNIX) failed", bind_err);
         return -1;
     }
 
-    chmod(path, (mode_t)mode);
+    chmod(path, (mode_t)(mode & 0777));
     (*env)->ReleaseStringUTFChars(env, jpath, path);
 
     if (listen(fd, 8) != 0) {
@@ -76,6 +87,10 @@ JNIEXPORT jint JNICALL
 Java_com_aegisbox_app_core_NativeUnixSocket_nativeAccept(
         JNIEnv *env, jclass clazz, jint serverFd, jint expectedUid) {
     (void)clazz;
+    if (serverFd < 0) {
+        throw_io(env, "invalid server fd", EBADF);
+        return -1;
+    }
     int clientFd = accept4(serverFd, NULL, NULL, SOCK_CLOEXEC);
     if (clientFd < 0) {
         int e = errno;
@@ -97,57 +112,91 @@ Java_com_aegisbox_app_core_NativeUnixSocket_nativeAccept(
     return clientFd;
 }
 
+/* Uses stack bounce buffer + SetByteArrayRegion so Java heap is NEVER pinned across blocking read()! */
 JNIEXPORT jint JNICALL
 Java_com_aegisbox_app_core_NativeUnixSocket_nativeRead(
         JNIEnv *env, jclass clazz, jint fd, jbyteArray jbuf, jint off, jint len) {
     (void)clazz;
-    if (len <= 0) return 0;
+    if (fd < 0) {
+        throw_io(env, "invalid fd", EBADF);
+        return -1;
+    }
+    if (!jbuf) {
+        throw_io(env, "null read buffer", EINVAL);
+        return -1;
+    }
+    if (len == 0) return 0;
     jsize cap = (*env)->GetArrayLength(env, jbuf);
-    if (off < 0 || off + len > cap) {
+    if (off < 0 || len < 0 || off > cap - len) {
         throw_io(env, "read buffer bounds invalid", EINVAL);
         return -1;
     }
-    jbyte *buf = (*env)->GetByteArrayElements(env, jbuf, NULL);
-    if (!buf) return -1;
+
+    jbyte tmp[IPC_STACK_BUF_SIZE];
+    jint want = (len > IPC_STACK_BUF_SIZE) ? IPC_STACK_BUF_SIZE : len;
     ssize_t n;
     do {
-        n = read(fd, buf + off, (size_t)len);
+        n = read(fd, tmp, (size_t)want);
     } while (n < 0 && errno == EINTR);
-    int e = errno;
-    (*env)->ReleaseByteArrayElements(env, jbuf, buf, 0);
     if (n < 0) {
-        throw_io(env, "read failed", e);
+        throw_io(env, "read failed", errno);
         return -1;
+    }
+    if (n > 0) {
+        (*env)->SetByteArrayRegion(env, jbuf, off, (jsize)n, tmp);
     }
     return (jint)n;
 }
 
+/* Uses stack bounce buffer + GetByteArrayRegion so Java heap is NEVER pinned across blocking write()! */
 JNIEXPORT void JNICALL
 Java_com_aegisbox_app_core_NativeUnixSocket_nativeWriteAll(
         JNIEnv *env, jclass clazz, jint fd, jbyteArray jbuf, jint off, jint len) {
     (void)clazz;
-    if (len <= 0) return;
+    if (fd < 0) {
+        throw_io(env, "invalid fd", EBADF);
+        return;
+    }
+    if (!jbuf) {
+        throw_io(env, "null write buffer", EINVAL);
+        return;
+    }
+    if (len == 0) return;
     jsize cap = (*env)->GetArrayLength(env, jbuf);
-    if (off < 0 || off + len > cap) {
+    if (off < 0 || len < 0 || off > cap - len) {
         throw_io(env, "write buffer bounds invalid", EINVAL);
         return;
     }
-    jbyte *buf = (*env)->GetByteArrayElements(env, jbuf, NULL);
-    if (!buf) return;
+
+    jbyte tmp[IPC_STACK_BUF_SIZE];
     jint written = 0;
-    int e = 0;
     while (written < len) {
-        ssize_t n = write(fd, buf + off + written, (size_t)(len - written));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            e = errno;
-            break;
+        jint chunk = len - written;
+        if (chunk > IPC_STACK_BUF_SIZE) chunk = IPC_STACK_BUF_SIZE;
+        (*env)->GetByteArrayRegion(env, jbuf, off + written, chunk, tmp);
+        if ((*env)->ExceptionCheck(env)) return;
+
+        jint sent = 0;
+        while (sent < chunk) {
+            ssize_t n = write(fd, tmp + sent, (size_t)(chunk - sent));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                throw_io(env, "write failed", errno);
+                return;
+            }
+            sent += (jint)n;
         }
-        written += (jint)n;
+        written += chunk;
     }
-    (*env)->ReleaseByteArrayElements(env, jbuf, buf, JNI_ABORT);
-    if (written < len) {
-        throw_io(env, "write failed", e);
+}
+
+JNIEXPORT void JNICALL
+Java_com_aegisbox_app_core_NativeUnixSocket_nativeShutdown(
+        JNIEnv *env, jclass clazz, jint fd) {
+    (void)env;
+    (void)clazz;
+    if (fd >= 0) {
+        shutdown(fd, SHUT_RDWR);
     }
 }
 

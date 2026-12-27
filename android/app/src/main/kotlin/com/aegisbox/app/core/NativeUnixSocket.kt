@@ -5,14 +5,12 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Filesystem-path AF_UNIX socket bridge backed by libaegis_ipc.so.
- * Avoids Android LocalServerSocket's abstract @namespace sockets so SELinux Enforcing
- * reverse-connect and Landlock ABI v6 LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET work cleanly.
+ * Internal JNI wrapper for filesystem-path AF_UNIX sockets backed by libaegis_ipc.so.
+ * Kept internal so callers always go through FD-race-safe UnixServerSocket / UnixClientSocket.
  */
-object NativeUnixSocket {
+internal object NativeUnixSocket {
     init {
         System.loadLibrary("aegis_ipc")
     }
@@ -30,30 +28,81 @@ object NativeUnixSocket {
     external fun nativeWriteAll(fd: Int, buf: ByteArray, off: Int, len: Int)
 
     @JvmStatic
+    external fun nativeShutdown(fd: Int)
+
+    @JvmStatic
     external fun nativeClose(fd: Int)
 }
 
+/**
+ * Synchronized FD holder that eliminates FD-reuse races between blocking read/write/accept and close():
+ * close() invokes shutdown(fd, SHUT_RDWR) immediately to unblock active syscalls, waits for all
+ * active callers to drain, and ONLY THEN closes the underlying numeric file descriptor!
+ */
+private class SafeFd(rawFd: Int) {
+    private val lock = Object()
+    private var fd: Int = rawFd
+    private var closing: Boolean = false
+    private var activeOps: Int = 0
+
+    inline fun <T> withFd(block: (Int) -> T): T {
+        val current = acquire()
+        if (current < 0) throw IOException("socket closed")
+        try {
+            return block(current)
+        } finally {
+            release()
+        }
+    }
+
+    fun acquire(): Int = synchronized(lock) {
+        if (closing || fd < 0) return -1
+        activeOps++
+        fd
+    }
+
+    fun release() = synchronized(lock) {
+        activeOps--
+        if (activeOps == 0 && closing) {
+            lock.notifyAll()
+        }
+    }
+
+    fun close() {
+        val toClose: Int
+        synchronized(lock) {
+            if (closing || fd < 0) return
+            closing = true
+            toClose = fd
+        }
+        // Unblock any blocking accept/read/write without releasing numeric FD yet
+        NativeUnixSocket.nativeShutdown(toClose)
+        synchronized(lock) {
+            while (activeOps > 0) {
+                runCatching { lock.wait(200) }
+            }
+            fd = -1
+        }
+        NativeUnixSocket.nativeClose(toClose)
+    }
+}
+
 class UnixServerSocket(val path: String, mode: Int = 0b110_000_000 /* 0600 */) : Closeable {
-    private val fd = AtomicInteger(NativeUnixSocket.nativeBindListen(path, mode))
+    private val safeFd = SafeFd(NativeUnixSocket.nativeBindListen(path, mode))
 
     @Throws(IOException::class)
     fun accept(expectedPeerUid: Int = 0): UnixClientSocket {
-        val sfd = fd.get()
-        if (sfd < 0) throw IOException("server socket closed")
-        val cfd = NativeUnixSocket.nativeAccept(sfd, expectedPeerUid)
+        val cfd = safeFd.withFd { sfd -> NativeUnixSocket.nativeAccept(sfd, expectedPeerUid) }
         return UnixClientSocket(cfd)
     }
 
     override fun close() {
-        val prev = fd.getAndSet(-1)
-        if (prev >= 0) {
-            NativeUnixSocket.nativeClose(prev)
-        }
+        safeFd.close()
     }
 }
 
 class UnixClientSocket(rawFd: Int) : Closeable {
-    private val fd = AtomicInteger(rawFd)
+    private val safeFd = SafeFd(rawFd)
 
     val inputStream: InputStream = object : InputStream() {
         private val single = ByteArray(1)
@@ -63,10 +112,14 @@ class UnixClientSocket(rawFd: Int) : Closeable {
         }
 
         override fun read(b: ByteArray, off: Int, len: Int): Int {
-            val cur = fd.get()
+            val cur = safeFd.acquire()
             if (cur < 0) return -1
-            val n = NativeUnixSocket.nativeRead(cur, b, off, len)
-            return if (n == 0) -1 else n
+            return try {
+                val n = NativeUnixSocket.nativeRead(cur, b, off, len)
+                if (n == 0) -1 else n
+            } finally {
+                safeFd.release()
+            }
         }
     }
 
@@ -78,9 +131,9 @@ class UnixClientSocket(rawFd: Int) : Closeable {
         }
 
         override fun write(b: ByteArray, off: Int, len: Int) {
-            val cur = fd.get()
-            if (cur < 0) throw IOException("socket closed")
-            NativeUnixSocket.nativeWriteAll(cur, b, off, len)
+            safeFd.withFd { cur ->
+                NativeUnixSocket.nativeWriteAll(cur, b, off, len)
+            }
         }
     }
 
@@ -95,9 +148,6 @@ class UnixClientSocket(rawFd: Int) : Closeable {
     }
 
     override fun close() {
-        val prev = fd.getAndSet(-1)
-        if (prev >= 0) {
-            NativeUnixSocket.nativeClose(prev)
-        }
+        safeFd.close()
     }
 }

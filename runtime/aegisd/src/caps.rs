@@ -27,6 +27,7 @@ const CAP_FSETID: u32 = 4;
 const CAP_KILL: u32 = 5;
 const CAP_SETGID: u32 = 6;
 const CAP_SETUID: u32 = 7;
+const CAP_SETPCAP: u32 = 8;
 const CAP_NET_BIND_SERVICE: u32 = 10;
 const CAP_AUDIT_WRITE: u32 = 29;
 const CAP_LAST_CAP_UPPER: u32 = 44;
@@ -124,6 +125,41 @@ pub fn drop_to_lane_b() -> Result<(), String> {
         if c <= last {
             keep_mask |= 1u64 << c;
         }
+    }
+
+    for cap in 0..=last {
+        if (keep_mask & (1u64 << cap)) == 0 {
+            unsafe {
+                let _ = libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
+            }
+        }
+    }
+
+    capset_mask(keep_mask)?;
+    set_no_new_privs()?;
+    Ok(())
+}
+
+/// Drop all host-dangerous caps for the L3 shared-domain `aegis-anchor` supervisor, while retaining
+/// ONLY `CAP_SETPCAP` in addition to `LANE_B_KEEP_CAPS` so forked Lane A / Lane B children can
+/// execute `PR_CAPBSET_DROP` to clear their own bounding sets cleanly (and drop `CAP_SETPCAP`).
+pub fn drop_to_l3_anchor() -> Result<(), String> {
+    let lane_b_gids: [u32; 2] = [0, 3003];
+    unsafe {
+        let _ = libc::setgroups(lane_b_gids.len() as _, lane_b_gids.as_ptr());
+        let _ = libc::setresgid(0, 0, 0);
+        let _ = libc::setresuid(0, 0, 0);
+    }
+
+    let last = max_cap();
+    let mut keep_mask: u64 = 0;
+    for &c in LANE_B_KEEP_CAPS {
+        if c <= last {
+            keep_mask |= 1u64 << c;
+        }
+    }
+    if CAP_SETPCAP <= last {
+        keep_mask |= 1u64 << CAP_SETPCAP;
     }
 
     for cap in 0..=last {

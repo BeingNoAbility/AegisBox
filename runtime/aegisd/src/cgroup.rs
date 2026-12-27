@@ -100,6 +100,68 @@ impl HybridCgroupManager {
             .join(format!("inst_{inst_id}"))
     }
 
+    /// Dedicated cgroup v2 slice for privileged per-instance helper processes
+    /// (`libaegis_virgl.so` + its forked workers, `libaegis_presenter.so`) so `cgroup.kill=1`
+    /// atomically terminates all helpers & workers on stop_instance or uninstall with zero orphans!
+    pub fn v2_helpers_dir(&self, inst_id: u32) -> PathBuf {
+        PathBuf::from(&self.info.v2_root)
+            .join(AEGIS_CG_NAME)
+            .join(format!("helpers_{inst_id}"))
+    }
+
+    pub fn attach_helper_pid(&self, inst_id: u32, pid: i32) -> Result<(), String> {
+        let dir = self.v2_helpers_dir(inst_id);
+        fs::create_dir_all(&dir).map_err(|e| format!("mkdir v2 helpers slice failed: {e}"))?;
+        fs::write(dir.join("cgroup.procs"), pid.to_string())
+            .map_err(|e| format!("attach helper pid {pid} to v2 helpers slice failed: {e}"))?;
+        Ok(())
+    }
+
+    fn kill_and_remove_v2_dir(&self, v2_dir: &Path) {
+        if !v2_dir.exists() {
+            return;
+        }
+        let procs_path = v2_dir.join("cgroup.procs");
+        let list_dir_pids = || -> Vec<i32> {
+            fs::read_to_string(&procs_path)
+                .map(|c| {
+                    c.lines()
+                        .filter_map(|l| l.trim().parse::<i32>().ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let _ = fs::write(v2_dir.join("cgroup.freeze"), "1");
+        let kill_file = v2_dir.join("cgroup.kill");
+        let killed_via_v2 = kill_file.exists() && fs::write(&kill_file, "1").is_ok();
+        if !killed_via_v2 {
+            for pid in list_dir_pids() {
+                unsafe {
+                    let _ = libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+        let _ = fs::write(v2_dir.join("cgroup.freeze"), "0");
+        for _ in 0..40 {
+            let pids = list_dir_pids();
+            if pids.is_empty() {
+                break;
+            }
+            for pid in pids {
+                unsafe {
+                    let _ = libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = fs::remove_dir(v2_dir);
+    }
+
+    pub fn kill_and_cleanup_helpers(&self, inst_id: u32) {
+        let hdir = self.v2_helpers_dir(inst_id);
+        self.kill_and_remove_v2_dir(&hdir);
+    }
+
     /// Create v2 + applicable v1 cgroups for an instance.
     /// Returns `true` if a kernel memory controller wall (v2 or v1 memcg) is active,
     /// `false` if we must apply the tier-3 fallback (guest oom_score_adj = +500).
@@ -321,6 +383,9 @@ impl HybridCgroupManager {
             let _ = fs::remove_dir(&v2_dir);
         }
 
+        // Always atomically kill & remove helper cgroup slice (virgl + forked workers + presenter)
+        self.kill_and_cleanup_helpers(inst_id);
+
         // Sync-clean v1 instance slices
         for root_opt in [
             &self.info.v1_memcg_root,
@@ -346,7 +411,12 @@ impl HybridCgroupManager {
         let v2_aegis = PathBuf::from(&self.info.v2_root).join(AEGIS_CG_NAME);
         if let Ok(entries) = fs::read_dir(&v2_aegis) {
             for ent in entries.flatten() {
-                let _ = fs::remove_dir(ent.path());
+                let p = ent.path();
+                if p.file_name().and_then(|n| n.to_str()) != Some("supervisor") {
+                    self.kill_and_remove_v2_dir(&p);
+                } else {
+                    let _ = fs::remove_dir(&p);
+                }
             }
         }
         let _ = fs::remove_dir(&v2_aegis);

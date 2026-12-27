@@ -2,13 +2,16 @@ package com.aegisbox.app.core
 
 import android.content.Context
 import android.os.Build
+import android.system.Os
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.zip.ZipInputStream
 
@@ -23,6 +26,7 @@ data class InstanceConfig(
     val hostSocketDir: String,
     val gpuMode: String = "auto",
     val driverProfile: String = "",
+    val sudoPolicy: String = "passwordless",
 )
 
 /**
@@ -31,6 +35,17 @@ data class InstanceConfig(
  * carries native App UID/GID and `app_data_file` MCS SELinux context (zero `installd` uninstall friction).
  */
 class VaultManager(private val context: Context) {
+    companion object {
+        private const val MAX_DRIVER_ZIP_ENTRIES = 32
+        private const val MAX_DRIVER_ZIP_BYTES = 64L * 1024L * 1024L // 64 MiB uncompressed cap
+
+        // Official Alpine Linux 3.21.3 minirootfs SHA-256 digests (verified live from dl-cdn.alpinelinux.org)
+        private val ALPINE_3_21_3_SHA256 = mapOf(
+            "aarch64" to "ead8a4b37867bd19e7417dd078748e2312c0aea364403d96758d63ea8ff261ea",
+            "x86_64" to "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239",
+        )
+    }
+
     val vaultRoot: File = File(context.filesDir, "vault").apply { mkdirs() }
     val instancesRoot: File = File(vaultRoot, "instances").apply { mkdirs() }
     val driversRoot: File = File(vaultRoot, "drivers").apply { mkdirs() }
@@ -56,12 +71,21 @@ class VaultManager(private val context: Context) {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
+    /**
+     * Detect the NATIVE kernel architecture (`x86_64` vs `aarch64`).
+     * Uses `Os.uname().machine` first, then primary ABI (`SUPPORTED_64_BIT_ABIS.firstOrNull()`),
+     * so x86_64 emulators with libhoudini/libndk_translation ARM bridges NEVER mis-download aarch64 rootfs!
+     */
     fun deviceArch(): String {
-        val abis = Build.SUPPORTED_64_BIT_ABIS
+        val machine = runCatching { Os.uname().machine }.getOrNull().orEmpty()
         return when {
-            abis.any { it == "arm64-v8a" } -> "aarch64"
-            abis.any { it == "x86_64" } -> "x86_64"
-            else -> "aarch64"
+            machine == "x86_64" || machine == "amd64" -> "x86_64"
+            machine == "aarch64" || machine == "arm64" -> "aarch64"
+            else -> when (Build.SUPPORTED_64_BIT_ABIS.firstOrNull()) {
+                "x86_64" -> "x86_64"
+                "arm64-v8a" -> "aarch64"
+                else -> "aarch64"
+            }
         }
     }
 
@@ -84,6 +108,7 @@ class VaultManager(private val context: Context) {
                     hostSocketDir = instanceSocketDir(id).absolutePath,
                     gpuMode = o.optString("gpuMode", "auto"),
                     driverProfile = o.optString("driverProfile", ""),
+                    sudoPolicy = o.optString("sudoPolicy", "passwordless"),
                 )
             }
         } catch (_: Exception) {
@@ -91,6 +116,7 @@ class VaultManager(private val context: Context) {
         }
     }
 
+    @Synchronized
     private fun saveConfigs(list: List<InstanceConfig>) {
         val arr = JSONArray()
         for (c in list) {
@@ -102,15 +128,33 @@ class VaultManager(private val context: Context) {
                     put("sizeGb", c.sizeGb)
                     put("gpuMode", c.gpuMode)
                     put("driverProfile", c.driverProfile)
+                    put("sudoPolicy", c.sudoPolicy)
                 }
             )
         }
-        manifestFile.writeText(arr.toString(2))
+        // Atomic write: temp file -> fsync -> rename so mid-crash power loss never truncates instances.json!
+        val tmp = File(vaultRoot, "instances.json.tmp")
+        FileOutputStream(tmp).use { fos ->
+            fos.write(arr.toString(2).toByteArray(Charsets.UTF_8))
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+        if (!tmp.renameTo(manifestFile)) {
+            tmp.copyTo(manifestFile, overwrite = true)
+            tmp.delete()
+        }
     }
 
     fun updateInstanceGpu(id: Int, gpuMode: String, driverProfile: String) {
         val updated = listConfigs().map { cfg ->
             if (cfg.id == id) cfg.copy(gpuMode = gpuMode, driverProfile = driverProfile) else cfg
+        }
+        saveConfigs(updated)
+    }
+
+    fun updateInstanceSudoPolicy(id: Int, sudoPolicy: String) {
+        val updated = listConfigs().map { cfg ->
+            if (cfg.id == id) cfg.copy(sudoPolicy = sudoPolicy) else cfg
         }
         saveConfigs(updated)
     }
@@ -122,54 +166,110 @@ class VaultManager(private val context: Context) {
             ?.sorted()
             ?: emptyList()
 
+    /** Canonical containment check prevents path traversal via malicious profile names (`../`). */
     fun driverProfileDir(profile: String): File? {
-        if (profile.isBlank()) return null
-        val d = File(driversRoot, profile)
-        return if (d.isDirectory) d else null
+        if (profile.isBlank() || profile.contains('/') || profile.contains('\\') || profile == "." || profile == "..") {
+            return null
+        }
+        val rootCanon = runCatching { driversRoot.canonicalFile }.getOrNull() ?: return null
+        val cand = runCatching { File(rootCanon, profile).canonicalFile }.getOrNull() ?: return null
+        if (cand.parentFile != rootCanon || !cand.isDirectory) return null
+        return cand
     }
 
     /**
-     * Import a Turnip/Vulkan external driver (.so, .json, or AdrenoTools .zip) via Android SAF
+     * Import a Linux glibc/musl Turnip/Vulkan external driver (.so, Khronos ICD .json, or .zip) via Android SAF
      * strictly inside private vault/drivers/<profile>/ (mounted read-only at /run/aegis/drivers/).
+     * Enforces Zip-bomb entry count (<= 32) and total uncompressed byte cap (<= 64 MiB).
      */
     fun importDriverProfile(fileName: String, input: InputStream): String {
         val base = fileName.substringBeforeLast('.').replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .trim('.')
             .ifBlank { "driver_${System.currentTimeMillis()}" }
-        val targetDir = File(driversRoot, base).apply {
-            deleteRecursively()
-            mkdirs()
+        val rootCanon = driversRoot.canonicalFile
+        val targetDir = File(rootCanon, base).canonicalFile
+        if (targetDir.parentFile != rootCanon) {
+            throw SecurityException("Invalid driver profile name: $base")
         }
-        if (fileName.endsWith(".zip", ignoreCase = true)) {
-            ZipInputStream(input).use { zis ->
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory) {
-                        val leaf = File(entry.name).name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                        if (leaf.endsWith(".so") || leaf.endsWith(".json")) {
-                            val outFile = File(targetDir, leaf)
-                            outFile.outputStream().use { zis.copyTo(it) }
-                            outFile.setReadable(true, false)
-                            if (leaf.endsWith(".so")) outFile.setExecutable(true, false)
+        targetDir.deleteRecursively()
+        targetDir.mkdirs()
+
+        try {
+            if (fileName.endsWith(".zip", ignoreCase = true)) {
+                var entryCount = 0
+                var totalBytes = 0L
+                val buf = ByteArray(16384)
+                ZipInputStream(input).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        entryCount++
+                        if (entryCount > MAX_DRIVER_ZIP_ENTRIES) {
+                            throw IllegalArgumentException("Driver zip exceeds max $MAX_DRIVER_ZIP_ENTRIES entries")
+                        }
+                        if (!entry.isDirectory) {
+                            val leaf = File(entry.name).name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                            if ((leaf.endsWith(".so") || leaf.endsWith(".json")) &&
+                                !leaf.equals("meta.json", ignoreCase = true)
+                            ) {
+                                val outFile = File(targetDir, leaf).canonicalFile
+                                if (outFile.parentFile != targetDir) {
+                                    throw SecurityException("Zip slip detected for entry $leaf")
+                                }
+                                outFile.outputStream().use { out ->
+                                    while (true) {
+                                        val r = zis.read(buf)
+                                        if (r <= 0) break
+                                        totalBytes += r
+                                        if (totalBytes > MAX_DRIVER_ZIP_BYTES) {
+                                            throw IllegalArgumentException("Driver zip exceeds 64 MiB uncompressed limit")
+                                        }
+                                        out.write(buf, 0, r)
+                                    }
+                                }
+                                outFile.setReadable(true, false)
+                                if (leaf.endsWith(".so")) outFile.setExecutable(true, false)
+                            }
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+            } else {
+                val safeLeaf = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "libvulkan_turnip.so" }
+                val outFile = File(targetDir, safeLeaf).canonicalFile
+                if (outFile.parentFile != targetDir) {
+                    throw SecurityException("Invalid driver filename")
+                }
+                var totalBytes = 0L
+                val buf = ByteArray(16384)
+                input.use { inp ->
+                    outFile.outputStream().use { out ->
+                        while (true) {
+                            val r = inp.read(buf)
+                            if (r <= 0) break
+                            totalBytes += r
+                            if (totalBytes > MAX_DRIVER_ZIP_BYTES) {
+                                throw IllegalArgumentException("Driver file exceeds 64 MiB limit")
+                            }
+                            out.write(buf, 0, r)
                         }
                     }
-                    zis.closeEntry()
-                    entry = zis.nextEntry
                 }
+                outFile.setReadable(true, false)
+                if (safeLeaf.endsWith(".so")) outFile.setExecutable(true, false)
             }
-        } else {
-            val safeLeaf = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "libvulkan_turnip.so" }
-            val outFile = File(targetDir, safeLeaf)
-            input.use { inp -> outFile.outputStream().use { inp.copyTo(it) } }
-            outFile.setReadable(true, false)
-            if (safeLeaf.endsWith(".so")) outFile.setExecutable(true, false)
+        } catch (e: Exception) {
+            targetDir.deleteRecursively()
+            throw e
         }
+
         targetDir.setReadable(true, false)
         targetDir.setExecutable(true, false)
         return base
     }
 
     fun deleteDriverProfile(profile: String) {
-        File(driversRoot, profile).deleteRecursively()
+        driverProfileDir(profile)?.deleteRecursively()
         val updated = listConfigs().map { cfg ->
             if (cfg.driverProfile == profile) cfg.copy(driverProfile = "") else cfg
         }
@@ -236,19 +336,37 @@ class VaultManager(private val context: Context) {
         runRoot.mkdirs()
     }
 
+    private fun sha256Hex(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(16384)
+        file.inputStream().use { inp ->
+            while (true) {
+                val n = inp.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
     /**
-     * Download official Alpine Linux 3.21 minirootfs (~3.5 MB) for the current device ABI (aarch64/x86_64).
+     * Download & SHA-256-verify official Alpine Linux 3.21.3 minirootfs for the native kernel ABI (aarch64/x86_64).
      */
     fun ensureAlpineMiniRootfs(onProgress: (String) -> Unit): File {
         val arch = deviceArch()
         val fileName = "alpine-minirootfs-3.21.3-$arch.tar.gz"
+        val expectedSha = ALPINE_3_21_3_SHA256[arch]
+            ?: throw IllegalStateException("Unsupported arch for Alpine 3.21.3: $arch")
         val outFile = File(cacheRoot, fileName)
         if (outFile.exists() && outFile.length() > 1_000_000L) {
-            onProgress("Using cached $fileName")
-            return outFile
+            if (sha256Hex(outFile).equals(expectedSha, ignoreCase = true)) {
+                onProgress("Using SHA-256 verified cached $fileName")
+                return outFile
+            }
+            outFile.delete()
         }
         val urlStr = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/$arch/$fileName"
-        onProgress("Downloading $fileName...")
+        onProgress("Downloading $fileName ($arch)...")
         val tmpFile = File(cacheRoot, "$fileName.part")
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
@@ -264,11 +382,18 @@ class VaultManager(private val context: Context) {
                     inp.copyTo(out)
                 }
             }
+            val actualSha = sha256Hex(tmpFile)
+            if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                tmpFile.delete()
+                throw SecurityException(
+                    "SHA-256 verification failed for $fileName (expected=$expectedSha, got=$actualSha)"
+                )
+            }
             if (!tmpFile.renameTo(outFile)) {
                 tmpFile.copyTo(outFile, overwrite = true)
                 tmpFile.delete()
             }
-            onProgress("Downloaded $fileName (${outFile.length() / 1024} KB)")
+            onProgress("Verified SHA-256 for $fileName (${outFile.length() / 1024} KB)")
             return outFile
         } finally {
             conn.disconnect()

@@ -1,14 +1,89 @@
 //! Secondary loopback DNS forwarder bound to 127.0.53.1:53 (UDP + TCP).
 //! Satisfies glibc's hardcoded port-53 /etc/resolv.conf without colliding with Clash/AdGuard on 127.0.0.1:53,
 //! forwarding raw DNS wire packets transparently to App's unprivileged DnsResolver backend on 127.0.0.1:<app_port>.
+//! Enforces bounded concurrency (max 64 concurrent queries) and RFC 1035-compliant SERVFAIL packets.
 
 use aegis_proto::DNS_FORWARD_BIND_ADDR;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+
+const MAX_INFLIGHT_DNS: usize = 64;
+
+struct InflightGuard(Arc<AtomicUsize>);
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_slot(inflight: &Arc<AtomicUsize>) -> Option<InflightGuard> {
+    let mut cur = inflight.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_INFLIGHT_DNS {
+            return None;
+        }
+        match inflight.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(InflightGuard(Arc::clone(inflight))),
+            Err(v) => cur = v,
+        }
+    }
+}
+
+/// Build an RFC 1035 compliant SERVFAIL response preserving the original Question section
+/// when well-formed, or zeroing QDCOUNT if the question section cannot be parsed cleanly.
+fn build_servfail(query: &[u8]) -> Vec<u8> {
+    if query.len() < 12 {
+        return Vec::new();
+    }
+    let qdcount = u16::from_be_bytes([query[4], query[5]]);
+    let mut pos = 12usize;
+    let mut questions_ok = qdcount > 0 && qdcount <= 4;
+    if questions_ok {
+        for _ in 0..qdcount {
+            let mut hops = 0usize;
+            loop {
+                if pos >= query.len() || hops > 128 {
+                    questions_ok = false;
+                    break;
+                }
+                let len = query[pos];
+                if len == 0 {
+                    pos += 1;
+                    break;
+                }
+                if (len & 0xC0) != 0 {
+                    // Reject compression pointer in question name for simple echo safety
+                    questions_ok = false;
+                    break;
+                }
+                pos += 1 + (len as usize);
+                hops += 1;
+            }
+            if !questions_ok || pos + 4 > query.len() {
+                questions_ok = false;
+                break;
+            }
+            pos += 4; // QTYPE (2) + QCLASS (2)
+        }
+    }
+
+    let mut resp = if questions_ok {
+        query[..pos].to_vec()
+    } else {
+        let mut hdr = query[..12].to_vec();
+        hdr[4] = 0;
+        hdr[5] = 0;
+        hdr
+    };
+    resp[2] = (query[2] & 0x01) | 0x80; // QR=1, preserve RD, Opcode=0
+    resp[3] = 0x80 | 0x02; // RA=1, RCODE=SERVFAIL (2)
+    resp[6..12].fill(0); // ANCOUNT=NSCOUNT=ARCOUNT=0
+    resp
+}
 
 pub struct DnsForwarder {
     app_port: Arc<AtomicU16>,
@@ -18,6 +93,7 @@ pub struct DnsForwarder {
 impl DnsForwarder {
     pub fn start(initial_app_port: u16, shutdown: Arc<AtomicBool>) -> Result<Self, String> {
         let app_port = Arc::new(AtomicU16::new(initial_app_port));
+        let inflight = Arc::new(AtomicUsize::new(0));
 
         // 1. UDP listener on 127.0.53.1:53
         let udp = UdpSocket::bind(DNS_FORWARD_BIND_ADDR)
@@ -26,9 +102,10 @@ impl DnsForwarder {
 
         let udp_port = Arc::clone(&app_port);
         let udp_stop = Arc::clone(&shutdown);
+        let udp_inflight = Arc::clone(&inflight);
         thread::Builder::new()
             .name("dns-udp".into())
-            .spawn(move || serve_udp(udp, udp_port, udp_stop))
+            .spawn(move || serve_udp(udp, udp_port, udp_inflight, udp_stop))
             .map_err(|e| format!("spawn dns-udp thread failed: {e}"))?;
 
         // 2. TCP listener on 127.0.53.1:53 (for large EDNS/DNSSEC responses)
@@ -36,9 +113,10 @@ impl DnsForwarder {
             let _ = tcp.set_nonblocking(true);
             let tcp_port = Arc::clone(&app_port);
             let tcp_stop = Arc::clone(&shutdown);
+            let tcp_inflight = Arc::clone(&inflight);
             let _ = thread::Builder::new()
                 .name("dns-tcp".into())
-                .spawn(move || serve_tcp(tcp, tcp_port, tcp_stop));
+                .spawn(move || serve_tcp(tcp, tcp_port, tcp_inflight, tcp_stop));
         }
 
         Ok(Self { app_port, shutdown })
@@ -54,23 +132,32 @@ impl DnsForwarder {
     }
 }
 
-fn serve_udp(listener: UdpSocket, app_port: Arc<AtomicU16>, shutdown: Arc<AtomicBool>) {
+fn serve_udp(
+    listener: UdpSocket,
+    app_port: Arc<AtomicU16>,
+    inflight: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+) {
     let mut buf = [0u8; 4096];
     while !shutdown.load(Ordering::Relaxed) {
         match listener.recv_from(&mut buf) {
             Ok((n, src)) if n >= 12 => {
                 let port = app_port.load(Ordering::Relaxed);
+                let query = buf[..n].to_vec();
                 if port == 0 {
-                    // Return SERVFAIL if App DNS backend is temporarily offline
-                    let mut resp = buf[..12].to_vec();
-                    resp[2] |= 0x80; // QR=1
-                    resp[3] = (resp[3] & 0xf0) | 0x02; // RCODE=SERVFAIL
+                    let resp = build_servfail(&query);
                     let _ = listener.send_to(&resp, src);
                     continue;
                 }
-                let query = buf[..n].to_vec();
+                let Some(slot) = try_acquire_slot(&inflight) else {
+                    let resp = build_servfail(&query);
+                    let _ = listener.send_to(&resp, src);
+                    continue;
+                };
                 if let Ok(reply_sock) = listener.try_clone() {
-                    thread::spawn(move || {
+                    let _ = thread::Builder::new().name("dns-u-w".into()).spawn(move || {
+                        let _guard = slot;
+                        let mut replied = false;
                         if let Ok(upstream) = UdpSocket::bind("127.0.0.1:0") {
                             let _ = upstream.set_read_timeout(Some(Duration::from_secs(4)));
                             let dst: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -78,8 +165,13 @@ fn serve_udp(listener: UdpSocket, app_port: Arc<AtomicU16>, shutdown: Arc<Atomic
                                 let mut rbuf = [0u8; 4096];
                                 if let Ok((rn, _)) = upstream.recv_from(&mut rbuf) {
                                     let _ = reply_sock.send_to(&rbuf[..rn], src);
+                                    replied = true;
                                 }
                             }
+                        }
+                        if !replied {
+                            let resp = build_servfail(&query);
+                            let _ = reply_sock.send_to(&resp, src);
                         }
                     });
                 }
@@ -90,7 +182,12 @@ fn serve_udp(listener: UdpSocket, app_port: Arc<AtomicU16>, shutdown: Arc<Atomic
     }
 }
 
-fn serve_tcp(listener: TcpListener, app_port: Arc<AtomicU16>, shutdown: Arc<AtomicBool>) {
+fn serve_tcp(
+    listener: TcpListener,
+    app_port: Arc<AtomicU16>,
+    inflight: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+) {
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((mut client, _)) => {
@@ -98,7 +195,11 @@ fn serve_tcp(listener: TcpListener, app_port: Arc<AtomicU16>, shutdown: Arc<Atom
                 if port == 0 {
                     continue;
                 }
-                thread::spawn(move || {
+                let Some(slot) = try_acquire_slot(&inflight) else {
+                    continue;
+                };
+                let _ = thread::Builder::new().name("dns-t-w".into()).spawn(move || {
+                    let _guard = slot;
                     let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
                     let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
                     if let Ok(mut upstream) = TcpStream::connect(format!("127.0.0.1:{port}")) {

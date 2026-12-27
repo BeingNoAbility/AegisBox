@@ -11,6 +11,7 @@ import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -149,10 +150,15 @@ class DaemonClient(
                     val reader = BufferedReader(InputStreamReader(client.inputStream, Charsets.UTF_8))
                     val writer = OutputStreamWriter(client.outputStream, Charsets.UTF_8)
 
-                    // Verify daemon's Auth token first
+                    // Verify daemon's Auth token first using constant-time comparison
                     val firstLine = reader.readLine()
                     val firstJson = firstLine?.let { runCatching { JSONObject(it) }.getOrNull() }
-                    if (firstJson?.optString("op") != "auth" || firstJson.optString("token") != token) {
+                    val peerToken = firstJson?.optString("token", "") ?: ""
+                    val tokenMatches = MessageDigest.isEqual(
+                        peerToken.toByteArray(Charsets.UTF_8),
+                        token.toByteArray(Charsets.UTF_8),
+                    )
+                    if (firstJson?.optString("op") != "auth" || !tokenMatches) {
                         runCatching { client.close() }
                         continue
                     }
@@ -179,9 +185,10 @@ class DaemonClient(
                     }
                     onStatusChanged(true, "Connected to aegisd (mutual auth + SO_PEERCRED verified)")
 
-                    // Update DNS port immediately on reconnect
-                    if (dnsPort > 0) {
-                        runCatching { sendRpc(JSONObject().put("op", "update_dns_port").put("port", dnsPort)) }
+                    // Always read LIVE DNS boundPort on reconnect (never stale initial dnsPort!)
+                    val liveDnsPort = AegisRuntimeHolder.dnsServer.boundPort.takeIf { it > 0 } ?: dnsPort
+                    if (liveDnsPort > 0) {
+                        runCatching { sendRpc(JSONObject().put("op", "update_dns_port").put("port", liveDnsPort)) }
                     }
                     // Wait until this connection drops before accepting next reconnect
                     while (isConnected && serverSocket != null) {
@@ -195,6 +202,8 @@ class DaemonClient(
         }
     }
 
+    private fun shellSingleQuote(s: String): String = "'" + s.replace("'", "'\"'\"'") + "'"
+
     private fun launchDaemonViaSu(ctrlSockPath: String, token: String, dnsPort: Int): String? {
         val nativeDir = context.applicationInfo.nativeLibraryDir
         val daemonBin = File(nativeDir, "libaegisd.so")
@@ -203,11 +212,25 @@ class DaemonClient(
         }
         val uid = Process.myUid()
         val pkg = context.packageName
-        val cmd = "${daemonBin.absolutePath} --app-uid $uid --pkg $pkg --ctrl-sock $ctrlSockPath --dns-port $dnsPort --token-stdin --daemonize"
+        val cmd = listOf(
+            shellSingleQuote(daemonBin.absolutePath),
+            "--app-uid", uid.toString(),
+            "--pkg", shellSingleQuote(pkg),
+            "--ctrl-sock", shellSingleQuote(ctrlSockPath),
+            "--dns-port", dnsPort.toString(),
+            "--token-stdin",
+            "--daemonize",
+        ).joinToString(" ")
 
-        // Try standard KernelSU/Android `su` paths in order (never hardcode private ioctls)
-        val suBin = listOf("/system/bin/su", "/system/xbin/su", "/vendor/bin/su", "su")
-            .firstOrNull { it == "su" || File(it).exists() } ?: "su"
+        // Try standard KernelSU / Magisk / Android `su` paths in order (never hardcode private ioctls)
+        val suBin = listOf(
+            "/system/bin/su",
+            "/system/xbin/su",
+            "/debug_ramdisk/su",
+            "/sbin/su",
+            "/vendor/bin/su",
+            "su",
+        ).firstOrNull { it == "su" || File(it).exists() } ?: "su"
 
         return try {
             val pb = ProcessBuilder(suBin, "-c", cmd).redirectErrorStream(true)
@@ -312,6 +335,7 @@ class DaemonClient(
         enableGpu: Boolean = true,
         audioToken: String? = null,
         driverOverlayDir: String? = null,
+        sudoToken: String? = null,
     ) {
         val req = JSONObject()
             .put("op", "start_instance")
@@ -321,6 +345,7 @@ class DaemonClient(
             .put("host_socket_dir", cfg.hostSocketDir)
             .put("enable_gpu_passthrough", enableGpu)
             .put("gpu_mode", cfg.gpuMode)
+            .put("sudo_policy", cfg.sudoPolicy)
             .put("app_dns_port", dnsPort)
             .put("helper_bin_dir", context.applicationInfo.nativeLibraryDir)
         if (cfg.hasCheckpoint) {
@@ -331,6 +356,9 @@ class DaemonClient(
         }
         if (!audioToken.isNullOrBlank()) {
             req.put("audio_token", audioToken)
+        }
+        if (!sudoToken.isNullOrBlank()) {
+            req.put("sudo_token", sudoToken)
         }
         val resp = sendRpc(req)
         if (resp.optString("status") != "ok") {
@@ -454,26 +482,29 @@ class DaemonClient(
     ): PtySession {
         val sockPath = vault.newPtySocketPath(ptySeq.getAndIncrement())
         val srv = UnixServerSocket(sockPath, 0b110_000_000 /* 0600 */)
-
         val acceptFuture = executor.submit<UnixClientSocket> {
             srv.accept(expectedPeerUid = 0)
         }
 
-        val req = JSONObject()
-            .put("op", "open_pty")
-            .put("id", id)
-            .put("pty_socket_path", sockPath)
-            .put("cols", cols)
-            .put("rows", rows)
-            .put("shell", "/bin/sh")
-        val resp = sendRpc(req)
-        if (resp.optString("status") != "ok") {
+        val client = try {
+            val req = JSONObject()
+                .put("op", "open_pty")
+                .put("id", id)
+                .put("pty_socket_path", sockPath)
+                .put("cols", cols)
+                .put("rows", rows)
+                .put("shell", "/bin/sh")
+            val resp = sendRpc(req)
+            if (resp.optString("status") != "ok") {
+                throw IOException(resp.optString("message", "open_pty failed"))
+            }
+            acceptFuture.get(5, TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            acceptFuture.cancel(true)
             runCatching { srv.close() }
             runCatching { File(sockPath).delete() }
-            throw IOException(resp.optString("message", "open_pty failed"))
+            throw if (e is IOException) e else IOException("open_pty accept timeout/error: ${e.message}", e)
         }
-
-        val client = acceptFuture.get(5, TimeUnit.SECONDS)
         val session = PtySession(client, srv, File(sockPath))
 
         executor.execute {
@@ -524,5 +555,6 @@ class DaemonClient(
         }
         runCatching { serverSocket?.close() }
         serverSocket = null
+        runCatching { File(vault.runRoot, ".avd_session_token").delete() }
     }
 }

@@ -147,7 +147,13 @@ fn main() {
     }
 
     let shutdown = Arc::new(AtomicBool::new(false));
-    let runtime = Arc::new(ContainerRuntime::new(sys_probe, Arc::clone(&cgroups), app_uid));
+    let app_data_dir = format!("/data/user/0/{pkg_name}");
+    let runtime = Arc::new(ContainerRuntime::new(
+        sys_probe,
+        Arc::clone(&cgroups),
+        app_uid,
+        app_data_dir.clone(),
+    ));
 
     // 3. Start 127.0.53.1:53 DNS forwarder -> App DnsResolver
     let dns = match DnsForwarder::start(dns_port, Arc::clone(&shutdown)) {
@@ -174,7 +180,6 @@ fn main() {
     {
         let rt_u = Arc::clone(&runtime);
         let sh_u = Arc::clone(&shutdown);
-        let app_data_dir = format!("/data/user/0/{pkg_name}");
         watchdog::spawn_uninstall_watchdog(pkg_name, app_data_dir, Arc::clone(&shutdown), move || {
             rt_u.stop_all(500);
             rt_u.cgroups.cleanup_all_root_slices();
