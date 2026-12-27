@@ -161,6 +161,7 @@ fun AegisBoxRoot(vm: AegisViewModel) {
         if (uri != null) vm.importOciArchiveViaSaf(uri)
     }
 
+    MaterialTheme(colorScheme = AegisColorScheme) {
     if (showDeployDialog) {
         DeployDistroDialog(
             onDismiss = { showDeployDialog = false },
@@ -242,7 +243,6 @@ fun AegisBoxRoot(vm: AegisViewModel) {
         )
     }
 
-    MaterialTheme(colorScheme = AegisColorScheme) {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = BgDark,
