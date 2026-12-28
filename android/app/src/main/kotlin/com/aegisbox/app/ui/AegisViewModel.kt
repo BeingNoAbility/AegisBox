@@ -20,6 +20,7 @@ import com.aegisbox.app.core.OciContainerConfig
 import com.aegisbox.app.core.OciImageRecord
 import com.aegisbox.app.core.OciPortConfig
 import com.aegisbox.app.core.OciVolumeMountConfig
+import com.aegisbox.app.ui.theme.AegisThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -254,6 +255,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 ociPods = vault.listOciPods(),
                 ociMirrors = vault.listOciMirrors(),
                 ociRegistryCreds = container.secretVault.listRegistryCredentials(),
+                themeMode = AegisThemeMode.fromWire(vault.getThemeMode()),
                 screenOffFreezeDelaySec = vault.getScreenOffFreezeDelaySec(),
                 bootAutoStartEnabled = vault.isBootAutoStartGlobalEnabled(),
                 bootCircuitTripped = vault.isBootCircuitBreakerTripped(),
@@ -344,6 +346,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                         netRelayActive = relayPair != null,
                         ociMirrors = vault.listOciMirrors(),
                         ociRegistryCreds = container.secretVault.listRegistryCredentials(),
+                        themeMode = AegisThemeMode.fromWire(vault.getThemeMode()),
                         liveStatuses = live,
                         vpnActive = container.vpnProxy.isAndroidVpnActive(),
                         vpnProxyPort = container.vpnProxy.boundPort,
@@ -380,6 +383,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleInstanceAutoStart(cfg: InstanceConfig) = instancesController.toggleInstanceAutoStart(cfg)
     fun toggleInstanceOciCtl(cfg: InstanceConfig) = instancesController.toggleInstanceOciCtl(cfg)
     fun setScreenOffFreezeDelay(sec: Int) = instancesController.setScreenOffFreezeDelay(sec)
+    fun setThemeMode(mode: AegisThemeMode) = instancesController.setThemeMode(mode)
     fun toggleBootAutoStartGlobal() = instancesController.toggleBootAutoStartGlobal()
     fun resetBootCircuitBreaker() = instancesController.resetBootCircuitBreaker()
     fun createCheckpoint(cfg: InstanceConfig) = instancesController.createCheckpoint(cfg)

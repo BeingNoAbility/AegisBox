@@ -52,6 +52,8 @@ class VaultManager(
     // Global settings & boot circuit breaker
     override fun getScreenOffFreezeDelaySec(): Int = instanceVault.getScreenOffFreezeDelaySec()
     override fun setScreenOffFreezeDelaySec(sec: Int) = instanceVault.setScreenOffFreezeDelaySec(sec)
+    override fun getThemeMode(): String = instanceVault.getThemeMode()
+    override fun setThemeMode(mode: String) = instanceVault.setThemeMode(mode)
     override fun isBootAutoStartGlobalEnabled(): Boolean = instanceVault.isBootAutoStartGlobalEnabled()
     override fun setBootAutoStartGlobalEnabled(enabled: Boolean) = instanceVault.setBootAutoStartGlobalEnabled(enabled)
     override fun recordBootAttempt(): Boolean = instanceVault.recordBootAttempt()

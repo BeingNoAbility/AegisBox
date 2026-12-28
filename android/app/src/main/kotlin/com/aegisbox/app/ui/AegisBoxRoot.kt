@@ -92,7 +92,7 @@ fun AegisBoxRoot(
         }
     }
 
-    AegisBoxTheme {
+    AegisBoxTheme(themeMode = state.themeMode) {
         Box(modifier = Modifier.fillMaxSize()) {
         if (showHostOverview) {
             HostOverviewSheet(

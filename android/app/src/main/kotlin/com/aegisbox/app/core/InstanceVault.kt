@@ -22,6 +22,7 @@ class InstanceVault(private val paths: VaultPaths) {
             "track3_software",
         )
         private val ALLOWED_SUDO_POLICIES = setOf("passwordless", "require_token", "disabled")
+        private val ALLOWED_THEME_MODES = setOf("system", "light", "dark")
     }
 
     /* ==================== Global Settings & 2-Strike Boot Circuit Breaker ==================== */
@@ -49,6 +50,14 @@ class InstanceVault(private val paths: VaultPaths) {
 
     fun setBootAutoStartGlobalEnabled(enabled: Boolean) {
         saveSettings(loadSettings().copy(bootAutoStartEnabled = enabled))
+    }
+
+    fun getThemeMode(): String =
+        loadSettings().themeMode.takeIf { it in ALLOWED_THEME_MODES } ?: "system"
+
+    fun setThemeMode(mode: String) {
+        val safe = mode.takeIf { it in ALLOWED_THEME_MODES } ?: "system"
+        saveSettings(loadSettings().copy(themeMode = safe))
     }
 
     @Synchronized

@@ -2,6 +2,7 @@ package com.aegisbox.app
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -22,10 +23,9 @@ class MainActivity : ComponentActivity() {
     ) { /* optional persistent status notification */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        val darkScrim = 0xFF0B0F14.toInt()
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(darkScrim),
-            navigationBarStyle = SystemBarStyle.dark(darkScrim),
+            statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
         window.isNavigationBarContrastEnforced = false

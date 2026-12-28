@@ -140,6 +140,7 @@ data class OciContainerConfig(
 data class VaultSettings(
     val screenOffFreezeDelaySec: Int = 60,
     val bootAutoStartEnabled: Boolean = false,
+    val themeMode: String = "system",
 )
 
 @Serializable

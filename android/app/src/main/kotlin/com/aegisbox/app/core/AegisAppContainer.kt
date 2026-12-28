@@ -36,6 +36,8 @@ interface VaultStore {
 
     fun getScreenOffFreezeDelaySec(): Int
     fun setScreenOffFreezeDelaySec(sec: Int)
+    fun getThemeMode(): String
+    fun setThemeMode(mode: String)
     fun isBootAutoStartGlobalEnabled(): Boolean
     fun setBootAutoStartGlobalEnabled(enabled: Boolean)
     fun recordBootAttempt(): Boolean

@@ -18,6 +18,7 @@ import com.aegisbox.app.core.InstanceConfig
 import com.aegisbox.app.core.KeystoreTokenManager
 import com.aegisbox.app.core.TokenDeriver
 import com.aegisbox.app.core.VaultStore
+import com.aegisbox.app.ui.theme.AegisThemeMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -331,6 +332,11 @@ class InstancesController(
         refreshConfigs()
         val label = if (sec == 0) "Off" else "${sec}s after screen-off"
         stateFlow.update { it.withBanner("Screen-off auto-freeze set to $label") }
+    }
+
+    fun setThemeMode(mode: AegisThemeMode) {
+        vault.setThemeMode(mode.wireValue)
+        stateFlow.update { it.copy(themeMode = mode) }
     }
 
     fun toggleBootAutoStartGlobal() {

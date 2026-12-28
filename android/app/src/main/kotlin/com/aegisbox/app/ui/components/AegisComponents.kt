@@ -1,5 +1,8 @@
 package com.aegisbox.app.ui.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -23,50 +27,116 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aegisbox.app.R
 import com.aegisbox.app.ui.AegisUiState
-import com.aegisbox.app.ui.theme.AegisColors
+import com.aegisbox.app.ui.theme.AegisRadius
+import com.aegisbox.app.ui.theme.AegisSpacing
+import com.aegisbox.app.ui.theme.AegisTheme
+import com.aegisbox.app.ui.theme.tabular
+
+@Composable
+fun StatusDot(
+    color: Color,
+    modifier: Modifier = Modifier,
+    size: Dp = 7.dp,
+    hollow: Boolean = false,
+) {
+    val animatedColor by animateColorAsState(
+        targetValue = color,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "status_dot_color",
+    )
+    val dotMod = if (hollow) {
+        modifier.size(size).border(1.5.dp, animatedColor, CircleShape)
+    } else {
+        modifier.size(size).background(animatedColor, CircleShape)
+    }
+    Box(modifier = dotMod)
+}
 
 @Composable
 fun AegisCard(
     modifier: Modifier = Modifier,
-    containerColor: Color = AegisColors.Surface,
-    borderColor: Color = AegisColors.Border.copy(alpha = 0.65f),
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
+    borderColor: Color? = null,
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(AegisRadius.card)
     val cardMod = if (onClick != null) modifier.clip(shape).clickable(onClick = onClick) else modifier
     Card(
         modifier = cardMod.fillMaxWidth(),
         shape = shape,
         colors = CardDefaults.cardColors(containerColor = containerColor),
-        border = BorderStroke(1.dp, borderColor),
+        border = borderColor?.let { BorderStroke(1.dp, it) },
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(AegisSpacing.lg),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
             content = content,
         )
     }
+}
+
+@Composable
+fun GroupedSettingsCard(
+    modifier: Modifier = Modifier,
+    title: String? = null,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(modifier = modifier.fillMaxWidth()) {
+        if (!title.isNullOrBlank()) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 6.dp, bottom = AegisSpacing.sm),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(AegisRadius.card),
+            colors = CardDefaults.cardColors(containerColor = containerColor),
+            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+        ) {
+            Column(modifier = Modifier.fillMaxWidth(), content = content)
+        }
+    }
+}
+
+@Composable
+fun SettingsHairlineDivider(modifier: Modifier = Modifier) {
+    HorizontalDivider(
+        modifier = modifier.padding(horizontal = AegisSpacing.lg),
+        thickness = 0.75.dp,
+        color = MaterialTheme.colorScheme.outlineVariant,
+    )
 }
 
 @Composable
@@ -75,20 +145,24 @@ fun StatusPill(
     color: Color,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
+    showDot: Boolean = true,
 ) {
-    val shape = RoundedCornerShape(999.dp)
+    val shape = RoundedCornerShape(AegisRadius.pill)
     val base = modifier
         .clip(shape)
-        .background(color.copy(alpha = 0.16f), shape)
-        .border(1.dp, color.copy(alpha = 0.55f), shape)
+        .background(MaterialTheme.colorScheme.surfaceContainer, shape)
         .let { if (onClick != null) it.clickable(onClick = onClick) else it }
-        .padding(horizontal = 10.dp, vertical = 4.dp)
-    Box(modifier = base, contentAlignment = Alignment.Center) {
+        .padding(horizontal = 10.dp, vertical = 5.dp)
+    Row(
+        modifier = base,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (showDot) StatusDot(color = color, size = 6.dp)
         Text(
             text = text,
-            color = color,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
@@ -100,29 +174,22 @@ fun StatusPill(
 fun MetricChip(
     label: String,
     value: String,
-    accentColor: Color = AegisColors.Cyan,
+    accentColor: Color = MaterialTheme.colorScheme.onSurface,
     modifier: Modifier = Modifier,
 ) {
     Row(
         modifier = modifier
-            .background(AegisColors.SurfaceVariant, RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(8.dp))
             .padding(horizontal = 8.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = label,
-            color = AegisColors.Muted,
-            fontSize = 11.sp,
-            maxLines = 1,
-            softWrap = false,
-        )
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, softWrap = false)
         Text(
             text = value,
+            style = MaterialTheme.typography.labelSmall.tabular(),
             color = accentColor,
-            fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
-            fontFamily = FontFamily.Monospace,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
@@ -147,21 +214,9 @@ fun SectionHeader(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = title,
-                color = AegisColors.OnSurface,
-                fontWeight = FontWeight.Bold,
-                fontSize = 14.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (count != null) {
-                Text(
-                    text = "($count)",
-                    color = AegisColors.Muted,
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                )
+                Text("($count)", style = MaterialTheme.typography.labelMedium.tabular(), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
             }
         }
         trailing?.invoke()
@@ -173,14 +228,14 @@ fun SingleLineTitle(
     text: String,
     modifier: Modifier = Modifier,
     fontSize: TextUnit = 16.sp,
-    color: Color = AegisColors.OnSurface,
+    color: Color = MaterialTheme.colorScheme.onSurface,
 ) {
     Text(
         text = text,
         modifier = modifier,
         color = color,
         fontSize = fontSize,
-        fontWeight = FontWeight.Bold,
+        fontWeight = FontWeight.SemiBold,
         maxLines = 1,
         softWrap = false,
         overflow = TextOverflow.Ellipsis,
@@ -197,42 +252,25 @@ fun EmptyStateCard(
     ctaEnabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
+    val cs = MaterialTheme.colorScheme
     AegisCard(modifier = modifier) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 12.dp),
+            modifier = Modifier.fillMaxWidth().padding(vertical = AegisSpacing.md),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = AegisColors.Cyan,
-                modifier = Modifier.size(36.dp),
-            )
-            Text(
-                text = title,
-                color = AegisColors.OnSurface,
-                fontWeight = FontWeight.Bold,
-                fontSize = 16.sp,
-            )
-            Text(
-                text = body,
-                color = AegisColors.Muted,
-                fontSize = 13.sp,
-            )
+            Box(
+                modifier = Modifier.size(52.dp).background(cs.surfaceContainer, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(icon, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(26.dp))
+            }
+            Text(title, style = MaterialTheme.typography.titleMedium, color = cs.onSurface, textAlign = TextAlign.Center)
+            Text(body, style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant, textAlign = TextAlign.Center)
             if (ctaLabel != null && onCtaClick != null) {
-                Spacer(Modifier.height(2.dp))
-                Button(
-                    onClick = onCtaClick,
-                    enabled = ctaEnabled,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AegisColors.Emerald,
-                        contentColor = AegisColors.Bg,
-                    ),
-                ) {
-                    Text(ctaLabel, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(AegisSpacing.xs))
+                Button(onClick = onCtaClick, enabled = ctaEnabled, shape = RoundedCornerShape(AegisRadius.control)) {
+                    Text(ctaLabel, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -246,47 +284,38 @@ fun DangerConfirmDialog(
     confirmLabel: String,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
-    accentColor: Color = AegisColors.Red,
+    accentColor: Color = MaterialTheme.colorScheme.error,
     testTagPrefix: String = "danger_confirm",
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
+    val confirmContentColor = when {
+        accentColor == cs.error -> cs.onError
+        accentColor == cs.primary -> cs.onPrimary
+        accentColor.luminance() > 0.45f -> semantic.terminalCanvas
+        else -> semantic.terminalInk
+    }
+
     AlertDialog(
         modifier = Modifier.testTag("${testTagPrefix}_dialog"),
         onDismissRequest = onDismiss,
-        containerColor = AegisColors.Surface,
-        title = {
-            Text(
-                text = title,
-                color = accentColor,
-                fontWeight = FontWeight.Bold,
-                fontSize = 17.sp,
-            )
-        },
-        text = {
-            Text(
-                text = message,
-                color = AegisColors.OnSurface,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-            )
-        },
+        shape = RoundedCornerShape(AegisRadius.dialog),
+        containerColor = cs.surfaceContainerLow,
+        title = { Text(title, style = MaterialTheme.typography.titleMedium, color = cs.onSurface) },
+        text = { Text(message, style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant) },
         confirmButton = {
             Button(
                 modifier = Modifier.testTag("${testTagPrefix}_confirm"),
                 onClick = onConfirm,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = accentColor,
-                    contentColor = AegisColors.Bg,
-                ),
+                shape = RoundedCornerShape(AegisRadius.control),
+                colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = confirmContentColor),
             ) {
-                Text(confirmLabel, fontWeight = FontWeight.Bold)
+                Text(confirmLabel, fontWeight = FontWeight.SemiBold)
             }
         },
         dismissButton = {
-            TextButton(
-                modifier = Modifier.testTag("${testTagPrefix}_cancel"),
-                onClick = onDismiss,
-            ) {
-                Text(stringResource(R.string.action_cancel), color = AegisColors.Muted)
+            TextButton(modifier = Modifier.testTag("${testTagPrefix}_cancel"), onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel), color = cs.onSurfaceVariant)
             }
         },
     )
@@ -300,6 +329,8 @@ fun HostOverviewSheet(
     onRefresh: () -> Unit,
     onOpenDiagnostics: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
     val runningLinux = state.liveStatuses.values.count { !it.isOci && it.state != "Stopped" }
     val runningOci = state.liveStatuses.values.count { it.isOci && it.state == "Running" }
     val proxyLabel = when (state.vpnProxyMode) {
@@ -310,92 +341,63 @@ fun HostOverviewSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = AegisColors.Surface,
+        shape = RoundedCornerShape(topStart = AegisRadius.sheet, topEnd = AegisRadius.sheet),
+        containerColor = cs.surfaceContainerLow,
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = AegisSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(AegisSpacing.md),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                SingleLineTitle(
-                    text = stringResource(R.string.host_overview_title),
-                    modifier = Modifier.weight(1f),
-                )
+                SingleLineTitle(stringResource(R.string.host_overview_title), modifier = Modifier.weight(1f))
                 StatusPill(
-                    text = if (state.daemonConnected) stringResource(R.string.status_online)
-                    else stringResource(R.string.status_offline),
-                    color = if (state.daemonConnected) AegisColors.Emerald else AegisColors.Amber,
+                    text = if (state.daemonConnected) stringResource(R.string.status_online) else stringResource(R.string.status_offline),
+                    color = if (state.daemonConnected) semantic.statusRunning else semantic.statusPaused,
                 )
             }
-            HorizontalDivider(color = AegisColors.Border)
+            HorizontalDivider(thickness = 0.75.dp, color = cs.outlineVariant)
             OverviewRow(stringResource(R.string.host_overview_running_linux), runningLinux.toString())
             OverviewRow(stringResource(R.string.host_overview_running_oci), runningOci.toString())
-            OverviewRow(
-                stringResource(R.string.host_overview_dns_port),
-                if (state.dnsPort > 0) "127.0.53.1 (:${state.dnsPort})" else "—",
-            )
+            OverviewRow(stringResource(R.string.host_overview_dns_port), if (state.dnsPort > 0) "127.0.53.1 (:${state.dnsPort})" else "—")
             OverviewRow(
                 stringResource(R.string.host_overview_network_mode),
-                if (state.vpnProxyPort > 0 && state.vpnProxyMode != "off") "$proxyLabel (:${state.vpnProxyPort})"
-                else proxyLabel,
+                if (state.vpnProxyPort > 0 && state.vpnProxyMode != "off") "$proxyLabel (:${state.vpnProxyPort})" else proxyLabel,
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(
-                    onClick = {
-                        onRefresh()
-                        onDismiss()
-                    },
+                    onClick = { onRefresh(); onDismiss() },
                     modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(AegisRadius.control),
+                    border = BorderStroke(1.dp, cs.outline),
                 ) {
-                    Text(stringResource(R.string.action_refresh), color = AegisColors.Cyan)
+                    Text(stringResource(R.string.action_refresh), color = cs.onSurface)
                 }
                 Button(
-                    onClick = {
-                        onDismiss()
-                        onOpenDiagnostics()
-                    },
+                    onClick = { onDismiss(); onOpenDiagnostics() },
                     modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AegisColors.Emerald,
-                        contentColor = AegisColors.Bg,
-                    ),
+                    shape = RoundedCornerShape(AegisRadius.control),
                 ) {
-                    Text(
-                        stringResource(R.string.host_overview_open_diag),
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Text(stringResource(R.string.host_overview_open_diag), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(AegisSpacing.lg))
         }
     }
 }
 
 @Composable
 private fun OverviewRow(label: String, value: String) {
+    val cs = MaterialTheme.colorScheme
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, color = AegisColors.Muted, fontSize = 13.sp)
-        Text(
-            value,
-            color = AegisColors.OnSurface,
-            fontSize = 13.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Medium,
-        )
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.bodyMedium.tabular(), color = cs.onSurface, fontWeight = FontWeight.Medium)
     }
 }

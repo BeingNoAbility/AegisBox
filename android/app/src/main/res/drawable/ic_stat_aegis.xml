@@ -4,26 +4,26 @@
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
-    <!-- Monochrome Aegis shield outline -->
+    <!-- Minimalist chamfered monochrome Aegis shield -->
     <path
         android:fillColor="#00000000"
-        android:pathData="M12,3.2 L18.8,5.8 L18.8,11.6 C18.8,15.9 15.8,19.3 12,20.8 C8.2,19.3 5.2,15.9 5.2,11.6 L5.2,5.8 Z"
-        android:strokeWidth="1.75"
+        android:pathData="M12,3.4 L18.4,5.9 L18.4,11.6 C18.4,15.8 15.6,19.0 12,20.6 C8.4,19.0 5.6,15.8 5.6,11.6 L5.6,5.9 Z"
+        android:strokeWidth="1.7"
         android:strokeColor="#FFFFFFFF"
         android:strokeLineJoin="round" />
-    <!-- Terminal > chevron -->
+    <!-- Precision chevron -->
     <path
         android:fillColor="#00000000"
-        android:pathData="M8.5,9.3 L11.6,12.0 L8.5,14.7"
-        android:strokeWidth="1.8"
+        android:pathData="M8.8,9.5 L11.7,12.0 L8.8,14.5"
+        android:strokeWidth="1.75"
         android:strokeColor="#FFFFFFFF"
         android:strokeLineCap="round"
         android:strokeLineJoin="round" />
-    <!-- Terminal _ cursor bar -->
+    <!-- Precision tick bar -->
     <path
         android:fillColor="#00000000"
-        android:pathData="M12.6,14.7 L15.7,14.7"
-        android:strokeWidth="1.8"
+        android:pathData="M12.7,14.5 L15.5,14.5"
+        android:strokeWidth="1.7"
         android:strokeColor="#FFFFFFFF"
         android:strokeLineCap="round" />
 </vector>

@@ -15,23 +15,27 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.ViewInAr
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -43,11 +47,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,8 +61,12 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.aegisbox.app.R
 import com.aegisbox.app.ui.components.SingleLineTitle
+import com.aegisbox.app.ui.components.StatusDot
 import com.aegisbox.app.ui.components.StatusPill
-import com.aegisbox.app.ui.theme.AegisColors
+import com.aegisbox.app.ui.theme.AegisRadius
+import com.aegisbox.app.ui.theme.AegisSpacing
+import com.aegisbox.app.ui.theme.AegisTheme
+import com.aegisbox.app.ui.theme.tabular
 
 @Composable
 internal fun ImmersiveSystemBarsEffect(immersive: Boolean) {
@@ -68,17 +76,14 @@ internal fun ImmersiveSystemBarsEffect(immersive: Boolean) {
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         if (controller != null) {
             if (immersive) {
-                controller.systemBarsBehavior =
-                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 controller.hide(WindowInsetsCompat.Type.systemBars())
             } else {
                 controller.show(WindowInsetsCompat.Type.systemBars())
             }
         }
         onDispose {
-            if (immersive) {
-                controller?.show(WindowInsetsCompat.Type.systemBars())
-            }
+            if (immersive) controller?.show(WindowInsetsCompat.Type.systemBars())
         }
     }
 }
@@ -109,6 +114,8 @@ fun AegisMainScaffold(
     hideChrome: Boolean = false,
     content: @Composable () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
     val configWide = LocalConfiguration.current.screenWidthDp >= 600
     val navItems = listOf(
         Triple(0, Icons.Rounded.Computer, stringResource(R.string.nav_linux)),
@@ -121,27 +128,26 @@ fun AegisMainScaffold(
         val isWideScreen = maxWidth >= 600.dp || (configWide && maxWidth >= 560.dp)
         Scaffold(
             modifier = Modifier.fillMaxSize(),
-            containerColor = if (hideChrome) AegisColors.TerminalBg else AegisColors.Bg,
+            containerColor = if (hideChrome) semantic.terminalCanvas else cs.background,
             contentWindowInsets = if (hideChrome) WindowInsets(0, 0, 0, 0) else WindowInsets.safeDrawing,
-            snackbarHost = {
-                if (snackbarHostState != null) {
-                    SnackbarHost(hostState = snackbarHostState)
-                }
-            },
+            snackbarHost = { if (snackbarHostState != null) SnackbarHost(hostState = snackbarHostState) },
             topBar = {
                 if (!hideChrome) {
                     TopAppBar(
-                        title = { SingleLineTitle(text = stringResource(R.string.app_name), fontSize = 20.sp) },
-                        colors = TopAppBarDefaults.topAppBarColors(containerColor = AegisColors.Surface),
+                        title = { SingleLineTitle(stringResource(R.string.app_name), fontSize = 20.sp, color = cs.onBackground) },
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = cs.background,
+                            scrolledContainerColor = cs.background,
+                            titleContentColor = cs.onBackground,
+                        ),
                         actions = {
                             StatusPill(
                                 modifier = Modifier.testTag("daemon_status_pill"),
-                                text = if (daemonConnected) stringResource(R.string.status_online)
-                                else stringResource(R.string.status_offline),
-                                color = if (daemonConnected) AegisColors.Emerald else AegisColors.Amber,
+                                text = if (daemonConnected) stringResource(R.string.status_online) else stringResource(R.string.status_offline),
+                                color = if (daemonConnected) semantic.statusRunning else semantic.statusPaused,
                                 onClick = { if (daemonConnected) onOpenHostOverview() else onConnect() },
                             )
-                            Spacer(Modifier.width(12.dp))
+                            Spacer(Modifier.width(AegisSpacing.md))
                         },
                     )
                 }
@@ -150,105 +156,90 @@ fun AegisMainScaffold(
                 if (!hideChrome && !isWideScreen) {
                     NavigationBar(
                         modifier = Modifier.testTag("aegis_bottom_nav"),
-                        containerColor = AegisColors.Surface,
+                        containerColor = cs.surfaceContainerLow,
+                        tonalElevation = 0.dp,
                     ) {
+                        val barColors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = cs.onSecondaryContainer,
+                            selectedTextColor = cs.onSurface,
+                            indicatorColor = cs.secondaryContainer,
+                            unselectedIconColor = cs.onSurfaceVariant,
+                            unselectedTextColor = cs.onSurfaceVariant,
+                        )
                         navItems.forEach { (idx, icon, label) ->
                             NavigationBarItem(
                                 modifier = Modifier.testTag("nav_tab_$idx"),
                                 selected = selectedTab == idx,
                                 onClick = { onSelectTab(idx) },
-                                icon = { Icon(imageVector = icon, contentDescription = label) },
-                                label = {
-                                    Text(
-                                        text = label,
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
+                                colors = barColors,
+                                icon = { Icon(icon, contentDescription = label) },
+                                label = { Text(label, fontSize = 11.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
                             )
                         }
                     }
                 }
             },
         ) { innerPadding ->
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(if (hideChrome) PaddingValues(0.dp) else innerPadding),
-            ) {
+            Row(modifier = Modifier.fillMaxSize().padding(if (hideChrome) PaddingValues(0.dp) else innerPadding)) {
                 if (!hideChrome && isWideScreen) {
                     NavigationRail(
                         modifier = Modifier.fillMaxHeight().testTag("aegis_nav_rail"),
-                        containerColor = AegisColors.Surface,
+                        containerColor = cs.surfaceContainerLow,
                     ) {
+                        val railColors = NavigationRailItemDefaults.colors(
+                            selectedIconColor = cs.onSecondaryContainer,
+                            selectedTextColor = cs.onSurface,
+                            indicatorColor = cs.secondaryContainer,
+                            unselectedIconColor = cs.onSurfaceVariant,
+                            unselectedTextColor = cs.onSurfaceVariant,
+                        )
                         navItems.forEach { (idx, icon, label) ->
                             NavigationRailItem(
                                 modifier = Modifier.testTag("nav_tab_$idx"),
                                 selected = selectedTab == idx,
                                 onClick = { onSelectTab(idx) },
-                                icon = { Icon(imageVector = icon, contentDescription = label) },
-                                label = {
-                                    Text(
-                                        text = label,
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
+                                colors = railColors,
+                                icon = { Icon(icon, contentDescription = label) },
+                                label = { Text(label, fontSize = 11.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
                             )
                         }
                     }
                 }
 
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                ) {
+                Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
                     if (!hideChrome && busy) {
-                        BusyProgressStrip(
-                            progress = busyProgress,
-                            label = busyLabel,
-                            canCancel = canCancelBusy,
-                            onCancel = onCancelBusy,
-                        )
+                        BusyProgressStrip(busyProgress, busyLabel, canCancelBusy, onCancelBusy)
                     }
                     if (!hideChrome && !daemonConnected) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(AegisColors.Amber.copy(alpha = 0.14f))
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                                .padding(horizontal = AegisSpacing.lg, vertical = AegisSpacing.xs)
+                                .background(cs.surfaceContainer, RoundedCornerShape(16.dp))
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            StatusDot(color = semantic.statusPaused, size = 7.dp)
                             Text(
                                 text = stringResource(R.string.daemon_offline_banner),
                                 modifier = Modifier.weight(1f),
-                                color = AegisColors.Amber,
-                                fontSize = 12.sp,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurface,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Button(
                                 onClick = onConnect,
                                 enabled = !busy,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = AegisColors.Emerald,
-                                    contentColor = AegisColors.Bg,
-                                ),
+                                shape = RoundedCornerShape(AegisRadius.control),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                             ) {
-                                Text(stringResource(R.string.action_connect), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                Text(stringResource(R.string.action_connect), fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                             }
                         }
                     }
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        content()
-                    }
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) { content() }
                 }
             }
         }
@@ -262,50 +253,50 @@ private fun BusyProgressStrip(
     canCancel: Boolean,
     onCancel: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(AegisColors.SurfaceVariant)
+            .background(cs.surfaceContainer)
+            .padding(top = 6.dp, bottom = 4.dp)
             .testTag("busy_progress_strip"),
     ) {
+        val barMod = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = AegisSpacing.lg)
+            .height(3.dp)
+            .clip(RoundedCornerShape(AegisRadius.pill))
         if (progress != null) {
-            val clamped = progress.coerceIn(0f, 1f)
             LinearProgressIndicator(
-                progress = { clamped },
-                modifier = Modifier.fillMaxWidth(),
-                color = AegisColors.Emerald,
-                trackColor = AegisColors.Surface,
+                progress = { progress.coerceIn(0f, 1f) },
+                modifier = barMod,
+                color = cs.primary,
+                trackColor = cs.surfaceContainerHigh,
+                drawStopIndicator = {},
             )
         } else {
-            LinearProgressIndicator(
-                modifier = Modifier.fillMaxWidth(),
-                color = AegisColors.Emerald,
-                trackColor = AegisColors.Surface,
-            )
+            LinearProgressIndicator(modifier = barMod, color = cs.primary, trackColor = cs.surfaceContainerHigh)
         }
         if (label.isNotBlank() || progress != null || canCancel) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = AegisSpacing.lg, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = label.ifBlank { "Working..." },
                     modifier = Modifier.weight(1f),
-                    color = AegisColors.OnSurface,
-                    fontSize = 11.sp,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (progress != null) {
                     Text(
                         text = "${(progress.coerceIn(0f, 1f) * 100).toInt()}%",
-                        color = AegisColors.Emerald,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.labelSmall.tabular(),
+                        color = cs.onSurfaceVariant,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
                 if (canCancel) {
@@ -314,12 +305,7 @@ private fun BusyProgressStrip(
                         onClick = onCancel,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     ) {
-                        Text(
-                            text = stringResource(R.string.action_cancel),
-                            color = AegisColors.Amber,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
+                        Text(stringResource(R.string.action_cancel), style = MaterialTheme.typography.labelSmall, color = cs.primary, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }

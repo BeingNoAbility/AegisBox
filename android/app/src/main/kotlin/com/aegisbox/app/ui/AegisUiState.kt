@@ -9,6 +9,7 @@ import com.aegisbox.app.core.OciImageRecord
 import com.aegisbox.app.core.OciPodRecord
 import com.aegisbox.app.core.OciVolumeConfig
 import com.aegisbox.app.core.RegistryCredSummary
+import com.aegisbox.app.ui.theme.AegisThemeMode
 import org.json.JSONObject
 
 /**
@@ -53,6 +54,7 @@ data class AegisUiState(
     val vpnActive: Boolean = false,
     val vpnProxyPort: Int = 0,
     val displayRefreshHz: Int = 60,
+    val themeMode: AegisThemeMode = AegisThemeMode.SYSTEM,
     val screenOffFreezeDelaySec: Int = 60,
     val bootAutoStartEnabled: Boolean = false,
     val bootCircuitTripped: Boolean = false,
