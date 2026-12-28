@@ -25,16 +25,16 @@ Add these four **Repository Secrets** under **GitHub → Settings → Secrets an
 
 | Secret Name | Value |
 | :--- | :--- |
-| `AEGIS_KEYSTORE_BASE64` | Single-line Base64 contents of `aegisbox-release.jks` |
-| `AEGIS_KEYSTORE_PASSWORD` | Keystore password |
-| `AEGIS_KEY_ALIAS` | Key alias (e.g. `aegisbox`) |
-| `AEGIS_KEY_PASSWORD` | Key password |
+| `ANDROID_KEYSTORE_BASE64` | Single-line Base64 contents of `aegisbox-release.jks` |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
+| `ANDROID_KEY_ALIAS` | Key alias (e.g. `aegisbox`) |
+| `ANDROID_KEY_PASSWORD` | Key password |
 
 ## 2. Pre-Release Checklist
 
 1. Ensure `main` passes `.github/workflows/ci.yml` completely (Rust tests, Android unit tests, Lint, 16 KB ELF verification, Red-Line & LOC gates).
 2. Confirm full AVD red-team verification (`tests/redteam_avd.ps1`) and non-destructive physical device verification have passed with `0 AVC` and `0` uninstall residue.
-3. Confirm a repository `LICENSE` file is committed and `CHANGELOG.md` reflects the target release version.
+3. Confirm `CHANGELOG.md` reflects the target release version (licensed under GNU GPLv3 in `LICENSE`).
 4. (Optional) Run `.github/workflows/release.yml` via **Actions → Release → Run workflow** with `dry_run = true` and `tag = v1.0.0` to validate the full build and packaging pipeline before publishing.
 
 ## 3. Publishing `v1.0.0`

@@ -143,22 +143,22 @@ jobs:
       - name: Prepare release signing keystore
         id: sign
         env:
-          KEYSTORE_B64: ${{ secrets.AEGIS_KEYSTORE_BASE64 }}
-          KEYSTORE_PW: ${{ secrets.AEGIS_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.AEGIS_KEY_ALIAS }}
-          KEY_PW: ${{ secrets.AEGIS_KEY_PASSWORD }}
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PW: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.ANDROID_KEY_PASSWORD }}
           DRY_RUN: ${{ steps.meta.outputs.dry_run }}
         run: |
           if [[ -n "$KEYSTORE_B64" && -n "$KEYSTORE_PW" && -n "$KEY_ALIAS" && -n "$KEY_PW" ]]; then
             KEYSTORE_FILE="${RUNNER_TEMP}/aegisbox-release.jks"
             printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
             chmod 600 "$KEYSTORE_FILE"
-            echo "AEGIS_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
             echo "signed=true" >> "$GITHUB_OUTPUT"
             echo ">>> Release signing keystore decoded cleanly into RUNNER_TEMP."
           else
             if [[ "$DRY_RUN" != "true" ]]; then
-              echo "ERROR: Missing release signing secrets (AEGIS_KEYSTORE_BASE64 / AEGIS_KEYSTORE_PASSWORD / AEGIS_KEY_ALIAS / AEGIS_KEY_PASSWORD). Refusing to publish unsigned release!" >&2
+              echo "ERROR: Missing release signing secrets (ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD). Refusing to publish unsigned release!" >&2
               exit 1
             fi
             echo "signed=false" >> "$GITHUB_OUTPUT"
@@ -168,9 +168,9 @@ jobs:
       - name: Build GitHub flavor split Release APKs (arm64-v8a, x86_64, universal)
         working-directory: android
         env:
-          AEGIS_KEYSTORE_PASSWORD: ${{ secrets.AEGIS_KEYSTORE_PASSWORD }}
-          AEGIS_KEY_ALIAS: ${{ secrets.AEGIS_KEY_ALIAS }}
-          AEGIS_KEY_PASSWORD: ${{ secrets.AEGIS_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           ./gradlew :app:assembleGithubRelease \
             -PaegisSplitApks=true \

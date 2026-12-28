@@ -16,10 +16,10 @@ val aegisSplitApks = providers.gradleProperty("aegisSplitApks")
   .orElse(false)
   .get()
 
-val releaseKeystorePath = System.getenv("AEGIS_KEYSTORE_PATH")
-val releaseKeystorePassword = System.getenv("AEGIS_KEYSTORE_PASSWORD")
-val releaseKeyAlias = System.getenv("AEGIS_KEY_ALIAS")
-val releaseKeyPassword = System.getenv("AEGIS_KEY_PASSWORD")
+val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+val releaseKeystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
+val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
 val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
   file(releaseKeystorePath).isFile &&
   !releaseKeystorePassword.isNullOrBlank() &&

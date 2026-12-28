@@ -13,6 +13,7 @@
     <img src="https://img.shields.io/badge/Android-13%E2%80%9316%2B%20(GKI%205.15%E2%80%936.12%2B)-2C5B8A" alt="Android 13-16+" />
     <img src="https://img.shields.io/badge/16KB%20Page%20Size-Ready-2E7D5B" alt="16KB Ready" />
     <img src="https://img.shields.io/badge/SELinux-Enforcing-2E7D5B" alt="SELinux Enforcing" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-2C5B8A" alt="License: GPLv3" /></a>
   </p>
 </div>
 
@@ -176,7 +177,7 @@ cd .. && ./scripts/ci/verify_16kb_elf.sh android/app/build/outputs/apk/github/de
 
 ### Release Signing &amp; Official Releases
 
-Release builds read signing credentials from environment variables (`AEGIS_KEYSTORE_PATH`, `AEGIS_KEYSTORE_PASSWORD`, `AEGIS_KEY_ALIAS`, `AEGIS_KEY_PASSWORD`) and support per-ABI split APKs (`-PaegisSplitApks=true`) and explicit version overrides (`-PaegisVersionName=1.0.0 -PaegisVersionCode=10000`). See [docs/RELEASING.md](docs/RELEASING.md) for the complete maintainer release checklist.
+Release builds read signing credentials from environment variables (`ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) and support per-ABI split APKs (`-PaegisSplitApks=true`) and explicit version overrides (`-PaegisVersionName=1.0.0 -PaegisVersionCode=10000`). See [docs/RELEASING.md](docs/RELEASING.md) for the complete maintainer release checklist.
 
 </details>
 
@@ -214,3 +215,9 @@ Release builds read signing credentials from environment variables (`AEGIS_KEYST
 - **[`smoltcp`](https://github.com/smoltcp-rs/smoltcp)** — 0BSD, pure-Rust userspace TCP/IP stack for isolated OCI TUN networking.
 
 </details>
+
+---
+
+## License
+
+AegisBox is free software licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for full terms.

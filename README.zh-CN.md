@@ -13,6 +13,7 @@
     <img src="https://img.shields.io/badge/Android-13%E2%80%9316%2B%20(GKI%205.15%E2%80%936.12%2B)-2C5B8A" alt="Android 13-16+" />
     <img src="https://img.shields.io/badge/16KB%20Page%20Size-Ready-2E7D5B" alt="16KB Ready" />
     <img src="https://img.shields.io/badge/SELinux-Enforcing-2E7D5B" alt="SELinux Enforcing" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-2C5B8A" alt="License: GPLv3" /></a>
   </p>
 </div>
 
@@ -175,7 +176,7 @@ cd .. && ./scripts/ci/verify_16kb_elf.sh android/app/build/outputs/apk/github/de
 
 ### 正式发版签名
 
-Release 构建通过环境变量按需读取签名配置（`AEGIS_KEYSTORE_PATH`、`AEGIS_KEYSTORE_PASSWORD`、`AEGIS_KEY_ALIAS`、`AEGIS_KEY_PASSWORD`），支持按 ABI 拆分产物（`-PaegisSplitApks=true`）及版本号参数覆盖（`-PaegisVersionName=1.0.0 -PaegisVersionCode=10000`）。完整维护者发版流程请参阅 [docs/RELEASING.md](docs/RELEASING.md)。
+Release 构建通过环境变量按需读取签名配置（`ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`），支持按 ABI 拆分产物（`-PaegisSplitApks=true`）及版本号参数覆盖（`-PaegisVersionName=1.0.0 -PaegisVersionCode=10000`）。完整维护者发版流程请参阅 [docs/RELEASING.md](docs/RELEASING.md)。
 
 </details>
 
@@ -213,3 +214,9 @@ Release 构建通过环境变量按需读取签名配置（`AEGIS_KEYSTORE_PATH`
 - **[`smoltcp`](https://github.com/smoltcp-rs/smoltcp)** — 0BSD，用于隔离 OCI TUN 联网的纯 Rust 用户态 TCP/IP 协议栈。
 
 </details>
+
+---
+
+## 开源协议
+
+AegisBox 基于 **GNU General Public License v3.0（GPLv3）** 开源发布，完整条款请参阅 [LICENSE](LICENSE)。
