@@ -44,29 +44,22 @@ fn probe_unshare_flag(flag: libc::c_int) -> bool {
     }
 }
 
-/// Runtime probe for M5a transparent `CLONE_NEWNET` + `/dev/tun` (`TUNSETIFF`) support.
-/// Runs inside a disposable forked child so zero interfaces or namespaces persist in `aegisd`.
+/// Runtime end-to-end probe for M5a transparent `CLONE_NEWNET` + `/dev/tun` (`aegis0`) egress.
+/// Runs inside a disposable forked child so zero interfaces or namespaces persist in `aegisd`:
+/// 1) Creates & brings up `aegis0` (`10.88.0.2/24`, default route via `10.88.0.1`) via production ioctls.
+/// 2) Drops credentials to our canonical `netd`-exempt synthetic high-UserId OCI UID (`200_008_000`,
+///    groups `[200_008_000, 3003]`).
+/// 3) Sends an IPv4 UDP datagram to `198.51.100.1:53` AND verifies the IPv4 UDP packet actually arrives
+///    on `tun_fd` via `poll` + `read` — catching BOTH synchronous `-EPERM` AND silent Android 15+
+///    `netd.c` eBPF `BACKGROUND_MATCH` `BPF_DROP`!
 fn probe_netns_tun() -> bool {
-    const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
-    const IFF_TUN: libc::c_short = 0x0001;
-    const IFF_NO_PI: libc::c_short = 0x1000;
-    #[repr(C)]
-    struct TunIfReq {
-        ifr_name: [libc::c_char; 16],
-        ifr_flags: libc::c_short,
-        _pad: [u8; 22],
-    }
+    use std::net::UdpSocket;
+    use std::os::unix::io::AsRawFd;
 
-    let tun_path = if Path::new("/dev/tun").exists() {
-        "/dev/tun"
-    } else if Path::new("/dev/net/tun").exists() {
-        "/dev/net/tun"
-    } else {
+    if !Path::new("/dev/tun").exists() && !Path::new("/dev/net/tun").exists() {
         return false;
-    };
-    let Ok(tun_c) = CString::new(tun_path) else {
-        return false;
-    };
+    }
+    let probe_uid = aegis_proto::oci_uid_block_for_instance(100).0;
     unsafe {
         let pid = libc::fork();
         if pid < 0 {
@@ -76,18 +69,54 @@ fn probe_netns_tun() -> bool {
             if libc::unshare(libc::CLONE_NEWNET) != 0 {
                 libc::_exit(1);
             }
-            let fd = libc::open(tun_c.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC);
-            if fd < 0 {
+            let Ok(tun_file) = crate::oci_tun::create_netns_tun_aegis0() else {
                 libc::_exit(2);
+            };
+            let gids: [libc::gid_t; 2] = [
+                probe_uid as libc::gid_t,
+                aegis_proto::AID_INET_GID as libc::gid_t,
+            ];
+            if libc::setgroups(gids.len() as _, gids.as_ptr()) != 0 {
+                libc::_exit(3);
             }
-            let mut ifr: TunIfReq = std::mem::zeroed();
-            for (i, b) in b"aegis0".iter().enumerate() {
-                ifr.ifr_name[i] = *b as libc::c_char;
+            if libc::setresgid(probe_uid, probe_uid, probe_uid) != 0 {
+                libc::_exit(4);
             }
-            ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
-            let rc = libc::ioctl(fd, TUNSETIFF as _, &mut ifr);
-            libc::close(fd);
-            libc::_exit(if rc == 0 { 0 } else { 3 });
+            if libc::setresuid(probe_uid, probe_uid, probe_uid) != 0 {
+                libc::_exit(5);
+            }
+            let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+                libc::_exit(6);
+            };
+            if sock.send_to(b"AEGIS_TUN_PROBE", "198.51.100.1:53").is_err() {
+                libc::_exit(7);
+            }
+            let tun_fd = tun_file.as_raw_fd();
+            let mut pfd = libc::pollfd {
+                fd: tun_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let mut got_ipv4_udp = false;
+            for _ in 0..8 {
+                let pr = libc::poll(&mut pfd, 1, 250);
+                if pr <= 0 {
+                    break;
+                }
+                let mut buf = [0u8; 2048];
+                let n = libc::read(tun_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+                if n >= 28
+                    && (buf[0] >> 4) == 4
+                    && buf[9] == 17
+                    && buf[16..20] == [198, 51, 100, 1]
+                {
+                    got_ipv4_udp = true;
+                    break;
+                }
+            }
+            drop(sock);
+            drop(tun_file);
+            libc::_exit(if got_ipv4_udp { 0 } else { 8 });
         }
         let mut status: libc::c_int = 0;
         let _ = libc::waitpid(pid, &mut status, 0);

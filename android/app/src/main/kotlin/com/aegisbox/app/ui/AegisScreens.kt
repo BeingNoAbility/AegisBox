@@ -80,6 +80,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -1952,63 +1953,73 @@ private fun OciTab(
                 val hasLanPort = ct.ports.any { it.bindLan }
                 Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(14.dp)) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val stText = when {
+                            crashLoop -> "CRASH-LOOP"
+                            running -> "RUNNING"
+                            live?.ociExitCode != null -> "EXIT(${live.ociExitCode})"
+                            else -> "STOPPED"
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(ct.name, fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 15.sp)
-                                Text(
-                                    "${ct.imageRef} · UID ${ct.ociUidBase}..${ct.ociUidBase + 99} · ${ct.sizeGb}GB",
-                                    color = TextSecondary,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                )
+                            Text(
+                                ct.name,
+                                modifier = Modifier.weight(1f),
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary,
+                                fontSize = 15.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            StatusPill(
+                                text = stText,
+                                color = when {
+                                    crashLoop -> Crimson
+                                    running -> Emerald
+                                    else -> TextSecondary
+                                },
+                            )
+                        }
+                        Text(
+                            "${ct.imageRef} · UID ${ct.ociUidBase}+99 · ${ct.sizeGb}GB",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            StatusPill(
+                                text = if (ct.networkMode == "isolated_net_ns") "NETNS" else "HOST ⚠",
+                                color = if (ct.networkMode == "isolated_net_ns") Emerald else Amber,
+                            )
+                            if (live?.ociTunActive == true) {
+                                StatusPill(text = "TUN0", color = Emerald)
                             }
-                            Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
+                            if (!ct.podId.isNullOrBlank()) {
+                                StatusPill(text = "POD:${ct.serviceName ?: ct.podId}", color = CyanAccent)
+                            }
+                            live?.ociHealthStatus?.let { hst ->
+                                val hColor = when (hst) {
+                                    "healthy" -> Emerald
+                                    "unhealthy" -> Crimson
+                                    else -> Amber
+                                }
+                                StatusPill(text = "HC:${hst.uppercase()}", color = hColor)
+                            }
+                            if (ct.restartPolicy != "no") {
+                                val rc = live?.ociRestartCount ?: 0
+                                val lbl = if (ct.restartPolicy == "unless_stopped") "UNLESS-STOP" else "ON-FAIL"
                                 StatusPill(
-                                    text = if (ct.networkMode == "isolated_net_ns") "NETNS" else "HOST ⚠",
-                                    color = if (ct.networkMode == "isolated_net_ns") Emerald else Amber,
-                                )
-                                if (live?.ociTunActive == true) {
-                                    StatusPill(text = "TUN0", color = Emerald)
-                                }
-                                if (!ct.podId.isNullOrBlank()) {
-                                    StatusPill(text = "POD:${ct.serviceName ?: ct.podId}", color = CyanAccent)
-                                }
-                                live?.ociHealthStatus?.let { hst ->
-                                    val hColor = when (hst) {
-                                        "healthy" -> Emerald
-                                        "unhealthy" -> Crimson
-                                        else -> Amber
-                                    }
-                                    StatusPill(text = "HC:${hst.uppercase()}", color = hColor)
-                                }
-                                if (ct.restartPolicy != "no") {
-                                    val rc = live?.ociRestartCount ?: 0
-                                    val lbl = if (ct.restartPolicy == "unless_stopped") "UNLESS-STOP" else "ON-FAIL"
-                                    StatusPill(
-                                        text = if (rc > 0) "$lbl #$rc" else lbl,
-                                        color = CyanAccent,
-                                    )
-                                }
-                                val stText = when {
-                                    crashLoop -> "CRASH-LOOP"
-                                    running -> "RUNNING"
-                                    live?.ociExitCode != null -> "EXIT(${live.ociExitCode})"
-                                    else -> "STOPPED"
-                                }
-                                StatusPill(
-                                    text = stText,
-                                    color = when {
-                                        crashLoop -> Crimson
-                                        running -> Emerald
-                                        else -> TextSecondary
-                                    },
+                                    text = if (rc > 0) "$lbl #$rc" else lbl,
+                                    color = CyanAccent,
                                 )
                             }
                         }

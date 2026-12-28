@@ -1118,5 +1118,24 @@ mod tests {
             eval_bpf(&prog_l3, &mk_data(libc::SYS_ptrace, [0 /* PTRACE_TRACEME */, 0, 0, 0, 0, 0])),
             SECCOMP_RET_ALLOW
         );
+
+        // Verify Android 15+ netd-exempt synthetic high-UserId OCI UID block (200_008_000..=200_008_099)
+        let prog_high = build_filter(SeccompProfile::LaneBOciService {
+            uid_base: 200_008_000,
+            uid_max: 200_008_099,
+            use_user_notif: true,
+        });
+        assert_eq!(eval_bpf(&prog_high, &mk_data(libc::SYS_setuid, [0, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
+        assert_eq!(eval_bpf(&prog_high, &mk_data(libc::SYS_setuid, [200_008_000, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
+        assert_eq!(eval_bpf(&prog_high, &mk_data(libc::SYS_setuid, [200_008_099, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
+        assert_eq!(eval_bpf(&prog_high, &mk_data(libc::SYS_setuid, [65534, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
+        assert_eq!(eval_bpf(&prog_high, &mk_data(libc::SYS_setgid, [3003, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
+        for bad_uid in [1000u64, 8000, 10001, 61000, 65533, 200_007_999, 200_008_100, (1u64 << 32) | 200_008_000] {
+            assert_eq!(
+                eval_bpf(&prog_high, &mk_data(libc::SYS_setuid, [bad_uid, 0, 0, 0, 0, 0])),
+                eperm,
+                "high-uid block must reject setuid({bad_uid})"
+            );
+        }
     }
 }

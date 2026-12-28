@@ -10,7 +10,8 @@
 //! - Interactive PTY bridge over reverse-connected Unix socket to App
 
 use aegis_proto::{
-    instance_uid, is_allowed_oci_gid, is_allowed_oci_uid, is_valid_oci_uid_block, ExecResult,
+    instance_uid, is_allowed_oci_gid, is_allowed_oci_uid, is_oci_uid_block_tun_safe,
+    is_valid_oci_uid_block, ExecResult,
     GpuMode, InstanceState, InstanceSummary, OciCtlRequest, OciCtlResponse, OciHealthCheckSpec,
     OciHealthStatus, OciNetworkMode, OciPortMapping, OciRestartPolicy, OciVolumeMount, PodSummary,
     PowerProfile, ProbeReport, SecurityTier, StartInstanceParams, SudoPolicy, SudoProxyRequest,
@@ -1929,7 +1930,15 @@ impl ContainerRuntime {
                     restore_parent_selinux_context(&params.image_path);
                     return Err(format!("Pod '{}' join/port publish failed: {e}", pod.pod_id));
                 }
-                oci_tun_active = pod.bridge.tun_active;
+                if let Some(hp) = extract_proxy_port(validated_proxy_url.as_deref()) {
+                    if hp > 0 {
+                        pod.bridge.update_host_proxy_port(hp);
+                    }
+                }
+                let uid_tun_safe = oci_uid_range
+                    .map(|(b, _)| is_oci_uid_block_tun_safe(b))
+                    .unwrap_or(false);
+                oci_tun_active = pod.bridge.tun_active && uid_tun_safe;
                 oci_pod_id = Some(pod.pod_id.clone());
                 let eport_bytes = pod.bridge.egress_port.to_ne_bytes();
                 let sync_msg = [eport_bytes[0], eport_bytes[1], if oci_tun_active { 1 } else { 0 }];
@@ -1945,7 +1954,10 @@ impl ContainerRuntime {
             } else {
                 let host_proxy_port = extract_proxy_port(validated_proxy_url.as_deref()).unwrap_or(0);
                 let has_relay = self.net_relay_cfg.lock().unwrap().is_some();
-                let enable_tun = self.probe.has_netns_tun && has_relay;
+                let uid_tun_safe = oci_uid_range
+                    .map(|(b, _)| is_oci_uid_block_tun_safe(b))
+                    .unwrap_or(false);
+                let enable_tun = self.probe.has_netns_tun && has_relay && uid_tun_safe;
                 match OciNetBridge::start(
                     params.id,
                     leader_pid,

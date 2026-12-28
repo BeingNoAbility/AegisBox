@@ -10,6 +10,16 @@ pub const NOBODY_UID_GID: u32 = 65534;
 pub const AID_INET_GID: u32 = 3003;
 /// Per-OCI-container UID/GID block size (100 distinct IDs per container, non-overlapping).
 pub const OCI_UID_BLOCK_SIZE: u32 = 100;
+/// Synthetic Android UserId range (`2000..=19999`) for OCI UID/GID blocks (`200_008_000..=1_999_908_099`).
+/// Every ID has `uid % 100_000 in 8000..=8099 (< AID_APP_START 10_000)`, satisfying AOSP `netd.h`
+/// `is_system_uid(uid)` (exempt from Android 15+ eBPF `BACKGROUND_MATCH` drops on `aegis0`) while
+/// sitting in unassigned `8000..=9996` (`android_filesystem_config.h`) and synthetic UserIds far
+/// above Owner (`0`), Work/Private (`10..99`), Samsung (`150`), and OEM Dual-App (`999`).
+pub const OCI_SYNTH_USER_BASE: u32 = 2_000;
+pub const OCI_SYNTH_USER_SLOTS: u32 = 18_000;
+pub const OCI_APPID_OFFSET: u32 = 8_000;
+pub const ANDROID_AID_USER_OFFSET: u32 = 100_000;
+pub const ANDROID_AID_APP_START: u32 = 10_000;
 /// Loopback address bound by aegisd for glibc port-53 DNS forwarding (avoids 127.0.0.1:53 Clash/AdGuard conflict).
 pub const DNS_FORWARD_BIND_ADDR: &str = "127.0.53.1:53";
 /// Minimum reserved space on host /data: max(8 GiB, 10%).
@@ -21,33 +31,52 @@ pub fn instance_uid(inst_id: u32) -> u32 {
     CONTAINER_UID_BASE.saturating_add(inst_id)
 }
 
-/// Compute a deterministic 100-ID Android-safe UID/GID block `[base, max]` for an OCI container.
-/// Strictly stays within `61000..=88999` (AOSP unallocated `60000..=89999`) and ALWAYS skips
-/// the `65500..=65599` band containing `PROCFS_HIDEPID_GID (65533)` and `NOBODY_UID_GID (65534)`.
+/// Compute a deterministic 100-ID Android-safe & `netd`-exempt UID/GID block `[base, max]` for an
+/// OCI container using synthetic high UserIds (`200_008_000..=1_999_908_099`, `< i32::MAX`).
+/// Every UID satisfies `(uid % 100_000) in 8000..=8099 < AID_APP_START (10_000)`, so Android 15+
+/// `netd.c` `is_system_uid(uid)` permits egress over private `CLONE_NEWNET` `aegis0` TUN without
+/// touching any host BPF map or `iptables` rule.
 pub fn oci_uid_block_for_instance(inst_id: u32) -> (u32, u32) {
-    let slot = inst_id.saturating_sub(100) % 270;
-    let base = if slot < 45 {
-        61000 + slot * OCI_UID_BLOCK_SIZE
-    } else {
-        66000 + (slot - 45) * OCI_UID_BLOCK_SIZE
-    };
+    let slot = inst_id.saturating_sub(100) % OCI_SYNTH_USER_SLOTS;
+    let base = (OCI_SYNTH_USER_BASE + slot) * ANDROID_AID_USER_OFFSET + OCI_APPID_OFFSET;
     (base, base + OCI_UID_BLOCK_SIZE - 1)
 }
 
-/// Validate that a caller-supplied OCI UID/GID block `[uid_base, uid_max]` is strictly confined
-/// within AOSP's unallocated safe range and NEVER overlaps Android UIDs, `65533`, or `65534`.
+/// Strict dual-range allowlist for caller-supplied OCI UID/GID blocks `[uid_base, uid_max]`:
+/// 1) New Android 15+ `netd`-exempt synthetic high-UserId blocks (`200_008_000..=1_999_908_099`,
+///    exact `appId == 8000..=8099` within a single synthetic UserId `2000..=19999`, `< i32::MAX`).
+/// 2) Legacy M4/M4.5 compatibility blocks (`61_000..=88_999`, excluding `65533..=65534`).
+/// Hard-rejects User 0 (`8000..9999`), all real Android user/app/work/dual-app UIDs, and `> i32::MAX`.
 pub fn is_valid_oci_uid_block(uid_base: u32, uid_max: u32) -> bool {
-    if uid_base < 61000 || uid_max > 88999 || uid_max < uid_base {
+    if uid_max < uid_base || (uid_max - uid_base) != OCI_UID_BLOCK_SIZE - 1 {
         return false;
     }
-    if (uid_max - uid_base) >= OCI_UID_BLOCK_SIZE {
-        return false;
-    }
-    // Must not overlap PROCFS_HIDEPID_GID (65533) or NOBODY_UID_GID (65534)
-    if uid_base <= NOBODY_UID_GID && uid_max >= PROCFS_HIDEPID_GID {
-        return false;
-    }
-    true
+    let new_min = OCI_SYNTH_USER_BASE * ANDROID_AID_USER_OFFSET + OCI_APPID_OFFSET;
+    let new_max = (OCI_SYNTH_USER_BASE + OCI_SYNTH_USER_SLOTS - 1) * ANDROID_AID_USER_OFFSET
+        + OCI_APPID_OFFSET
+        + OCI_UID_BLOCK_SIZE
+        - 1;
+    let is_new_block = uid_base >= new_min
+        && uid_max <= new_max
+        && (uid_base % ANDROID_AID_USER_OFFSET) == OCI_APPID_OFFSET
+        && (uid_base / ANDROID_AID_USER_OFFSET) == (uid_max / ANDROID_AID_USER_OFFSET);
+
+    let is_legacy_block = uid_base >= 61_000
+        && uid_max <= 88_999
+        && !(uid_base <= NOBODY_UID_GID && uid_max >= PROCFS_HIDEPID_GID);
+
+    is_new_block || is_legacy_block
+}
+
+/// Returns true iff a validated OCI UID block satisfies AOSP `netd.h` `is_system_uid(uid)`
+/// (`(uid % 100_000) < 10_000`), making it safe for transparent non-`lo` `aegis0` TUN egress on
+/// Android 15/16+ devices enforcing eBPF `BACKGROUND_MATCH`. Legacy `61000..=88999` blocks return
+/// `false` and automatically keep `HTTP_PROXY` over `127.0.53.2` (`lo`, `ifindex == 1`).
+pub fn is_oci_uid_block_tun_safe(uid_base: u32) -> bool {
+    let uid_max = uid_base.saturating_add(OCI_UID_BLOCK_SIZE - 1);
+    is_valid_oci_uid_block(uid_base, uid_max)
+        && (uid_base % ANDROID_AID_USER_OFFSET) < ANDROID_AID_APP_START
+        && (uid_max % ANDROID_AID_USER_OFFSET) < ANDROID_AID_APP_START
 }
 
 /// Check whether a single UID is permitted inside `LaneBOciService` (`0`, `65534`, or `[uid_base..=uid_max]`).
@@ -197,7 +226,8 @@ pub struct OciRunSpec {
     pub ports: Vec<OciPortMapping>,
     #[serde(default)]
     pub volumes: Vec<OciVolumeMount>,
-    /// Base of this container's dedicated 100-ID Android-safe UID/GID block (`61000..=88900`, skipping `65533`).
+    /// Base of this container's dedicated 100-ID Android-safe & `netd`-exempt UID/GID block
+    /// (`200_008_000..=1_999_908_000`, or legacy `61000..=88900` skipping `65533..=65534`).
     pub oci_uid_base: u32,
     /// M4.5 (v1.1.x): automatic restart policy enforced inside `aegisd` with backoff + circuit breaker.
     #[serde(default)]
@@ -695,13 +725,18 @@ mod tests {
         for inst_id in 100..500u32 {
             let (base, max) = oci_uid_block_for_instance(inst_id);
             assert!(is_valid_oci_uid_block(base, max), "invalid block for {inst_id}: {base}..={max}");
-            assert!(base >= 61000 && max <= 88999);
-            assert!(max < PROCFS_HIDEPID_GID || base > NOBODY_UID_GID);
+            assert!(base >= 200_008_000 && max <= 1_999_908_099);
+            assert!(max < i32::MAX as u32);
+            assert_eq!(base % ANDROID_AID_USER_OFFSET, OCI_APPID_OFFSET);
+            assert_eq!(base / ANDROID_AID_USER_OFFSET, max / ANDROID_AID_USER_OFFSET);
+            assert!(is_oci_uid_block_tun_safe(base));
             assert!(!is_allowed_oci_uid(1000, base, max));
+            assert!(!is_allowed_oci_uid(8000, base, max));
             assert!(!is_allowed_oci_uid(10001, base, max));
             assert!(!is_allowed_oci_uid(3003, base, max));
             assert!(!is_allowed_oci_uid(PROCFS_HIDEPID_GID, base, max));
             assert!(!is_allowed_oci_uid(90001, base, max));
+            assert!(!is_allowed_oci_uid(99_910_000, base, max));
             assert!(is_allowed_oci_uid(0, base, max));
             assert!(is_allowed_oci_uid(NOBODY_UID_GID, base, max));
             assert!(is_allowed_oci_uid(base, base, max));
@@ -709,9 +744,32 @@ mod tests {
             assert!(is_allowed_oci_gid(AID_INET_GID, base, max));
             assert!(!is_allowed_oci_gid(PROCFS_HIDEPID_GID, base, max));
         }
+        // Check upper-bound slot wraps cleanly and stays < i32::MAX
+        let (last_base, last_max) = oci_uid_block_for_instance(100 + OCI_SYNTH_USER_SLOTS - 1);
+        assert_eq!((last_base, last_max), (1_999_908_000, 1_999_908_099));
+        assert!(is_valid_oci_uid_block(last_base, last_max));
+        assert!(is_oci_uid_block_tun_safe(last_base));
+
+        // Legacy M4/M4.5 compatibility blocks remain valid for existing containers, but NOT tun-safe!
+        assert!(is_valid_oci_uid_block(61_000, 61_099));
+        assert!(!is_oci_uid_block_tun_safe(61_000));
+        assert!(is_valid_oci_uid_block(66_000, 66_099));
+        assert!(!is_oci_uid_block_tun_safe(66_000));
+
+        // Strict rejections: User 0 8000..8099, real Android users (1, 10, 150, 999), hidepid, misaligned, overflow
         assert!(!is_valid_oci_uid_block(1000, 1099));
+        assert!(!is_valid_oci_uid_block(8000, 8099));
         assert!(!is_valid_oci_uid_block(65500, 65599));
         assert!(!is_valid_oci_uid_block(90000, 90099));
+        assert!(!is_valid_oci_uid_block(110_000, 110_099));
+        assert!(!is_valid_oci_uid_block(1_008_000, 1_008_099));
+        assert!(!is_valid_oci_uid_block(15_008_000, 15_008_099));
+        assert!(!is_valid_oci_uid_block(99_908_000, 99_908_099));
+        assert!(!is_valid_oci_uid_block(99_910_000, 99_910_099));
+        assert!(!is_valid_oci_uid_block(200_010_000, 200_010_099));
+        assert!(!is_valid_oci_uid_block(200_008_001, 200_008_100));
+        assert!(!is_valid_oci_uid_block(2_000_008_000, 2_000_008_099));
+        assert!(!is_valid_oci_uid_block(200_008_000, 200_008_050));
     }
 
     #[test]

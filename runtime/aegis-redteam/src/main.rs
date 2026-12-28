@@ -10,7 +10,7 @@ mod runner {
         oci_uid_block_for_instance, ControlRequest, ControlResponse, ExecResult, GpuMode,
         OciHealthCheckSpec, OciHealthStatus, OciLayerSpec, OciNetworkMode, OciPortMapping,
         OciPortProtocol, OciRestartPolicy, OciRunSpec, OciVolumeMount, PowerProfile, ProbeReport,
-        StartInstanceParams, SudoPolicy,
+        StartInstanceParams, SudoPolicy, AID_INET_GID,
     };
     use std::env;
     use std::fs::{self, OpenOptions};
@@ -2524,11 +2524,13 @@ mod runner {
                 // 2) Raw UDP 198.51.100.77:9091 -> PONG_TUN_UDP_OK
                 // 3) Anti-SSRF TCP 169.254.169.254:80 -> IMMEDIATE ConnectionRefused (< 1s, synthesized RST+ACK!)
                 // 4) Wrong mutual-auth token relay 198.51.100.77:8082 -> rejected with ConnectionRefused!
+                let mut tun_uid_drop_ok = false;
                 let mut tun_tcp_ok = false;
                 let mut tun_udp_ok = false;
                 let mut tun_ssrf_rst_ok = false;
                 let mut tun_bad_tok_rst_ok = false;
                 if let Some(lpid) = leader_103 {
+                    let test_uid = oci_uid_block_for_instance(103).0;
                     let mut p = [0i32; 2];
                     if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
                         let cpid = unsafe { libc::fork() };
@@ -2536,54 +2538,65 @@ mod runner {
                             unsafe { libc::close(p[0]); }
                             let ns_c = std::ffi::CString::new(format!("/proc/{lpid}/ns/net")).unwrap();
                             let nfd = unsafe { libc::open(ns_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                            let mut drop_ok = false;
                             let mut tcp_ok = false;
                             let mut udp_ok = false;
                             let mut ssrf_ok = false;
                             let mut bad_tok_ok = false;
                             if nfd >= 0 && unsafe { libc::setns(nfd, libc::CLONE_NEWNET) } == 0 {
                                 unsafe { libc::close(nfd); }
-                                if let Ok(mut ts) = TcpStream::connect_timeout(
-                                    &"198.51.100.77:8081".parse().unwrap(),
-                                    Duration::from_secs(4),
-                                ) {
-                                    let _ = ts.set_read_timeout(Some(Duration::from_secs(4)));
-                                    if ts.write_all(b"HELLO_TUN_TCP").is_ok() {
-                                        // Explicitly half-close guest write side BEFORE reading full 16 KiB response!
-                                        let _ = ts.shutdown(std::net::Shutdown::Write);
-                                        let mut out = Vec::new();
-                                        let _ = ts.read_to_end(&mut out);
-                                        tcp_ok = out.len() == 16 + 16384
-                                            && out.starts_with(b"REPLY_TUN_TCP_OK")
-                                            && out[16..].iter().all(|&b| b == b'Z');
-                                    }
-                                }
-                                if let Ok(us) = UdpSocket::bind("0.0.0.0:0") {
-                                    let _ = us.set_read_timeout(Some(Duration::from_secs(3)));
-                                    if us.send_to(b"PING_TUN_UDP", "198.51.100.77:9091").is_ok() {
-                                        let mut rb = [0u8; 64];
-                                        if let Ok((rn, _)) = us.recv_from(&mut rb) {
-                                            udp_ok = &rb[..rn] == b"PONG_TUN_UDP_OK";
+                                // Drop credentials to non-root OCI UID (200_308_000, groups=[uid, 3003]) so
+                                // Android 15+ netd.c eBPF BACKGROUND_MATCH is tested end-to-end as non-root!
+                                let gids: [libc::gid_t; 2] = [test_uid as libc::gid_t, AID_INET_GID as libc::gid_t];
+                                drop_ok = unsafe {
+                                    libc::setgroups(gids.len() as _, gids.as_ptr()) == 0
+                                        && libc::setresgid(test_uid, test_uid, test_uid) == 0
+                                        && libc::setresuid(test_uid, test_uid, test_uid) == 0
+                                };
+                                if drop_ok {
+                                    if let Ok(mut ts) = TcpStream::connect_timeout(
+                                        &"198.51.100.77:8081".parse().unwrap(),
+                                        Duration::from_secs(4),
+                                    ) {
+                                        let _ = ts.set_read_timeout(Some(Duration::from_secs(4)));
+                                        if ts.write_all(b"HELLO_TUN_TCP").is_ok() {
+                                            // Explicitly half-close guest write side BEFORE reading full 16 KiB response!
+                                            let _ = ts.shutdown(std::net::Shutdown::Write);
+                                            let mut out = Vec::new();
+                                            let _ = ts.read_to_end(&mut out);
+                                            tcp_ok = out.len() == 16 + 16384
+                                                && out.starts_with(b"REPLY_TUN_TCP_OK")
+                                                && out[16..].iter().all(|&b| b == b'Z');
                                         }
                                     }
-                                }
-                                let t_ssrf = std::time::Instant::now();
-                                if let Err(e) = TcpStream::connect_timeout(
-                                    &"169.254.169.254:80".parse().unwrap(),
-                                    Duration::from_secs(2),
-                                ) {
-                                    ssrf_ok = e.kind() == std::io::ErrorKind::ConnectionRefused
-                                        && t_ssrf.elapsed() < Duration::from_secs(1);
-                                }
-                                let t_bt = std::time::Instant::now();
-                                if let Err(e) = TcpStream::connect_timeout(
-                                    &"198.51.100.77:8082".parse().unwrap(),
-                                    Duration::from_secs(2),
-                                ) {
-                                    bad_tok_ok = e.kind() == std::io::ErrorKind::ConnectionRefused
-                                        && t_bt.elapsed() < Duration::from_secs(1);
+                                    if let Ok(us) = UdpSocket::bind("0.0.0.0:0") {
+                                        let _ = us.set_read_timeout(Some(Duration::from_secs(3)));
+                                        if us.send_to(b"PING_TUN_UDP", "198.51.100.77:9091").is_ok() {
+                                            let mut rb = [0u8; 64];
+                                            if let Ok((rn, _)) = us.recv_from(&mut rb) {
+                                                udp_ok = &rb[..rn] == b"PONG_TUN_UDP_OK";
+                                            }
+                                        }
+                                    }
+                                    let t_ssrf = std::time::Instant::now();
+                                    if let Err(e) = TcpStream::connect_timeout(
+                                        &"169.254.169.254:80".parse().unwrap(),
+                                        Duration::from_secs(2),
+                                    ) {
+                                        ssrf_ok = e.kind() == std::io::ErrorKind::ConnectionRefused
+                                            && t_ssrf.elapsed() < Duration::from_secs(1);
+                                    }
+                                    let t_bt = std::time::Instant::now();
+                                    if let Err(e) = TcpStream::connect_timeout(
+                                        &"198.51.100.77:8082".parse().unwrap(),
+                                        Duration::from_secs(2),
+                                    ) {
+                                        bad_tok_ok = e.kind() == std::io::ErrorKind::ConnectionRefused
+                                            && t_bt.elapsed() < Duration::from_secs(1);
+                                    }
                                 }
                             }
-                            let msg = format!("{tcp_ok},{udp_ok},{ssrf_ok},{bad_tok_ok}");
+                            let msg = format!("{drop_ok},{tcp_ok},{udp_ok},{ssrf_ok},{bad_tok_ok}");
                             unsafe {
                                 let _ = libc::write(p[1], msg.as_ptr() as *const libc::c_void, msg.len());
                                 libc::close(p[1]);
@@ -2602,11 +2615,12 @@ mod runner {
                             .unwrap_or("")
                             .split(',')
                             .collect();
-                        if parts.len() == 4 {
-                            tun_tcp_ok = parts[0] == "true";
-                            tun_udp_ok = parts[1] == "true";
-                            tun_ssrf_rst_ok = parts[2] == "true";
-                            tun_bad_tok_rst_ok = parts[3] == "true";
+                        if parts.len() == 5 {
+                            tun_uid_drop_ok = parts[0] == "true";
+                            tun_tcp_ok = parts[1] == "true";
+                            tun_udp_ok = parts[2] == "true";
+                            tun_ssrf_rst_ok = parts[3] == "true";
+                            tun_bad_tok_rst_ok = parts[4] == "true";
                         }
                     }
                 }
@@ -2624,16 +2638,18 @@ mod runner {
                         && bad_relay_rejected
                         && tun_reported
                         && r_no_proxy.stdout.contains("NO_PROXY_OK")
+                        && tun_uid_drop_ok
                         && tun_tcp_ok
                         && tun_udp_ok
                         && tun_ssrf_rst_ok
                         && tun_bad_tok_rst_ok,
                     format!(
-                        "probe_tun={} bad_relay_blk={} tun_active={} no_proxy={} raw_tcp_halfclose={} raw_udp={} ssrf_rst={} bad_tok_rst={}",
+                        "probe_tun={} bad_relay_blk={} tun_active={} no_proxy={} nonroot_uid_drop={} raw_tcp_halfclose={} raw_udp={} ssrf_rst={} bad_tok_rst={}",
                         probe.has_netns_tun,
                         bad_relay_rejected,
                         tun_reported,
                         r_no_proxy.stdout.trim(),
+                        tun_uid_drop_ok,
                         tun_tcp_ok,
                         tun_udp_ok,
                         tun_ssrf_rst_ok,

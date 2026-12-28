@@ -254,4 +254,20 @@ class OciComposeParserTest {
         assertEquals(null, stack.services[0].healthcheck)
         assertEquals(86400, OciComposeParser.parseDurationSecs("999999999999999999999h", 30))
     }
+
+    @Test
+    fun ociUidBlocksAreNetdExemptAndStayBelowIntMax() {
+        assertEquals(200_008_000, VaultManager.computeOciUidBase(100))
+        assertEquals(200_108_000, VaultManager.computeOciUidBase(101))
+        assertEquals(1_999_908_000, VaultManager.computeOciUidBase(100 + 17_999))
+        assertEquals(200_008_000, VaultManager.computeOciUidBase(100 + 18_000))
+        for (instId in 100..600) {
+            val base = VaultManager.computeOciUidBase(instId)
+            val max = base + 99
+            assertTrue("base out of range: $base", base in 200_008_000..1_999_908_000)
+            assertTrue("max must stay below Int.MAX_VALUE: $max", max < Int.MAX_VALUE)
+            assertEquals("appId must be unassigned 8000 (< 10000)", 8_000, base % 100_000)
+            assertEquals("block must stay inside one synthetic user", base / 100_000, max / 100_000)
+        }
+    }
 }

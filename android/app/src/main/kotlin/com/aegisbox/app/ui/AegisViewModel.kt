@@ -2208,18 +2208,27 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 backupFile = bak
                 rootfsStaged = true
 
+                // Upgrade legacy 61000..88999 OCI UID blocks to netd-exempt synthetic high-UserId
+                // blocks (200_008_000+) whenever recreating rootfs so transparent aegis0 TUN unlocks!
+                val targetUidBase = if (cfg.ociUidBase % 100_000 >= 10_000) {
+                    vault.allocateOciUidBase(cfg.id)
+                } else {
+                    cfg.ociUidBase
+                }
+
                 AegisRuntimeHolder.daemon.formatExt4(cfg.imagePath, cfg.name)
-                AegisRuntimeHolder.daemon.applyOciLayers(cfg.imagePath, layerPairs, cfg.id, cfg.ociUidBase)
+                AegisRuntimeHolder.daemon.applyOciLayers(cfg.imagePath, layerPairs, cfg.id, targetUidBase)
                 vault.commitRecreateOciRootfs(backupFile)
                 backupFile = null
                 rootfsStaged = false
 
-                // 4. Refresh imageRef + image entrypoint/cmd/workingDir/user unless user explicitly chose to keep custom cmd
+                // 4. Refresh imageRef + upgraded ociUidBase + image entrypoint/cmd/workingDir/user unless user kept custom cmd
                 val updated = if (keepCustomCmd) {
-                    cfg.copy(imageRef = newImage.reference)
+                    cfg.copy(imageRef = newImage.reference, ociUidBase = targetUidBase)
                 } else {
                     cfg.copy(
                         imageRef = newImage.reference,
+                        ociUidBase = targetUidBase,
                         entrypoint = newImage.entrypoint,
                         cmd = newImage.cmd,
                         workingDir = newImage.workingDir,

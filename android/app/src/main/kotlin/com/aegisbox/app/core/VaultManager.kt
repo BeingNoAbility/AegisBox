@@ -183,6 +183,16 @@ class VaultManager(private val context: Context) {
             "aarch64" to "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2",
             "x86_64" to "e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86",
         )
+
+        /**
+         * Synthetic high UserId (2000..19999) + unassigned appId (8000..8099 < AID_APP_START 10000):
+         * exempt from Android 15+ netd.c eBPF BACKGROUND_MATCH on private CLONE_NEWNET aegis0 TUN,
+         * matching Rust `aegis_proto::oci_uid_block_for_instance`.
+         */
+        fun computeOciUidBase(instId: Int): Int {
+            val slot = (instId - 100).coerceAtLeast(0) % 18_000
+            return (2_000 + slot) * 100_000 + 8_000
+        }
     }
 
     val vaultRoot: File = File(context.filesDir, "vault").apply { mkdirs() }
@@ -225,10 +235,7 @@ class VaultManager(private val context: Context) {
 
     fun volumeImageFile(name: String): File = File(volumesRoot, "$name.img")
 
-    fun allocateOciUidBase(instId: Int): Int {
-        val slot = (instId - 100).coerceAtLeast(0) % 270
-        return if (slot < 45) 61000 + slot * 100 else 66000 + (slot - 45) * 100
-    }
+    fun allocateOciUidBase(instId: Int): Int = computeOciUidBase(instId)
 
     fun newSessionToken64(): String {
         val bytes = ByteArray(32)
