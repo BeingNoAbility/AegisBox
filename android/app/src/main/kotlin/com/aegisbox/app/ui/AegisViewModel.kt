@@ -12,6 +12,7 @@ import android.view.Display
 import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.aegisbox.app.R
 import com.aegisbox.app.core.AegisAppContainer
 import com.aegisbox.app.core.AegisForegroundService
 import com.aegisbox.app.core.AegisRuntimeHolder
@@ -135,7 +136,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     dnsPort = container.dnsServer.boundPort,
                     vpnProxyPort = container.vpnProxy.boundPort,
                     vpnActive = container.vpnProxy.isAndroidVpnActive(),
-                    statusBanner = "Connected to aegisd (recovered live background session)",
+                    statusBanner = UiText.Res(R.string.msg_daemon_recovered),
                 )
             }
             refreshDaemonState()
@@ -212,16 +213,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 if (st.isOci && st.ociNetworkMode == "isolated_net_ns") continue
                 runCatching { container.daemonGateway.updateProxyUrl(id, url) }
             }
-            val label = when (mode) {
-                "on" -> "Always On"
-                "off" -> "Off"
-                else -> "Auto"
+            val label = UiMessageMapper.vpnModeLabel(mode)
+            val msg = if (url != null) {
+                UiText.Res(R.string.msg_proxy_set_active, label, proxy.boundPort)
+            } else {
+                UiText.Res(R.string.msg_proxy_set_direct, label)
             }
             _state.update {
-                it.withBanner(
-                    "Loopback proxy set to $label" +
-                        if (url != null) " (active on 127.0.0.1:${proxy.boundPort})" else " (direct)",
-                ).copy(
+                it.withBanner(msg).copy(
                     vpnActive = proxy.isAndroidVpnActive(),
                     vpnProxyPort = proxy.boundPort,
                 )
@@ -265,7 +264,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connectDaemon() {
         val ctx = getApplication<Application>()
-        _state.update { it.withBusy("Starting local DNS/VPN bridges & aegisd via su...") }
+        _state.update { it.withBusy(UiText.Res(R.string.msg_daemon_connecting)) }
         viewModelScope.launch(Dispatchers.IO) {
             val port = container.dnsServer.start()
             val proxyPort = container.vpnProxy.start()
@@ -280,10 +279,11 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     displayRefreshHz = desktopController.refreshDeviceHz(),
                 )
             }
-            runCatching { AegisForegroundService.start(ctx, "DNS :$port · Connecting aegisd...") }
+            runCatching { AegisForegroundService.start(ctx, ctx.getString(R.string.notif_connecting, port)) }
 
             val statusCb: (Boolean, String) -> Unit = { connected, msg ->
-                _state.update { it.withBanner(msg, busy = false).copy(daemonConnected = connected) }
+                val localized = UiMessageMapper.mapDaemonStatus(connected, msg)
+                _state.update { it.withBanner(localized, busy = false).copy(daemonConnected = connected) }
                 if (connected) refreshDaemonState()
             }
             daemonStatusCallback = statusCb
@@ -311,21 +311,22 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     val targetProxy = if (st.isOci && st.ociNetworkMode == "isolated_net_ns") ociAlwaysProxyUrl else freshProxyUrl
                     runCatching { container.daemonGateway.updateProxyUrl(runningId, targetProxy) }
                 }
+                val ctx = getApplication<Application>()
                 val runningCount = live.values.count { it.state == "Running" }
                 val frozenCount = live.values.count { it.state == "Frozen" }
                 val notifSummary = when {
                     runningCount > 0 && frozenCount > 0 ->
-                        "$runningCount running, $frozenCount paused · Local DNS active"
+                        ctx.getString(R.string.notif_summary_running_paused, runningCount, frozenCount)
                     runningCount > 0 ->
-                        "$runningCount active · Local DNS active"
+                        ctx.getString(R.string.notif_summary_running, runningCount)
                     frozenCount > 0 ->
-                        "$frozenCount paused · Local DNS active"
+                        ctx.getString(R.string.notif_summary_paused, frozenCount)
                     else ->
-                        "Service online · Idle"
+                        ctx.getString(R.string.notif_summary_idle)
                 }
                 runCatching {
                     AegisForegroundService.start(
-                        context = getApplication(),
+                        context = ctx,
                         statusText = notifSummary,
                         hasFrozen = frozenCount > 0,
                         hasRunning = runningCount > 0,
@@ -353,12 +354,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                         displayRefreshHz = hz,
                         busy = false,
                         busyProgress = null,
-                        busyLabel = "",
+                        busyLabel = null,
                         canCancelBusy = false,
                     )
                 }
             }.onFailure { err ->
-                _state.update { it.withBanner("Refresh error: ${err.message}", busy = false) }
+                _state.update { it.withBanner(UiText.Res(R.string.msg_refresh_failed, err.message.orEmpty()), busy = false) }
             }
         }
     }

@@ -108,7 +108,7 @@ fun AegisMainScaffold(
     onConnect: () -> Unit,
     onOpenHostOverview: () -> Unit,
     busyProgress: Float? = null,
-    busyLabel: String = "",
+    busyLabel: UiText? = null,
     canCancelBusy: Boolean = false,
     onCancelBusy: () -> Unit = {},
     hideChrome: Boolean = false,
@@ -249,11 +249,12 @@ fun AegisMainScaffold(
 @Composable
 private fun BusyProgressStrip(
     progress: Float?,
-    label: String,
+    label: UiText?,
     canCancel: Boolean,
     onCancel: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val resolvedLabel = label?.asString().orEmpty()
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -277,14 +278,14 @@ private fun BusyProgressStrip(
         } else {
             LinearProgressIndicator(modifier = barMod, color = cs.primary, trackColor = cs.surfaceContainerHigh)
         }
-        if (label.isNotBlank() || progress != null || canCancel) {
+        if (resolvedLabel.isNotBlank() || progress != null || canCancel) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = AegisSpacing.lg, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = label.ifBlank { "Working..." },
+                    text = resolvedLabel.ifBlank { stringResource(R.string.status_working) },
                     modifier = Modifier.weight(1f),
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.onSurface,

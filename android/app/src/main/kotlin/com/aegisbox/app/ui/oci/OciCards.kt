@@ -1,14 +1,20 @@
 package com.aegisbox.app.ui.oci
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
@@ -24,10 +30,14 @@ import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,7 +47,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -49,17 +60,18 @@ import com.aegisbox.app.R
 import com.aegisbox.app.core.LiveInstanceStatus
 import com.aegisbox.app.core.LivePodStatus
 import com.aegisbox.app.core.OciContainerConfig
-import com.aegisbox.app.core.OciImageRecord
 import com.aegisbox.app.core.OciPodRecord
 import com.aegisbox.app.core.OciPortConfig
-import com.aegisbox.app.core.OciVolumeConfig
 import com.aegisbox.app.ui.components.AegisCard
 import com.aegisbox.app.ui.components.DangerConfirmDialog
-import com.aegisbox.app.ui.components.MetricChip
+import com.aegisbox.app.ui.components.SettingsHairlineDivider
 import com.aegisbox.app.ui.components.SingleLineTitle
+import com.aegisbox.app.ui.components.StatusDot
 import com.aegisbox.app.ui.components.StatusPill
-import com.aegisbox.app.ui.theme.AegisColors
-import java.util.Locale
+import com.aegisbox.app.ui.theme.AegisRadius
+import com.aegisbox.app.ui.theme.AegisSpacing
+import com.aegisbox.app.ui.theme.AegisTheme
+import com.aegisbox.app.ui.theme.tabular
 
 @Composable
 fun OciPodGroupCard(
@@ -85,89 +97,104 @@ fun OciPodGroupCard(
     onOpenPort: (OciPortConfig) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
     var expanded by remember(podId) { mutableStateOf(true) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val displayName = podRecord?.name ?: livePod?.name ?: podId
+    val btnShape = RoundedCornerShape(AegisRadius.control)
+    val tonalColors = ButtonDefaults.filledTonalButtonColors(
+        containerColor = cs.secondaryContainer,
+        contentColor = cs.onSecondaryContainer,
+    )
 
     if (showDeleteConfirm) {
         DangerConfirmDialog(
             title = stringResource(R.string.confirm_delete_pod_title),
             message = stringResource(R.string.confirm_delete_pod_body, displayName),
             confirmLabel = stringResource(R.string.oci_pod_delete),
-            onConfirm = {
-                showDeleteConfirm = false
-                onDeletePod()
-            },
+            onConfirm = { showDeleteConfirm = false; onDeletePod() },
             onDismiss = { showDeleteConfirm = false },
             testTagPrefix = "delete_pod_$podId",
         )
     }
 
-    AegisCard(
-        modifier = modifier.testTag("pod_card_$podId"),
-        borderColor = AegisColors.Cyan.copy(alpha = 0.45f),
+    Card(
+        modifier = modifier.fillMaxWidth().testTag("pod_card_$podId"),
+        shape = RoundedCornerShape(AegisRadius.card),
+        colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                SingleLineTitle(text = displayName, color = AegisColors.Cyan)
-                Text(
-                    text = "${members.size} service(s)" +
-                        if (livePod != null && livePod.serviceHosts.isNotEmpty())
-                            " · ${livePod.serviceHosts.joinToString(", ")}"
-                        else "",
-                    color = AegisColors.Muted,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            StatusPill(
-                text = if (livePod != null) stringResource(R.string.oci_pod_online)
-                else stringResource(R.string.status_stopped),
-                color = if (livePod != null) AegisColors.Emerald else AegisColors.Muted,
-            )
-            IconButton(onClick = { expanded = !expanded }) {
-                Icon(
-                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = null,
-                    tint = AegisColors.Muted,
-                )
-            }
-        }
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(AegisSpacing.lg),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        SingleLineTitle(text = displayName)
+                        val hosts = livePod?.serviceHosts?.takeIf { it.isNotEmpty() }?.joinToString(", ")
+                        Text(
+                            text = stringResource(R.string.oci_pod_services_count, members.size) +
+                                if (hosts != null) " · $hosts" else "",
+                            style = MaterialTheme.typography.bodySmall.tabular(),
+                            color = cs.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    StatusDot(
+                        color = if (livePod != null) semantic.statusRunning else cs.onSurfaceVariant,
+                        hollow = livePod == null,
+                    )
+                    IconButton(onClick = { expanded = !expanded }, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = cs.onSurfaceVariant,
+                        )
+                    }
+                }
 
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (livePod != null) {
-                OutlinedButton(
-                    onClick = onStopPod,
-                    enabled = !busy,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) { Text(stringResource(R.string.oci_pod_stop), color = AegisColors.Amber, fontSize = 12.sp) }
-            } else if (members.isNotEmpty()) {
-                OutlinedButton(
-                    onClick = onStartPod,
-                    enabled = daemonConnected && !busy,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) { Text(stringResource(R.string.oci_pod_start), color = AegisColors.Emerald, fontSize = 12.sp) }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (livePod != null) {
+                        FilledTonalButton(
+                            onClick = onStopPod,
+                            enabled = !busy,
+                            shape = btnShape,
+                            colors = tonalColors,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) { Text(stringResource(R.string.oci_pod_stop), fontSize = 12.sp) }
+                    } else if (members.isNotEmpty()) {
+                        Button(
+                            onClick = onStartPod,
+                            enabled = daemonConnected && !busy,
+                            shape = btnShape,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) { Text(stringResource(R.string.oci_pod_start), fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+                    }
+                    OutlinedButton(
+                        modifier = Modifier.testTag("pod_delete_$podId"),
+                        onClick = { showDeleteConfirm = true },
+                        enabled = !busy,
+                        shape = btnShape,
+                        border = BorderStroke(1.dp, cs.error.copy(alpha = 0.4f)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) { Text(stringResource(R.string.oci_pod_delete), color = cs.error, fontSize = 12.sp) }
+                }
             }
-            OutlinedButton(
-                modifier = Modifier.testTag("pod_delete_$podId"),
-                onClick = { showDeleteConfirm = true },
-                enabled = !busy,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-            ) { Text(stringResource(R.string.oci_pod_delete), color = AegisColors.Red, fontSize = 12.sp) }
-        }
 
-        if (expanded && members.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (expanded && members.isNotEmpty()) {
                 members.forEach { ct ->
-                    OciContainerCard(
+                    SettingsHairlineDivider()
+                    OciContainerContent(
                         ct = ct,
                         live = liveStatuses[ct.id],
                         daemonConnected = daemonConnected,
@@ -182,7 +209,11 @@ fun OciPodGroupCard(
                         onTrim = { onTrimContainer(ct.id) },
                         onDelete = { onDeleteContainer(ct.id) },
                         onOpenPort = onOpenPort,
-                        containerColor = AegisColors.SurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("oci_card_${ct.id}")
+                            .clickable(onClick = { onOpenContainerDetail(ct.id) })
+                            .padding(AegisSpacing.lg),
                     )
                 }
             }
@@ -207,8 +238,52 @@ fun OciContainerCard(
     onDelete: () -> Unit,
     onOpenPort: (OciPortConfig) -> Unit,
     modifier: Modifier = Modifier,
-    containerColor: Color = AegisColors.Surface,
 ) {
+    AegisCard(
+        modifier = modifier.testTag("oci_card_${ct.id}"),
+        onClick = onDetails,
+    ) {
+        OciContainerContent(
+            ct = ct,
+            live = live,
+            daemonConnected = daemonConnected,
+            busy = busy,
+            onStart = onStart,
+            onRestart = onRestart,
+            onStop = onStop,
+            onShell = onShell,
+            onLogs = onLogs,
+            onDetails = onDetails,
+            onEdit = onEdit,
+            onTrim = onTrim,
+            onDelete = onDelete,
+            onOpenPort = onOpenPort,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+private fun OciContainerContent(
+    ct: OciContainerConfig,
+    live: LiveInstanceStatus?,
+    daemonConnected: Boolean,
+    busy: Boolean,
+    onStart: () -> Unit,
+    onRestart: () -> Unit,
+    onStop: () -> Unit,
+    onShell: () -> Unit,
+    onLogs: () -> Unit,
+    onDetails: () -> Unit,
+    onEdit: () -> Unit,
+    onTrim: () -> Unit,
+    onDelete: () -> Unit,
+    onOpenPort: (OciPortConfig) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
+    val haptics = LocalHapticFeedback.current
     val running = live != null && live.state == "Running"
     val crashLoop = live?.ociCrashLoop == true
     val backingOff = !running && !crashLoop && live != null && ct.restartPolicy != "no" && live.ociRestartCount > 0
@@ -220,76 +295,103 @@ fun OciContainerCard(
             title = stringResource(R.string.confirm_delete_ct_title),
             message = stringResource(R.string.confirm_delete_ct_body, ct.name),
             confirmLabel = stringResource(R.string.action_delete),
-            onConfirm = {
-                showDeleteConfirm = false
-                onDelete()
-            },
+            onConfirm = { showDeleteConfirm = false; onDelete() },
             onDismiss = { showDeleteConfirm = false },
             testTagPrefix = "delete_ct_${ct.id}",
         )
     }
 
-    AegisCard(
-        modifier = modifier.testTag("oci_card_${ct.id}"),
-        containerColor = containerColor,
-        onClick = onDetails,
-    ) {
+    val dotColor = when {
+        crashLoop -> semantic.statusDanger
+        running -> semantic.statusRunning
+        else -> cs.onSurfaceVariant
+    }
+    val btnShape = RoundedCornerShape(AegisRadius.control)
+    val tonalColors = ButtonDefaults.filledTonalButtonColors(
+        containerColor = cs.secondaryContainer,
+        contentColor = cs.onSecondaryContainer,
+    )
+
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SingleLineTitle(
-                text = ct.name,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("oci_card_title_${ct.id}"),
-                fontSize = 15.sp,
-            )
-            StatusPill(
-                text = when {
-                    crashLoop -> "Crash-Loop"
-                    running -> stringResource(R.string.status_running)
-                    live?.ociExitCode != null -> "Exit ${live.ociExitCode}"
-                    else -> stringResource(R.string.status_stopped)
-                },
-                color = when {
-                    crashLoop -> AegisColors.Red
-                    running -> AegisColors.Emerald
-                    else -> AegisColors.Muted
-                },
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = ct.imageRef,
-                modifier = Modifier.weight(1f),
-                color = AegisColors.Muted,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            live?.ociHealthStatus?.let { hst ->
-                val hcColor = when (hst) {
-                    "healthy" -> AegisColors.Emerald
-                    "unhealthy" -> AegisColors.Red
-                    else -> AegisColors.Amber
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                SingleLineTitle(
+                    text = ct.name,
+                    modifier = Modifier.testTag("oci_card_title_${ct.id}"),
+                    fontSize = 15.sp,
+                )
+                val healthLabel = when (live?.ociHealthStatus) {
+                    "healthy" -> " · ${stringResource(R.string.oci_health_healthy)}"
+                    "unhealthy" -> " · ${stringResource(R.string.oci_health_unhealthy)}"
+                    "starting" -> " · ${stringResource(R.string.oci_health_starting)}"
+                    else -> ""
                 }
-                StatusPill(text = hst.uppercase(), color = hcColor)
+                val exitLabel = if (!running && !crashLoop && live?.ociExitCode != null) {
+                    " · ${stringResource(R.string.oci_status_exit_code, live.ociExitCode)}"
+                } else ""
+                Text(
+                    text = ct.imageRef + healthLabel + exitLabel,
+                    color = if (crashLoop) cs.error else cs.onSurfaceVariant,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (crashLoop) {
+                StatusPill(stringResource(R.string.oci_status_crash_loop), semantic.statusDanger)
+            } else {
+                StatusDot(color = dotColor, hollow = !running, size = 7.dp)
+            }
+            Box {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.size(34.dp).testTag("oci_card_more_${ct.id}"),
+                ) {
+                    Icon(Icons.Rounded.MoreVert, stringResource(R.string.action_more), tint = cs.onSurfaceVariant)
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    containerColor = cs.surfaceContainerHigh,
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.oci_ct_details), color = cs.onSurface) },
+                        leadingIcon = { Icon(Icons.Rounded.Info, null, tint = cs.onSurfaceVariant) },
+                        onClick = { menuExpanded = false; onDetails() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.oci_ct_configure), color = cs.onSurface) },
+                        leadingIcon = { Icon(Icons.Rounded.Tune, null, tint = cs.onSurfaceVariant) },
+                        enabled = !busy,
+                        onClick = { menuExpanded = false; onEdit() },
+                    )
+                    if (running) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.oci_ct_trim), color = cs.onSurface) },
+                            leadingIcon = { Icon(Icons.Rounded.Settings, null, tint = cs.onSurfaceVariant) },
+                            enabled = !busy,
+                            onClick = { menuExpanded = false; onTrim() },
+                        )
+                    }
+                    DropdownMenuItem(
+                        modifier = Modifier.testTag("oci_card_delete_${ct.id}"),
+                        text = { Text(stringResource(R.string.action_delete), color = cs.error) },
+                        leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = cs.error) },
+                        enabled = !busy && !running,
+                        onClick = { menuExpanded = false; showDeleteConfirm = true },
+                    )
+                }
             }
         }
 
         if (ct.ports.isNotEmpty()) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 ct.ports.forEach { port ->
@@ -298,7 +400,8 @@ fun OciContainerCard(
                     val label = "$hostAddr:${port.hostPort}→${port.containerPort}" + if (!isTcp) "/udp" else ""
                     StatusPill(
                         text = label,
-                        color = if (port.bindLan) AegisColors.Amber else AegisColors.Cyan,
+                        color = if (port.bindLan) semantic.statusPaused else cs.onSurfaceVariant,
+                        showDot = port.bindLan,
                         onClick = if (isTcp) { { onOpenPort(port) } } else null,
                         modifier = Modifier.testTag("oci_port_${ct.id}_${port.hostPort}"),
                     )
@@ -308,239 +411,93 @@ fun OciContainerCard(
 
         if (live != null && live.state == "Running") {
             val memMb = live.memoryBytes / (1024 * 1024)
-            val lim = if (ct.memoryLimitMb > 0) "${ct.memoryLimitMb} MiB" else "Auto"
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                MetricChip("RAM", "$memMb / $lim", AegisColors.Cyan)
-                MetricChip("Tasks", live.taskCount.toString(), AegisColors.Emerald)
-            }
+            val lim = if (ct.memoryLimitMb > 0) "${ct.memoryLimitMb} MiB" else stringResource(R.string.oci_mem_auto)
+            Text(
+                text = stringResource(R.string.oci_ct_metrics, memMb, lim, live.taskCount),
+                style = MaterialTheme.typography.bodySmall.tabular(),
+                color = cs.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (!running) {
-                    Button(
-                        onClick = onStart,
-                        enabled = daemonConnected && !busy,
-                        modifier = Modifier.testTag("oci_card_start_${ct.id}"),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Emerald, contentColor = AegisColors.Bg),
-                    ) {
-                        Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(15.dp))
-                        Text(stringResource(R.string.linux_action_start), fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                    }
-                    if (backingOff) {
-                        OutlinedButton(onClick = onStop, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)) {
-                            Text(stringResource(R.string.oci_ct_cancel_restart), color = AegisColors.Amber, fontSize = 12.sp)
-                        }
-                    }
-                } else {
-                    OutlinedButton(
+            if (!running) {
+                Button(
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onStart()
+                    },
+                    enabled = daemonConnected && !busy,
+                    shape = btnShape,
+                    modifier = Modifier.testTag("oci_card_start_${ct.id}"),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text(stringResource(R.string.linux_action_start), fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                }
+                if (backingOff) {
+                    FilledTonalButton(
                         onClick = onStop,
-                        modifier = Modifier.testTag("oci_card_stop_${ct.id}"),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-                    ) {
-                        Icon(Icons.Rounded.Stop, null, tint = AegisColors.Red, modifier = Modifier.size(15.dp))
-                        Text(" " + stringResource(R.string.linux_action_stop), color = AegisColors.Red, fontSize = 12.sp)
-                    }
-                    OutlinedButton(
-                        onClick = onRestart,
-                        enabled = daemonConnected && !busy,
-                        modifier = Modifier.testTag("oci_card_restart_${ct.id}"),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-                    ) {
-                        Icon(Icons.Rounded.Refresh, null, tint = AegisColors.Amber, modifier = Modifier.size(15.dp))
-                        Text(" " + stringResource(R.string.oci_ct_restart), color = AegisColors.Amber, fontSize = 12.sp)
-                    }
-                    Button(
-                        onClick = onShell,
-                        modifier = Modifier.testTag("oci_card_shell_${ct.id}"),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Cyan, contentColor = AegisColors.Bg),
-                    ) {
-                        Icon(Icons.Rounded.Terminal, null, modifier = Modifier.size(14.dp))
-                        Text(" " + stringResource(R.string.oci_ct_shell), fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                    }
+                        shape = btnShape,
+                        colors = tonalColors,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) { Text(stringResource(R.string.oci_ct_cancel_restart), fontSize = 12.sp) }
                 }
-                OutlinedButton(
-                    onClick = onLogs,
-                    modifier = Modifier.testTag("oci_card_logs_${ct.id}"),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+            } else {
+                FilledTonalButton(
+                    onClick = onShell,
+                    shape = btnShape,
+                    colors = tonalColors,
+                    modifier = Modifier.testTag("oci_card_shell_${ct.id}"),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 ) {
-                    Icon(Icons.Rounded.Description, null, tint = AegisColors.Muted, modifier = Modifier.size(14.dp))
-                    Text(" " + stringResource(R.string.oci_ct_logs), fontSize = 12.sp)
+                    Icon(Icons.Rounded.Terminal, null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.oci_ct_shell), fontWeight = FontWeight.Medium, fontSize = 12.sp)
                 }
-            }
-
-            Box {
-                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.testTag("oci_card_more_${ct.id}")) {
-                    Icon(Icons.Rounded.MoreVert, stringResource(R.string.action_more), tint = AegisColors.Muted)
-                }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                    containerColor = AegisColors.SurfaceVariant,
+                FilledTonalButton(
+                    onClick = onRestart,
+                    enabled = daemonConnected && !busy,
+                    shape = btnShape,
+                    colors = tonalColors,
+                    modifier = Modifier.testTag("oci_card_restart_${ct.id}"),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.oci_ct_details), color = AegisColors.OnSurface) },
-                        leadingIcon = { Icon(Icons.Rounded.Info, null, tint = AegisColors.Cyan) },
-                        onClick = { menuExpanded = false; onDetails() },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.oci_ct_configure), color = AegisColors.OnSurface) },
-                        leadingIcon = { Icon(Icons.Rounded.Tune, null, tint = AegisColors.Cyan) },
-                        enabled = !busy,
-                        onClick = { menuExpanded = false; onEdit() },
-                    )
-                    if (running) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.oci_ct_trim), color = AegisColors.OnSurface) },
-                            leadingIcon = { Icon(Icons.Rounded.Settings, null, tint = AegisColors.Emerald) },
-                            enabled = !busy,
-                            onClick = { menuExpanded = false; onTrim() },
-                        )
-                    }
-                    DropdownMenuItem(
-                        modifier = Modifier.testTag("oci_card_delete_${ct.id}"),
-                        text = { Text(stringResource(R.string.action_delete), color = AegisColors.Red) },
-                        leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = AegisColors.Red) },
-                        enabled = !busy && !running,
-                        onClick = { menuExpanded = false; showDeleteConfirm = true },
-                    )
+                    Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.oci_ct_restart), fontSize = 12.sp)
+                }
+                FilledTonalButton(
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onStop()
+                    },
+                    shape = btnShape,
+                    colors = tonalColors,
+                    modifier = Modifier.testTag("oci_card_stop_${ct.id}"),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Icon(Icons.Rounded.Stop, null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text(stringResource(R.string.linux_action_stop), fontSize = 12.sp)
                 }
             }
-        }
-    }
-}
-
-@Composable
-fun OciImageCard(
-    image: OciImageRecord,
-    referencingCount: Int,
-    daemonConnected: Boolean,
-    busy: Boolean,
-    onRun: () -> Unit,
-    onDelete: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    var showDeleteConfirm by remember { mutableStateOf(false) }
-
-    if (showDeleteConfirm) {
-        val body = if (referencingCount > 0) {
-            stringResource(R.string.confirm_delete_image_refs_body, image.reference, referencingCount)
-        } else {
-            stringResource(R.string.confirm_delete_image_body, image.reference)
-        }
-        DangerConfirmDialog(
-            title = stringResource(R.string.confirm_delete_image_title),
-            message = body,
-            confirmLabel = stringResource(R.string.action_delete),
-            onConfirm = { showDeleteConfirm = false; onDelete() },
-            onDismiss = { showDeleteConfirm = false },
-            testTagPrefix = "delete_image_${image.id}",
-        )
-    }
-
-    AegisCard(modifier = modifier) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                SingleLineTitle(text = image.reference, fontSize = 14.sp)
-                val mb = String.format(Locale.US, "%.1f MB", image.totalBytes / (1024.0 * 1024.0))
-                Text(
-                    text = "linux/${image.arch} · ${image.layerDigests.size} layers · $mb",
-                    color = AegisColors.Muted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (referencingCount > 0) StatusPill("Used ($referencingCount)", AegisColors.Amber)
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                onClick = onRun,
-                enabled = daemonConnected && !busy,
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Cyan, contentColor = AegisColors.Bg),
-            ) { Text(stringResource(R.string.oci_ct_run), fontWeight = FontWeight.Bold, fontSize = 12.sp) }
-            OutlinedButton(
-                modifier = Modifier.testTag("image_delete_${image.id}"),
-                onClick = { showDeleteConfirm = true },
-                enabled = !busy,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
-            ) { Text(stringResource(R.string.action_delete), color = AegisColors.Red, fontSize = 12.sp) }
-        }
-    }
-}
-
-@Composable
-fun OciVolumeCard(
-    volume: OciVolumeConfig,
-    referencingNames: List<String>,
-    busy: Boolean,
-    onDelete: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val inUse = referencingNames.isNotEmpty()
-    var showDeleteConfirm by remember { mutableStateOf(false) }
-
-    if (showDeleteConfirm) {
-        DangerConfirmDialog(
-            title = stringResource(R.string.confirm_delete_volume_title),
-            message = stringResource(R.string.confirm_delete_volume_body, volume.name),
-            confirmLabel = stringResource(R.string.action_delete),
-            onConfirm = { showDeleteConfirm = false; onDelete() },
-            onDismiss = { showDeleteConfirm = false },
-            testTagPrefix = "delete_volume_${volume.name}",
-        )
-    }
-
-    AegisCard(modifier = modifier) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                SingleLineTitle(text = volume.name, fontSize = 14.sp)
-                Text(
-                    text = "${volume.sizeGb} GB persistent volume" +
-                        if (inUse) " · ${referencingNames.joinToString(", ")}" else "",
-                    color = AegisColors.Muted,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (inUse) StatusPill("In Use (${referencingNames.size})", AegisColors.Amber)
-            OutlinedButton(
-                modifier = Modifier.testTag("volume_delete_${volume.name}"),
-                onClick = { showDeleteConfirm = true },
-                enabled = !busy && !inUse,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            FilledTonalButton(
+                onClick = onLogs,
+                shape = btnShape,
+                colors = tonalColors,
+                modifier = Modifier.testTag("oci_card_logs_${ct.id}"),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
             ) {
-                Text(
-                    stringResource(R.string.action_delete),
-                    color = if (inUse) AegisColors.Muted else AegisColors.Red,
-                    fontSize = 12.sp,
-                )
+                Icon(Icons.Rounded.Description, null, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(stringResource(R.string.oci_ct_logs), fontSize = 12.sp)
             }
         }
     }

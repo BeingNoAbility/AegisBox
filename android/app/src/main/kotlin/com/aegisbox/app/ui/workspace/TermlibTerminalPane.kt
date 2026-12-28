@@ -28,6 +28,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -55,7 +56,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aegisbox.app.R
 import com.aegisbox.app.ui.AegisUiState
 import com.aegisbox.app.ui.AegisViewModel
-import com.aegisbox.app.ui.theme.AegisColors
+import com.aegisbox.app.ui.theme.AegisTheme
 import kotlinx.coroutines.flow.onSubscription
 import org.connectbot.terminal.Terminal
 import org.connectbot.terminal.TerminalEmulator
@@ -91,6 +92,8 @@ internal fun TermlibTerminalPane(
     state: AegisUiState,
     modifier: Modifier = Modifier,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
     val context = LocalContext.current
     val openSessions by vm.terminalSessions.collectAsStateWithLifecycle()
     val activeId = state.activePtyInstanceId
@@ -121,8 +124,8 @@ internal fun TermlibTerminalPane(
                 TerminalEmulatorFactory.create(
                     initialRows = lastRows,
                     initialCols = lastCols,
-                    defaultForeground = AegisColors.OnSurface,
-                    defaultBackground = AegisColors.TerminalBg,
+                    defaultForeground = semantic.terminalInk,
+                    defaultBackground = semantic.terminalCanvas,
                     onKeyboardInput = { rawBytes ->
                         val encoded = TerminalKeyEncoder.encodeInputBytes(rawBytes, modifiersRef.value)
                         modifiers = encoded.nextModifiers
@@ -201,7 +204,7 @@ internal fun TermlibTerminalPane(
                 Text(
                     modifier = Modifier.weight(1f),
                     text = stringResource(R.string.workspace_no_sessions),
-                    color = AegisColors.Muted,
+                    color = cs.onSurfaceVariant,
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -221,7 +224,7 @@ internal fun TermlibTerminalPane(
                                 Icon(
                                     imageVector = Icons.Rounded.Terminal,
                                     contentDescription = null,
-                                    tint = if (isOpen) AegisColors.Emerald else AegisColors.Muted,
+                                    tint = if (isOpen) semantic.statusRunning else cs.onSurfaceVariant,
                                     modifier = Modifier.size(14.dp),
                                 )
                             },
@@ -258,7 +261,7 @@ internal fun TermlibTerminalPane(
                 Icon(
                     Icons.Rounded.Keyboard,
                     contentDescription = stringResource(R.string.workspace_keyboard),
-                    tint = if (showSoftKeyboard) AegisColors.Cyan else AegisColors.Muted,
+                    tint = if (showSoftKeyboard) cs.primary else cs.onSurfaceVariant,
                     modifier = Modifier.size(18.dp),
                 )
             }
@@ -267,10 +270,10 @@ internal fun TermlibTerminalPane(
                     onClick = { vm.attachTerminal(activeId, lastCols, lastRows, forceReconnect = true) },
                     modifier = Modifier.size(32.dp),
                 ) {
-                    Icon(Icons.Rounded.Refresh, stringResource(R.string.action_reconnect), tint = AegisColors.Cyan, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.Refresh, stringResource(R.string.action_reconnect), tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
                 }
                 IconButton(onClick = { vm.closePty(activeId) }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Rounded.Close, stringResource(R.string.workspace_close_session), tint = AegisColors.Red, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.Close, stringResource(R.string.workspace_close_session), tint = cs.error, modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -280,8 +283,8 @@ internal fun TermlibTerminalPane(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .background(AegisColors.TerminalBg, RoundedCornerShape(10.dp))
-                .border(1.dp, AegisColors.Border, RoundedCornerShape(10.dp))
+                .background(semantic.terminalCanvas, RoundedCornerShape(10.dp))
+                .border(1.dp, cs.outlineVariant, RoundedCornerShape(10.dp))
                 .padding(4.dp),
         ) {
             when {
@@ -289,7 +292,7 @@ internal fun TermlibTerminalPane(
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
                             text = stringResource(R.string.workspace_no_sessions),
-                            color = AegisColors.Muted,
+                            color = cs.onSurfaceVariant,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 12.sp,
                         )
@@ -304,10 +307,10 @@ internal fun TermlibTerminalPane(
                             initialFontSize = fontSizeSp.sp,
                             minFontSize = MIN_TERM_FONT_SP.sp,
                             maxFontSize = MAX_TERM_FONT_SP.sp,
-                            backgroundColor = AegisColors.TerminalBg,
-                            foregroundColor = AegisColors.OnSurface,
-                            selectionBackgroundColor = AegisColors.Cyan.copy(alpha = 0.30f),
-                            selectionForegroundColor = AegisColors.OnSurface,
+                            backgroundColor = semantic.terminalCanvas,
+                            foregroundColor = semantic.terminalInk,
+                            selectionBackgroundColor = cs.primary.copy(alpha = 0.30f),
+                            selectionForegroundColor = semantic.terminalInk,
                             keyboardEnabled = true,
                             showSoftKeyboard = showSoftKeyboard,
                             focusRequester = focusRequester,
@@ -334,8 +337,8 @@ internal fun TermlibTerminalPane(
                             .verticalScroll(scroll),
                     ) {
                         Text(
-                            text = jvmFallbackText.ifBlank { "Terminal session #$activeId active" },
-                            color = AegisColors.OnSurface,
+                            text = jvmFallbackText.ifBlank { stringResource(R.string.workspace_terminal_session_active, activeId) },
+                            color = semantic.terminalInk,
                             fontFamily = FontFamily.Monospace,
                             fontSize = fontSizeSp.sp,
                         )
@@ -375,12 +378,13 @@ private fun ExtraKeyChip(
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     OutlinedButton(
         onClick = onClick,
         enabled = enabled,
         contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
         colors = if (active) {
-            ButtonDefaults.outlinedButtonColors(containerColor = AegisColors.Cyan.copy(alpha = 0.24f))
+            ButtonDefaults.outlinedButtonColors(containerColor = cs.primaryContainer)
         } else {
             ButtonDefaults.outlinedButtonColors()
         },
@@ -390,7 +394,7 @@ private fun ExtraKeyChip(
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
             fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-            color = if (active) AegisColors.Cyan else AegisColors.OnSurface,
+            color = if (active) cs.onPrimaryContainer else cs.onSurface,
         )
     }
 }

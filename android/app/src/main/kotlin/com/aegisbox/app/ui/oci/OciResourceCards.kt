@@ -1,0 +1,175 @@
+package com.aegisbox.app.ui.oci
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.aegisbox.app.R
+import com.aegisbox.app.core.OciImageRecord
+import com.aegisbox.app.core.OciVolumeConfig
+import com.aegisbox.app.ui.components.AegisCard
+import com.aegisbox.app.ui.components.DangerConfirmDialog
+import com.aegisbox.app.ui.components.SingleLineTitle
+import com.aegisbox.app.ui.components.StatusPill
+import com.aegisbox.app.ui.theme.AegisRadius
+import com.aegisbox.app.ui.theme.tabular
+import java.util.Locale
+
+@Composable
+fun OciImageCard(
+    image: OciImageRecord,
+    referencingCount: Int,
+    daemonConnected: Boolean,
+    busy: Boolean,
+    onRun: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    if (showDeleteConfirm) {
+        val body = if (referencingCount > 0) {
+            stringResource(R.string.confirm_delete_image_refs_body, image.reference, referencingCount)
+        } else {
+            stringResource(R.string.confirm_delete_image_body, image.reference)
+        }
+        DangerConfirmDialog(
+            title = stringResource(R.string.confirm_delete_image_title),
+            message = body,
+            confirmLabel = stringResource(R.string.action_delete),
+            onConfirm = { showDeleteConfirm = false; onDelete() },
+            onDismiss = { showDeleteConfirm = false },
+            testTagPrefix = "delete_image_${image.id}",
+        )
+    }
+
+    val btnShape = RoundedCornerShape(AegisRadius.control)
+    AegisCard(modifier = modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                SingleLineTitle(text = image.reference, fontSize = 14.sp)
+                val mb = String.format(Locale.US, "%.1f MB", image.totalBytes / (1024.0 * 1024.0))
+                Text(
+                    text = stringResource(R.string.oci_image_meta, image.arch, image.layerDigests.size, mb),
+                    style = MaterialTheme.typography.labelSmall.tabular(),
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (referencingCount > 0) {
+                StatusPill(
+                    text = stringResource(R.string.oci_image_used_badge, referencingCount),
+                    color = cs.onSurfaceVariant,
+                    showDot = false,
+                )
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = onRun,
+                enabled = daemonConnected && !busy,
+                shape = btnShape,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            ) { Text(stringResource(R.string.oci_ct_run), fontWeight = FontWeight.SemiBold, fontSize = 12.sp) }
+            OutlinedButton(
+                modifier = Modifier.testTag("image_delete_${image.id}"),
+                onClick = { showDeleteConfirm = true },
+                enabled = !busy,
+                shape = btnShape,
+                border = BorderStroke(1.dp, cs.error.copy(alpha = 0.4f)),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) { Text(stringResource(R.string.action_delete), color = cs.error, fontSize = 12.sp) }
+        }
+    }
+}
+
+@Composable
+fun OciVolumeCard(
+    volume: OciVolumeConfig,
+    referencingNames: List<String>,
+    busy: Boolean,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val inUse = referencingNames.isNotEmpty()
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    if (showDeleteConfirm) {
+        DangerConfirmDialog(
+            title = stringResource(R.string.confirm_delete_volume_title),
+            message = stringResource(R.string.confirm_delete_volume_body, volume.name),
+            confirmLabel = stringResource(R.string.action_delete),
+            onConfirm = { showDeleteConfirm = false; onDelete() },
+            onDismiss = { showDeleteConfirm = false },
+            testTagPrefix = "delete_volume_${volume.name}",
+        )
+    }
+
+    AegisCard(modifier = modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                SingleLineTitle(text = volume.name, fontSize = 14.sp)
+                Text(
+                    text = stringResource(R.string.oci_volume_size_meta, volume.sizeGb) +
+                        if (inUse) " · ${referencingNames.joinToString(", ")}" else "",
+                    style = MaterialTheme.typography.bodySmall.tabular(),
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (inUse) {
+                StatusPill(
+                    text = stringResource(R.string.oci_volume_in_use_badge, referencingNames.size),
+                    color = cs.onSurfaceVariant,
+                    showDot = false,
+                )
+            }
+            OutlinedButton(
+                modifier = Modifier.testTag("volume_delete_${volume.name}"),
+                onClick = { showDeleteConfirm = true },
+                enabled = !busy && !inUse,
+                shape = RoundedCornerShape(AegisRadius.control),
+                border = BorderStroke(1.dp, if (inUse) cs.outlineVariant else cs.error.copy(alpha = 0.4f)),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    stringResource(R.string.action_delete),
+                    color = if (inUse) cs.onSurfaceVariant else cs.error,
+                    fontSize = 12.sp,
+                )
+            }
+        }
+    }
+}

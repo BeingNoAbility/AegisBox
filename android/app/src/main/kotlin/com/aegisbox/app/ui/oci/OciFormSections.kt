@@ -1,5 +1,6 @@
 package com.aegisbox.app.ui.oci
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -13,7 +14,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -34,7 +37,8 @@ import com.aegisbox.app.core.OciVolumeConfig
 import com.aegisbox.app.core.OciVolumeMountConfig
 import com.aegisbox.app.ui.components.AegisCard
 import com.aegisbox.app.ui.components.SectionHeader
-import com.aegisbox.app.ui.theme.AegisColors
+import com.aegisbox.app.ui.theme.AegisRadius
+import com.aegisbox.app.ui.theme.AegisTheme
 import com.aegisbox.app.ui.theme.aegisTextFieldColors
 
 @Composable
@@ -44,21 +48,31 @@ internal fun OciPortsSection(
     onPortRowsChanged: (List<PortRowDraft>) -> Unit,
     onLanRiskAcknowledgedChanged: (Boolean) -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
     val hasLanPort = portRows.any { it.bindLan }
+    val btnShape = RoundedCornerShape(AegisRadius.control)
+    val tonalColors = ButtonDefaults.filledTonalButtonColors(
+        containerColor = cs.secondaryContainer,
+        contentColor = cs.onSecondaryContainer,
+    )
+
     AegisCard {
-        SectionHeader("Published Ports", portRows.size) {
-            OutlinedButton(
+        SectionHeader(stringResource(R.string.oci_section_ports), portRows.size) {
+            FilledTonalButton(
                 onClick = { onPortRowsChanged(portRows + PortRowDraft("18080", "80", "tcp", false)) },
+                shape = btnShape,
+                colors = tonalColors,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-            ) { Text("+ Port", color = AegisColors.Cyan, fontSize = 12.sp) }
+            ) { Text(stringResource(R.string.oci_form_add_port), fontSize = 12.sp) }
         }
         portRows.forEachIndexed { idx, pr ->
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AegisColors.TerminalBg, RoundedCornerShape(10.dp))
-                    .padding(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                    .background(cs.surfaceContainer, RoundedCornerShape(AegisRadius.control))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -66,7 +80,8 @@ internal fun OciPortsSection(
                         onValueChange = { v -> onPortRowsChanged(portRows.toMutableList().also { it[idx] = pr.copy(hostPort = v) }) },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
-                        label = { Text("Host Port", fontSize = 11.sp) },
+                        shape = btnShape,
+                        label = { Text(stringResource(R.string.oci_form_host_port), fontSize = 11.sp) },
                         colors = aegisTextFieldColors(),
                     )
                     OutlinedTextField(
@@ -74,7 +89,8 @@ internal fun OciPortsSection(
                         onValueChange = { v -> onPortRowsChanged(portRows.toMutableList().also { it[idx] = pr.copy(containerPort = v) }) },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
-                        label = { Text("Container Port", fontSize = 11.sp) },
+                        shape = btnShape,
+                        label = { Text(stringResource(R.string.oci_form_container_port), fontSize = 11.sp) },
                         colors = aegisTextFieldColors(),
                     )
                 }
@@ -84,8 +100,10 @@ internal fun OciPortsSection(
                             val nextProto = if (pr.protocol == "tcp") "udp" else "tcp"
                             onPortRowsChanged(portRows.toMutableList().also { it[idx] = pr.copy(protocol = nextProto) })
                         },
+                        shape = btnShape,
+                        border = BorderStroke(1.dp, cs.outline),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                    ) { Text(pr.protocol.uppercase(), color = AegisColors.Cyan, fontSize = 11.sp) }
+                    ) { Text(pr.protocol.uppercase(), color = cs.onSurface, fontSize = 11.sp) }
                     OutlinedButton(
                         modifier = Modifier.testTag("oci_form_port_lan_$idx"),
                         onClick = {
@@ -93,38 +111,39 @@ internal fun OciPortsSection(
                             if (nextLan) onLanRiskAcknowledgedChanged(false)
                             onPortRowsChanged(portRows.toMutableList().also { it[idx] = pr.copy(bindLan = nextLan) })
                         },
+                        shape = btnShape,
+                        border = BorderStroke(1.dp, if (pr.bindLan) semantic.statusPaused else cs.outline),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                     ) {
                         Text(
-                            if (pr.bindLan) "LAN 0.0.0.0 ⚠" else "127.0.0.1",
-                            color = if (pr.bindLan) AegisColors.Amber else AegisColors.Emerald,
+                            if (pr.bindLan) stringResource(R.string.oci_form_bind_lan) else "127.0.0.1",
+                            color = if (pr.bindLan) semantic.statusPaused else cs.onSurface,
                             fontSize = 11.sp,
                         )
                     }
                     OutlinedButton(
                         onClick = { onPortRowsChanged(portRows.filterIndexed { i, _ -> i != idx }) },
+                        shape = btnShape,
+                        border = BorderStroke(1.dp, cs.error.copy(alpha = 0.4f)),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                    ) { Text(stringResource(R.string.action_remove), color = AegisColors.Red, fontSize = 11.sp) }
+                    ) { Text(stringResource(R.string.action_remove), color = cs.error, fontSize = 11.sp) }
                 }
             }
         }
         if (hasLanPort) {
             Text(
                 stringResource(R.string.oci_form_lan_warning),
-                color = AegisColors.Amber,
-                fontSize = 12.sp,
+                style = MaterialTheme.typography.bodySmall,
+                color = semantic.statusPaused,
                 fontWeight = FontWeight.SemiBold,
             )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Checkbox(
                     modifier = Modifier.testTag("oci_form_lan_checkbox"),
                     checked = lanRiskAcknowledged,
                     onCheckedChange = onLanRiskAcknowledgedChanged,
                 )
-                Text(stringResource(R.string.oci_form_lan_checkbox), color = AegisColors.Amber, fontSize = 12.sp)
+                Text(stringResource(R.string.oci_form_lan_checkbox), style = MaterialTheme.typography.bodySmall, color = cs.onSurface)
             }
         }
     }
@@ -136,22 +155,31 @@ internal fun OciVolumesSection(
     volMounts: List<OciVolumeMountConfig>,
     onVolMountsChanged: (List<OciVolumeMountConfig>) -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val btnShape = RoundedCornerShape(AegisRadius.control)
+    val tonalColors = ButtonDefaults.filledTonalButtonColors(
+        containerColor = cs.secondaryContainer,
+        contentColor = cs.onSecondaryContainer,
+    )
+
     AegisCard {
-        SectionHeader("Named Volumes", volMounts.size) {
-            OutlinedButton(
+        SectionHeader(stringResource(R.string.oci_form_named_volumes), volMounts.size) {
+            FilledTonalButton(
                 onClick = {
                     val nextVol = volumes.firstOrNull { v -> volMounts.none { it.volumeName == v.name } } ?: volumes.first()
                     onVolMountsChanged(volMounts + OciVolumeMountConfig(nextVol.name, "/data", false))
                 },
+                shape = btnShape,
+                colors = tonalColors,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-            ) { Text("+ Volume", color = AegisColors.Amber, fontSize = 12.sp) }
+            ) { Text(stringResource(R.string.oci_form_add_volume), fontSize = 12.sp) }
         }
         volMounts.forEachIndexed { idx, vmItem ->
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AegisColors.TerminalBg, RoundedCornerShape(10.dp))
-                    .padding(8.dp),
+                    .background(cs.surfaceContainer, RoundedCornerShape(AegisRadius.control))
+                    .padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Row(
@@ -172,18 +200,21 @@ internal fun OciVolumesSection(
                         onValueChange = { t -> onVolMountsChanged(volMounts.toMutableList().also { it[idx] = vmItem.copy(targetPath = t) }) },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
-                        label = { Text("Mount Path", fontSize = 11.sp) },
+                        shape = btnShape,
+                        label = { Text(stringResource(R.string.oci_form_mount_path), fontSize = 11.sp) },
                         colors = aegisTextFieldColors(),
                     )
                     FilterChip(
                         selected = vmItem.readOnly,
                         onClick = { onVolMountsChanged(volMounts.toMutableList().also { it[idx] = vmItem.copy(readOnly = !vmItem.readOnly) }) },
-                        label = { Text(if (vmItem.readOnly) "RO" else "RW", fontSize = 11.sp) },
+                        label = { Text(stringResource(if (vmItem.readOnly) R.string.oci_form_mode_ro else R.string.oci_form_mode_rw), fontSize = 11.sp) },
                     )
                     OutlinedButton(
                         onClick = { onVolMountsChanged(volMounts.filterIndexed { i, _ -> i != idx }) },
+                        shape = btnShape,
+                        border = BorderStroke(1.dp, cs.error.copy(alpha = 0.4f)),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                    ) { Text("×", color = AegisColors.Red) }
+                    ) { Text("×", color = cs.error) }
                 }
             }
         }
@@ -201,32 +232,40 @@ internal fun OciEnvSecretsSection(
     onNewEnvValChanged: (String) -> Unit,
     onNewEnvSecretChanged: (Boolean) -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
+    val btnShape = RoundedCornerShape(AegisRadius.control)
+
     AegisCard {
-        SectionHeader("Environment & Encrypted Secrets", envRows.size)
+        SectionHeader(stringResource(R.string.oci_section_env), envRows.size)
         envRows.forEachIndexed { idx, er ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AegisColors.TerminalBg, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                    .background(cs.surfaceContainer, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = if (er.isSecret) "${er.key}=••••••••" else "${er.key}=${er.value.take(28)}",
                     modifier = Modifier.weight(1f),
-                    color = if (er.isSecret) AegisColors.Emerald else AegisColors.OnSurface,
+                    color = if (er.isSecret) semantic.statusRunning else cs.onSurface,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                 )
                 OutlinedButton(
                     onClick = { onEnvRowsChanged(envRows.toMutableList().also { it[idx] = er.copy(isSecret = !er.isSecret) }) },
+                    shape = btnShape,
+                    border = BorderStroke(1.dp, cs.outline),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                ) { Text(if (er.isSecret) "Secret" else "Plain", fontSize = 10.sp) }
+                ) { Text(stringResource(if (er.isSecret) R.string.oci_form_env_secret_tag else R.string.oci_form_env_plain_tag), color = cs.onSurface, fontSize = 10.sp) }
                 OutlinedButton(
                     onClick = { onEnvRowsChanged(envRows.filterIndexed { i, _ -> i != idx }) },
+                    shape = btnShape,
+                    border = BorderStroke(1.dp, cs.error.copy(alpha = 0.4f)),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                ) { Text("×", color = AegisColors.Red, fontSize = 11.sp) }
+                ) { Text("×", color = cs.error, fontSize = 11.sp) }
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -238,7 +277,8 @@ internal fun OciEnvSecretsSection(
                 },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
-                label = { Text("Key", fontSize = 11.sp) },
+                shape = btnShape,
+                label = { Text(stringResource(R.string.oci_form_env_key), fontSize = 11.sp) },
                 colors = aegisTextFieldColors(),
             )
             OutlinedTextField(
@@ -246,8 +286,9 @@ internal fun OciEnvSecretsSection(
                 onValueChange = onNewEnvValChanged,
                 modifier = Modifier.weight(1f),
                 singleLine = true,
+                shape = btnShape,
                 visualTransformation = if (newEnvSecret) PasswordVisualTransformation() else VisualTransformation.None,
-                label = { Text("Value", fontSize = 11.sp) },
+                label = { Text(stringResource(R.string.oci_form_env_val), fontSize = 11.sp) },
                 colors = aegisTextFieldColors(),
             )
         }
@@ -255,7 +296,7 @@ internal fun OciEnvSecretsSection(
             FilterChip(
                 selected = newEnvSecret,
                 onClick = { onNewEnvSecretChanged(!newEnvSecret) },
-                label = { Text(if (newEnvSecret) "Encrypted Secret" else "Plain Variable", fontSize = 11.sp) },
+                label = { Text(stringResource(if (newEnvSecret) R.string.oci_form_env_secret_chip else R.string.oci_form_env_plain_chip), fontSize = 11.sp) },
             )
             Button(
                 onClick = {
@@ -267,9 +308,9 @@ internal fun OciEnvSecretsSection(
                         onNewEnvSecretChanged(false)
                     }
                 },
+                shape = btnShape,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Cyan, contentColor = AegisColors.Bg),
-            ) { Text("+ Add", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
+            ) { Text(stringResource(R.string.oci_form_add_env), fontWeight = FontWeight.SemiBold, fontSize = 12.sp) }
         }
     }
 }

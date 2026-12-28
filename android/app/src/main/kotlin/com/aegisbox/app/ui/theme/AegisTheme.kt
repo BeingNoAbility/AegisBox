@@ -34,25 +34,6 @@ object AegisTheme {
         get() = LocalAegisSemanticColors.current
 }
 
-/**
- * Temporary Phase U1 compilation bridge for untouched Phase U2 screens.
- * Remapped to Calm Precision graphite/slate values; completely deleted in Phase U2.
- */
-object AegisColors {
-    val Bg = Color(0xFF101214)
-    val Surface = Color(0xFF181B1F)
-    val SurfaceVariant = Color(0xFF21252B)
-    val TerminalBg = Color(0xFF101215)
-    val Border = Color(0xFF2E343E)
-    val Cyan = Color(0xFF7FA7D6)
-    val Emerald = Color(0xFF4DB884)
-    val Amber = Color(0xFFD99E44)
-    val Red = Color(0xFFE06C6C)
-    val DangerSurface = Color(0xFF281B1D)
-    val OnSurface = Color(0xFFECEFF3)
-    val Muted = Color(0xFF8E96A3)
-}
-
 @Composable
 fun AegisBoxTheme(
     themeMode: AegisThemeMode = AegisThemeMode.SYSTEM,

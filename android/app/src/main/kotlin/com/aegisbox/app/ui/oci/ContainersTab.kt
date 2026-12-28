@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Storage
@@ -22,6 +24,8 @@ import androidx.compose.material.icons.rounded.ViewInAr
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -35,7 +39,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -50,7 +56,10 @@ import com.aegisbox.app.ui.AegisUiState
 import com.aegisbox.app.ui.components.AegisCard
 import com.aegisbox.app.ui.components.EmptyStateCard
 import com.aegisbox.app.ui.components.SectionHeader
-import com.aegisbox.app.ui.theme.AegisColors
+import com.aegisbox.app.ui.components.StatusDot
+import com.aegisbox.app.ui.theme.AegisRadius
+import com.aegisbox.app.ui.theme.AegisSpacing
+import com.aegisbox.app.ui.theme.AegisTheme
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -79,7 +88,10 @@ fun ContainersTab(
     onDeleteContainer: (Int) -> Unit,
     initialSegment: Int = 0,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     var segment by remember { mutableIntStateOf(initialSegment) }
     var showPullDialog by remember { mutableStateOf(false) }
     var showCreateVolDialog by remember { mutableStateOf(false) }
@@ -91,27 +103,20 @@ fun ContainersTab(
     if (showPullDialog) {
         PullOciImageDialog(
             onDismiss = { showPullDialog = false },
-            onPull = { ref ->
-                showPullDialog = false
-                onPullImage(ref)
-            },
+            onPull = { ref -> showPullDialog = false; onPullImage(ref) },
         )
     }
     if (showCreateVolDialog) {
         CreateVolumeDialog(
             onDismiss = { showCreateVolDialog = false },
-            onCreate = { name, sizeGb ->
-                showCreateVolDialog = false
-                onCreateVolume(name, sizeGb)
-            },
+            onCreate = { name, sizeGb -> showCreateVolDialog = false; onCreateVolume(name, sizeGb) },
         )
     }
 
     val openPortInBrowser: (OciPortConfig) -> Unit = { port ->
         if (port.protocol.equals("tcp", ignoreCase = true)) {
             runCatching {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("http://127.0.0.1:${port.hostPort}"))
-                context.startActivity(intent)
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("http://127.0.0.1:${port.hostPort}")))
             }
         }
     }
@@ -125,17 +130,20 @@ fun ContainersTab(
         val podSet = allPodIds.toSet()
         state.ociContainers.filter { it.podId.isNullOrBlank() || it.podId !in podSet }
     }
+    val btnShape = RoundedCornerShape(AegisRadius.control)
+    val tonalColors = ButtonDefaults.filledTonalButtonColors(
+        containerColor = cs.secondaryContainer,
+        contentColor = cs.onSecondaryContainer,
+    )
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = AegisSpacing.lg, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         SingleChoiceSegmentedButtonRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("oci_segment_row"),
+            modifier = Modifier.fillMaxWidth().testTag("oci_segment_row"),
         ) {
             val labels = listOf(
                 stringResource(R.string.oci_seg_containers),
@@ -146,8 +154,19 @@ fun ContainersTab(
                 SegmentedButton(
                     modifier = Modifier.testTag("oci_seg_$idx"),
                     selected = segment == idx,
-                    onClick = { segment = idx },
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        segment = idx
+                    },
                     shape = SegmentedButtonDefaults.itemShape(idx, labels.size),
+                    colors = SegmentedButtonDefaults.colors(
+                        activeContainerColor = cs.secondaryContainer,
+                        activeContentColor = cs.onSecondaryContainer,
+                        inactiveContainerColor = cs.surfaceContainerLow,
+                        inactiveContentColor = cs.onSurfaceVariant,
+                        activeBorderColor = cs.outlineVariant,
+                        inactiveBorderColor = cs.outlineVariant,
+                    ),
                 ) {
                     Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -155,50 +174,54 @@ fun ContainersTab(
         }
 
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Button(
+            FilledTonalButton(
                 onClick = onOpenCompose,
                 enabled = state.daemonConnected && !state.busy,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Cyan, contentColor = AegisColors.Bg),
-            ) {
-                Text(stringResource(R.string.oci_action_compose), fontWeight = FontWeight.Bold, fontSize = 12.sp)
-            }
-            OutlinedButton(
+                shape = btnShape,
+                colors = tonalColors,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            ) { Text(stringResource(R.string.oci_action_compose), fontWeight = FontWeight.Medium, fontSize = 12.sp) }
+            FilledTonalButton(
                 onClick = onOpenRegistries,
                 enabled = !state.busy,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Text(stringResource(R.string.oci_action_registries), color = AegisColors.OnSurface, fontSize = 12.sp)
-            }
+                shape = btnShape,
+                colors = tonalColors,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            ) { Text(stringResource(R.string.oci_action_registries), fontSize = 12.sp) }
             if (state.composeDeployInProgress) {
                 OutlinedButton(
                     onClick = onCancelComposeDeploy,
+                    shape = btnShape,
+                    border = BorderStroke(1.dp, cs.error.copy(alpha = 0.45f)),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Text(stringResource(R.string.oci_action_cancel_deploy), color = AegisColors.Red, fontSize = 12.sp)
-                }
+                ) { Text(stringResource(R.string.oci_action_cancel_deploy), color = cs.error, fontSize = 12.sp) }
             }
         }
 
         if (showProxyFallback) {
-            AegisCard(
-                containerColor = AegisColors.Amber.copy(alpha = 0.12f),
-                borderColor = AegisColors.Amber.copy(alpha = 0.45f),
-            ) {
-                Text(stringResource(R.string.oci_proxy_fallback_notice), color = AegisColors.Amber, fontSize = 12.sp)
+            AegisCard(containerColor = cs.surfaceContainer) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StatusDot(color = semantic.statusPaused, size = 6.dp)
+                    Text(
+                        stringResource(R.string.oci_proxy_fallback_notice),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
             }
         }
 
         LazyColumn(
             modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             when (segment) {
                 0 -> {
@@ -240,7 +263,7 @@ fun ContainersTab(
                         }
                         if (standaloneContainers.isNotEmpty() && allPodIds.isNotEmpty()) {
                             item(key = "hdr_standalone") {
-                                SectionHeader("Standalone Containers", standaloneContainers.size)
+                                SectionHeader(stringResource(R.string.oci_standalone_containers), standaloneContainers.size)
                             }
                         }
                         items(standaloneContainers, key = { "ct_${it.id}" }) { ct ->
@@ -272,16 +295,14 @@ fun ContainersTab(
                             Button(
                                 onClick = { showPullDialog = true },
                                 enabled = !state.busy,
-                                colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Emerald, contentColor = AegisColors.Bg),
-                            ) {
-                                Text(stringResource(R.string.oci_action_pull), fontWeight = FontWeight.Bold)
-                            }
-                            OutlinedButton(
+                                shape = btnShape,
+                            ) { Text(stringResource(R.string.oci_action_pull), fontWeight = FontWeight.SemiBold) }
+                            FilledTonalButton(
                                 onClick = { safArchivePicker.launch(arrayOf("*/*")) },
                                 enabled = !state.busy,
-                            ) {
-                                Text(stringResource(R.string.oci_action_import_archive), color = AegisColors.Cyan)
-                            }
+                                shape = btnShape,
+                                colors = tonalColors,
+                            ) { Text(stringResource(R.string.oci_action_import_archive)) }
                         }
                     }
                     if (state.ociImages.isEmpty()) {
@@ -313,10 +334,8 @@ fun ContainersTab(
                         Button(
                             onClick = { showCreateVolDialog = true },
                             enabled = state.daemonConnected && !state.busy,
-                            colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Emerald, contentColor = AegisColors.Bg),
-                        ) {
-                            Text(stringResource(R.string.oci_action_create_volume), fontWeight = FontWeight.Bold)
-                        }
+                            shape = btnShape,
+                        ) { Text(stringResource(R.string.oci_action_create_volume), fontWeight = FontWeight.SemiBold) }
                     }
                     if (state.ociVolumes.isEmpty()) {
                         item(key = "oci_empty_vol") {

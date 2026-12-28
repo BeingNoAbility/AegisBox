@@ -266,14 +266,14 @@ class OciArchiveImporter(
     fun importArchiveTar(
         input: InputStream,
         nameHint: String,
-        onProgress: (String) -> Unit,
+        onProgress: (ProgressEvent) -> Unit,
     ): OciImageRecord {
         if (vault.ociBlobsDir.usableSpace < OciRefAndSecurity.MIN_FREE_SPACE_BYTES) {
             throw IllegalStateException("Insufficient free space on /data for OCI archive import (< 512 MiB)")
         }
         val stageDir = File(vault.ociCacheRoot, "tmp_import_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
-            onProgress("Unpacking OCI / docker-save archive via SAF...")
+            onProgress(ProgressEvent.ImportingArchive(ProgressEvent.ArchiveStage.UNPACKING))
             val bis = BufferedInputStream(input, 65536)
             bis.mark(4)
             val b0 = bis.read()
@@ -297,7 +297,13 @@ class OciArchiveImporter(
                 )
             }
             vault.saveOrReplaceOciImage(record)
-            onProgress("Imported OCI archive '${record.reference}' (${record.layerDigests.size} layers)")
+            onProgress(
+                ProgressEvent.ImportingArchive(
+                    stage = ProgressEvent.ArchiveStage.COMPLETE,
+                    ref = record.reference,
+                    layerCount = record.layerDigests.size,
+                ),
+            )
             return record
         } finally {
             stageDir.deleteRecursively()
@@ -345,7 +351,7 @@ class OciArchiveImporter(
         stageDir: File,
         manifestFile: File,
         nameHint: String,
-        onProgress: (String) -> Unit,
+        onProgress: (ProgressEvent) -> Unit,
     ): OciImageRecord {
         if (manifestFile.length() > OciRefAndSecurity.MAX_JSON_RESPONSE_BYTES) {
             throw IllegalArgumentException("docker save manifest.json exceeds 4 MiB safety cap")
@@ -369,7 +375,7 @@ class OciArchiveImporter(
         val layerDigests = mutableListOf<String>()
         var totalBytes = cfgSize
         for ((i, relLayer) in layers.withIndex()) {
-            onProgress("Verifying docker-save layer ${i + 1}/${layers.size}...")
+            onProgress(ProgressEvent.VerifyingLayer(i + 1, layers.size))
             val lf = OciRefAndSecurity.safeResolveChild(stageDir, relLayer)
             val (dig, sz) = ingestFileAsBlob(lf, null, ingestedByCanon)
             layerDigests.add(dig)
@@ -397,7 +403,7 @@ class OciArchiveImporter(
         stageDir: File,
         indexFile: File,
         nameHint: String,
-        onProgress: (String) -> Unit,
+        onProgress: (ProgressEvent) -> Unit,
     ): OciImageRecord {
         if (indexFile.length() > OciRefAndSecurity.MAX_JSON_RESPONSE_BYTES) {
             throw IllegalArgumentException("oci-archive index.json exceeds 4 MiB safety cap")
@@ -473,7 +479,7 @@ class OciArchiveImporter(
         var totalBytes = cfgSize
         for ((i, el) in layersArr.withIndex()) {
             val lHex = OciRefAndSecurity.normalizeSha256(OciRefAndSecurity.optString(el.jsonObject, "digest"))
-            onProgress("Verifying oci-archive layer ${i + 1}/${layersArr.size}...")
+            onProgress(ProgressEvent.VerifyingLayer(i + 1, layersArr.size))
             val lf = OciRefAndSecurity.safeResolveChild(stageDir, "blobs/sha256/$lHex")
             val (dig, sz) = ingestFileAsBlob(lf, lHex, ingestedByCanon)
             layerDigests.add(dig)

@@ -3,6 +3,8 @@ package com.aegisbox.app.ui.linux
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,15 +17,18 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
@@ -40,18 +45,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.aegisbox.app.R
 import com.aegisbox.app.core.InstanceConfig
 import com.aegisbox.app.core.LiveInstanceStatus
-import com.aegisbox.app.ui.components.AegisCard
 import com.aegisbox.app.ui.components.DangerConfirmDialog
-import com.aegisbox.app.ui.components.MetricChip
-import com.aegisbox.app.ui.components.SectionHeader
+import com.aegisbox.app.ui.components.GroupedSettingsCard
+import com.aegisbox.app.ui.components.SettingsHairlineDivider
 import com.aegisbox.app.ui.components.SingleLineTitle
 import com.aegisbox.app.ui.components.StatusPill
-import com.aegisbox.app.ui.theme.AegisColors
+import com.aegisbox.app.ui.theme.AegisRadius
+import com.aegisbox.app.ui.theme.AegisSpacing
+import com.aegisbox.app.ui.theme.AegisTheme
+import com.aegisbox.app.ui.theme.tabular
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,6 +84,8 @@ fun InstanceDetailScreen(
     onExportBackup: (Uri) -> Unit,
     onDelete: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
     val running = live != null && live.state != "Stopped"
     var showOciCtlConfirm by remember { mutableStateOf(false) }
     var showRollbackConfirm by remember { mutableStateOf(false) }
@@ -97,11 +106,8 @@ fun InstanceDetailScreen(
             title = stringResource(R.string.detail_oci_cli_confirm_title),
             message = stringResource(R.string.detail_oci_cli_confirm_body, cfg.name),
             confirmLabel = stringResource(R.string.detail_oci_cli_confirm_btn),
-            accentColor = AegisColors.Amber,
-            onConfirm = {
-                showOciCtlConfirm = false
-                onToggleOciCtl()
-            },
+            accentColor = semantic.statusPaused,
+            onConfirm = { showOciCtlConfirm = false; onToggleOciCtl() },
             onDismiss = { showOciCtlConfirm = false },
             testTagPrefix = "confirm_oci_ctl",
         )
@@ -111,10 +117,7 @@ fun InstanceDetailScreen(
             title = stringResource(R.string.confirm_rollback_title),
             message = stringResource(R.string.confirm_rollback_body, cfg.name),
             confirmLabel = stringResource(R.string.detail_snapshot_rollback),
-            onConfirm = {
-                showRollbackConfirm = false
-                onRollbackCheckpoint()
-            },
+            onConfirm = { showRollbackConfirm = false; onRollbackCheckpoint() },
             onDismiss = { showRollbackConfirm = false },
             testTagPrefix = "confirm_rollback",
         )
@@ -124,11 +127,8 @@ fun InstanceDetailScreen(
             title = stringResource(R.string.confirm_commit_title),
             message = stringResource(R.string.confirm_commit_body, cfg.name),
             confirmLabel = stringResource(R.string.detail_snapshot_commit),
-            accentColor = AegisColors.Amber,
-            onConfirm = {
-                showCommitConfirm = false
-                onCommitCheckpoint()
-            },
+            accentColor = semantic.statusPaused,
+            onConfirm = { showCommitConfirm = false; onCommitCheckpoint() },
             onDismiss = { showCommitConfirm = false },
             testTagPrefix = "confirm_commit",
         )
@@ -138,39 +138,37 @@ fun InstanceDetailScreen(
             title = stringResource(R.string.confirm_delete_linux_title),
             message = stringResource(R.string.confirm_delete_linux_body, cfg.name),
             confirmLabel = stringResource(R.string.action_delete),
-            onConfirm = {
-                showDeleteConfirm = false
-                onDelete()
-            },
+            onConfirm = { showDeleteConfirm = false; onDelete() },
             onDismiss = { showDeleteConfirm = false },
             testTagPrefix = "confirm_delete_instance",
         )
     }
 
+    val btnShape = RoundedCornerShape(AegisRadius.control)
+    val tonalColors = ButtonDefaults.filledTonalButtonColors(
+        containerColor = cs.secondaryContainer,
+        contentColor = cs.onSecondaryContainer,
+    )
+
     Scaffold(
-        containerColor = AegisColors.Bg,
+        containerColor = cs.background,
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             TopAppBar(
                 title = { SingleLineTitle(cfg.name) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = stringResource(R.string.action_back),
-                            tint = AegisColors.OnSurface,
-                        )
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.action_back), tint = cs.onSurface)
                     }
                 },
                 actions = {
                     StatusPill(
-                        text = if (running) stringResource(R.string.status_running)
-                        else stringResource(R.string.status_stopped),
-                        color = if (running) AegisColors.Emerald else AegisColors.Muted,
+                        text = if (running) stringResource(R.string.status_running) else stringResource(R.string.status_stopped),
+                        color = if (running) semantic.statusRunning else cs.onSurfaceVariant,
                         modifier = Modifier.padding(end = 12.dp),
                     )
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = AegisColors.Surface),
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = cs.background),
             )
         },
     ) { innerPadding ->
@@ -179,85 +177,96 @@ fun InstanceDetailScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = AegisSpacing.lg, vertical = AegisSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(AegisSpacing.lg),
         ) {
-            AegisCard {
-                SectionHeader(stringResource(R.string.detail_section_runtime))
-                Text("${cfg.distro} · ${cfg.sizeGb} GB virtual disk", color = AegisColors.Muted, fontSize = 13.sp)
-                if (live != null && live.state != "Stopped") {
-                    val memMb = live.memoryBytes / (1024 * 1024)
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        MetricChip("RAM", "$memMb MiB", AegisColors.Cyan)
-                        MetricChip("Tasks", live.taskCount.toString(), AegisColors.Emerald)
-                        if (live.overlayActive) {
-                            MetricChip("Disk", stringResource(R.string.status_snapshot), AegisColors.Amber)
+            GroupedSettingsCard(title = stringResource(R.string.detail_section_runtime)) {
+                Column(
+                    modifier = Modifier.padding(AegisSpacing.lg),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.detail_disk_summary, cfg.distro, cfg.sizeGb),
+                        style = MaterialTheme.typography.bodyMedium.tabular(),
+                        color = cs.onSurface,
+                    )
+                    if (live != null && live.state != "Stopped") {
+                        val memMb = live.memoryBytes / (1024 * 1024)
+                        val gpuText = when (live.gpuModeActive) {
+                            "track1_adreno_turnip" -> stringResource(R.string.detail_gpu_turnip)
+                            "track2_virgl_venus" -> stringResource(R.string.detail_gpu_virgl)
+                            else -> stringResource(R.string.detail_gpu_software)
                         }
+                        val ckpt = if (live.overlayActive) " · ${stringResource(R.string.status_snapshot)}" else ""
+                        Text(
+                            text = stringResource(R.string.linux_card_metrics_tasks, memMb, live.taskCount, gpuText) + ckpt,
+                            style = MaterialTheme.typography.bodySmall.tabular(),
+                            color = cs.onSurfaceVariant,
+                        )
                     }
                 }
             }
 
-            AegisCard {
-                SectionHeader(stringResource(R.string.detail_section_config))
-                if (running) {
-                    Text(stringResource(R.string.detail_stop_to_edit), color = AegisColors.Amber, fontSize = 12.sp)
-                }
-
-                ChoiceChipSection(
-                    label = stringResource(R.string.detail_gpu_mode),
-                    options = listOf(
-                        "auto" to stringResource(R.string.detail_gpu_auto),
-                        "track1_adreno_turnip" to stringResource(R.string.detail_gpu_turnip),
-                        "track2_virgl_venus" to stringResource(R.string.detail_gpu_virgl),
-                        "track3_software" to stringResource(R.string.detail_gpu_software),
-                    ),
-                    selectedKey = cfg.gpuMode,
-                    enabled = !running && !busy,
-                    onSelect = onSetGpuMode,
-                )
-
-                ChoiceChipSection(
-                    label = stringResource(R.string.detail_driver_profile),
-                    options = listOf("" to stringResource(R.string.detail_driver_default)) +
-                        driverProfiles.map { it to it },
-                    selectedKey = cfg.driverProfile,
-                    enabled = !running && !busy,
-                    onSelect = onSetDriverProfile,
-                )
-
-                ChoiceChipSection(
-                    label = stringResource(R.string.detail_sudo_policy),
-                    options = listOf(
-                        "passwordless" to stringResource(R.string.detail_sudo_passwordless),
-                        "require_token" to stringResource(R.string.detail_sudo_token),
-                        "disabled" to stringResource(R.string.detail_sudo_disabled),
-                    ),
-                    selectedKey = cfg.sudoPolicy,
-                    enabled = !running && !busy,
-                    onSelect = onSetSudoPolicy,
-                )
-
-                if (cfg.sudoPolicy == "require_token") {
-                    OutlinedButton(onClick = onCopySudoToken) {
-                        Text(stringResource(R.string.detail_copy_sudo_token), color = AegisColors.Emerald)
+            GroupedSettingsCard(title = stringResource(R.string.detail_section_config)) {
+                Column(
+                    modifier = Modifier.padding(AegisSpacing.lg),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (running) {
+                        Text(
+                            stringResource(R.string.detail_stop_to_edit),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantic.statusPaused,
+                        )
                     }
+                    ChoiceChipSection(
+                        label = stringResource(R.string.detail_gpu_mode),
+                        options = listOf(
+                            "auto" to stringResource(R.string.detail_gpu_auto),
+                            "track1_adreno_turnip" to stringResource(R.string.detail_gpu_turnip),
+                            "track2_virgl_venus" to stringResource(R.string.detail_gpu_virgl),
+                            "track3_software" to stringResource(R.string.detail_gpu_software),
+                        ),
+                        selectedKey = cfg.gpuMode,
+                        enabled = !running && !busy,
+                        onSelect = onSetGpuMode,
+                    )
+                    ChoiceChipSection(
+                        label = stringResource(R.string.detail_driver_profile),
+                        options = listOf("" to stringResource(R.string.detail_driver_default)) + driverProfiles.map { it to it },
+                        selectedKey = cfg.driverProfile,
+                        enabled = !running && !busy,
+                        onSelect = onSetDriverProfile,
+                    )
+                    ChoiceChipSection(
+                        label = stringResource(R.string.detail_sudo_policy),
+                        options = listOf(
+                            "passwordless" to stringResource(R.string.detail_sudo_passwordless),
+                            "require_token" to stringResource(R.string.detail_sudo_token),
+                            "disabled" to stringResource(R.string.detail_sudo_disabled),
+                        ),
+                        selectedKey = cfg.sudoPolicy,
+                        enabled = !running && !busy,
+                        onSelect = onSetSudoPolicy,
+                    )
+                    if (cfg.sudoPolicy == "require_token") {
+                        FilledTonalButton(onClick = onCopySudoToken, shape = btnShape, colors = tonalColors) {
+                            Text(stringResource(R.string.detail_copy_sudo_token))
+                        }
+                    }
+                    ChoiceChipSection(
+                        label = stringResource(R.string.detail_power_profile),
+                        options = listOf(
+                            "balanced" to stringResource(R.string.detail_power_balanced),
+                            "performance" to stringResource(R.string.detail_power_performance),
+                            "server" to stringResource(R.string.detail_power_server),
+                        ),
+                        selectedKey = cfg.powerProfile,
+                        enabled = !busy,
+                        onSelect = onSetPowerProfile,
+                    )
                 }
-
-                ChoiceChipSection(
-                    label = stringResource(R.string.detail_power_profile),
-                    options = listOf(
-                        "balanced" to stringResource(R.string.detail_power_balanced),
-                        "performance" to stringResource(R.string.detail_power_performance),
-                        "server" to stringResource(R.string.detail_power_server),
-                    ),
-                    selectedKey = cfg.powerProfile,
-                    enabled = !busy,
-                    onSelect = onSetPowerProfile,
-                )
-
+                SettingsHairlineDivider()
                 ToggleRow(
                     title = stringResource(R.string.detail_autostart_title),
                     subtitle = stringResource(R.string.detail_autostart_subtitle),
@@ -265,7 +274,7 @@ fun InstanceDetailScreen(
                     enabled = !busy,
                     onCheckedChange = { onToggleAutoStart() },
                 )
-
+                SettingsHairlineDivider()
                 ToggleRow(
                     title = stringResource(R.string.detail_oci_cli_title),
                     subtitle = stringResource(R.string.detail_oci_cli_subtitle),
@@ -277,112 +286,114 @@ fun InstanceDetailScreen(
                 )
             }
 
-            AegisCard {
-                SectionHeader(stringResource(R.string.detail_section_snapshots))
-                Text(
-                    text = if (cfg.hasCheckpoint) stringResource(R.string.detail_snapshot_active_desc)
-                    else stringResource(R.string.detail_snapshot_idle_desc),
-                    color = AegisColors.Muted,
-                    fontSize = 12.sp,
-                )
-                if (!cfg.hasCheckpoint) {
-                    Button(
-                        onClick = onCreateCheckpoint,
-                        enabled = daemonConnected && !busy,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = AegisColors.Amber,
-                            contentColor = AegisColors.Bg,
-                        ),
-                    ) {
-                        Text(stringResource(R.string.detail_snapshot_create), fontWeight = FontWeight.Bold)
+            GroupedSettingsCard(title = stringResource(R.string.detail_section_snapshots)) {
+                Column(
+                    modifier = Modifier.padding(AegisSpacing.lg),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = if (cfg.hasCheckpoint) stringResource(R.string.detail_snapshot_active_desc)
+                        else stringResource(R.string.detail_snapshot_idle_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                    if (!cfg.hasCheckpoint) {
+                        FilledTonalButton(
+                            onClick = onCreateCheckpoint,
+                            enabled = daemonConnected && !busy,
+                            shape = btnShape,
+                            colors = tonalColors,
+                        ) {
+                            Text(stringResource(R.string.detail_snapshot_create), fontWeight = FontWeight.Medium)
+                        }
+                    } else {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f).testTag("detail_rollback_btn"),
+                                onClick = { showRollbackConfirm = true },
+                                enabled = daemonConnected && !busy,
+                                shape = btnShape,
+                                border = BorderStroke(1.dp, cs.error.copy(alpha = 0.45f)),
+                            ) {
+                                Text(
+                                    stringResource(R.string.detail_snapshot_rollback),
+                                    color = cs.error,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Button(
+                                modifier = Modifier.weight(1f).testTag("detail_commit_btn"),
+                                onClick = { showCommitConfirm = true },
+                                enabled = daemonConnected && !busy,
+                                shape = btnShape,
+                            ) {
+                                Text(
+                                    stringResource(R.string.detail_snapshot_commit),
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
-                } else {
+                }
+            }
+
+            GroupedSettingsCard(title = stringResource(R.string.detail_section_storage)) {
+                Column(
+                    modifier = Modifier.padding(AegisSpacing.lg),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(stringResource(R.string.detail_exchange_hint), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        OutlinedButton(
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("detail_rollback_btn"),
-                            onClick = { showRollbackConfirm = true },
-                            enabled = daemonConnected && !busy,
-                        ) {
-                            Text(
-                                stringResource(R.string.detail_snapshot_rollback),
-                                color = AegisColors.Red,
-                                maxLines = 1,
-                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                            )
-                        }
-                        Button(
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("detail_commit_btn"),
-                            onClick = { showCommitConfirm = true },
-                            enabled = daemonConnected && !busy,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = AegisColors.Emerald,
-                                contentColor = AegisColors.Bg,
-                            ),
-                        ) {
-                            Text(
-                                stringResource(R.string.detail_snapshot_commit),
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                            )
-                        }
+                        FilledTonalButton(
+                            onClick = { safExchangePicker.launch(arrayOf("*/*")) },
+                            enabled = running && !busy,
+                            shape = btnShape,
+                            colors = tonalColors,
+                        ) { Text(stringResource(R.string.linux_menu_send_file)) }
+                        FilledTonalButton(
+                            onClick = onTrim,
+                            enabled = running && !busy,
+                            shape = btnShape,
+                            colors = tonalColors,
+                        ) { Text(stringResource(R.string.detail_trim_btn)) }
+                        FilledTonalButton(
+                            onClick = { safExportPicker.launch("${cfg.name}.abox") },
+                            enabled = daemonConnected && !busy && !running && !cfg.hasCheckpoint,
+                            shape = btnShape,
+                            colors = tonalColors,
+                        ) { Text(stringResource(R.string.detail_export_btn)) }
+                    }
+                    if (cfg.hasCheckpoint) {
+                        Text(
+                            stringResource(R.string.detail_export_snapshot_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantic.statusPaused,
+                        )
                     }
                 }
             }
 
-            AegisCard {
-                SectionHeader(stringResource(R.string.detail_section_storage))
-                Text(stringResource(R.string.detail_exchange_hint), color = AegisColors.Muted, fontSize = 12.sp)
+            GroupedSettingsCard {
                 Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("detail_delete_btn")
+                        .clickable(enabled = !busy) { showDeleteConfirm = true }
+                        .padding(horizontal = AegisSpacing.lg, vertical = 15.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    OutlinedButton(
-                        onClick = { safExchangePicker.launch(arrayOf("*/*")) },
-                        enabled = running && !busy,
-                    ) {
-                        Text(stringResource(R.string.linux_menu_send_file), color = AegisColors.Cyan)
-                    }
-                    OutlinedButton(
-                        onClick = onTrim,
-                        enabled = running && !busy,
-                    ) {
-                        Text(stringResource(R.string.detail_trim_btn))
-                    }
-                    OutlinedButton(
-                        onClick = { safExportPicker.launch("${cfg.name}.abox") },
-                        enabled = daemonConnected && !busy && !running && !cfg.hasCheckpoint,
-                    ) {
-                        Text(stringResource(R.string.detail_export_btn), color = AegisColors.Emerald)
-                    }
-                }
-                if (cfg.hasCheckpoint) {
-                    Text(stringResource(R.string.detail_export_snapshot_hint), color = AegisColors.Amber, fontSize = 11.sp)
-                }
-            }
-
-            AegisCard(
-                containerColor = AegisColors.DangerSurface,
-                borderColor = AegisColors.Red.copy(alpha = 0.5f),
-            ) {
-                SectionHeader(stringResource(R.string.detail_danger_zone))
-                Button(
-                    modifier = Modifier.testTag("detail_delete_btn"),
-                    onClick = { showDeleteConfirm = true },
-                    enabled = !busy,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AegisColors.Red,
-                        contentColor = AegisColors.Bg,
-                    ),
-                ) {
-                    Text(stringResource(R.string.detail_delete_instance), fontWeight = FontWeight.Bold)
+                    Text(
+                        text = stringResource(R.string.detail_delete_instance),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = if (!busy) cs.error else cs.onSurfaceVariant,
+                    )
                 }
             }
             Spacer(Modifier.height(16.dp))
@@ -398,8 +409,9 @@ private fun ChoiceChipSection(
     enabled: Boolean,
     onSelect: (String) -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(label, color = AegisColors.Muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        Text(label, style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -409,7 +421,7 @@ private fun ChoiceChipSection(
                     selected = selectedKey == key,
                     onClick = { onSelect(key) },
                     enabled = enabled,
-                    label = { Text(title, fontSize = 12.sp) },
+                    label = { Text(title, style = MaterialTheme.typography.labelMedium) },
                 )
             }
         }
@@ -424,14 +436,15 @@ private fun ToggleRow(
     enabled: Boolean,
     onCheckedChange: (Boolean) -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = AegisSpacing.lg, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, color = AegisColors.OnSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-            Text(subtitle, color = AegisColors.Muted, fontSize = 12.sp)
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = cs.onSurface, fontWeight = FontWeight.Medium)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
     }

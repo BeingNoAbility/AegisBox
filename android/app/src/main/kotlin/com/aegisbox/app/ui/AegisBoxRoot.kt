@@ -18,8 +18,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.aegisbox.app.R
 import com.aegisbox.app.ui.components.HostOverviewSheet
 import com.aegisbox.app.ui.linux.InstanceDetailScreen
 import com.aegisbox.app.ui.linux.LinuxTab
@@ -78,8 +80,9 @@ fun AegisBoxRoot(
     }
 
     LaunchedEffect(state.statusEventId) {
-        if (state.statusEventId > 0L && state.statusBanner.isNotBlank()) {
-            snackbarHostState.showSnackbar(state.statusBanner)
+        val bannerText = state.statusBanner?.resolve(context).orEmpty()
+        if (state.statusEventId > 0L && bannerText.isNotBlank()) {
+            snackbarHostState.showSnackbar(bannerText)
         }
     }
 
@@ -254,7 +257,8 @@ fun AegisBoxRoot(
             }
 
             is AegisRoute.OciLogs -> {
-                val ctName = state.ociContainers.firstOrNull { it.id == active.id }?.name ?: "Container #${active.id}"
+                val ctName = state.ociContainers.firstOrNull { it.id == active.id }?.name
+                    ?: stringResource(R.string.oci_container_fallback_name, active.id)
                 OciLogsScreen(
                     containerId = active.id,
                     containerName = ctName,
@@ -355,6 +359,7 @@ fun AegisBoxRoot(
                         )
                         else -> SettingsTab(
                             state = state,
+                            onSetThemeMode = { vm.setThemeMode(it) },
                             onSetVpnProxyMode = { vm.setVpnProxyMode(it) },
                             onSetScreenOffFreezeDelay = { vm.setScreenOffFreezeDelay(it) },
                             onToggleBootAutoStart = { vm.toggleBootAutoStartGlobal() },

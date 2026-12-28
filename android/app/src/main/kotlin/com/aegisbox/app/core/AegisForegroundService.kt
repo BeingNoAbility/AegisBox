@@ -41,13 +41,14 @@ class AegisForegroundService : Service() {
 
         fun start(
             context: Context,
-            statusText: String = "AegisBox runtime active",
+            statusText: String? = null,
             hasFrozen: Boolean = false,
             hasRunning: Boolean = true,
         ) {
+            val resolved = statusText ?: context.getString(R.string.notif_runtime_active)
             val intent = Intent(context, AegisForegroundService::class.java).apply {
                 action = ACTION_UPDATE_STATUS
-                putExtra(EXTRA_STATUS_TEXT, statusText)
+                putExtra(EXTRA_STATUS_TEXT, resolved)
                 putExtra(EXTRA_HAS_FROZEN, hasFrozen)
                 putExtra(EXTRA_HAS_RUNNING, hasRunning)
             }
@@ -57,7 +58,7 @@ class AegisForegroundService : Service() {
         fun startForBootAutoStart(context: Context) {
             val intent = Intent(context, AegisForegroundService::class.java).apply {
                 action = ACTION_BOOT_AUTOSTART
-                putExtra(EXTRA_STATUS_TEXT, "Boot auto-start: launching opted-in containers...")
+                putExtra(EXTRA_STATUS_TEXT, context.getString(R.string.notif_boot_starting))
             }
             context.startForegroundService(intent)
         }
@@ -77,7 +78,7 @@ class AegisForegroundService : Service() {
     private var pendingScreenOffTask: ScheduledFuture<*>? = null
 
     @Volatile
-    private var lastStatusText: String = "Background service ready"
+    private var lastStatusText: String = ""
 
     @Volatile
     private var hasFrozenInstances: Boolean = false
@@ -149,7 +150,8 @@ class AegisForegroundService : Service() {
             }
         }
 
-        val text = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: lastStatusText
+        val text = intent?.getStringExtra(EXTRA_STATUS_TEXT)
+            ?: lastStatusText.ifBlank { getString(R.string.notif_ready) }
         if (intent?.hasExtra(EXTRA_HAS_FROZEN) == true) {
             hasFrozenInstances = intent.getBooleanExtra(EXTRA_HAS_FROZEN, false)
         }
@@ -208,7 +210,7 @@ class AegisForegroundService : Service() {
                 }
                 if (frozenCount > 0 && isScreenOff.get()) {
                     hasFrozenInstances = true
-                    updateNotification("Power Save: paused $frozenCount host(s)")
+                    updateNotification(getString(R.string.notif_power_save_paused, frozenCount))
                     AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
                 }
             }
@@ -234,7 +236,7 @@ class AegisForegroundService : Service() {
             if (thawed > 0) {
                 hasFrozenInstances = false
                 hasRunningInstances = true
-                updateNotification("Resumed $thawed host(s)")
+                updateNotification(getString(R.string.notif_resumed_count, thawed))
                 AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
             }
         }
@@ -254,7 +256,7 @@ class AegisForegroundService : Service() {
             }
             hasFrozenInstances = count > 0 || hasFrozenInstances
             hasRunningInstances = false
-            updateNotification("Paused $count running host(s)")
+            updateNotification(getString(R.string.notif_paused_count, count))
             AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
         }
     }
@@ -274,7 +276,7 @@ class AegisForegroundService : Service() {
             }
             hasFrozenInstances = false
             if (count > 0) hasRunningInstances = true
-            updateNotification("Resumed $count paused host(s)")
+            updateNotification(getString(R.string.notif_resumed_count, count))
             AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
         }
     }
@@ -301,7 +303,7 @@ class AegisForegroundService : Service() {
             }
             hasFrozenInstances = false
             hasRunningInstances = false
-            updateNotification("Stopped $count active instance(s)")
+            updateNotification(getString(R.string.notif_stopped_count, count))
             AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
         }
     }
@@ -329,7 +331,7 @@ class AegisForegroundService : Service() {
             waited++
         }
         if (!AegisRuntimeHolder.daemon.isConnected) {
-            updateNotification("Boot auto-start failed: aegisd unavailable")
+            updateNotification(getString(R.string.notif_boot_failed))
             return
         }
         val proxyUrl = if (proxy.isAndroidVpnActive() || android.os.Build.VERSION.SDK_INT >= 35) {
@@ -407,10 +409,11 @@ class AegisForegroundService : Service() {
                 runCatching { AegisRuntimeHolder.daemon.stopPod(pid) }
             }
         }
-        val totalTargets = targets.size + ociTargets.size
-        hasRunningInstances = started > 0
+        val totalTargets: Int = targets.size + ociTargets.size
+        val startedCount: Int = started
+        hasRunningInstances = startedCount > 0
         hasFrozenInstances = false
-        updateNotification("Boot auto-start: $started/$totalTargets online")
+        updateNotification(getString(R.string.notif_boot_done, startedCount, totalTargets))
         AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
         // ONLY confirm boot health after 15s if at least one healthy (non-crash-looping, 0 restarts) target remains alive!
         if (started > 0) {
@@ -442,10 +445,10 @@ class AegisForegroundService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "AegisBox Linux Host",
+            getString(R.string.notif_channel_name),
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Shows running AegisBox container status, local DNS bridge & quick controls"
+            description = getString(R.string.notif_channel_desc)
         }
         nm.createNotificationChannel(channel)
     }
@@ -467,19 +470,19 @@ class AegisForegroundService : Service() {
         )
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_aegis)
-            .setContentTitle("AegisBox")
+            .setContentTitle(getString(R.string.app_name))
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(pi)
         if (hasFrozenInstances) {
-            builder.addAction(0, "Resume", serviceActionPi(ACTION_THAW_ALL, 12))
+            builder.addAction(0, getString(R.string.notif_action_resume), serviceActionPi(ACTION_THAW_ALL, 12))
             if (hasRunningInstances) {
-                builder.addAction(0, "Freeze", serviceActionPi(ACTION_FREEZE_ALL, 11))
+                builder.addAction(0, getString(R.string.notif_action_freeze), serviceActionPi(ACTION_FREEZE_ALL, 11))
             }
         } else {
-            builder.addAction(0, "Freeze", serviceActionPi(ACTION_FREEZE_ALL, 11))
+            builder.addAction(0, getString(R.string.notif_action_freeze), serviceActionPi(ACTION_FREEZE_ALL, 11))
         }
-        builder.addAction(0, "Stop All", serviceActionPi(ACTION_STOP_ALL, 13))
+        builder.addAction(0, getString(R.string.notif_action_stop_all), serviceActionPi(ACTION_STOP_ALL, 13))
         return builder.build()
     }
 }

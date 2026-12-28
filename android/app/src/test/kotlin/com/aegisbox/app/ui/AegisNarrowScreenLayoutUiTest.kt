@@ -36,6 +36,7 @@ import com.aegisbox.app.ui.oci.ContainersTab
 import com.aegisbox.app.ui.oci.OciContainerCard
 import com.aegisbox.app.ui.settings.SettingsTab
 import com.aegisbox.app.ui.theme.AegisBoxTheme
+import com.aegisbox.app.ui.theme.AegisThemeMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -50,13 +51,16 @@ class AegisNarrowScreenLayoutUiTest {
     @get:Rule
     val rule = createComposeRule()
 
-    private fun setNarrowContent(content: @Composable () -> Unit) {
+    private fun setNarrowContent(
+        themeMode: AegisThemeMode = AegisThemeMode.DARK,
+        content: @Composable () -> Unit,
+    ) {
         rule.setContent {
             DeviceConfigurationOverride(
                 DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 640.dp)) then
                     DeviceConfigurationOverride.FontScale(1.3f),
             ) {
-                AegisBoxTheme {
+                AegisBoxTheme(themeMode = themeMode) {
                     Box(modifier = Modifier.fillMaxSize().testTag("narrow_viewport")) {
                         content()
                     }
@@ -295,8 +299,75 @@ class AegisNarrowScreenLayoutUiTest {
                 onTracelessUninstall = {},
             )
         }
+        rule.onNodeWithText("Appearance").assertIsDisplayed()
         rule.onNodeWithText("Network & Proxy").assertIsDisplayed()
         rule.onNodeWithText("Power & Boot").assertIsDisplayed()
+    }
+
+    @Test
+    fun lightModeRendersMainScaffoldLinuxCardOciCardAndSettingsCleanlyAt360dp() {
+        val activeView = mutableStateOf(0)
+        val linuxCfg = InstanceConfig(id = 1, name = "ubuntu-workstation-production-01", distro = "Ubuntu 24.04", sizeGb = 16, hasCheckpoint = true)
+        val linuxLive = LiveInstanceStatus(
+            id = 1, name = linuxCfg.name, state = "Running", laneAUid = 60001, securityTier = "L2",
+            leaderPid = 1001, taskCount = 8, memoryBytes = 192L * 1024 * 1024, gpuModeActive = "track1_adreno_turnip",
+        )
+        val ociCfg = OciContainerConfig(
+            id = 101, name = "postgres-primary-cluster-node-01", imageRef = "postgres:16-alpine",
+            sizeGb = 4, ociUidBase = 200_008_000, ports = listOf(OciPortConfig(15432, 5432, "tcp", false)),
+        )
+        val ociLive = LiveInstanceStatus(
+            id = 101, name = ociCfg.name, state = "Running", laneAUid = 200_008_000, securityTier = "L2",
+            leaderPid = 2002, taskCount = 5, memoryBytes = 96L * 1024 * 1024, isOci = true, ociHealthStatus = "healthy",
+        )
+        var themeSwitches = 0
+
+        setNarrowContent(themeMode = AegisThemeMode.LIGHT) {
+            AegisMainScaffold(
+                selectedTab = activeView.value,
+                daemonConnected = true,
+                busy = false,
+                onSelectTab = {},
+                onConnect = {},
+                onOpenHostOverview = {},
+            ) {
+                when (activeView.value) {
+                    0 -> LinuxInstanceCard(
+                        cfg = linuxCfg, live = linuxLive, daemonConnected = true, busy = false,
+                        onStart = {}, onStop = {}, onDesktop = {}, onTerminal = {},
+                        onOpenDetails = {}, onSendFile = {}, onToggleFreeze = {}, onDelete = {},
+                    )
+                    1 -> OciContainerCard(
+                        ct = ociCfg, live = ociLive, daemonConnected = true, busy = false,
+                        onStart = {}, onRestart = {}, onStop = {}, onShell = {}, onLogs = {},
+                        onDetails = {}, onEdit = {}, onTrim = {}, onDelete = {}, onOpenPort = {},
+                    )
+                    else -> SettingsTab(
+                        state = AegisUiState(daemonConnected = true, themeMode = AegisThemeMode.LIGHT),
+                        onSetThemeMode = { themeSwitches++ },
+                        onSetVpnProxyMode = {}, onSetScreenOffFreezeDelay = {}, onToggleBootAutoStart = {},
+                        onResetBootBreaker = {}, onImportDriver = {}, onDeleteDriver = {},
+                        onOpenRegistries = {}, onOpenDiagnostics = {}, onTracelessUninstall = {},
+                    )
+                }
+            }
+        }
+
+        val rootBounds = rule.onNodeWithTag("narrow_viewport").getUnclippedBoundsInRoot()
+        assertSingleLineText("linux_card_title_1")
+        assertTrue(rule.onNodeWithTag("linux_card_more_1").assertIsDisplayed().getUnclippedBoundsInRoot().right <= rootBounds.right + 1.dp)
+
+        rule.runOnIdle { activeView.value = 1 }
+        rule.waitForIdle()
+        assertSingleLineText("oci_card_title_101")
+        assertTrue(rule.onNodeWithTag("oci_card_more_101").assertIsDisplayed().getUnclippedBoundsInRoot().right <= rootBounds.right + 1.dp)
+
+        rule.runOnIdle { activeView.value = 3 }
+        rule.waitForIdle()
+        rule.onNodeWithText("Appearance").assertIsDisplayed()
+        rule.onNodeWithText("Network & Proxy").assertIsDisplayed()
+        rule.onNodeWithTag("settings_theme_dark").assertIsDisplayed().performClick()
+        assertEquals(1, themeSwitches)
     }
 
     @Test
@@ -314,7 +385,7 @@ class AegisNarrowScreenLayoutUiTest {
                         daemonConnected = true,
                         busy = true,
                         busyProgress = 0.42f,
-                        busyLabel = "Downloading Ubuntu 24.04: 42%",
+                        busyLabel = UiText.Dynamic("Downloading Ubuntu 24.04: 42%"),
                         canCancelBusy = true,
                         snackbarHostState = snackbar,
                         onSelectTab = {},
@@ -349,7 +420,7 @@ class AegisNarrowScreenLayoutUiTest {
                     selectedTab = 2,
                     daemonConnected = true,
                     busy = true,
-                    busyLabel = "Connecting display...",
+                    busyLabel = UiText.Dynamic("Connecting display..."),
                     snackbarHostState = null,
                     onSelectTab = {},
                     onConnect = {},

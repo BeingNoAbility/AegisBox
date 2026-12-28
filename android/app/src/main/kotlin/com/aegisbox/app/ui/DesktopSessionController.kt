@@ -5,6 +5,7 @@ import android.content.Context
 import android.hardware.display.DisplayManager
 import android.view.Display
 import android.view.Surface
+import com.aegisbox.app.R
 import com.aegisbox.app.core.DaemonGateway
 import com.aegisbox.app.core.DisplaySessionCallback
 import com.aegisbox.app.core.ExternalDisplayManager
@@ -108,7 +109,7 @@ class DesktopSessionController(
                             externalMonitors = mons,
                             activeExternalDisplayId = null,
                             touchpadMode = false,
-                            desktopStatus = "External display disconnected — returned to device screen.",
+                            desktopStatus = UiText.Res(R.string.desktop_status_ext_disconnected),
                         )
                     }
                 } else {
@@ -204,7 +205,7 @@ class DesktopSessionController(
             it.copy(
                 desktopInstanceId = instId,
                 desktopStatus = if (alreadyRunning) it.desktopStatus
-                else "Starting X11 desktop session & connecting display...",
+                else UiText.Res(R.string.desktop_status_starting),
             )
         }
         if (!alreadyRunning && daemon.isConnected) {
@@ -272,18 +273,14 @@ class DesktopSessionController(
                 desktopInstanceId = instId,
                 desktopWidth = targetW,
                 desktopHeight = targetH,
-                desktopStatus = "Allocating 3x AHardwareBuffer ($targetW x $targetH) & launching aegis-presenter...",
+                desktopStatus = UiText.Res(R.string.desktop_status_allocating, targetW, targetH),
             )
         }
 
         val cb = object : DisplaySessionCallback {
             override fun onGpuStatus(trackId: Int, hasDmabuf: Boolean, gpuName: String) {
                 presenterReconnectAttempts = 0
-                val label = when (trackId) {
-                    1 -> "Adreno Turnip"
-                    2 -> "Vulkan GPU"
-                    else -> "Software"
-                }
+                val label = UiMessageMapper.gpuTrackLabel(trackId)
                 if (trackId == 3 && !allowCpuFallback) {
                     val surf = activeSurface
                     if (surf != null && surf.isValid) {
@@ -311,7 +308,7 @@ class DesktopSessionController(
                         desktopFullscreen = if (shouldAutoFs) true else it.desktopFullscreen,
                         gpuTrackLabel = label,
                         gpuName = gpuName,
-                        desktopStatus = "$label · $gpuName (${targetW}x${targetH})",
+                        desktopStatus = UiText.Res(R.string.desktop_status_connected, label, gpuName, targetW, targetH),
                     )
                 }
             }
@@ -332,9 +329,9 @@ class DesktopSessionController(
                         desktopConnected = false,
                         desktopFps = 0,
                         desktopStatus = if (message == "PRESENTER_DISCONNECTED") {
-                            "Presenter disconnected — attempting auto-reconnect..."
+                            UiText.Res(R.string.desktop_status_reconnecting)
                         } else {
-                            "Display error: $message"
+                            UiText.Res(R.string.desktop_status_error, message)
                         },
                     )
                 }
@@ -375,7 +372,7 @@ class DesktopSessionController(
             cb,
         )
         if (handle == 0L) {
-            updateDesktop { it.copy(desktopStatus = "Failed to create ASurfaceControl + AHB swapchain") }
+            updateDesktop { it.copy(desktopStatus = UiText.Res(R.string.desktop_status_swapchain_failed)) }
             return
         }
         displayHandle = handle
@@ -387,7 +384,7 @@ class DesktopSessionController(
             daemon.launchPresenter(instId, sockPath, targetW, targetH, token, testPattern, hz)
         } catch (e: Exception) {
             detachDesktopSurfaceLocked(resetFullscreen = false)
-            updateDesktop { it.copy(desktopStatus = "Presenter launch failed: ${e.message}") }
+            updateDesktop { it.copy(desktopStatus = UiText.Res(R.string.desktop_status_presenter_failed, e.message.orEmpty())) }
         }
     }
 
@@ -600,7 +597,7 @@ class DesktopSessionController(
             updateDesktop {
                 it.copy(
                     x11Booting = true,
-                    desktopStatus = "Installing/starting real X11 desktop (Xlorie + openbox + xterm)...",
+                    desktopStatus = UiText.Res(R.string.desktop_status_x11_booting),
                 )
             }
             try {
@@ -609,7 +606,11 @@ class DesktopSessionController(
                     updateDesktop {
                         it.copy(
                             x11Booting = false,
-                            desktopStatus = "X11 install failed (rc=${ins.exitCode}): ${(ins.stderr + ins.stdout).take(140)}",
+                            desktopStatus = UiText.Res(
+                                R.string.desktop_status_x11_install_failed,
+                                ins.exitCode,
+                                (ins.stderr + ins.stdout).take(140),
+                            ),
                         )
                     }
                     return@launch
@@ -619,28 +620,40 @@ class DesktopSessionController(
                     it.copy(
                         x11Booting = false,
                         desktopStatus = if (res.stdout.contains("X11_DESKTOP_LAUNCHED")) {
-                            "Live Xlorie Desktop (${st.desktopWidth}x${st.desktopHeight} @ ${it.displayRefreshHz}Hz · ${it.gpuTrackLabel})"
+                            UiText.Res(
+                                R.string.desktop_status_live,
+                                st.desktopWidth,
+                                st.desktopHeight,
+                                it.displayRefreshHz,
+                                it.gpuTrackLabel,
+                            )
                         } else {
-                            "X11 launch output: ${(res.stdout + res.stderr).take(120)}"
+                            UiText.Res(R.string.desktop_status_x11_output, (res.stdout + res.stderr).take(120))
                         },
                     )
                 }
             } catch (e: Exception) {
-                updateDesktop { it.copy(x11Booting = false, desktopStatus = "X11 launch error: ${e.message}") }
+                updateDesktop {
+                    it.copy(x11Booting = false, desktopStatus = UiText.Res(R.string.desktop_status_x11_error, e.message.orEmpty()))
+                }
             }
         }
     }
 
     fun launch3dGpuDemo(instId: Int) {
         scope.launch(Dispatchers.IO) {
-            updateDesktop { it.copy(x11Booting = true, desktopStatus = "Bootstrapping Mesa 3D GPU drivers & glxgears...") }
+            updateDesktop { it.copy(x11Booting = true, desktopStatus = UiText.Res(R.string.desktop_status_gpu_demo_boot)) }
             try {
                 val ins = daemon.execCommand(instId, true, listOf("/bin/sh", "-c", GuestScripts.install3dGpuDemoScript()))
                 if (ins.exitCode != 0) {
                     updateDesktop {
                         it.copy(
                             x11Booting = false,
-                            desktopStatus = "Mesa 3D install failed (rc=${ins.exitCode}): ${(ins.stderr + ins.stdout).take(120)}",
+                            desktopStatus = UiText.Res(
+                                R.string.desktop_status_gpu_demo_install_failed,
+                                ins.exitCode,
+                                (ins.stderr + ins.stdout).take(120),
+                            ),
                         )
                     }
                     return@launch
@@ -651,9 +664,11 @@ class DesktopSessionController(
                     ?.trim()
                     ?.take(140)
                     ?: (res.stdout + res.stderr).take(120)
-                updateDesktop { it.copy(x11Booting = false, desktopStatus = "3D GPU: $glLine") }
+                updateDesktop { it.copy(x11Booting = false, desktopStatus = UiText.Res(R.string.desktop_status_gpu_demo_result, glLine)) }
             } catch (e: Exception) {
-                updateDesktop { it.copy(x11Booting = false, desktopStatus = "3D GPU error: ${e.message}") }
+                updateDesktop {
+                    it.copy(x11Booting = false, desktopStatus = UiText.Res(R.string.desktop_status_gpu_demo_error, e.message.orEmpty()))
+                }
             }
         }
     }
@@ -689,7 +704,7 @@ class DesktopSessionController(
                         activeExternalDisplayId = displayId,
                         desktopFullscreen = false,
                         touchpadMode = true,
-                        desktopStatus = "Projecting to External DP Monitor #$displayId (phone screen = trackpad)",
+                        desktopStatus = UiText.Res(R.string.desktop_status_ext_projecting, displayId),
                     )
                 }
             }
@@ -741,11 +756,11 @@ class DesktopSessionController(
                 updateDesktop {
                     it.copy(
                         audioBytesPlayed = played,
-                        desktopStatus = "AAudio bridge verified: $played PCM bytes streamed from container!",
+                        desktopStatus = UiText.Res(R.string.desktop_status_audio_ok, played),
                     )
                 }
             } catch (e: Exception) {
-                updateDesktop { it.copy(desktopStatus = "Audio test error: ${e.message}") }
+                updateDesktop { it.copy(desktopStatus = UiText.Res(R.string.desktop_status_audio_error, e.message.orEmpty())) }
             }
         }
     }

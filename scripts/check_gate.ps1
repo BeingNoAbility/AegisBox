@@ -107,7 +107,27 @@ try {
             }
         }
     }
-    Write-Host "  Manifest & static red-line checks completed (failures so far: $($failures.Count))."
+
+    # Design-system static gate: zero legacy AegisColors.* and zero raw Color(0x...) outside ui/theme/ & ANSI-16
+    $kotlinMainFiles = Get-ChildItem -Recurse (Join-Path $RepoRoot "android\app\src\main\kotlin") -Include *.kt
+    $legacyColorHits = Select-String -Path $kotlinMainFiles -Pattern '\bAegisColors\.' | Where-Object {
+        $_.Line.Trim() -notmatch '^(//|/\*|\*)'
+    }
+    foreach ($h in $legacyColorHits) {
+        $rel = $h.Path.Replace($RepoRoot + '\', '')
+        $failures.Add("Design-system violation (legacy AegisColors.) in ${rel}:$($h.LineNumber): $($h.Line.Trim())")
+    }
+    $nonThemeKotlinFiles = $kotlinMainFiles | Where-Object {
+        $_.FullName -notmatch '\\ui\\theme\\' -and $_.Name -ne 'TermlibTerminalPane.kt'
+    }
+    $rawColorHits = Select-String -Path $nonThemeKotlinFiles -Pattern '\bColor\(0x' | Where-Object {
+        $_.Line.Trim() -notmatch '^(//|/\*|\*)'
+    }
+    foreach ($h in $rawColorHits) {
+        $rel = $h.Path.Replace($RepoRoot + '\', '')
+        $failures.Add("Design-system violation (raw Color(0x...) outside ui/theme) in ${rel}:$($h.LineNumber): $($h.Line.Trim())")
+    }
+    Write-Host "  Manifest, design-system & static red-line checks completed (failures so far: $($failures.Count))."
 
     # 5. Per-File LOC Soft & Hard Limits
     Step-Header "5/5 Per-File LOC Gate (ALL categories ALWAYS ENFORCED repo-wide)"

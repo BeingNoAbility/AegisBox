@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -31,6 +32,7 @@ fun WorkspaceTab(
     state: AegisUiState,
     onSelectMode: (Int) -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     val desktop by vm.desktopState.collectAsStateWithLifecycle()
     val immersiveDesktop = state.workspaceMode == 1 && desktop.desktopFullscreen
 
@@ -60,6 +62,14 @@ fun WorkspaceTab(
                         selected = state.workspaceMode == idx,
                         onClick = { onSelectMode(idx) },
                         shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
+                        colors = SegmentedButtonDefaults.colors(
+                            activeContainerColor = cs.secondaryContainer,
+                            activeContentColor = cs.onSecondaryContainer,
+                            inactiveContainerColor = cs.surfaceContainerLow,
+                            inactiveContentColor = cs.onSurfaceVariant,
+                            activeBorderColor = cs.outlineVariant,
+                            inactiveBorderColor = cs.outlineVariant,
+                        ),
                     ) {
                         Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }

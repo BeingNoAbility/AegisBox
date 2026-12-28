@@ -3,6 +3,7 @@ package com.aegisbox.app.ui.oci
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -24,8 +26,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -50,7 +54,9 @@ import com.aegisbox.app.R
 import com.aegisbox.app.core.OciComposeParser
 import com.aegisbox.app.ui.components.AegisCard
 import com.aegisbox.app.ui.components.SingleLineTitle
-import com.aegisbox.app.ui.theme.AegisColors
+import com.aegisbox.app.ui.theme.AegisRadius
+import com.aegisbox.app.ui.theme.AegisSpacing
+import com.aegisbox.app.ui.theme.AegisTheme
 import com.aegisbox.app.ui.theme.aegisTextFieldColors
 
 private val SAMPLE_WEB_REDIS = """
@@ -98,57 +104,58 @@ fun ComposeEditorScreen(
     onDeploy: (String) -> Unit,
     onCancelDeploy: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
     var yamlText by remember(initialYaml) { mutableStateOf(initialYaml.ifBlank { SAMPLE_NGINX_HEALTH }) }
     val previewResult = remember(yamlText) { runCatching { OciComposeParser.parse(yamlText) } }
     val hasLanWarnings = previewResult.getOrNull()?.warnings?.isNotEmpty() == true
     var lanRiskAcknowledged by remember(yamlText) { mutableStateOf(false) }
 
     val yamlPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            onReadYamlUri(uri) { loaded -> yamlText = loaded }
-        }
+        if (uri != null) onReadYamlUri(uri) { loaded -> yamlText = loaded }
     }
+    val btnShape = RoundedCornerShape(AegisRadius.control)
+    val tonalColors = ButtonDefaults.filledTonalButtonColors(
+        containerColor = cs.secondaryContainer,
+        contentColor = cs.onSecondaryContainer,
+    )
 
     Scaffold(
-        containerColor = AegisColors.Bg,
+        containerColor = cs.background,
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             TopAppBar(
                 title = { SingleLineTitle(stringResource(R.string.oci_compose_title)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.action_back), tint = AegisColors.OnSurface)
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.action_back), tint = cs.onSurface)
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = AegisColors.Surface),
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = cs.background),
             )
         },
         bottomBar = {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AegisColors.Surface)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .background(cs.surfaceContainerLow)
+                    .padding(horizontal = AegisSpacing.lg, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (deployInProgress) {
                     OutlinedButton(
                         modifier = Modifier.fillMaxWidth(),
                         onClick = onCancelDeploy,
-                    ) {
-                        Text(stringResource(R.string.oci_action_cancel_deploy), color = AegisColors.Red, fontWeight = FontWeight.Bold)
-                    }
+                        shape = btnShape,
+                        border = BorderStroke(1.dp, cs.error.copy(alpha = 0.45f)),
+                    ) { Text(stringResource(R.string.oci_action_cancel_deploy), color = cs.error, fontWeight = FontWeight.SemiBold) }
                 } else {
                     Button(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("compose_deploy_btn"),
+                        modifier = Modifier.fillMaxWidth().testTag("compose_deploy_btn"),
                         enabled = daemonConnected && previewResult.isSuccess && (!hasLanWarnings || lanRiskAcknowledged),
+                        shape = btnShape,
                         onClick = { if (previewResult.isSuccess) onDeploy(yamlText) },
-                        colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Emerald, contentColor = AegisColors.Bg),
-                    ) {
-                        Text(stringResource(R.string.oci_compose_deploy), fontWeight = FontWeight.Bold)
-                    }
+                    ) { Text(stringResource(R.string.oci_compose_deploy), fontWeight = FontWeight.SemiBold) }
                 }
             }
         },
@@ -159,31 +166,31 @@ fun ComposeEditorScreen(
                 .padding(innerPadding)
                 .imePadding()
                 .verticalScroll(rememberScrollState())
-                .padding(14.dp),
+                .padding(horizontal = AegisSpacing.lg, vertical = AegisSpacing.md),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                OutlinedButton(
+                FilledTonalButton(
                     onClick = { yamlPicker.launch(arrayOf("*/*")) },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text(stringResource(R.string.oci_compose_load_yaml), color = AegisColors.Cyan, fontSize = 12.sp)
-                }
-                OutlinedButton(
+                    shape = btnShape,
+                    colors = tonalColors,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) { Text(stringResource(R.string.oci_compose_load_yaml), fontSize = 12.sp) }
+                FilledTonalButton(
                     onClick = { yamlText = SAMPLE_NGINX_HEALTH },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text("Nginx + Healthcheck", color = AegisColors.Emerald, fontSize = 12.sp)
-                }
-                OutlinedButton(
+                    shape = btnShape,
+                    colors = tonalColors,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) { Text(stringResource(R.string.oci_compose_sample_nginx), fontSize = 12.sp) }
+                FilledTonalButton(
                     onClick = { yamlText = SAMPLE_WEB_REDIS },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text("Web + Redis Pod", color = AegisColors.Emerald, fontSize = 12.sp)
-                }
+                    shape = btnShape,
+                    colors = tonalColors,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) { Text(stringResource(R.string.oci_compose_sample_web_redis), fontSize = 12.sp) }
             }
 
             OutlinedTextField(
@@ -193,12 +200,13 @@ fun ComposeEditorScreen(
                     .fillMaxWidth()
                     .heightIn(min = 280.dp)
                     .testTag("compose_yaml_input"),
+                shape = btnShape,
                 label = { Text("compose.yaml") },
                 textStyle = TextStyle(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
-                    color = AegisColors.OnSurface,
+                    color = cs.onSurface,
                 ),
                 colors = aegisTextFieldColors(),
             )
@@ -206,39 +214,28 @@ fun ComposeEditorScreen(
             AegisCard {
                 previewResult.onSuccess { stack ->
                     val secretCount = stack.services.sumOf { it.secretEnv.size }
-                    Text(
-                        text = "Ready: '${stack.stackName}' · ${stack.services.size} service(s): " +
-                            stack.services.joinToString(" → ") { it.serviceName } +
-                            (if (stack.declaredVolumes.isNotEmpty()) " · Volumes: ${stack.declaredVolumes.joinToString(",")}" else "") +
-                            (if (secretCount > 0) " · Encrypted secrets: $secretCount" else ""),
-                        color = AegisColors.Emerald,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                    )
+                    val servicesList = stack.services.joinToString(" → ") { it.serviceName }
+                    val summary = stringResource(R.string.oci_compose_ready_summary, stack.stackName, stack.services.size, servicesList) +
+                        (if (stack.declaredVolumes.isNotEmpty()) stringResource(R.string.oci_compose_ready_volumes, stack.declaredVolumes.joinToString(",")) else "") +
+                        (if (secretCount > 0) stringResource(R.string.oci_compose_ready_secrets, secretCount) else "")
+                    Text(text = summary, color = semantic.statusRunning, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                     stack.warnings.forEach { w ->
-                        Text("⚠ $w", color = AegisColors.Amber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text(w, style = MaterialTheme.typography.bodySmall, color = semantic.statusPaused, fontWeight = FontWeight.SemiBold)
                     }
                     if (stack.warnings.isNotEmpty()) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Checkbox(
                                 modifier = Modifier.testTag("compose_lan_checkbox"),
                                 checked = lanRiskAcknowledged,
                                 onCheckedChange = { lanRiskAcknowledged = it },
                             )
-                            Text(
-                                stringResource(R.string.oci_form_lan_checkbox),
-                                color = AegisColors.Amber,
-                                fontSize = 12.sp,
-                            )
+                            Text(stringResource(R.string.oci_form_lan_checkbox), style = MaterialTheme.typography.bodySmall, color = cs.onSurface)
                         }
                     }
                 }.onFailure { err ->
                     Text(
-                        "Validation error: ${err.message}",
-                        color = AegisColors.Red,
+                        stringResource(R.string.oci_compose_validation_err, err.message.orEmpty()),
+                        color = cs.error,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp,
                     )

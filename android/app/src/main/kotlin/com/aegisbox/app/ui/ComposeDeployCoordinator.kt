@@ -5,6 +5,7 @@ import com.aegisbox.app.core.OciComposeParser
 import com.aegisbox.app.core.OciImageRecord
 import com.aegisbox.app.core.OciPodRecord
 import com.aegisbox.app.core.OciRefAndSecurity
+import com.aegisbox.app.core.ProgressEvent
 import com.aegisbox.app.core.SecretVault
 import com.aegisbox.app.core.VaultStore
 import kotlinx.coroutines.NonCancellable
@@ -34,7 +35,7 @@ class ComposeDeployCoordinator(
     private val daemon: DaemonGateway,
     private val vault: VaultStore,
     private val secrets: SecretVault,
-    private val imagePuller: suspend (imageRef: String, onProgress: (String) -> Unit) -> OciImageRecord,
+    private val imagePuller: suspend (imageRef: String, onProgress: (ProgressEvent) -> Unit) -> OciImageRecord,
     private val dnsPortProvider: () -> Int,
     private val proxyUrlProvider: () -> String?,
     private val netRelayProvider: () -> Pair<String, String>?,
@@ -42,14 +43,14 @@ class ComposeDeployCoordinator(
 ) {
     suspend fun deploy(
         yamlText: String,
-        onProgress: (String) -> Unit = {},
+        onProgress: (ProgressEvent) -> Unit = {},
     ): ComposeDeployOutcome {
         val createdContainerIds = mutableListOf<Int>()
         val createdVolumes = mutableListOf<String>()
         var podCreatedId: String? = null
 
         try {
-            onProgress("Validating compose.yaml...")
+            onProgress(ProgressEvent.ValidatingCompose)
             val stack = OciComposeParser.parse(yamlText)
 
             // Fail-Closed: refuse silently overwriting an existing Pod
@@ -72,8 +73,10 @@ class ComposeDeployCoordinator(
                 val img = if (existingImg != null) {
                     existingImg
                 } else {
-                    onProgress("Compose: pulling '${svc.image}'...")
-                    val pulled = imagePuller(svc.image) { p -> onProgress("Compose (${svc.serviceName}): $p") }
+                    onProgress(ProgressEvent.ComposePullingImage(svc.serviceName, svc.image))
+                    val pulled = imagePuller(svc.image) { p ->
+                        onProgress(ProgressEvent.ComposePullingImage(svc.serviceName, svc.image, p))
+                    }
                     cachedByRef[pulled.reference] = pulled
                     pulled
                 }
@@ -101,7 +104,7 @@ class ComposeDeployCoordinator(
             for (volName in stack.declaredVolumes) {
                 coroutineContext.ensureActive()
                 if (volName !in existingVols) {
-                    onProgress("Creating Named Volume '$volName'...")
+                    onProgress(ProgressEvent.CreatingVolume(volName))
                     val vol = vault.allocateNamedVolume(volName, 1)
                     createdVolumes.add(vol.name)
                     daemon.formatVolume(vol.name, vol.imagePath)
@@ -113,7 +116,7 @@ class ComposeDeployCoordinator(
             val relay = netRelayProvider()
             val proxyUrl = proxyUrlProvider()
             val dnsPort = dnsPortProvider()
-            onProgress("Creating Pod '${stack.podId}' (shared CLONE_NEWNET + Pod DNS + tun0)...")
+            onProgress(ProgressEvent.CreatingPod(stack.podId))
             daemon.createPod(
                 podId = stack.podId,
                 name = stack.stackName,
@@ -126,7 +129,8 @@ class ComposeDeployCoordinator(
 
             // 5. Provision & start each service in topological order (honoring service_healthy!)
             val startedBySvc = HashMap<String, Int>()
-            for (svc in stack.services) {
+            val totalSvcs = stack.services.size
+            for ((svcIndex, svc) in stack.services.withIndex()) {
                 coroutineContext.ensureActive()
                 for (dep in svc.dependsOn) {
                     if (dep.requireHealthy) {
@@ -139,7 +143,7 @@ class ComposeDeployCoordinator(
                         } else {
                             60
                         }
-                        onProgress("Waiting for '${dep.serviceName}' (#$depId) HEALTHCHECK == healthy (max ${maxWaitSecs}s)...")
+                        onProgress(ProgressEvent.WaitingServiceHealthy(dep.serviceName, maxWaitSecs))
                         var healthy = false
                         for (tick in 0 until maxWaitSecs) {
                             coroutineContext.ensureActive()
@@ -195,7 +199,7 @@ class ComposeDeployCoordinator(
                 if (svc.secretEnv.isNotEmpty()) {
                     secrets.setContainerSecrets(cfg.id, svc.secretEnv)
                 }
-                onProgress("Compose '${svc.serviceName}': formatting & applying ${img.layerDigests.size} layers...")
+                onProgress(ProgressEvent.DeployingService(svc.serviceName, svcIndex + 1, totalSvcs, starting = false))
                 daemon.formatExt4(cfg.imagePath, cfg.name)
                 val layerPairs = img.layerDigests.map { dig ->
                     val bf = vault.ociBlobFile(dig)
@@ -204,7 +208,7 @@ class ComposeDeployCoordinator(
                 }
                 daemon.applyOciLayers(cfg.imagePath, layerPairs, cfg.id, cfg.ociUidBase)
 
-                onProgress("Compose: starting '${svc.serviceName}' inside Pod '${stack.podId}'...")
+                onProgress(ProgressEvent.DeployingService(svc.serviceName, svcIndex + 1, totalSvcs, starting = true))
                 val resolvedEnv = secrets.resolveContainerEnv(cfg)
                 daemon.startOciContainer(
                     cfg = cfg,

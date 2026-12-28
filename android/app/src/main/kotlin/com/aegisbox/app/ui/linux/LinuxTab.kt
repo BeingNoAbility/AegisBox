@@ -9,13 +9,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Computer
@@ -33,10 +36,11 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
@@ -47,12 +51,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.aegisbox.app.R
 import com.aegisbox.app.core.InstanceConfig
 import com.aegisbox.app.core.LiveInstanceStatus
@@ -60,10 +65,12 @@ import com.aegisbox.app.ui.AegisUiState
 import com.aegisbox.app.ui.components.AegisCard
 import com.aegisbox.app.ui.components.DangerConfirmDialog
 import com.aegisbox.app.ui.components.EmptyStateCard
-import com.aegisbox.app.ui.components.MetricChip
 import com.aegisbox.app.ui.components.SingleLineTitle
-import com.aegisbox.app.ui.components.StatusPill
-import com.aegisbox.app.ui.theme.AegisColors
+import com.aegisbox.app.ui.components.StatusDot
+import com.aegisbox.app.ui.theme.AegisRadius
+import com.aegisbox.app.ui.theme.AegisSpacing
+import com.aegisbox.app.ui.theme.AegisTheme
+import com.aegisbox.app.ui.theme.tabular
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -83,6 +90,8 @@ fun LinuxTab(
     onToggleFreeze: (Int, Boolean) -> Unit,
     onDelete: (Int) -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val haptics = LocalHapticFeedback.current
     var showCreateSheet by remember { mutableStateOf(false) }
     var pendingTarName by remember { mutableStateOf("custom-linux") }
     var pendingTarSizeGb by remember { mutableIntStateOf(8) }
@@ -129,8 +138,8 @@ fun LinuxTab(
         ) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 84.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(start = AegisSpacing.lg, end = AegisSpacing.lg, top = AegisSpacing.md, bottom = 88.dp),
+                verticalArrangement = Arrangement.spacedBy(AegisSpacing.md),
             ) {
                 if (state.configs.isEmpty()) {
                     item(key = "linux_empty") {
@@ -170,13 +179,16 @@ fun LinuxTab(
         }
 
         FloatingActionButton(
-            onClick = { showCreateSheet = true },
+            onClick = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                showCreateSheet = true
+            },
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(16.dp)
+                .padding(AegisSpacing.lg)
                 .testTag("linux_fab_add"),
-            containerColor = AegisColors.Emerald,
-            contentColor = AegisColors.Bg,
+            containerColor = cs.primary,
+            contentColor = cs.onPrimary,
         ) {
             Icon(Icons.Rounded.Add, contentDescription = stringResource(R.string.linux_fab_desc))
         }
@@ -199,6 +211,9 @@ fun LinuxInstanceCard(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
+    val haptics = LocalHapticFeedback.current
     val running = live != null && live.state != "Stopped"
     val frozen = live?.state == "Frozen"
     var menuExpanded by remember { mutableStateOf(false) }
@@ -218,6 +233,13 @@ fun LinuxInstanceCard(
         )
     }
 
+    val dotColor = when {
+        frozen -> semantic.statusPaused
+        running -> semantic.statusRunning
+        else -> cs.onSurfaceVariant
+    }
+    val checkpointSuffix = if (cfg.hasCheckpoint) " · ${stringResource(R.string.status_snapshot)}" else ""
+
     AegisCard(
         modifier = modifier.testTag("linux_card_${cfg.id}"),
         onClick = onOpenDetails,
@@ -230,27 +252,58 @@ fun LinuxInstanceCard(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 SingleLineTitle(text = cfg.name, modifier = Modifier.testTag("linux_card_title_${cfg.id}"))
                 Text(
-                    text = "${cfg.distro} · ${cfg.sizeGb} GB",
-                    color = AegisColors.Muted,
-                    fontSize = 12.sp,
+                    text = "${cfg.distro} · ${cfg.sizeGb} GB$checkpointSuffix",
+                    style = MaterialTheme.typography.bodySmall.tabular(),
+                    color = cs.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (cfg.hasCheckpoint) StatusPill(stringResource(R.string.status_snapshot), AegisColors.Amber)
-                StatusPill(
-                    text = when {
-                        frozen -> stringResource(R.string.status_frozen)
-                        running -> stringResource(R.string.status_running)
-                        else -> stringResource(R.string.status_stopped)
-                    },
-                    color = when {
-                        frozen -> AegisColors.Amber
-                        running -> AegisColors.Emerald
-                        else -> AegisColors.Muted
-                    },
-                )
+            StatusDot(color = dotColor, hollow = !running && !frozen, size = 7.dp)
+            Box {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.size(36.dp).testTag("linux_card_more_${cfg.id}"),
+                ) {
+                    Icon(Icons.Rounded.MoreVert, stringResource(R.string.action_more), tint = cs.onSurfaceVariant)
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    containerColor = cs.surfaceContainerHigh,
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.linux_menu_details), color = cs.onSurface) },
+                        leadingIcon = { Icon(Icons.Rounded.Settings, null, tint = cs.onSurfaceVariant) },
+                        onClick = { menuExpanded = false; onOpenDetails() },
+                    )
+                    if (running) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.linux_menu_send_file), color = cs.onSurface) },
+                            leadingIcon = { Icon(Icons.Rounded.FileUpload, null, tint = cs.onSurfaceVariant) },
+                            onClick = { menuExpanded = false; onSendFile() },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (frozen) stringResource(R.string.linux_menu_resume) else stringResource(R.string.linux_menu_freeze),
+                                    color = cs.onSurface,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(if (frozen) Icons.Rounded.PlayArrow else Icons.Rounded.Pause, null, tint = cs.onSurfaceVariant)
+                            },
+                            onClick = { menuExpanded = false; onToggleFreeze(frozen) },
+                        )
+                    }
+                    DropdownMenuItem(
+                        modifier = Modifier.testTag("linux_card_delete_${cfg.id}"),
+                        text = { Text(stringResource(R.string.action_delete), color = cs.error) },
+                        leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = cs.error) },
+                        enabled = !busy,
+                        onClick = { menuExpanded = false; showDeleteConfirm = true },
+                    )
+                }
             }
         }
 
@@ -261,107 +314,75 @@ fun LinuxInstanceCard(
                 "track2_virgl_venus" -> stringResource(R.string.detail_gpu_virgl)
                 else -> stringResource(R.string.detail_gpu_software)
             }
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                MetricChip("RAM", "$memMb MiB", AegisColors.Cyan)
-                MetricChip("Tasks", live.taskCount.toString(), AegisColors.Emerald)
-                MetricChip("GPU", gpuText, AegisColors.OnSurface)
-            }
+            Text(
+                text = stringResource(R.string.linux_card_metrics, memMb, gpuText),
+                style = MaterialTheme.typography.bodySmall.tabular(),
+                color = cs.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
 
+        val btnShape = RoundedCornerShape(AegisRadius.control)
+        val tonalColors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = cs.secondaryContainer,
+            contentColor = cs.onSecondaryContainer,
+        )
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (!running) {
-                    Button(
-                        onClick = onStart,
-                        enabled = daemonConnected && !busy,
-                        modifier = Modifier.testTag("linux_card_start_${cfg.id}"),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Emerald, contentColor = AegisColors.Bg),
-                    ) {
-                        Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(16.dp))
-                        Text(stringResource(R.string.linux_action_start), fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
-                    }
-                } else {
-                    Button(
-                        onClick = onDesktop,
-                        modifier = Modifier.testTag("linux_card_desktop_${cfg.id}"),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Emerald, contentColor = AegisColors.Bg),
-                    ) {
-                        Icon(Icons.Rounded.DesktopWindows, null, modifier = Modifier.size(15.dp))
-                        Text(" " + stringResource(R.string.linux_action_desktop), fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
-                    }
-                    Button(
-                        onClick = onTerminal,
-                        modifier = Modifier.testTag("linux_card_terminal_${cfg.id}"),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Cyan, contentColor = AegisColors.Bg),
-                    ) {
-                        Icon(Icons.Rounded.Terminal, null, modifier = Modifier.size(15.dp))
-                        Text(" " + stringResource(R.string.linux_action_terminal), fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = onStop,
-                        modifier = Modifier.testTag("linux_card_stop_${cfg.id}"),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Icon(Icons.Rounded.Stop, null, tint = AegisColors.Red, modifier = Modifier.size(15.dp))
-                        Text(" " + stringResource(R.string.linux_action_stop), color = AegisColors.Red, fontSize = 12.sp, maxLines = 1)
-                    }
-                }
-            }
-
-            Box {
-                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.testTag("linux_card_more_${cfg.id}")) {
-                    Icon(Icons.Rounded.MoreVert, stringResource(R.string.action_more), tint = AegisColors.Muted)
-                }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                    containerColor = AegisColors.SurfaceVariant,
+            if (!running) {
+                Button(
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onStart()
+                    },
+                    enabled = daemonConnected && !busy,
+                    shape = btnShape,
+                    modifier = Modifier.testTag("linux_card_start_${cfg.id}"),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.linux_menu_details), color = AegisColors.OnSurface) },
-                        leadingIcon = { Icon(Icons.Rounded.Settings, null, tint = AegisColors.Cyan) },
-                        onClick = { menuExpanded = false; onOpenDetails() },
-                    )
-                    if (running) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.linux_menu_send_file), color = AegisColors.OnSurface) },
-                            leadingIcon = { Icon(Icons.Rounded.FileUpload, null, tint = AegisColors.Emerald) },
-                            onClick = { menuExpanded = false; onSendFile() },
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    if (frozen) stringResource(R.string.linux_menu_resume) else stringResource(R.string.linux_menu_freeze),
-                                    color = AegisColors.Amber,
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(if (frozen) Icons.Rounded.PlayArrow else Icons.Rounded.Pause, null, tint = AegisColors.Amber)
-                            },
-                            onClick = { menuExpanded = false; onToggleFreeze(frozen) },
-                        )
-                    }
-                    DropdownMenuItem(
-                        modifier = Modifier.testTag("linux_card_delete_${cfg.id}"),
-                        text = { Text(stringResource(R.string.action_delete), color = AegisColors.Red) },
-                        leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = AegisColors.Red) },
-                        enabled = !busy,
-                        onClick = { menuExpanded = false; showDeleteConfirm = true },
-                    )
+                    Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.linux_action_start), fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+            } else {
+                Button(
+                    onClick = onDesktop,
+                    shape = btnShape,
+                    modifier = Modifier.testTag("linux_card_desktop_${cfg.id}"),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Icon(Icons.Rounded.DesktopWindows, null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(stringResource(R.string.linux_action_desktop), fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+                FilledTonalButton(
+                    onClick = onTerminal,
+                    shape = btnShape,
+                    colors = tonalColors,
+                    modifier = Modifier.testTag("linux_card_terminal_${cfg.id}"),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Icon(Icons.Rounded.Terminal, null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(stringResource(R.string.linux_action_terminal), fontWeight = FontWeight.Medium, maxLines = 1)
+                }
+                FilledTonalButton(
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onStop()
+                    },
+                    shape = btnShape,
+                    colors = tonalColors,
+                    modifier = Modifier.testTag("linux_card_stop_${cfg.id}"),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Icon(Icons.Rounded.Stop, null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.linux_action_stop), fontWeight = FontWeight.Medium, maxLines = 1)
                 }
             }
         }

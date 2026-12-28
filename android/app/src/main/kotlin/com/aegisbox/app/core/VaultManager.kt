@@ -153,7 +153,7 @@ class VaultManager(
     override fun saveOciMirrors(rawMirrors: List<String>) = ociVault.saveOciMirrors(rawMirrors)
 
     // Verified distro downloads & SAF tarball cache
-    override fun downloadAndVerifyDistro(distroId: String, onProgress: (String) -> Unit): Pair<DistroSpec, File> =
+    override fun downloadAndVerifyDistro(distroId: String, onProgress: (ProgressEvent) -> Unit): Pair<DistroSpec, File> =
         distroDownloader.downloadAndVerifyDistro(distroId, onProgress)
     override fun copySafTarballToCache(input: InputStream, nameHint: String): File =
         distroDownloader.copySafTarballToCache(input, nameHint)

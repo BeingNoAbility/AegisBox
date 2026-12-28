@@ -1,5 +1,6 @@
 package com.aegisbox.app.ui
 
+import com.aegisbox.app.R
 import com.aegisbox.app.core.ExternalMonitorInfo
 import com.aegisbox.app.core.InstanceConfig
 import com.aegisbox.app.core.LiveInstanceStatus
@@ -24,11 +25,11 @@ data class DesktopUiState(
     val desktopFullscreen: Boolean = false,
     val showFpsOverlay: Boolean = true,
     val resolutionPreset: String = "auto", // "auto", "720p", "900p", "1080p"
-    val gpuTrackLabel: String = "Standby",
-    val gpuName: String = "Not attached",
+    val gpuTrackLabel: UiText = UiText.Res(R.string.desktop_gpu_standby),
+    val gpuName: String = "",
     val desktopFps: Int = 0,
     val desktopTotalFrames: Int = 0,
-    val desktopStatus: String = "Start a Linux host and tap Desktop to attach the graphical session.",
+    val desktopStatus: UiText = UiText.Res(R.string.desktop_status_idle),
     val touchpadMode: Boolean = false,
     val pointerX: Int = 640,
     val pointerY: Int = 360,
@@ -43,11 +44,11 @@ data class AegisUiState(
     val selectedTab: Int = 0, // 0=Linux, 1=Containers, 2=Workspace, 3=Settings
     val workspaceMode: Int = 0, // 0=Terminal, 1=Desktop
     val daemonConnected: Boolean = false,
-    val statusBanner: String = "Background service offline",
+    val statusBanner: UiText? = UiText.Res(R.string.msg_daemon_offline),
     val statusEventId: Long = 0L,
     val busy: Boolean = false,
     val busyProgress: Float? = null, // null = indeterminate, 0f..1f = determinate
-    val busyLabel: String = "",
+    val busyLabel: UiText? = null,
     val canCancelBusy: Boolean = false,
     val dnsPort: Int = 0,
     val vpnProxyMode: String = "auto", // "auto", "on", "off"
@@ -80,7 +81,7 @@ data class AegisUiState(
     val selfTestLog: String = "",
 ) {
     fun withBusy(
-        label: String,
+        label: UiText,
         progress: Float? = null,
         canCancel: Boolean = false,
     ): AegisUiState = copy(
@@ -92,10 +93,10 @@ data class AegisUiState(
     )
 
     fun withBanner(
-        msg: String,
+        msg: UiText,
         busy: Boolean = this.busy,
         busyProgress: Float? = if (busy) this.busyProgress else null,
-        busyLabel: String = if (busy) this.busyLabel else "",
+        busyLabel: UiText? = if (busy) this.busyLabel else null,
         canCancelBusy: Boolean = if (busy) this.canCancelBusy else false,
     ): AegisUiState = copy(
         busy = busy,

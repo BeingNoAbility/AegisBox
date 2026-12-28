@@ -1,5 +1,6 @@
 package com.aegisbox.app.ui.oci
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -15,16 +16,19 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -52,7 +56,9 @@ import com.aegisbox.app.ui.components.AegisCard
 import com.aegisbox.app.ui.components.DangerConfirmDialog
 import com.aegisbox.app.ui.components.SectionHeader
 import com.aegisbox.app.ui.components.SingleLineTitle
-import com.aegisbox.app.ui.theme.AegisColors
+import com.aegisbox.app.ui.theme.AegisRadius
+import com.aegisbox.app.ui.theme.AegisSpacing
+import com.aegisbox.app.ui.theme.AegisTheme
 import com.aegisbox.app.ui.theme.aegisTextFieldColors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -70,6 +76,8 @@ fun OciContainerFormScreen(
     onSaveEdit: (OciContainerConfig, Map<String, String>, Boolean) -> Unit,
     onRecreateRootfs: (OciContainerConfig, OciImageRecord, Boolean) -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
     val isEdit = existing != null
     val initialName = remember(image?.id, existing?.id) {
         existing?.name ?: image!!.reference.substringBefore(':').substringAfterLast('/').replace(Regex("[^a-zA-Z0-9._-]"), "-")
@@ -123,6 +131,11 @@ fun OciContainerFormScreen(
 
     val hasLanPort = networkMode == "isolated_net_ns" && portRows.any { it.bindLan }
     val lanGateSatisfied = !hasLanPort || lanRiskAcknowledged
+    val btnShape = RoundedCornerShape(AegisRadius.control)
+    val tonalColors = ButtonDefaults.filledTonalButtonColors(
+        containerColor = cs.secondaryContainer,
+        contentColor = cs.onSecondaryContainer,
+    )
 
     fun buildValidated(): OciContainerFormResult? =
         validateOciContainerForm(
@@ -158,11 +171,8 @@ fun OciContainerFormScreen(
                 title = stringResource(R.string.confirm_recreate_title),
                 message = stringResource(R.string.confirm_recreate_body, existing.name, targetImg.reference),
                 confirmLabel = stringResource(R.string.action_confirm),
-                accentColor = AegisColors.Amber,
-                onConfirm = {
-                    pendingRecreateImage = null
-                    onRecreateRootfs(existing, targetImg, keepCustomCmdOnRecreate)
-                },
+                accentColor = semantic.statusPaused,
+                onConfirm = { pendingRecreateImage = null; onRecreateRootfs(existing, targetImg, keepCustomCmdOnRecreate) },
                 onDismiss = { pendingRecreateImage = null },
                 testTagPrefix = "confirm_recreate_${targetImg.id}",
             )
@@ -170,7 +180,7 @@ fun OciContainerFormScreen(
     }
 
     Scaffold(
-        containerColor = AegisColors.Bg,
+        containerColor = cs.background,
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             TopAppBar(
@@ -182,39 +192,41 @@ fun OciContainerFormScreen(
                 },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.action_back), tint = AegisColors.OnSurface)
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.action_back), tint = cs.onSurface)
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = AegisColors.Surface),
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = cs.background),
             )
         },
         bottomBar = {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(AegisColors.Surface)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .background(cs.surfaceContainerLow)
+                    .padding(horizontal = AegisSpacing.lg, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (existing == null) {
                     Button(
                         modifier = Modifier.fillMaxWidth().testTag("oci_form_submit_primary"),
                         enabled = daemonConnected && secretsLoadError == null && lanGateSatisfied,
+                        shape = btnShape,
                         onClick = { buildValidated()?.let(onCreateAndRun) },
-                        colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Emerald, contentColor = AegisColors.Bg),
-                    ) { Text(stringResource(R.string.oci_form_create_run), fontWeight = FontWeight.Bold) }
+                    ) { Text(stringResource(R.string.oci_form_create_run), fontWeight = FontWeight.SemiBold) }
                 } else {
-                    OutlinedButton(
+                    FilledTonalButton(
                         modifier = Modifier.weight(1f).testTag("oci_form_submit_save"),
                         enabled = secretsLoadError == null && lanGateSatisfied,
+                        shape = btnShape,
+                        colors = tonalColors,
                         onClick = { buildValidated()?.let { f -> onSaveEdit(applyFormToConfig(existing, f), f.secretEnv, false) } },
-                    ) { Text(stringResource(R.string.action_save), color = AegisColors.Cyan) }
+                    ) { Text(stringResource(R.string.action_save)) }
                     Button(
                         modifier = Modifier.weight(1f).testTag("oci_form_submit_primary"),
                         enabled = daemonConnected && secretsLoadError == null && lanGateSatisfied,
+                        shape = btnShape,
                         onClick = { buildValidated()?.let { f -> onSaveEdit(applyFormToConfig(existing, f), f.secretEnv, true) } },
-                        colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Emerald, contentColor = AegisColors.Bg),
-                    ) { Text(stringResource(R.string.oci_form_save_restart), fontWeight = FontWeight.Bold) }
+                    ) { Text(stringResource(R.string.oci_form_save_restart), fontWeight = FontWeight.SemiBold) }
                 }
             }
         },
@@ -225,22 +237,22 @@ fun OciContainerFormScreen(
                 .padding(innerPadding)
                 .imePadding()
                 .verticalScroll(rememberScrollState())
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = AegisSpacing.lg, vertical = AegisSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(AegisSpacing.md),
         ) {
             if (secretsLoadError != null) {
-                AegisCard(containerColor = AegisColors.DangerSurface, borderColor = AegisColors.Red) {
+                AegisCard(containerColor = cs.errorContainer) {
                     Text(
-                        "Encrypted secrets could not be loaded ($secretsLoadError). Saving is disabled to prevent losing existing secrets.",
-                        color = AegisColors.Red,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        stringResource(R.string.oci_form_secrets_err, secretsLoadError),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onErrorContainer,
+                        fontWeight = FontWeight.Medium,
                     )
                 }
             }
 
             AegisCard {
-                SectionHeader("Basic & Network")
+                SectionHeader(stringResource(R.string.oci_form_basic_network))
                 if (!isEdit) {
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -276,15 +288,24 @@ fun OciContainerFormScreen(
                     onValueChange = { name = it },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    label = { Text("Container Name") },
+                    shape = btnShape,
+                    label = { Text(stringResource(R.string.oci_form_container_name)) },
                     colors = aegisTextFieldColors(),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = networkMode == "isolated_net_ns", onClick = { networkMode = "isolated_net_ns" }, label = { Text("Isolated Network") })
-                    FilterChip(selected = networkMode == "host_with_warning", onClick = { networkMode = "host_with_warning" }, label = { Text("Host Network ⚠") })
+                    FilterChip(
+                        selected = networkMode == "isolated_net_ns",
+                        onClick = { networkMode = "isolated_net_ns" },
+                        label = { Text(stringResource(R.string.oci_net_isolated)) },
+                    )
+                    FilterChip(
+                        selected = networkMode == "host_with_warning",
+                        onClick = { networkMode = "host_with_warning" },
+                        label = { Text(stringResource(R.string.oci_net_host_warn)) },
+                    )
                 }
                 if (networkMode == "host_with_warning") {
-                    Text("Host Network shares Android's loopback interface and local sockets.", color = AegisColors.Amber, fontSize = 12.sp)
+                    Text(stringResource(R.string.oci_form_host_net_hint), style = MaterialTheme.typography.bodySmall, color = semantic.statusPaused)
                 }
             }
 
@@ -298,11 +319,7 @@ fun OciContainerFormScreen(
             }
 
             if (volumes.isNotEmpty()) {
-                OciVolumesSection(
-                    volumes = volumes,
-                    volMounts = volMounts,
-                    onVolMountsChanged = { volMounts = it },
-                )
+                OciVolumesSection(volumes = volumes, volMounts = volMounts, onVolMountsChanged = { volMounts = it })
             }
 
             OciEnvSecretsSection(
@@ -317,62 +334,86 @@ fun OciContainerFormScreen(
             )
 
             AegisCard {
-                SectionHeader("Resources, Restart & Command")
+                SectionHeader(stringResource(R.string.oci_form_resources_title))
                 if (!isEdit) {
                     Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(1, 2, 4, 8, 16).forEach { gb ->
-                            FilterChip(selected = sizeGb == gb, onClick = { sizeGb = gb }, label = { Text("Disk ${gb}G", fontSize = 11.sp) })
+                            FilterChip(
+                                selected = sizeGb == gb,
+                                onClick = { sizeGb = gb },
+                                label = { Text(stringResource(R.string.oci_form_disk_chip, gb), fontSize = 11.sp) },
+                            )
                         }
                     }
                 }
+                val autoMemLabel = stringResource(R.string.oci_mem_auto)
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(256 to "256M", 512 to "512M", 1024 to "1G", 2048 to "2G", 4096 to "4G", 0 to "Auto").forEach { (mb, lbl) ->
-                        FilterChip(selected = memoryLimitMb == mb, onClick = { memoryLimitMb = mb }, label = { Text("RAM $lbl", fontSize = 11.sp) })
+                    listOf(256 to "256M", 512 to "512M", 1024 to "1G", 2048 to "2G", 4096 to "4G", 0 to autoMemLabel).forEach { (mb, lbl) ->
+                        FilterChip(
+                            selected = memoryLimitMb == mb,
+                            onClick = { memoryLimitMb = mb },
+                            label = { Text(stringResource(R.string.oci_form_ram_chip, lbl), fontSize = 11.sp) },
+                        )
                     }
                 }
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("server" to "Server", "balanced" to "Balanced", "performance" to "Performance").forEach { (p, lbl) ->
+                    listOf(
+                        "server" to stringResource(R.string.detail_power_server),
+                        "balanced" to stringResource(R.string.detail_power_balanced),
+                        "performance" to stringResource(R.string.detail_power_performance),
+                    ).forEach { (p, lbl) ->
                         FilterChip(selected = powerProfile == p, onClick = { powerProfile = p }, label = { Text(lbl, fontSize = 11.sp) })
                     }
                 }
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("no" to "No Restart", "on_failure" to "On Failure", "unless_stopped" to "Unless Stopped").forEach { (rp, lbl) ->
+                    listOf(
+                        "no" to stringResource(R.string.oci_restart_no),
+                        "on_failure" to stringResource(R.string.oci_restart_on_failure),
+                        "unless_stopped" to stringResource(R.string.oci_restart_unless_stopped),
+                    ).forEach { (rp, lbl) ->
                         FilterChip(selected = restartPolicy == rp, onClick = { restartPolicy = rp }, label = { Text(lbl, fontSize = 11.sp) })
                     }
                 }
-                OutlinedButton(onClick = { showAdvanced = !showAdvanced }) {
-                    Text(if (showAdvanced) "Hide Advanced Command & User" else "Advanced (Workdir / User / Command)")
+                FilledTonalButton(onClick = { showAdvanced = !showAdvanced }, shape = btnShape, colors = tonalColors) {
+                    Text(stringResource(if (showAdvanced) R.string.oci_form_advanced_hide else R.string.oci_form_advanced_show))
                 }
                 if (showAdvanced) {
-                    OutlinedTextField(value = workingDir, onValueChange = { workingDir = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Working Directory") }, colors = aegisTextFieldColors())
-                    OutlinedTextField(value = userStr, onValueChange = { userStr = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("User (e.g. nginx or 1000:1000)") }, colors = aegisTextFieldColors())
-                    OutlinedTextField(value = entrypointStr, onValueChange = { entrypointStr = it; entrypointEdited = true }, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Entrypoint (optional)") }, colors = aegisTextFieldColors())
-                    OutlinedTextField(value = cmdStr, onValueChange = { cmdStr = it; cmdEdited = true }, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Command Override (optional)") }, colors = aegisTextFieldColors())
+                    OutlinedTextField(value = workingDir, onValueChange = { workingDir = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, shape = btnShape, label = { Text(stringResource(R.string.oci_form_workdir_label)) }, colors = aegisTextFieldColors())
+                    OutlinedTextField(value = userStr, onValueChange = { userStr = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, shape = btnShape, label = { Text(stringResource(R.string.oci_form_user_label)) }, colors = aegisTextFieldColors())
+                    OutlinedTextField(value = entrypointStr, onValueChange = { entrypointStr = it; entrypointEdited = true }, modifier = Modifier.fillMaxWidth(), singleLine = true, shape = btnShape, label = { Text(stringResource(R.string.oci_form_entrypoint_label)) }, colors = aegisTextFieldColors())
+                    OutlinedTextField(value = cmdStr, onValueChange = { cmdStr = it; cmdEdited = true }, modifier = Modifier.fillMaxWidth(), singleLine = true, shape = btnShape, label = { Text(stringResource(R.string.oci_form_cmd_label)) }, colors = aegisTextFieldColors())
                 }
             }
 
             if (existing != null && allImages.isNotEmpty()) {
-                AegisCard(borderColor = AegisColors.Amber.copy(alpha = 0.5f)) {
-                    SectionHeader("Upgrade / Recreate Rootfs")
-                    Text("Rebuilds the container root filesystem from a selected image while preserving Named Volumes and encrypted secrets.", color = AegisColors.Muted, fontSize = 12.sp)
+                AegisCard {
+                    SectionHeader(stringResource(R.string.oci_form_recreate_title))
+                    Text(stringResource(R.string.oci_form_recreate_desc), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                     FilterChip(
                         selected = keepCustomCmdOnRecreate,
                         onClick = { keepCustomCmdOnRecreate = !keepCustomCmdOnRecreate },
-                        label = { Text(if (keepCustomCmdOnRecreate) "Keep Custom Command" else "Use Image Default Command", fontSize = 12.sp) },
+                        label = {
+                            Text(
+                                stringResource(if (keepCustomCmdOnRecreate) R.string.oci_form_keep_cmd else R.string.oci_form_default_cmd),
+                                fontSize = 12.sp,
+                            )
+                        },
                     )
-                    HorizontalDivider(color = AegisColors.Border)
+                    HorizontalDivider(color = cs.outlineVariant)
                     allImages.forEach { img ->
                         OutlinedButton(
                             modifier = Modifier.fillMaxWidth().testTag("oci_recreate_img_${img.id}"),
                             enabled = daemonConnected,
+                            shape = btnShape,
+                            border = BorderStroke(1.dp, cs.outline),
                             onClick = { pendingRecreateImage = img },
-                        ) { Text("Rebuild from ${img.reference}", color = AegisColors.Amber, fontSize = 12.sp) }
+                        ) { Text(stringResource(R.string.oci_form_rebuild_from, img.reference), color = cs.onSurface, fontSize = 12.sp) }
                     }
                 }
             }
 
             validationError?.let { err ->
-                Text(err, color = AegisColors.Red, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                Text(err, color = cs.error, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
             }
             Spacer(Modifier.height(12.dp))
         }
@@ -381,9 +422,16 @@ fun OciContainerFormScreen(
 
 @Composable
 private fun PresetBtn(label: String, onClick: () -> Unit) {
-    OutlinedButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
-        Text(label, color = AegisColors.Cyan, fontSize = 12.sp)
-    }
+    val cs = MaterialTheme.colorScheme
+    FilledTonalButton(
+        onClick = onClick,
+        shape = RoundedCornerShape(AegisRadius.control),
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = cs.secondaryContainer,
+            contentColor = cs.onSecondaryContainer,
+        ),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+    ) { Text(label, fontSize = 12.sp) }
 }
 
 private fun applyFormToConfig(existing: OciContainerConfig, f: OciContainerFormResult): OciContainerConfig =

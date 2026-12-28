@@ -36,6 +36,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -60,7 +61,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aegisbox.app.R
 import com.aegisbox.app.ui.DesktopUiState
-import com.aegisbox.app.ui.theme.AegisColors
+import com.aegisbox.app.ui.asString
+import com.aegisbox.app.ui.theme.AegisTheme
 import kotlin.math.roundToInt
 
 @Composable
@@ -68,19 +70,20 @@ internal fun BoxScope.DesktopFpsOverlayPill(
     desktop: DesktopUiState,
 ) {
     if (!desktop.showFpsOverlay) return
-    val dotColor = if (desktop.desktopConnected) AegisColors.Emerald else AegisColors.Amber
+    val semantic = AegisTheme.semantic
+    val dotColor = if (desktop.desktopConnected) semantic.statusRunning else semantic.statusPaused
     val text = if (desktop.desktopConnected) {
         "${desktop.desktopFps} FPS · ${desktop.desktopWidth}×${desktop.desktopHeight}"
     } else {
-        desktop.gpuTrackLabel
+        desktop.gpuTrackLabel.asString()
     }
     Row(
         modifier = Modifier
             .align(Alignment.TopEnd)
             .padding(10.dp)
             .testTag("desktop_fps_pill")
-            .background(AegisColors.Bg.copy(alpha = 0.72f), RoundedCornerShape(999.dp))
-            .border(1.dp, dotColor.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+            .background(semantic.terminalCanvas.copy(alpha = 0.78f), RoundedCornerShape(999.dp))
+            .border(1.dp, semantic.terminalInk.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
             .padding(horizontal = 10.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -93,7 +96,7 @@ internal fun BoxScope.DesktopFpsOverlayPill(
         )
         Text(
             text = text,
-            color = AegisColors.OnSurface,
+            color = semantic.terminalInk,
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
@@ -117,6 +120,8 @@ internal fun BoxScope.DesktopFloatingControlBall(
     onToggleExternalMonitor: (Int) -> Unit,
     onReconnect: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
     val density = LocalDensity.current
     val ballPx = with(density) { 46.dp.toPx() }
     val marginPx = with(density) { 12.dp.toPx() }
@@ -145,8 +150,8 @@ internal fun BoxScope.DesktopFloatingControlBall(
                 .widthIn(min = 240.dp, max = 310.dp)
                 .testTag("desktop_hud_menu"),
             shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = AegisColors.Surface.copy(alpha = 0.94f)),
-            border = BorderStroke(1.dp, AegisColors.Cyan.copy(alpha = 0.5f)),
+            colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow.copy(alpha = 0.95f)),
+            border = BorderStroke(1.dp, cs.outlineVariant),
         ) {
             Column(
                 modifier = Modifier.padding(12.dp),
@@ -159,14 +164,14 @@ internal fun BoxScope.DesktopFloatingControlBall(
                 ) {
                     Text(
                         text = stringResource(R.string.workspace_floating_controls),
-                        color = AegisColors.Cyan,
+                        color = cs.onSurface,
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                     )
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = stringResource(R.string.action_close),
-                        tint = AegisColors.Muted,
+                        tint = cs.onSurfaceVariant,
                         modifier = Modifier
                             .size(20.dp)
                             .clickable { menuExpanded = false },
@@ -183,7 +188,7 @@ internal fun BoxScope.DesktopFloatingControlBall(
                             if (desktop.desktopFullscreen) R.string.workspace_fullscreen_exit
                             else R.string.workspace_fullscreen_enter,
                         ),
-                        accent = AegisColors.Emerald,
+                        accent = cs.primary,
                         onClick = {
                             onToggleFullscreen()
                             menuExpanded = false
@@ -195,7 +200,7 @@ internal fun BoxScope.DesktopFloatingControlBall(
                             if (desktop.touchpadMode) R.string.workspace_trackpad_mode
                             else R.string.workspace_touch_mode,
                         ),
-                        accent = if (desktop.touchpadMode) AegisColors.Cyan else AegisColors.OnSurface,
+                        accent = if (desktop.touchpadMode) cs.primary else cs.onSurface,
                         onClick = onToggleTouchpad,
                     )
                     HudActionChip(
@@ -204,13 +209,13 @@ internal fun BoxScope.DesktopFloatingControlBall(
                             if (desktop.showFpsOverlay) R.string.workspace_fps_hide
                             else R.string.workspace_fps_show,
                         ),
-                        accent = if (desktop.showFpsOverlay) AegisColors.Cyan else AegisColors.Muted,
+                        accent = if (desktop.showFpsOverlay) cs.primary else cs.onSurfaceVariant,
                         onClick = onToggleFps,
                     )
                     HudActionChip(
                         icon = Icons.Rounded.Keyboard,
                         label = stringResource(R.string.workspace_keyboard),
-                        accent = if (showImeBar) AegisColors.Cyan else AegisColors.OnSurface,
+                        accent = if (showImeBar) cs.primary else cs.onSurface,
                         onClick = {
                             onToggleIme()
                             menuExpanded = false
@@ -219,7 +224,7 @@ internal fun BoxScope.DesktopFloatingControlBall(
                     HudActionChip(
                         icon = Icons.Rounded.ContentPaste,
                         label = stringResource(R.string.workspace_paste),
-                        accent = AegisColors.OnSurface,
+                        accent = cs.onSurface,
                         enabled = desktop.desktopConnected,
                         onClick = {
                             onPasteClipboard()
@@ -229,7 +234,7 @@ internal fun BoxScope.DesktopFloatingControlBall(
                     HudActionChip(
                         icon = Icons.Rounded.Refresh,
                         label = stringResource(R.string.action_reconnect),
-                        accent = AegisColors.Amber,
+                        accent = cs.onSurfaceVariant,
                         onClick = {
                             onReconnect()
                             menuExpanded = false
@@ -239,7 +244,7 @@ internal fun BoxScope.DesktopFloatingControlBall(
 
                 Text(
                     text = stringResource(R.string.workspace_resolution),
-                    color = AegisColors.Muted,
+                    color = cs.onSurfaceVariant,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
                 )
@@ -254,7 +259,7 @@ internal fun BoxScope.DesktopFloatingControlBall(
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             colors = if (selected) {
                                 ButtonDefaults.outlinedButtonColors(
-                                    containerColor = AegisColors.Cyan.copy(alpha = 0.22f),
+                                    containerColor = cs.primaryContainer,
                                 )
                             } else {
                                 ButtonDefaults.outlinedButtonColors()
@@ -264,7 +269,7 @@ internal fun BoxScope.DesktopFloatingControlBall(
                                 text = preset.id.uppercase(),
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.sp,
-                                color = if (selected) AegisColors.Cyan else AegisColors.OnSurface,
+                                color = if (selected) cs.onPrimaryContainer else cs.onSurface,
                             )
                         }
                     }
@@ -279,7 +284,7 @@ internal fun BoxScope.DesktopFloatingControlBall(
                         } else {
                             "${stringResource(R.string.workspace_external_display)} ${mon.width}×${mon.height}"
                         },
-                        accent = if (active) AegisColors.Amber else AegisColors.Cyan,
+                        accent = if (active) semantic.statusPaused else cs.primary,
                         onClick = {
                             onToggleExternalMonitor(mon.displayId)
                             menuExpanded = false
@@ -296,8 +301,8 @@ internal fun BoxScope.DesktopFloatingControlBall(
             .size(46.dp)
             .testTag("desktop_floating_ball")
             .clip(CircleShape)
-            .background(AegisColors.Surface.copy(alpha = 0.88f))
-            .border(1.5.dp, if (menuExpanded) AegisColors.Emerald else AegisColors.Cyan, CircleShape)
+            .background(semantic.terminalCanvas.copy(alpha = 0.86f))
+            .border(1.dp, semantic.terminalInk.copy(alpha = 0.28f), CircleShape)
             .pointerInput(maxX, maxY) {
                 detectDragGestures(
                     onDragEnd = {
@@ -316,7 +321,7 @@ internal fun BoxScope.DesktopFloatingControlBall(
         Icon(
             imageVector = if (menuExpanded) Icons.Rounded.Close else Icons.Rounded.Tune,
             contentDescription = stringResource(R.string.workspace_floating_controls),
-            tint = if (menuExpanded) AegisColors.Emerald else AegisColors.Cyan,
+            tint = semantic.terminalInk,
             modifier = Modifier.size(22.dp),
         )
     }

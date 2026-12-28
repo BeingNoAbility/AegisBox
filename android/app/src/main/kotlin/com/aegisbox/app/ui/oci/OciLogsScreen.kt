@@ -7,7 +7,6 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,11 +24,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -43,7 +44,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -51,7 +51,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aegisbox.app.R
 import com.aegisbox.app.ui.components.SingleLineTitle
-import com.aegisbox.app.ui.theme.AegisColors
+import com.aegisbox.app.ui.theme.AegisRadius
+import com.aegisbox.app.ui.theme.AegisSpacing
+import com.aegisbox.app.ui.theme.AegisTheme
 import com.aegisbox.app.ui.theme.aegisTextFieldColors
 import kotlinx.coroutines.delay
 
@@ -65,6 +67,8 @@ fun OciLogsScreen(
     onRefresh: () -> Unit,
     onExportLog: (Uri) -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
     val context = LocalContext.current
     var autoScroll by remember { mutableStateOf(true) }
     var autoRefresh by remember { mutableStateOf(true) }
@@ -84,40 +88,46 @@ fun OciLogsScreen(
         }
     }
 
-    val displayedLogs = remember(logText, filterQuery, tailLines) {
-        val baseLines = logText.lines()
-        val filtered = if (filterQuery.isBlank()) {
-            baseLines
+    val emptyPlaceholder = stringResource(R.string.oci_logs_empty)
+    val noMatchPlaceholder = stringResource(R.string.oci_logs_no_match)
+    val displayedLogs = remember(logText, filterQuery, tailLines, emptyPlaceholder, noMatchPlaceholder) {
+        if (logText.isBlank()) {
+            emptyPlaceholder
         } else {
-            baseLines.filter { it.contains(filterQuery, ignoreCase = true) }
+            val baseLines = logText.lines()
+            val filtered = if (filterQuery.isBlank()) baseLines else baseLines.filter { it.contains(filterQuery, ignoreCase = true) }
+            val tailed = if (filtered.size > tailLines) filtered.takeLast(tailLines) else filtered
+            tailed.joinToString("\n").ifBlank { noMatchPlaceholder }
         }
-        val tailed = if (filtered.size > tailLines) filtered.takeLast(tailLines) else filtered
-        tailed.joinToString("\n").ifBlank { "(no matching log lines)" }
     }
 
     LaunchedEffect(displayedLogs.length, autoScroll) {
-        if (autoScroll) {
-            scrollState.animateScrollTo(scrollState.maxValue)
-        }
+        if (autoScroll) scrollState.animateScrollTo(scrollState.maxValue)
     }
 
+    val btnShape = RoundedCornerShape(AegisRadius.control)
+    val tonalColors = ButtonDefaults.filledTonalButtonColors(
+        containerColor = cs.secondaryContainer,
+        contentColor = cs.onSecondaryContainer,
+    )
+
     Scaffold(
-        containerColor = AegisColors.Bg,
+        containerColor = cs.background,
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             TopAppBar(
                 title = { SingleLineTitle("$containerName · ${stringResource(R.string.oci_logs_title)}") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.action_back), tint = AegisColors.OnSurface)
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.action_back), tint = cs.onSurface)
                     }
                 },
                 actions = {
                     IconButton(onClick = onRefresh) {
-                        Icon(Icons.Rounded.Refresh, stringResource(R.string.action_refresh), tint = AegisColors.Cyan)
+                        Icon(Icons.Rounded.Refresh, stringResource(R.string.action_refresh), tint = cs.onSurfaceVariant)
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = AegisColors.Surface),
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = cs.background),
             )
         },
     ) { innerPadding ->
@@ -125,7 +135,7 @@ fun OciLogsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(12.dp),
+                .padding(AegisSpacing.md),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             OutlinedTextField(
@@ -133,7 +143,8 @@ fun OciLogsScreen(
                 onValueChange = { filterQuery = it },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                label = { Text("Filter logs", fontSize = 12.sp) },
+                shape = btnShape,
+                label = { Text(stringResource(R.string.oci_logs_filter_label), fontSize = 12.sp) },
                 colors = aegisTextFieldColors(),
             )
             Row(
@@ -154,7 +165,7 @@ fun OciLogsScreen(
                     FilterChip(
                         selected = tailLines == count,
                         onClick = { tailLines = count },
-                        label = { Text("Tail $count", fontSize = 11.sp) },
+                        label = { Text(stringResource(R.string.oci_logs_tail_chip, count), fontSize = 11.sp) },
                     )
                 }
             }
@@ -162,40 +173,36 @@ fun OciLogsScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .background(AegisColors.TerminalBg, RoundedCornerShape(10.dp))
-                    .border(1.dp, AegisColors.Border, RoundedCornerShape(10.dp))
-                    .padding(10.dp)
+                    .background(semantic.terminalCanvas, RoundedCornerShape(AegisRadius.control))
+                    .padding(12.dp)
                     .verticalScroll(scrollState),
             ) {
                 Text(
                     text = displayedLogs,
-                    color = Color(0xFFD1FAE5),
+                    color = semantic.terminalInk,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     lineHeight = 16.sp,
                 )
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedButton(
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(
                     modifier = Modifier.weight(1f),
+                    shape = btnShape,
+                    colors = tonalColors,
                     contentPadding = PaddingValues(vertical = 8.dp),
                     onClick = {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText("Container Logs", displayedLogs))
                     },
-                ) {
-                    Text(stringResource(R.string.action_copy), color = AegisColors.Cyan)
-                }
-                OutlinedButton(
+                ) { Text(stringResource(R.string.action_copy)) }
+                FilledTonalButton(
                     modifier = Modifier.weight(1f),
+                    shape = btnShape,
+                    colors = tonalColors,
                     contentPadding = PaddingValues(vertical = 8.dp),
                     onClick = { safExportPicker.launch("${containerName}_${containerId}.log") },
-                ) {
-                    Text(stringResource(R.string.oci_logs_export), color = AegisColors.Emerald)
-                }
+                ) { Text(stringResource(R.string.oci_logs_export)) }
             }
         }
     }

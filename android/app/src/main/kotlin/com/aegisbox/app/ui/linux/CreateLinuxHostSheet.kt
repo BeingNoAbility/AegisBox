@@ -8,12 +8,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
@@ -29,17 +34,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aegisbox.app.R
 import com.aegisbox.app.core.VaultManager
+import com.aegisbox.app.ui.UiMessageMapper
 import com.aegisbox.app.ui.components.AegisCard
 import com.aegisbox.app.ui.components.SingleLineTitle
-import com.aegisbox.app.ui.theme.AegisColors
+import com.aegisbox.app.ui.theme.AegisRadius
 import com.aegisbox.app.ui.theme.aegisTextFieldColors
+import com.aegisbox.app.ui.theme.tabular
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -51,6 +57,7 @@ internal fun CreateLinuxHostSheet(
     onPickBackup: () -> Unit,
     onPickTarball: (name: String, sizeGb: Int) -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     var mode by remember { mutableIntStateOf(0) } // 0=Distro, 1=Backup, 2=Tarball
     var selectedDistroId by remember { mutableStateOf("ubuntu_24_04") }
     val selectedSpec = VaultManager.DISTRO_CATALOG.first { it.id == selectedDistroId }
@@ -60,7 +67,8 @@ internal fun CreateLinuxHostSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = AegisColors.Surface,
+        shape = RoundedCornerShape(topStart = AegisRadius.sheet, topEnd = AegisRadius.sheet),
+        containerColor = cs.surfaceContainerLow,
     ) {
         Column(
             modifier = Modifier
@@ -89,12 +97,12 @@ internal fun CreateLinuxHostSheet(
 
             when (mode) {
                 0 -> {
-                    Text(stringResource(R.string.linux_deploy_hint), color = AegisColors.Muted, fontSize = 12.sp)
+                    Text(stringResource(R.string.linux_deploy_hint), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                     VaultManager.DISTRO_CATALOG.forEach { spec ->
                         val active = spec.id == selectedDistroId
+                        val descRes = UiMessageMapper.distroDescriptionRes(spec.id)
                         AegisCard(
-                            containerColor = if (active) AegisColors.Emerald.copy(alpha = 0.14f) else AegisColors.SurfaceVariant,
-                            borderColor = if (active) AegisColors.Emerald else AegisColors.Border,
+                            containerColor = if (active) cs.primaryContainer.copy(alpha = 0.45f) else cs.surfaceContainer,
                             onClick = { selectedDistroId = spec.id },
                         ) {
                             Row(
@@ -102,20 +110,38 @@ internal fun CreateLinuxHostSheet(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    spec.displayName,
-                                    color = if (active) AegisColors.Emerald else AegisColors.OnSurface,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp,
-                                )
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (active) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = cs.primary,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    Text(
+                                        spec.displayName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = cs.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                                 Text(
                                     "~${spec.approxSizeMb} MB",
-                                    color = AegisColors.Cyan,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 12.sp,
+                                    style = MaterialTheme.typography.labelMedium.tabular(),
+                                    color = cs.onSurfaceVariant,
                                 )
                             }
-                            Text(spec.description, color = AegisColors.Muted, fontSize = 12.sp)
+                            Text(
+                                text = if (descRes != null) stringResource(descRes) else spec.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant,
+                            )
                         }
                     }
                     OutlinedTextField(
@@ -123,6 +149,7 @@ internal fun CreateLinuxHostSheet(
                         onValueChange = { customName = it },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
+                        shape = RoundedCornerShape(AegisRadius.control),
                         label = { Text(stringResource(R.string.linux_instance_name)) },
                         colors = aegisTextFieldColors(),
                     )
@@ -131,25 +158,26 @@ internal fun CreateLinuxHostSheet(
                         onClick = { onDeployDistro(selectedDistroId, customName, sizeGb) },
                         enabled = daemonConnected && !busy,
                         modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Emerald, contentColor = AegisColors.Bg),
-                    ) { Text(stringResource(R.string.linux_deploy_btn), fontWeight = FontWeight.Bold) }
+                        shape = RoundedCornerShape(AegisRadius.control),
+                    ) { Text(stringResource(R.string.linux_deploy_btn), fontWeight = FontWeight.SemiBold) }
                 }
                 1 -> {
-                    Text(stringResource(R.string.linux_restore_hint), color = AegisColors.Muted, fontSize = 13.sp)
+                    Text(stringResource(R.string.linux_restore_hint), style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
                     Button(
                         onClick = onPickBackup,
                         enabled = daemonConnected && !busy,
                         modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Cyan, contentColor = AegisColors.Bg),
-                    ) { Text(stringResource(R.string.linux_restore_btn), fontWeight = FontWeight.Bold) }
+                        shape = RoundedCornerShape(AegisRadius.control),
+                    ) { Text(stringResource(R.string.linux_restore_btn), fontWeight = FontWeight.SemiBold) }
                 }
                 else -> {
-                    Text(stringResource(R.string.linux_tarball_hint), color = AegisColors.Muted, fontSize = 13.sp)
+                    Text(stringResource(R.string.linux_tarball_hint), style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
                     OutlinedTextField(
                         value = tarName,
                         onValueChange = { tarName = it },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
+                        shape = RoundedCornerShape(AegisRadius.control),
                         label = { Text(stringResource(R.string.linux_instance_name)) },
                         colors = aegisTextFieldColors(),
                     )
@@ -158,8 +186,8 @@ internal fun CreateLinuxHostSheet(
                         onClick = { onPickTarball(tarName, sizeGb) },
                         enabled = daemonConnected && !busy,
                         modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Cyan, contentColor = AegisColors.Bg),
-                    ) { Text(stringResource(R.string.linux_tarball_btn), fontWeight = FontWeight.Bold) }
+                        shape = RoundedCornerShape(AegisRadius.control),
+                    ) { Text(stringResource(R.string.linux_tarball_btn), fontWeight = FontWeight.SemiBold) }
                 }
             }
             Spacer(Modifier.height(16.dp))
@@ -169,8 +197,9 @@ internal fun CreateLinuxHostSheet(
 
 @Composable
 private fun DiskSizeRow(sizeGb: Int, onSelect: (Int) -> Unit) {
+    val cs = MaterialTheme.colorScheme
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(stringResource(R.string.linux_disk_size), color = AegisColors.Muted, fontSize = 12.sp)
+        Text(stringResource(R.string.linux_disk_size), style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),

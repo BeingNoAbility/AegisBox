@@ -103,7 +103,7 @@ interface VaultStore {
     fun listOciMirrors(): List<String>
     fun saveOciMirrors(rawMirrors: List<String>)
 
-    fun downloadAndVerifyDistro(distroId: String, onProgress: (String) -> Unit): Pair<DistroSpec, File>
+    fun downloadAndVerifyDistro(distroId: String, onProgress: (ProgressEvent) -> Unit): Pair<DistroSpec, File>
     fun copySafTarballToCache(input: InputStream, nameHint: String): File
 }
 

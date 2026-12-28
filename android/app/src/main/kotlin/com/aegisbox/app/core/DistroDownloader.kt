@@ -8,7 +8,6 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
-import java.util.Locale
 
 /**
  * Official multi-distro rootfs catalog, SHA-256 verified HTTPS downloads, LinuxContainers
@@ -81,12 +80,12 @@ class DistroDownloader(private val paths: VaultPaths) {
         fileName: String,
         expectedSha256: String,
         label: String,
-        onProgress: (String) -> Unit,
+        onProgress: (ProgressEvent) -> Unit,
     ): File {
         val outFile = File(paths.cacheRoot, fileName)
         if (outFile.exists() && outFile.length() > 1_000_000L) {
             if (VaultPaths.sha256Hex(outFile).equals(expectedSha256, ignoreCase = true)) {
-                onProgress("Using SHA-256 verified cached $fileName")
+                onProgress(ProgressEvent.UsingCachedDistro(label))
                 return outFile
             }
             outFile.delete()
@@ -97,7 +96,7 @@ class DistroDownloader(private val paths: VaultPaths) {
         }
 
         val tmpFile = File(paths.cacheRoot, "$fileName.part")
-        onProgress("Downloading $label...")
+        onProgress(ProgressEvent.DownloadingDistro(label, null, 0.0, null))
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             connectTimeout = 20_000
             readTimeout = 60_000
@@ -128,20 +127,11 @@ class DistroDownloader(private val paths: VaultPaths) {
                             lastReportMs = now
                             val mb = downloaded / (1024.0 * 1024.0)
                             if (contentLength > 0L) {
-                                val pct = ((downloaded * 100L) / contentLength).coerceIn(0, 100)
+                                val pct = ((downloaded * 100L) / contentLength).toInt().coerceIn(0, 100)
                                 val totMb = contentLength / (1024.0 * 1024.0)
-                                onProgress(
-                                    String.format(
-                                        Locale.US,
-                                        "Downloading %s: %d%% (%.1f / %.1f MB)",
-                                        label,
-                                        pct,
-                                        mb,
-                                        totMb,
-                                    )
-                                )
+                                onProgress(ProgressEvent.DownloadingDistro(label, pct, mb, totMb))
                             } else {
-                                onProgress(String.format(Locale.US, "Downloading %s: %.1f MB", label, mb))
+                                onProgress(ProgressEvent.DownloadingDistro(label, null, mb, null))
                             }
                         }
                     }
@@ -158,7 +148,7 @@ class DistroDownloader(private val paths: VaultPaths) {
                 tmpFile.copyTo(outFile, overwrite = true)
                 tmpFile.delete()
             }
-            onProgress("Verified SHA-256 for $label (${outFile.length() / (1024 * 1024)} MB)")
+            onProgress(ProgressEvent.VerifyingDistro(label, outFile.length() / (1024 * 1024)))
             return outFile
         } catch (t: Throwable) {
             runCatching { tmpFile.delete() }
@@ -174,9 +164,9 @@ class DistroDownloader(private val paths: VaultPaths) {
      */
     private fun resolveLxcSimpleStreams(
         productKey: String,
-        onProgress: (String) -> Unit,
+        onProgress: (ProgressEvent) -> Unit,
     ): Triple<String, String, String> {
-        onProgress("Querying official LinuxContainers SimpleStreams index...")
+        onProgress(ProgressEvent.QueryingDistroIndex(productKey))
         val conn = (URL(LXC_SIMPLESTREAMS_URL).openConnection() as HttpURLConnection).apply {
             connectTimeout = 20_000
             readTimeout = 30_000
@@ -227,7 +217,7 @@ class DistroDownloader(private val paths: VaultPaths) {
     /**
      * Download & SHA-256-verify any supported official distro in [DISTRO_CATALOG] for the native kernel ABI.
      */
-    fun downloadAndVerifyDistro(distroId: String, onProgress: (String) -> Unit): Pair<DistroSpec, File> {
+    fun downloadAndVerifyDistro(distroId: String, onProgress: (ProgressEvent) -> Unit): Pair<DistroSpec, File> {
         val spec = DISTRO_CATALOG.firstOrNull { it.id == distroId }
             ?: throw IllegalArgumentException("Unknown distro id: $distroId")
         val arch = VaultPaths.deviceArch()

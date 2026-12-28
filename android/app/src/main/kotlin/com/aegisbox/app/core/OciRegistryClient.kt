@@ -10,7 +10,6 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
-import java.util.Locale
 
 /**
  * Unprivileged App-side OCI Distribution Spec v1.1 Registry HTTPS Puller.
@@ -227,13 +226,19 @@ class OciRegistryClient(
         basicCreds: Pair<String, String>?,
         connectTimeoutMs: Int,
         label: String,
-        onProgress: (String) -> Unit,
+        layerIdx: Int?,
+        layerTotal: Int?,
+        onProgress: (ProgressEvent) -> Unit,
     ): File {
         val hex = OciRefAndSecurity.normalizeSha256(digest)
         val outFile = File(vault.ociBlobsDir, hex)
         if (outFile.exists() && outFile.length() > 0L) {
             if (OciRefAndSecurity.sha256File(outFile).equals(hex, ignoreCase = true)) {
-                onProgress("Cache hit for $label (${hex.take(12)})")
+                if (layerIdx != null && layerTotal != null) {
+                    onProgress(ProgressEvent.LayerCacheHit(layerIdx, layerTotal))
+                } else {
+                    onProgress(ProgressEvent.ConfigCacheHit(hex.take(12)))
+                }
                 return outFile
             }
             outFile.delete()
@@ -311,11 +316,11 @@ class OciRegistryClient(
                         if (now - lastUiMs >= 350L) {
                             lastUiMs = now
                             val mb = got / (1024.0 * 1024.0)
-                            if (totalLen > 0L) {
-                                val pct = ((got * 100L) / totalLen).coerceIn(0, 100)
-                                onProgress(String.format(Locale.US, "Pulling %s: %d%% (%.1f MB)", label, pct, mb))
+                            val pct = if (totalLen > 0L) ((got * 100L) / totalLen).toInt().coerceIn(0, 100) else null
+                            if (layerIdx != null && layerTotal != null) {
+                                onProgress(ProgressEvent.DownloadingLayer(layerIdx, layerTotal, pct, mb))
                             } else {
-                                onProgress(String.format(Locale.US, "Pulling %s: %.1f MB", label, mb))
+                                onProgress(ProgressEvent.DownloadingConfig(pct, mb))
                             }
                         }
                     }
@@ -339,7 +344,7 @@ class OciRegistryClient(
         }
     }
 
-    fun pullImage(rawRef: String, onProgress: (String) -> Unit): OciImageRecord {
+    fun pullImage(rawRef: String, onProgress: (ProgressEvent) -> Unit): OciImageRecord {
         val parsed = OciRefAndSecurity.parseImageRef(rawRef)
         val targetArch = ociArch()
         val (origHost, origPort) = OciRefAndSecurity.registryHostAndPort(parsed.registry)
@@ -381,7 +386,7 @@ class OciRegistryClient(
             } catch (t: Throwable) {
                 lastError = t
                 if (idx < endpoints.lastIndex) {
-                    onProgress("${ep.label} failed (${t.message?.take(60)}), trying next endpoint...")
+                    onProgress(ProgressEvent.EndpointFallback(ep.label, t.message?.take(60).orEmpty()))
                 }
             }
         }
@@ -395,11 +400,11 @@ class OciRegistryClient(
         basicCreds: Pair<String, String>?,
         connectTimeoutMs: Int,
         endpointLabel: String,
-        onProgress: (String) -> Unit,
+        onProgress: (ProgressEvent) -> Unit,
     ): OciImageRecord {
         val tokenHolder = mutableListOf<String?>(null)
 
-        onProgress("Resolving $canonicalRef ($targetArch) via $endpointLabel...")
+        onProgress(ProgressEvent.ResolvingImage(canonicalRef, targetArch, endpointLabel))
         var manifest = fetchManifestJson(effRef, effRef.reference, tokenHolder, basicCreds, connectTimeoutMs)
 
         OciRefAndSecurity.optArray(manifest, "manifests")?.let { list ->
@@ -421,7 +426,7 @@ class OciRegistryClient(
             }
             val digest = chosenDigest
                 ?: throw IllegalStateException("Image '$canonicalRef' has no linux/$targetArch manifest")
-            onProgress("Selected linux/$targetArch manifest (${digest.take(19)})...")
+            onProgress(ProgressEvent.SelectedManifest(targetArch, digest.take(19)))
             manifest = fetchManifestJson(effRef, digest, tokenHolder, basicCreds, connectTimeoutMs)
         }
 
@@ -433,6 +438,8 @@ class OciRegistryClient(
             basicCreds,
             connectTimeoutMs,
             "config",
+            null,
+            null,
             onProgress,
         )
         if (configFile.length() > OciRefAndSecurity.MAX_JSON_RESPONSE_BYTES) {
@@ -458,6 +465,8 @@ class OciRegistryClient(
                 basicCreds,
                 connectTimeoutMs,
                 "layer ${i + 1}/${layersArr.size}",
+                i + 1,
+                layersArr.size,
                 onProgress,
             )
             layerDigests.add("sha256:${OciRefAndSecurity.normalizeSha256(lDigest)}")
@@ -481,13 +490,13 @@ class OciRegistryClient(
             healthcheck = OciRefAndSecurity.parseOciConfigHealthcheck(cfgObj),
         )
         vault.saveOrReplaceOciImage(record)
-        onProgress("Pulled ${record.reference} (${layerDigests.size} layers, ${totalBytes / (1024 * 1024)} MB cached)")
+        onProgress(ProgressEvent.PulledImage(record.reference, layerDigests.size, totalBytes / (1024 * 1024)))
         return record
     }
 
     fun importArchiveTar(
         input: InputStream,
         nameHint: String,
-        onProgress: (String) -> Unit,
+        onProgress: (ProgressEvent) -> Unit,
     ): OciImageRecord = archiveImporter.importArchiveTar(input, nameHint, onProgress)
 }

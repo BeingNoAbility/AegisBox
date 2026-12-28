@@ -8,13 +8,14 @@
     <string name="nav_workspace">工作台</string>
     <string name="nav_settings">设置</string>
 
-    <!-- Top Bar & Daemon Status -->
+    <!-- Top Bar, Status & Common Actions -->
     <string name="status_online">已连接</string>
     <string name="status_offline">未连接</string>
     <string name="status_running">运行中</string>
     <string name="status_stopped">已停止</string>
     <string name="status_frozen">已暂停</string>
-    <string name="status_snapshot">快照中</string>
+    <string name="status_snapshot">还原点</string>
+    <string name="status_working">处理中…</string>
     <string name="action_connect">连接</string>
     <string name="action_reconnect">重新连接</string>
     <string name="action_refresh">刷新</string>
@@ -32,6 +33,17 @@
     <string name="action_show">展开</string>
     <string name="action_hide">收起</string>
 
+    <!-- Shared Metrics -->
+    <string name="metric_ram">内存</string>
+    <string name="metric_tasks">进程</string>
+    <string name="metric_disk">磁盘</string>
+    <string name="metric_memory">内存</string>
+    <string name="metric_restart">重启策略</string>
+    <string name="metric_health">健康状态</string>
+    <string name="linux_card_metrics">%1$d MiB · %2$s</string>
+    <string name="linux_card_metrics_tasks">%1$d MiB · %2$d 进程 · %3$s</string>
+    <string name="detail_disk_summary">%1$s · %2$d GB 虚拟磁盘</string>
+
     <!-- Offline Banner & Host Overview -->
     <string name="daemon_offline_banner">后台服务尚未连接，点击“连接”以启动 Linux 主机与容器服务。</string>
     <string name="host_overview_title">宿主服务概览</string>
@@ -41,7 +53,7 @@
     <string name="host_overview_dns_port">本地 DNS 转发</string>
     <string name="host_overview_network_mode">网络代理模式</string>
 
-    <!-- Linux Tab -->
+    <!-- Linux Tab & Distro Catalog -->
     <string name="linux_empty_title">尚未创建 Linux 主机</string>
     <string name="linux_empty_body">可下载官方发行版、还原 .abox 备份，或通过系统文件选择器导入自定义 rootfs 压缩包。</string>
     <string name="linux_empty_cta">创建首个 Linux 主机</string>
@@ -66,6 +78,11 @@
     <string name="linux_menu_send_file">发送文件到 ~/Exchange</string>
     <string name="linux_menu_freeze">暂停（冻结）</string>
     <string name="linux_menu_resume">恢复运行</string>
+    <string name="distro_desc_alpine">超轻量 musl 基础系统（约 3.5 MB，apk，极速启动）</string>
+    <string name="distro_desc_ubuntu">Ubuntu 官方 Noble 基础系统（glibc 2.39，apt，原生支持 16KB 页）</string>
+    <string name="distro_desc_debian13">Debian 13 Trixie 官方系统（glibc 2.41，apt，原生支持 16KB 页）</string>
+    <string name="distro_desc_debian12">Debian 12 LTS 稳定版根文件系统（glibc 2.36，apt）</string>
+    <string name="distro_desc_arch">滚动更新 Arch Linux（pacman，最新 Mesa/Turnip，原生支持 16KB 页）</string>
 
     <!-- Instance Detail Screen -->
     <string name="detail_title_fallback">Linux 主机详情</string>
@@ -95,17 +112,17 @@
     <string name="detail_oci_cli_confirm_title">启用容器 CLI 桥接？</string>
     <string name="detail_oci_cli_confirm_body">开启后，“%1$s”内的进程可列出、查看非敏感元数据、读取日志、停止和重启本机所有运行中的容器。容器密钥与宿主文件挂载仍被严格禁止。</string>
     <string name="detail_oci_cli_confirm_btn">确认启用</string>
-    <string name="detail_section_snapshots">系统快照</string>
-    <string name="detail_snapshot_idle_desc">在安装软件或系统改动前创建快照，后续写入将隔离在独立增量层中。</string>
-    <string name="detail_snapshot_active_desc">快照已启用：可秒级回滚并丢弃快照后的全部变更，或将变更永久合并入基础磁盘。</string>
-    <string name="detail_snapshot_create">创建快照</string>
-    <string name="detail_snapshot_rollback">回滚快照</string>
-    <string name="detail_snapshot_commit">合并快照</string>
+    <string name="detail_section_snapshots">安全还原点</string>
+    <string name="detail_snapshot_idle_desc">在安装软件或调整系统前创建安全还原点，后续改动会隔离在独立增量层中。</string>
+    <string name="detail_snapshot_active_desc">安全还原点已开启：可秒级回滚并丢弃之后的全部改动，或将改动永久保存至主磁盘。</string>
+    <string name="detail_snapshot_create">创建还原点</string>
+    <string name="detail_snapshot_rollback">回滚还原点</string>
+    <string name="detail_snapshot_commit">保存变更</string>
     <string name="detail_section_storage">存储与文件交换</string>
     <string name="detail_exchange_hint">所选文件会安全复制到主机内 /home/aegis/Exchange，无需申请手机共享存储权限。</string>
     <string name="detail_trim_btn">回收磁盘空间</string>
     <string name="detail_export_btn">导出 .abox 备份</string>
-    <string name="detail_export_snapshot_hint">导出备份前，请先合并或回滚当前快照。</string>
+    <string name="detail_export_snapshot_hint">导出备份前，请先保存或回滚当前安全还原点。</string>
     <string name="detail_danger_zone">高危操作</string>
     <string name="detail_delete_instance">删除 Linux 主机</string>
 
@@ -120,6 +137,7 @@
     <string name="oci_action_create_volume">新建数据卷</string>
     <string name="oci_action_cancel_deploy">取消部署</string>
     <string name="oci_proxy_fallback_notice">当前内核不支持直连隧道，容器已自动回退至本地 HTTP 代理模式。</string>
+    <string name="oci_standalone_containers">独立容器</string>
     <string name="oci_empty_containers_title">暂无容器</string>
     <string name="oci_empty_containers_body">可在“镜像”分页拉取镜像后运行，或直接部署 Compose 多服务编排栈。</string>
     <string name="oci_empty_images_title">暂无本地镜像</string>
@@ -130,6 +148,7 @@
     <string name="oci_pod_start">启动 Pod</string>
     <string name="oci_pod_stop">停止 Pod</string>
     <string name="oci_pod_delete">删除 Pod</string>
+    <string name="oci_pod_services_count">%1$d 个服务</string>
     <string name="oci_ct_restart">重启</string>
     <string name="oci_ct_shell">终端</string>
     <string name="oci_ct_logs">日志</string>
@@ -139,8 +158,20 @@
     <string name="oci_ct_run">运行</string>
     <string name="oci_ct_cancel_restart">取消重启</string>
     <string name="oci_ct_open_port_hint">点击 TCP 端口标签可直接在浏览器中打开</string>
+    <string name="oci_status_crash_loop">异常循环</string>
+    <string name="oci_status_exit_code">退出 %1$d</string>
+    <string name="oci_health_healthy">健康</string>
+    <string name="oci_health_unhealthy">异常</string>
+    <string name="oci_health_starting">启动中</string>
+    <string name="oci_mem_auto">自动</string>
+    <string name="oci_ct_metrics">内存 %1$d / %2$s · %3$d 进程</string>
+    <string name="oci_image_meta">linux/%1$s · %2$d 层 · %3$s</string>
+    <string name="oci_image_used_badge">使用中 (%1$d)</string>
+    <string name="oci_volume_size_meta">%1$d GB 持久化数据卷</string>
+    <string name="oci_volume_in_use_badge">已挂载 (%1$d)</string>
+    <string name="oci_container_fallback_name">容器 #%1$d</string>
 
-    <!-- OCI Dialogs & Sub-screens -->
+    <!-- OCI Dialogs, Details, Form, Compose & Logs -->
     <string name="oci_pull_title">拉取容器镜像</string>
     <string name="oci_pull_desc">通过 HTTPS 拉取多架构镜像并保存在应用私有去重缓存中。</string>
     <string name="oci_pull_label">镜像名称与标签</string>
@@ -154,13 +185,75 @@
     <string name="oci_form_lan_checkbox">我已知晓在局域网 (0.0.0.0) 暴露端口的安全风险</string>
     <string name="oci_form_create_run">创建并运行</string>
     <string name="oci_form_save_restart">保存并重启</string>
+    <string name="oci_form_secrets_err">无法解密已有加密密钥（%1$s）。已禁用保存以防丢失原密钥。</string>
+    <string name="oci_form_basic_network">基础信息与网络</string>
+    <string name="oci_form_container_name">容器名称</string>
+    <string name="oci_form_host_net_hint">宿主网络将共享 Android 本地环回接口与本地套接字。</string>
+    <string name="oci_form_resources_title">资源配额、重启策略与命令</string>
+    <string name="oci_form_disk_chip">磁盘 %1$dG</string>
+    <string name="oci_form_ram_chip">内存 %1$s</string>
+    <string name="oci_restart_no">不自动重启</string>
+    <string name="oci_restart_on_failure">失败时重启</string>
+    <string name="oci_restart_unless_stopped">除非手动停止</string>
+    <string name="oci_form_advanced_show">高级选项（工作目录 / 用户 / 命令）</string>
+    <string name="oci_form_advanced_hide">收起高级选项</string>
+    <string name="oci_form_workdir_label">工作目录</string>
+    <string name="oci_form_user_label">运行用户（例如 nginx 或 1000:1000）</string>
+    <string name="oci_form_entrypoint_label">入口点 Entrypoint（可选）</string>
+    <string name="oci_form_cmd_label">覆盖命令 Command（可选）</string>
+    <string name="oci_form_recreate_title">升级 / 重建根文件系统</string>
+    <string name="oci_form_recreate_desc">基于所选镜像重建容器根文件系统，已挂载的数据卷与加密密钥将完整保留。</string>
+    <string name="oci_form_keep_cmd">保留自定义命令</string>
+    <string name="oci_form_default_cmd">使用镜像默认命令</string>
+    <string name="oci_form_rebuild_from">基于 %1$s 重建</string>
+    <string name="oci_form_add_port">+ 端口</string>
+    <string name="oci_form_host_port">宿主端口</string>
+    <string name="oci_form_container_port">容器端口</string>
+    <string name="oci_form_bind_lan">局域网 0.0.0.0</string>
+    <string name="oci_form_named_volumes">命名数据卷</string>
+    <string name="oci_form_add_volume">+ 数据卷</string>
+    <string name="oci_form_mount_path">挂载路径</string>
+    <string name="oci_form_mode_ro">只读</string>
+    <string name="oci_form_mode_rw">读写</string>
+    <string name="oci_form_env_secret_tag">密钥</string>
+    <string name="oci_form_env_plain_tag">明文</string>
+    <string name="oci_form_env_key">变量名</string>
+    <string name="oci_form_env_val">变量值</string>
+    <string name="oci_form_env_secret_chip">硬件加密密钥</string>
+    <string name="oci_form_env_plain_chip">普通环境变量</string>
+    <string name="oci_form_add_env">+ 添加</string>
+    <string name="oci_section_ports">端口映射</string>
+    <string name="oci_section_volumes">挂载数据卷</string>
+    <string name="oci_mount_readonly">（只读）</string>
+    <string name="oci_section_env">环境变量与加密密钥</string>
+    <string name="oci_secret_masked">%1$s = ••••••••（已加密）</string>
+    <string name="oci_section_runtime_meta">运行时信息</string>
+    <string name="oci_net_isolated">隔离网络</string>
+    <string name="oci_net_host">宿主网络</string>
+    <string name="oci_net_host_warn">宿主网络（共享）</string>
+    <string name="oci_meta_network">网络：%1$s</string>
+    <string name="oci_meta_pod">Pod：%1$s（%2$s）</string>
+    <string name="oci_meta_uid_block">UID 隔离段：%1$d..%2$d</string>
+    <string name="oci_meta_workdir">工作目录：%1$s</string>
+    <string name="oci_meta_command">启动命令：%1$s</string>
     <string name="oci_compose_title">Compose 编排编辑器</string>
     <string name="oci_compose_load_yaml">导入 .yaml</string>
     <string name="oci_compose_deploy">部署编排栈</string>
+    <string name="oci_compose_sample_nginx">Nginx + 健康检查</string>
+    <string name="oci_compose_sample_web_redis">Web + Redis 编排</string>
+    <string name="oci_compose_ready_summary">就绪：“%1$s”· %2$d 个服务：%3$s</string>
+    <string name="oci_compose_ready_volumes"> · 数据卷：%1$s</string>
+    <string name="oci_compose_ready_secrets"> · 加密密钥：%1$d 项</string>
+    <string name="oci_compose_validation_err">校验失败：%1$s</string>
     <string name="oci_logs_title">容器日志</string>
     <string name="oci_logs_auto_scroll">自动滚底</string>
     <string name="oci_logs_auto_refresh">实时 2s</string>
     <string name="oci_logs_export">导出 .log</string>
+    <string name="oci_logs_filter_label">筛选日志</string>
+    <string name="oci_logs_tail_chip">最近 %1$d 行</string>
+    <string name="oci_logs_no_match">（无匹配日志行）</string>
+    <string name="oci_logs_empty">（暂无日志记录）</string>
+    <string name="oci_logs_read_err">（无法读取日志：%1$s）</string>
     <string name="oci_detail_title">容器详情</string>
 
     <!-- Workspace Tab -->
@@ -189,8 +282,16 @@
     <string name="workspace_external_display">外接显示器</string>
     <string name="workspace_external_disconnect">断开外接屏</string>
     <string name="workspace_trackpad_hint">单指滑动移动光标 · 单指轻点左键 · 双指轻点右键 · 双指上下滑动滚轮</string>
+    <string name="workspace_terminal_session_active">终端会话 #%1$d 已就绪</string>
+    <string name="workspace_dp_active">外接屏已启用</string>
+    <string name="workspace_external_active_title">外接显示器已连接</string>
+    <string name="workspace_cursor_pos">光标位置：(%1$d, %2$d)</string>
 
     <!-- Settings & Sub-screens -->
+    <string name="settings_appearance_title">外观与显示</string>
+    <string name="settings_theme_system">跟随系统</string>
+    <string name="settings_theme_light">浅色</string>
+    <string name="settings_theme_dark">深色</string>
     <string name="settings_network_title">网络与代理</string>
     <string name="settings_vpn_mode_label">本地环回代理模式</string>
     <string name="settings_vpn_auto">自动</string>
@@ -207,6 +308,7 @@
     <string name="settings_graphics_desc">通过系统文件选择器将 Linux glibc/musl Vulkan 驱动（.so、ICD .json 或 .zip）导入只读槽位。注意：Android Bionic 版 AdrenoTools 驱动包不兼容 Linux 容器。</string>
     <string name="settings_import_driver">导入 GPU 驱动</string>
     <string name="settings_no_drivers">未安装自定义驱动，当前使用内置图形加速。</string>
+    <string name="settings_advanced_title">高级与维护</string>
     <string name="settings_registries_title">容器镜像源与登录</string>
     <string name="settings_registries_subtitle">管理 HTTPS 加速镜像源与加密私有仓库凭据</string>
     <string name="settings_diagnostics_title">系统诊断</string>
@@ -217,6 +319,7 @@
     <string name="settings_uninstall_desc">立即停止全部主机与容器，彻底清理应用私有数据并调起系统卸载界面，不留任何系统残留。</string>
     <string name="settings_uninstall_btn">清理并卸载</string>
     <string name="diag_capabilities_title">硬件与隔离能力清单</string>
+    <string name="diag_tier_header">安全隔离等级 %1$s · SELinux %2$s</string>
     <string name="diag_selftest_title">安全自检</string>
     <string name="diag_selftest_run">运行安全自检</string>
     <string name="diag_dev_smoke_title">开发者冒烟测试</string>
@@ -259,11 +362,11 @@
 
     <!-- P0 Destructive Confirmations -->
     <string name="confirm_delete_linux_title">删除 Linux 主机？</string>
-    <string name="confirm_delete_linux_body">将停止并永久删除“%1$s”及其虚拟磁盘与全部快照，操作不可恢复。</string>
-    <string name="confirm_rollback_title">回滚系统快照？</string>
-    <string name="confirm_rollback_body">将停止“%1$s”并丢弃创建快照后的所有磁盘改动，操作不可恢复。</string>
-    <string name="confirm_commit_title">合并系统快照？</string>
-    <string name="confirm_commit_body">将停止“%1$s”并将快照改动永久写入基础磁盘，合并后无法再回退至旧基础状态。</string>
+    <string name="confirm_delete_linux_body">将停止并永久删除“%1$s”及其虚拟磁盘与全部还原点，操作不可恢复。</string>
+    <string name="confirm_rollback_title">回滚安全还原点？</string>
+    <string name="confirm_rollback_body">将停止“%1$s”并丢弃创建还原点后的全部改动，操作不可恢复。</string>
+    <string name="confirm_commit_title">永久保存还原点变更？</string>
+    <string name="confirm_commit_body">将停止“%1$s”并将还原点后的改动永久合并入主磁盘，合并后无法再回退至之前状态。</string>
     <string name="confirm_delete_ct_title">删除容器？</string>
     <string name="confirm_delete_ct_body">将移除容器“%1$s”及其可写层，已挂载的命名数据卷会被保留。</string>
     <string name="confirm_delete_pod_title">删除 Pod？</string>
@@ -281,4 +384,210 @@
     <string name="confirm_delete_cred_body">确定移除“%1$s”已保存的加密登录凭据？</string>
     <string name="confirm_uninstall_title">清理并无痕卸载 AegisBox？</string>
     <string name="confirm_uninstall_body">此操作会立即停止所有 Linux 主机与容器，永久清除私有存储内的全部虚拟磁盘、数据卷和备份，并打开系统卸载界面。</string>
+
+    <!-- Structured Progress Events -->
+    <string name="prog_querying_distro_index">正在查询官方发行版索引…</string>
+    <string name="prog_using_cached_distro">使用已校验的本地缓存 %1$s</string>
+    <string name="prog_downloading_distro_pct">正在下载 %1$s：%2$d%%（%3$.1f / %4$.1f MB）</string>
+    <string name="prog_downloading_distro_mb">正在下载 %1$s：%2$.1f MB</string>
+    <string name="prog_downloading_distro_start">正在下载 %1$s…</string>
+    <string name="prog_verifying_distro">已完成 %1$s 的 SHA-256 校验</string>
+    <string name="prog_resolving_image">正在通过 %3$s 解析 %1$s（%2$s）…</string>
+    <string name="prog_endpoint_fallback">%1$s 不可用（%2$s），正在切换下一个源…</string>
+    <string name="prog_selected_manifest">已选定 linux/%1$s 架构清单（%2$s）…</string>
+    <string name="prog_downloading_config_pct">正在拉取镜像配置：%1$d%%（%2$.1f MB）</string>
+    <string name="prog_downloading_config_mb">正在拉取镜像配置：%1$.1f MB</string>
+    <string name="prog_config_cache_hit">镜像配置命中本地缓存（%1$s）</string>
+    <string name="prog_downloading_layer_pct">正在拉取镜像层 %1$d/%2$d：%3$d%%（%4$.1f MB）</string>
+    <string name="prog_downloading_layer_mb">正在拉取镜像层 %1$d/%2$d：%3$.1f MB</string>
+    <string name="prog_layer_cache_hit">镜像层 %1$d/%2$d 命中缓存</string>
+    <string name="prog_verifying_layer">正在校验镜像层 %1$d/%2$d…</string>
+    <string name="prog_pulled_image">已拉取 %1$s（%2$d 层，%3$d MB）</string>
+    <string name="prog_importing_archive_unpack">正在解包 OCI 镜像压缩包…</string>
+    <string name="prog_importing_archive_done">已导入 %1$s（%2$d 层）</string>
+    <string name="prog_compose_validating">正在校验 compose.yaml…</string>
+    <string name="prog_compose_pulling">编排（%1$s）：正在拉取 %2$s…</string>
+    <string name="prog_compose_nested">编排（%1$s）：%2$s</string>
+    <string name="prog_compose_creating_volume">正在创建数据卷“%1$s”…</string>
+    <string name="prog_compose_creating_pod">正在创建 Pod“%1$s”…</string>
+    <string name="prog_compose_waiting_healthy">正在等待“%1$s”通过健康检查（最长 %2$d 秒）…</string>
+    <string name="prog_compose_deploying_svc">正在部署服务“%1$s”（%2$d/%3$d）…</string>
+    <string name="prog_compose_starting_svc">正在启动服务“%1$s”（%2$d/%3$d）…</string>
+
+    <!-- ViewModel & Controller Status Banners -->
+    <string name="msg_daemon_offline">后台服务未连接</string>
+    <string name="msg_daemon_recovered">已连接后台服务（已恢复运行会话）</string>
+    <string name="msg_daemon_connecting">正在启动本地桥接并连接后台服务…</string>
+    <string name="msg_daemon_connected">后台服务已连接</string>
+    <string name="msg_daemon_waiting_root">等待 Root 授权（%1$s）</string>
+    <string name="msg_daemon_connect_failed">连接失败：%1$s</string>
+    <string name="msg_connect_first">请先连接后台服务。</string>
+    <string name="msg_refresh_failed">刷新失败：%1$s</string>
+    <string name="msg_proxy_set_active">环回代理已设为 %1$s（127.0.0.1:%2$d）</string>
+    <string name="msg_proxy_set_direct">环回代理已设为 %1$s（直连）</string>
+    <string name="msg_deploy_in_progress">已有部署任务正在进行中。</string>
+    <string name="msg_deploy_preparing">正在准备部署 %1$s…</string>
+    <string name="msg_deploy_allocating">正在为“%2$s”分配 %1$d GB 虚拟磁盘…</string>
+    <string name="msg_deploy_formatting">正在格式化“%1$s”磁盘…</string>
+    <string name="msg_deploy_extracting">正在解压 %1$s 根文件系统…</string>
+    <string name="msg_deploy_ready">主机“%1$s”（%2$s）已就绪，点击启动即可使用。</string>
+    <string name="msg_deploy_cancelled">部署已取消</string>
+    <string name="msg_deploy_failed">部署失败：%1$s</string>
+    <string name="msg_saf_importing">正在导入根文件系统压缩包…</string>
+    <string name="msg_saf_imported">已成功导入“%1$s”</string>
+    <string name="msg_saf_import_failed">压缩包导入失败：%1$s</string>
+    <string name="msg_instance_starting">正在启动“%1$s”…</string>
+    <string name="msg_instance_running">主机“%1$s”已启动</string>
+    <string name="msg_instance_start_failed">启动失败：%1$s</string>
+    <string name="msg_instance_stopping">正在停止主机 #%1$d…</string>
+    <string name="msg_instance_stopped">主机 #%1$d 已安全停止</string>
+    <string name="msg_instance_stop_failed">停止失败：%1$s</string>
+    <string name="msg_instance_deleted">已删除主机 #%1$d</string>
+    <string name="msg_instance_resumed">已恢复运行主机 #%1$d</string>
+    <string name="msg_instance_paused">已暂停主机 #%1$d</string>
+    <string name="msg_instance_freeze_failed">暂停/恢复失败：%1$s</string>
+    <string name="msg_trim_done">已回收磁盘空间（#%1$d）：%2$s</string>
+    <string name="msg_trim_failed">空间回收失败：%1$s</string>
+    <string name="msg_gpu_mode_set">“%1$s”图形模式已设为 %2$s（下次启动生效）</string>
+    <string name="msg_driver_set">“%1$s”外置驱动已设为 %2$s</string>
+    <string name="msg_sudo_policy_set">“%1$s”提权策略已设为 %2$s（下次启动生效）</string>
+    <string name="msg_power_profile_set">“%1$s”电源策略已设为 %2$s</string>
+    <string name="msg_autostart_enabled">已为“%1$s”开启开机自启</string>
+    <string name="msg_autostart_enabled_hint">已为“%1$s”开启自启（请在设置中开启全局开机自启）</string>
+    <string name="msg_autostart_disabled">已为“%1$s”关闭开机自启</string>
+    <string name="msg_ocictl_enabled">已为“%1$s”开启容器 CLI 桥接（重启生效）</string>
+    <string name="msg_ocictl_disabled">已为“%1$s”关闭容器 CLI 桥接</string>
+    <string name="msg_freeze_delay_off">已关闭息屏自动冻结</string>
+    <string name="msg_freeze_delay_set">息屏自动冻结已设为 %1$d 秒</string>
+    <string name="msg_boot_autostart_on">已开启全局开机自启</string>
+    <string name="msg_boot_autostart_off">已关闭全局开机自启</string>
+    <string name="msg_boot_breaker_reset">已重置自启熔断锁</string>
+    <string name="msg_checkpoint_creating">正在为“%1$s”创建安全还原点…</string>
+    <string name="msg_checkpoint_created">“%1$s”安全还原点已生效</string>
+    <string name="msg_checkpoint_failed">创建还原点失败：%1$s</string>
+    <string name="msg_checkpoint_rolling_back">正在将“%1$s”回滚至还原点…</string>
+    <string name="msg_checkpoint_rolled_back">“%1$s”已安全回滚</string>
+    <string name="msg_checkpoint_rollback_failed">回滚失败：%1$s</string>
+    <string name="msg_checkpoint_committing">正在将还原点变更永久写入主磁盘…</string>
+    <string name="msg_checkpoint_committed">还原点变更已永久保存</string>
+    <string name="msg_checkpoint_commit_failed">保存变更失败：%1$s</string>
+    <string name="msg_exchange_copying">正在发送文件至 ~/Exchange…</string>
+    <string name="msg_exchange_copied">文件已发送至 ~/Exchange：%1$s</string>
+    <string name="msg_exchange_failed">文件发送失败：%1$s</string>
+    <string name="msg_backup_need_commit">导出备份前，请先保存或回滚“%1$s”的安全还原点。</string>
+    <string name="msg_backup_preparing">正在准备导出“%1$s”备份…</string>
+    <string name="msg_backup_exporting">正在导出“%1$s.abox”：%2$.1f MB…</string>
+    <string name="msg_backup_exported">已导出“%1$s.abox”（SHA-256：%2$s…）</string>
+    <string name="msg_backup_export_failed">备份导出失败：%1$s</string>
+    <string name="msg_backup_opening">正在打开 .abox 备份文件…</string>
+    <string name="msg_backup_restoring">正在还原备份：%1$.1f MB…</string>
+    <string name="msg_backup_restored">已还原“%1$s”（%2$s，已通过 SHA-256 校验）</string>
+    <string name="msg_backup_restore_failed">备份还原失败：%1$s</string>
+    <string name="msg_sudo_token_copied">已复制主机 #%1$d 的提权令牌</string>
+    <string name="msg_driver_importing">正在导入外置 GPU 驱动…</string>
+    <string name="msg_driver_imported">已导入外置 GPU 驱动“%1$s”</string>
+    <string name="msg_driver_import_failed">驱动导入失败：%1$s</string>
+    <string name="msg_driver_removed">已移除外置 GPU 驱动“%1$s”</string>
+    <string name="msg_uninstall_cleaning">正在停止服务并彻底清理私有存储…</string>
+    <string name="msg_oci_yaml_failed">加载 Compose YAML 失败：%1$s</string>
+    <string name="msg_oci_compose_in_progress">已有 Compose 编排部署正在进行中。</string>
+    <string name="msg_oci_compose_online">编排栈“%1$s”已上线（共 %2$d 个服务）</string>
+    <string name="msg_oci_compose_cancelled">Compose 部署已取消并安全回滚</string>
+    <string name="msg_oci_compose_failed">Compose 部署失败：%1$s</string>
+    <string name="msg_oci_pod_starting">正在启动 Pod“%1$s”…</string>
+    <string name="msg_oci_pod_online">Pod“%1$s”已上线（%2$d/%3$d 个服务）</string>
+    <string name="msg_oci_pod_start_failed">启动 Pod 失败：%1$s</string>
+    <string name="msg_oci_pod_stopping">正在停止 Pod“%1$s”…</string>
+    <string name="msg_oci_pod_stopped">Pod“%1$s”已安全停止</string>
+    <string name="msg_oci_pod_stop_failed">停止 Pod 失败：%1$s</string>
+    <string name="msg_oci_pod_deleting">正在删除 Pod“%1$s”…</string>
+    <string name="msg_oci_pod_deleted">已删除 Pod“%1$s”（数据卷已保留）</string>
+    <string name="msg_oci_mirrors_cleared">已清空镜像源（恢复直连 Docker Hub）</string>
+    <string name="msg_oci_mirrors_saved">已保存 %1$d 个 HTTPS 镜像源</string>
+    <string name="msg_oci_cred_saved">已保存“%1$s”的加密登录（%2$s）</string>
+    <string name="msg_oci_cred_save_failed">保存仓库凭据失败：%1$s</string>
+    <string name="msg_oci_cred_removed">已移除“%1$s”的登录凭据</string>
+    <string name="msg_oci_pull_in_progress">已有镜像正在拉取中。</string>
+    <string name="msg_oci_pull_starting">正在拉取“%1$s”…</string>
+    <string name="msg_oci_pull_done">已拉取“%1$s”（%2$d 层，%3$s）</string>
+    <string name="msg_oci_pull_cancelled">镜像拉取已取消</string>
+    <string name="msg_oci_pull_failed">镜像拉取失败：%1$s</string>
+    <string name="msg_oci_archive_importing">正在导入 OCI 镜像包…</string>
+    <string name="msg_oci_archive_imported">已导入镜像“%1$s”（%2$d 层）</string>
+    <string name="msg_oci_archive_failed">镜像包导入失败：%1$s</string>
+    <string name="msg_oci_image_deleted">已删除镜像并清理未使用的镜像层</string>
+    <string name="msg_oci_vol_creating">正在创建数据卷“%1$s”（%2$d GB）…</string>
+    <string name="msg_oci_vol_created">数据卷“%1$s”已就绪（%2$d GB）</string>
+    <string name="msg_oci_vol_create_failed">创建数据卷失败：%1$s</string>
+    <string name="msg_oci_vol_in_use">数据卷“%1$s”正在被以下容器使用：%2$s</string>
+    <string name="msg_oci_vol_deleted">已删除数据卷“%1$s”</string>
+    <string name="msg_oci_ct_provisioning">正在基于 %1$s 准备容器…</string>
+    <string name="msg_oci_ct_applying_layers">正在为“%2$s”写入 %1$d 个镜像层…</string>
+    <string name="msg_oci_ct_starting">正在启动容器“%1$s”…</string>
+    <string name="msg_oci_ct_running">容器“%1$s”已启动</string>
+    <string name="msg_oci_ct_run_failed">容器创建启动失败：%1$s</string>
+    <string name="msg_oci_ct_saving">正在保存“%1$s”配置…</string>
+    <string name="msg_oci_ct_updated_restarted">已更新并重启“%1$s”</string>
+    <string name="msg_oci_ct_saved">已保存“%1$s”配置（下次启动生效）</string>
+    <string name="msg_oci_ct_update_failed">更新配置失败：%1$s</string>
+    <string name="msg_oci_ct_recreating">正在基于 %2$s 重建“%1$s”…</string>
+    <string name="msg_oci_ct_upgraded">已将“%1$s”升级至 %2$s（数据卷已保留）</string>
+    <string name="msg_oci_ct_recreated">已基于 %2$s 重建“%1$s”</string>
+    <string name="msg_oci_ct_recreate_failed">重建失败（原系统已保留）：%1$s</string>
+    <string name="msg_oci_ct_start_failed">容器启动失败：%1$s</string>
+    <string name="msg_oci_ct_restarting">正在重启“%1$s”…</string>
+    <string name="msg_oci_ct_restarted">已重启“%1$s”</string>
+    <string name="msg_oci_ct_restart_failed">重启失败：%1$s</string>
+    <string name="msg_oci_ct_stopping">正在停止容器 #%1$d…</string>
+    <string name="msg_oci_ct_stopped">容器 #%1$d 已停止</string>
+    <string name="msg_oci_ct_stop_failed">停止容器失败：%1$s</string>
+    <string name="msg_oci_ct_deleted">已删除容器 #%1$d</string>
+    <string name="msg_oci_logs_exported">已导出容器 #%1$d 日志（%2$d 字节）</string>
+    <string name="msg_oci_logs_export_failed">导出日志失败：%1$s</string>
+
+    <!-- Desktop Session Status -->
+    <string name="desktop_gpu_standby">待机</string>
+    <string name="desktop_gpu_vulkan">Vulkan 硬件加速</string>
+    <string name="desktop_status_idle">请在 Linux 页启动主机并点击“桌面”以打开图形环境。</string>
+    <string name="desktop_status_starting">正在启动桌面会话并连接显示通道…</string>
+    <string name="desktop_status_allocating">正在准备显示缓冲（%1$d×%2$d）…</string>
+    <string name="desktop_status_connected">%1$s · %2$s（%3$d×%4$d）</string>
+    <string name="desktop_status_reconnecting">显示连接中断，正在自动重连…</string>
+    <string name="desktop_status_error">显示异常：%1$s</string>
+    <string name="desktop_status_swapchain_failed">无法初始化显示交换链</string>
+    <string name="desktop_status_presenter_failed">显示渲染器启动失败：%1$s</string>
+    <string name="desktop_status_x11_booting">正在准备 Linux 桌面环境…</string>
+    <string name="desktop_status_x11_install_failed">桌面组件安装失败（退出码 %1$d）：%2$s</string>
+    <string name="desktop_status_live">桌面已就绪（%1$d×%2$d @ %3$dHz · %4$s）</string>
+    <string name="desktop_status_x11_output">桌面启动输出：%1$s</string>
+    <string name="desktop_status_x11_error">桌面启动失败：%1$s</string>
+    <string name="desktop_status_gpu_demo_boot">正在准备 3D GPU 渲染测试…</string>
+    <string name="desktop_status_gpu_demo_install_failed">3D GPU 组件准备失败（退出码 %1$d）：%2$s</string>
+    <string name="desktop_status_gpu_demo_result">3D GPU：%1$s</string>
+    <string name="desktop_status_gpu_demo_error">3D GPU 测试失败：%1$s</string>
+    <string name="desktop_status_ext_disconnected">外接显示器已断开，已切回设备屏幕。</string>
+    <string name="desktop_status_ext_projecting">正在投屏至外接显示器 #%1$d（手机屏幕已切换为触控板）</string>
+    <string name="desktop_status_audio_ok">音频桥接正常（已传输 %1$d 字节）</string>
+    <string name="desktop_status_audio_error">音频测试失败：%1$s</string>
+
+    <!-- Foreground Service Notifications -->
+    <string name="notif_channel_name">AegisBox 后台服务</string>
+    <string name="notif_channel_desc">显示运行中的 Linux 主机与容器状态及快捷电源控制</string>
+    <string name="notif_runtime_active">后台服务运行中</string>
+    <string name="notif_ready">后台服务就绪</string>
+    <string name="notif_connecting">本地 DNS :%1$d · 正在连接后台服务…</string>
+    <string name="notif_summary_running_paused">%1$d 运行中，%2$d 已暂停 · 本地 DNS 运行中</string>
+    <string name="notif_summary_running">%1$d 运行中 · 本地 DNS 运行中</string>
+    <string name="notif_summary_paused">%1$d 已暂停 · 本地 DNS 运行中</string>
+    <string name="notif_summary_idle">服务在线 · 空闲</string>
+    <string name="notif_power_save_paused">息屏省电：已暂停 %1$d 台主机</string>
+    <string name="notif_resumed_count">已恢复运行 %1$d 台主机</string>
+    <string name="notif_paused_count">已暂停 %1$d 台运行中主机</string>
+    <string name="notif_stopped_count">已停止 %1$d 个运行实例</string>
+    <string name="notif_boot_starting">开机自启：正在拉起已勾选主机…</string>
+    <string name="notif_boot_failed">开机自启失败：后台服务不可用</string>
+    <string name="notif_boot_done">开机自启完成：%1$d/%2$d 已上线</string>
+    <string name="notif_action_freeze">暂停</string>
+    <string name="notif_action_resume">恢复</string>
+    <string name="notif_action_stop_all">全部停止</string>
 </resources>

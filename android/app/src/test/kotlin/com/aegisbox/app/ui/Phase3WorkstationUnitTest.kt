@@ -1,5 +1,6 @@
 package com.aegisbox.app.ui
 
+import com.aegisbox.app.R
 import com.aegisbox.app.core.BackupManifestDto
 import com.aegisbox.app.core.DaemonExecResult
 import com.aegisbox.app.core.DaemonGateway
@@ -7,6 +8,7 @@ import com.aegisbox.app.core.InstanceConfig
 import com.aegisbox.app.core.LiveInstanceStatus
 import com.aegisbox.app.core.LivePodStatus
 import com.aegisbox.app.core.OciContainerConfig
+import com.aegisbox.app.core.ProgressEvent
 import com.aegisbox.app.core.PtyHandle
 import com.aegisbox.app.core.VaultStore
 import com.aegisbox.app.ui.oci.isValidOciVolumeName
@@ -203,17 +205,27 @@ class Phase3WorkstationUnitTest {
     /* ==================== Multi-Session PTY & Progress Parsing Tests ==================== */
 
     @Test
-    fun ociPullProgressParsesLayerFractionsMonotonically() {
-        val p0 = OciController.parseOciPullProgress("Resolving nginx:alpine (arm64) via Docker Hub...", null)
-        val p1 = OciController.parseOciPullProgress("Selected linux/arm64 manifest (sha256:1234)...", p0)
-        val p2 = OciController.parseOciPullProgress("Pulling config: 50% (0.1 MB)", p1)
-        val p3 = OciController.parseOciPullProgress("Pulling layer 1/4: 50% (2.0 MB)", p2)
-        val p4 = OciController.parseOciPullProgress("Cache hit for layer 2/4 (abcdef123456)", p3)
-        val p5 = OciController.parseOciPullProgress("Pulling layer 4/4: 100% (10.0 MB)", p4)
-        val p6 = OciController.parseOciPullProgress("Pulled nginx:alpine (4 layers, 12 MB cached)", p5)
+    fun progressEventsMapToLocalizedUiTextAndMonotonicFractions() {
+        val (t0, p0) = UiMessageMapper.mapProgress(ProgressEvent.ResolvingImage("nginx:alpine", "arm64", "Docker Hub"), null)
+        val (t1, p1) = UiMessageMapper.mapProgress(ProgressEvent.SelectedManifest("arm64", "sha256:1234"), p0)
+        val (t2, p2) = UiMessageMapper.mapProgress(ProgressEvent.DownloadingConfig(50, 0.1), p1)
+        val (t3, p3) = UiMessageMapper.mapProgress(ProgressEvent.DownloadingLayer(1, 4, 50, 2.0), p2)
+        val (t4, p4) = UiMessageMapper.mapProgress(ProgressEvent.LayerCacheHit(2, 4), p3)
+        val (t5, p5) = UiMessageMapper.mapProgress(ProgressEvent.DownloadingLayer(4, 4, 100, 10.0), p4)
+        val (t6, p6) = UiMessageMapper.mapProgress(ProgressEvent.PulledImage("nginx:alpine", 4, 12L), p5)
+        assertTrue(t0 is UiText.Res && t1 is UiText.Res && t2 is UiText.Res && t3 is UiText.Res && t4 is UiText.Res && t5 is UiText.Res && t6 is UiText.Res)
         assertNotNull(p0)
         assertTrue(p0!! < p1!! && p1 < p2!! && p2 < p3!! && p3 < p4!! && p4 < p5!! && p5 < p6!!)
         assertEquals(1.0f, p6!!, 0.001f)
+
+        val (d1, dp1) = UiMessageMapper.mapProgress(ProgressEvent.DownloadingDistro("Ubuntu 24.04", 50, 15.0, 30.0))
+        val (d2, dp2) = UiMessageMapper.mapProgress(ProgressEvent.VerifyingDistro("Ubuntu 24.04", 30L))
+        assertTrue(d1 is UiText.Res && d2 is UiText.Res && dp1!! < dp2!!)
+
+        val (c1, cp1) = UiMessageMapper.mapProgress(ProgressEvent.ValidatingCompose)
+        val (c2, cp2) = UiMessageMapper.mapProgress(ProgressEvent.DeployingService("web", 1, 2, starting = false))
+        val (c3, cp3) = UiMessageMapper.mapProgress(ProgressEvent.DeployingService("web", 1, 2, starting = true))
+        assertTrue(c1 is UiText.Res && c2 is UiText.Res && c3 is UiText.Res && cp1!! < cp2!! && cp2 < cp3!!)
     }
 
     @Test
@@ -365,28 +377,33 @@ class Phase3WorkstationUnitTest {
 
     @Test
     fun uiStateWithBannerBumpsEventIdAndClearsBusyFieldsCleanly() {
+        val pullLabel = UiText.Res(R.string.msg_oci_pull_starting, "nginx:alpine")
         val busyState = AegisUiState().withBusy(
-            label = "Pulling nginx:alpine...",
+            label = pullLabel,
             progress = 0.65f,
             canCancel = true,
         )
         assertTrue(busyState.busy)
         assertEquals(0.65f, busyState.busyProgress!!, 0.001f)
-        assertEquals("Pulling nginx:alpine...", busyState.busyLabel)
+        assertEquals(pullLabel, busyState.busyLabel)
         assertTrue(busyState.canCancelBusy)
         assertEquals(0L, busyState.statusEventId)
 
-        val doneState = busyState.withBanner("Pulled nginx:alpine", busy = false)
+        val doneMsg = UiText.Res(R.string.msg_oci_pull_done, "nginx:alpine", 2, "arm64")
+        val doneState = busyState.withBanner(doneMsg, busy = false)
         assertEquals(1L, doneState.statusEventId)
-        assertEquals("Pulled nginx:alpine", doneState.statusBanner)
+        assertEquals(doneMsg, doneState.statusBanner)
         assertFalse(doneState.busy)
         assertNull(doneState.busyProgress)
-        assertEquals("", doneState.busyLabel)
+        assertNull(doneState.busyLabel)
         assertFalse(doneState.canCancelBusy)
 
-        val nextErrState = doneState.withBanner("Start failed: boom", busy = false)
+        val errMsg = UiText.Res(R.string.msg_instance_start_failed, "boom")
+        val nextErrState = doneState.withBanner(errMsg, busy = false)
         assertEquals(2L, nextErrState.statusEventId)
-        assertEquals("Start failed: boom", nextErrState.statusBanner)
+        assertEquals(errMsg, nextErrState.statusBanner)
+        assertTrue(errMsg.isNotBlank())
+        assertFalse(UiText.Dynamic("   ").isNotBlank())
     }
 
     @Test

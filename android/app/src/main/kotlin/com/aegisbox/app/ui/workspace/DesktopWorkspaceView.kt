@@ -29,6 +29,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -58,7 +59,7 @@ import com.aegisbox.app.core.NativeDisplayBridge
 import com.aegisbox.app.ui.AegisUiState
 import com.aegisbox.app.ui.AegisViewModel
 import com.aegisbox.app.ui.components.EmptyStateCard
-import com.aegisbox.app.ui.theme.AegisColors
+import com.aegisbox.app.ui.theme.AegisTheme
 import com.aegisbox.app.ui.theme.aegisTextFieldColors
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -69,6 +70,8 @@ internal fun DesktopWorkspaceView(
     state: AegisUiState,
     modifier: Modifier = Modifier,
 ) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
     val desktop by vm.desktopState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -91,8 +94,8 @@ internal fun DesktopWorkspaceView(
         modifier = modifier
             .fillMaxSize()
             .heightIn(min = 180.dp)
-            .background(AegisColors.TerminalBg, shape)
-            .let { if (desktop.desktopFullscreen) it else it.border(1.dp, AegisColors.Border, shape) },
+            .background(semantic.terminalCanvas, shape)
+            .let { if (desktop.desktopFullscreen) it else it.border(1.dp, cs.outlineVariant, shape) },
     ) {
         val containerW = with(density) { maxWidth.toPx() }
         val containerH = with(density) { maxHeight.toPx() }
@@ -137,8 +140,8 @@ internal fun DesktopWorkspaceView(
         if (desktop.x11Booting) {
             LinearProgressIndicator(
                 modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
-                color = AegisColors.Cyan,
-                trackColor = AegisColors.Surface,
+                color = cs.primary,
+                trackColor = cs.surfaceContainerHigh,
             )
         }
 
@@ -153,15 +156,15 @@ internal fun DesktopWorkspaceView(
                     .testTag("desktop_dp_badge"),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (active) AegisColors.Amber else AegisColors.Cyan.copy(alpha = 0.88f),
-                    contentColor = AegisColors.Bg,
+                    containerColor = if (active) semantic.statusPaused else cs.primary,
+                    contentColor = cs.onPrimary,
                 ),
             ) {
                 Icon(Icons.Rounded.DesktopWindows, contentDescription = null, modifier = Modifier.size(14.dp))
                 Text(
-                    text = if (active) " DP Active" else " DP ${mon.width}×${mon.height}",
+                    text = if (active) " " + stringResource(R.string.workspace_dp_active) else " DP ${mon.width}×${mon.height}",
                     fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                 )
             }
         }
@@ -177,11 +180,11 @@ internal fun DesktopWorkspaceView(
                 OutlinedButton(
                     onClick = { vm.reconnectDesktopPresenter() },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) { Text(stringResource(R.string.action_reconnect), color = AegisColors.Amber, fontSize = 12.sp) }
+                ) { Text(stringResource(R.string.action_reconnect), color = semantic.terminalInk, fontSize = 12.sp) }
                 OutlinedButton(
                     onClick = { vm.launchRealX11Desktop(instId) },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) { Text(stringResource(R.string.workspace_start_desktop), color = AegisColors.Emerald, fontSize = 12.sp) }
+                ) { Text(stringResource(R.string.workspace_start_desktop), color = semantic.terminalInk, fontSize = 12.sp) }
             }
         }
 
@@ -215,7 +218,7 @@ internal fun DesktopWorkspaceView(
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .imePadding()
-                    .background(AegisColors.Surface.copy(alpha = 0.94f))
+                    .background(cs.surfaceContainerLow.copy(alpha = 0.96f))
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -236,10 +239,9 @@ internal fun DesktopWorkspaceView(
                         }
                     },
                     enabled = desktop.desktopConnected,
-                    colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Emerald, contentColor = AegisColors.Bg),
-                ) { Text(stringResource(R.string.workspace_send), fontWeight = FontWeight.Bold) }
+                ) { Text(stringResource(R.string.workspace_send), fontWeight = FontWeight.SemiBold) }
                 IconButton(onClick = { showImeInput = false }) {
-                    Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_close), tint = AegisColors.Muted)
+                    Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_close), tint = cs.onSurfaceVariant)
                 }
             }
         }
@@ -322,22 +324,23 @@ private fun ExternalMonitorTrackpadSurface(
             },
         contentAlignment = Alignment.Center,
     ) {
+        val semanticTrackpad = AegisTheme.semantic
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
-                text = "External Display Active",
-                color = AegisColors.Cyan,
-                fontWeight = FontWeight.Bold,
+                text = stringResource(R.string.workspace_external_active_title),
+                color = semanticTrackpad.terminalInk,
+                fontWeight = FontWeight.SemiBold,
                 fontSize = 15.sp,
             )
             Text(
                 text = stringResource(R.string.workspace_trackpad_hint),
-                color = AegisColors.Muted,
+                color = semanticTrackpad.terminalInk.copy(alpha = 0.72f),
                 fontSize = 12.sp,
                 modifier = Modifier.padding(horizontal = 24.dp),
             )
             Text(
-                text = "Cursor: ($pointerX, $pointerY)",
-                color = AegisColors.Emerald,
+                text = stringResource(R.string.workspace_cursor_pos, pointerX, pointerY),
+                color = semanticTrackpad.terminalInk.copy(alpha = 0.85f),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 12.sp,
             )
