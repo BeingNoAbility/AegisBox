@@ -8,13 +8,10 @@ import java.io.File
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.NetworkInterface
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
@@ -54,7 +51,6 @@ class AegisNetRelay(
         private const val TCP_POLL_TIMEOUT_MS = 20_000
         private const val TCP_IDLE_TIMEOUT_MS = 120_000L
         private const val UDP_IDLE_TIMEOUT_MS = 60_000L
-        private const val LOCAL_IFACE_CACHE_MS = 2_000L
     }
 
     private val running = AtomicBoolean(false)
@@ -77,21 +73,13 @@ class AegisNetRelay(
     var relayToken: String = ""
         private set
 
-    @Volatile
-    private var localIfaceCacheMs: Long = 0L
-
-    @Volatile
-    private var localIfaceIpv4s: Set<Int> = emptySet()
-
     @Synchronized
     fun start(): Pair<String, String> {
         if (running.get() && serverSocket != null && sockPath.isNotEmpty() && relayToken.isNotEmpty()) {
             return sockPath to relayToken
         }
         val base = tokenManager.getOrCreateToken()
-        val derived = MessageDigest.getInstance("SHA-256")
-            .digest("$base:net_relay_v1".toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) } // exact 64 hex ASCII bytes
+        val derived = TokenDeriver.deriveNetRelayToken(base) // exact 64 hex ASCII bytes
 
         val runDir = vault.runRoot
         runDir.mkdirs()
@@ -206,7 +194,7 @@ class AegisNetRelay(
         val hdr = ByteArray(75)
         client.readExact(hdr, 0, 75)
         val recvToken = hdr.copyOfRange(0, 64)
-        if (!MessageDigest.isEqual(recvToken, expectedToken)) {
+        if (!TokenDeriver.constantTimeEquals(recvToken, expectedToken)) {
             return
         }
 
@@ -249,54 +237,13 @@ class AegisNetRelay(
     private fun activeNetwork(): Network? =
         context.getSystemService(ConnectivityManager::class.java)?.activeNetwork
 
-    private fun currentLocalIpv4Ints(): Set<Int> {
-        val now = System.currentTimeMillis()
-        if (now - localIfaceCacheMs < LOCAL_IFACE_CACHE_MS) {
-            return localIfaceIpv4s
-        }
-        val set = HashSet<Int>()
-        runCatching {
-            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
-            while (ifaces.hasMoreElements()) {
-                val nif = ifaces.nextElement()
-                val addrs = nif.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val a = addrs.nextElement()
-                    if (a is Inet4Address) {
-                        val b = a.address
-                        if (b.size == 4) {
-                            set.add(ipv4ToInt(b))
-                        }
-                    }
-                }
-            }
-        }
-        localIfaceIpv4s = set
-        localIfaceCacheMs = now
-        return set
-    }
-
-    private fun ipv4ToInt(b: ByteArray): Int =
-        ((b[0].toInt() and 0xFF) shl 24) or
-            ((b[1].toInt() and 0xFF) shl 16) or
-            ((b[2].toInt() and 0xFF) shl 8) or
-            (b[3].toInt() and 0xFF)
-
-    internal fun isDisallowedIpv4(b: ByteArray): Boolean {
-        if (b.size != 4) return true
-        val b0 = b[0].toInt() and 0xFF
-        val b1 = b[1].toInt() and 0xFF
-        val b2 = b[2].toInt() and 0xFF
-        val b3 = b[3].toInt() and 0xFF
-        if (b0 == 0 || b0 == 127) return true
-        if (b0 == 169 && b1 == 254) return true
-        if ((b0 and 0xF0) == 0xE0) return true
-        if (b0 >= 240) return true
-        if (b0 == 10 && b1 == 88 && b2 == 0) return true
-        if (b0 == 255 && b1 == 255 && b2 == 255 && b3 == 255) return true
-        if (currentLocalIpv4Ints().contains(ipv4ToInt(b))) return true
-        return false
-    }
+    internal fun isDisallowedIpv4(b: ByteArray): Boolean =
+        LocalNetworkGuard.isDisallowedIpv4Bytes(
+            b = b,
+            blockAegisTunSubnet = true,
+            blockPrivate = false,
+            checkLocalInterfaces = true,
+        )
 
     private fun serveTcpTunnel(
         client: UnixClientSocket,

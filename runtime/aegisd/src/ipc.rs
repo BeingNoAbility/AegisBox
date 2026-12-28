@@ -15,7 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::backup::{export_abox_backup, import_abox_backup, validate_confined_vault_image_path};
-use crate::container::{verify_peer_uid, ContainerRuntime};
+use crate::container::{zeroize_start_params, ContainerRuntime};
 use crate::dns_fwd::DnsForwarder;
 use crate::oci::{
     apply_oci_layers_into_image, format_volume_image, validate_confined_volume_image_path,
@@ -23,6 +23,7 @@ use crate::oci::{
 use crate::storage::{
     commit_overlay_delta, extract_rootfs_into_image, format_ext4_image, prepare_overlay_delta,
 };
+use crate::unix_util::{constant_time_eq, verify_peer_uid, zeroize_string};
 
 pub fn run_reverse_connect_loop(
     ctrl_sock_path: &str,
@@ -99,7 +100,7 @@ fn serve_connection(
                 }
                 let req_res: Result<ControlRequest, _> = serde_json::from_str(trimmed);
                 // Zeroize raw JSON line immediately (may contain Keystore OCI secret `-e` values!)
-                crate::container::zeroize_string(&mut line);
+                zeroize_string(&mut line);
                 let req: ControlRequest = match req_res {
                     Ok(r) => r,
                     Err(e) => {
@@ -252,7 +253,7 @@ pub fn handle_request(
                     params.helper_bin_dir = canon_dir.to_string_lossy().into_owned();
                 }
                 Err(e) => {
-                    crate::container::zeroize_start_params(&mut params);
+                    zeroize_start_params(&mut params);
                     return ControlResponse::Err {
                         code: "INVALID_HELPER_DIR".into(),
                         message: e,
@@ -637,10 +638,10 @@ pub fn handle_request(
                 app_dns_port,
             );
             if let Some(ref mut t) = net_relay_token {
-                crate::container::zeroize_string(t);
+                zeroize_string(t);
             }
             if let Some(ref mut p) = proxy_url {
-                crate::container::zeroize_string(p);
+                zeroize_string(p);
             }
             match res {
                 Ok(pod) => ControlResponse::Ok {
@@ -678,7 +679,7 @@ pub fn handle_request(
         } => {
             let res = runtime.update_net_relay(sock_path, token.clone());
             if let Some(ref mut t) = token {
-                crate::container::zeroize_string(t);
+                zeroize_string(t);
             }
             match res {
                 Ok(()) => ok_msg("net relay updated"),
@@ -701,17 +702,4 @@ fn send_resp(writer: &mut UnixStream, resp: &ControlResponse) -> std::io::Result
     let mut s = serde_json::to_string(resp).unwrap_or_else(|_| "{\"status\":\"err\"}".into());
     s.push('\n');
     writer.write_all(s.as_bytes())
-}
-
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }

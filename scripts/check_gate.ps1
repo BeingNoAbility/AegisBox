@@ -104,7 +104,7 @@ try {
     Write-Host "  Manifest & static red-line checks completed (failures so far: $($failures.Count))."
 
     # 5. Per-File LOC Soft & Hard Limits
-    Step-Header "5/5 Per-File LOC Gate (EnforceAll=$EnforceLoc; TestModules=ALWAYS ENFORCED)"
+    Step-Header "5/5 Per-File LOC Gate (EnforceAll=$EnforceLoc; Rust/C++/KotlinCore/Test=ALWAYS ENFORCED)"
     $allSrc = Get-ChildItem -Recurse (Join-Path $RepoRoot "runtime"), (Join-Path $RepoRoot "android\app\src") `
         -Include *.rs,*.kt,*.c,*.cpp,*.h | Where-Object {
             $_.FullName -notmatch '\\target\\|\\build\\'
@@ -112,7 +112,7 @@ try {
 
     $softWarnings = 0
     $hardViolations = 0
-    $testHardViolations = 0
+    $enforcedHardViolations = 0
 
     foreach ($f in $allSrc) {
         $rel = $f.FullName.Replace($RepoRoot + '\', '')
@@ -120,26 +120,24 @@ try {
         $cat = ""
         $soft = 0
         $hard = 0
-        $alwaysEnforce = $false
+        $alwaysEnforce = $true
 
         if ($rel -match '^runtime\\aegis-redteam\\' -or $rel -match '^android\\app\\src\\test\\') {
-            $cat = "Test"; $soft = 500; $hard = 800; $alwaysEnforce = $true
+            $cat = "Test"; $soft = 500; $hard = 800
         } elseif ($f.Extension -eq '.rs') {
             $cat = "Rust"; $soft = 600; $hard = 900
         } elseif ($f.Extension -in @('.c', '.cpp', '.h')) {
             $cat = "C/C++"; $soft = 600; $hard = 1000
-        } elseif ($rel -match '\\ui\\' -and $f.Name -notmatch 'ViewModel|Controller|State') {
-            $cat = "ComposeUI"; $soft = 400; $hard = 600
+        } elseif ($rel -match '\\ui\\' -and $f.Name -notmatch 'ViewModel|Controller|State|Coordinator') {
+            $cat = "ComposeUI"; $soft = 400; $hard = 600; $alwaysEnforce = $false
         } else {
             $cat = "KotlinCore"; $soft = 500; $hard = 800
         }
 
         if ($lines -gt $hard) {
             $hardViolations++
-            if ($alwaysEnforce) {
-                $testHardViolations++
-                $failures.Add("LOC HARD FAIL [$cat $lines > $hard]: $rel")
-            } elseif ($EnforceLoc) {
+            if ($alwaysEnforce -or $EnforceLoc) {
+                $enforcedHardViolations++
                 $failures.Add("LOC HARD FAIL [$cat $lines > $hard]: $rel")
             }
             Write-Host ("  [HARD] {0,-10} {1,5}L (limit {2})  {3}" -f $cat, $lines, $hard, $rel) -ForegroundColor Red
@@ -148,7 +146,7 @@ try {
             Write-Host ("  [SOFT] {0,-10} {1,5}L (soft  {2})  {3}" -f $cat, $lines, $soft, $rel) -ForegroundColor Yellow
         }
     }
-    Write-Host "  LOC Summary: $hardViolations hard-limit file(s) ($testHardViolations in test modules), $softWarnings soft-limit warning(s)."
+    Write-Host "  LOC Summary: $hardViolations hard-limit file(s) ($enforcedHardViolations enforced), $softWarnings soft-limit warning(s)."
 
     if ($failures.Count -gt 0) {
         Write-Host ""

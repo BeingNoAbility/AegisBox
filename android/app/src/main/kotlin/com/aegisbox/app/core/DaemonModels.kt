@@ -1,0 +1,281 @@
+package com.aegisbox.app.core
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class DaemonExecResult(
+    val exitCode: Int,
+    val stdout: String,
+    val stderr: String,
+)
+
+data class LiveInstanceStatus(
+    val id: Int,
+    val name: String,
+    val state: String,
+    val laneAUid: Int,
+    val securityTier: String,
+    val leaderPid: Int?,
+    val taskCount: Int,
+    val memoryBytes: Long,
+    val overlayActive: Boolean = false,
+    val presenterPid: Int? = null,
+    val xloriePid: Int? = null,
+    val gpuModeActive: String = "auto",
+    val virglPid: Int? = null,
+    val powerProfile: String = "balanced",
+    val pidNsActive: Boolean = false,
+    val isOci: Boolean = false,
+    val ociNetworkMode: String? = null,
+    val ociUidBase: Int? = null,
+    val ociExitCode: Int? = null,
+    val ociRestartCount: Int = 0,
+    val ociCrashLoop: Boolean = false,
+    val ociPodId: String? = null,
+    val ociServiceName: String? = null,
+    val ociTunActive: Boolean = false,
+    val ociHealthStatus: String? = null, // "starting" | "healthy" | "unhealthy"
+    val ociHealthFailingStreak: Int = 0,
+    val ociCtlEnabled: Boolean = false,
+)
+
+data class LivePodStatus(
+    val podId: String,
+    val name: String,
+    val holderPid: Int,
+    val memberIds: List<Int>,
+    val serviceHosts: List<String>,
+    val tunActive: Boolean,
+)
+
+interface PtyHandle {
+    fun sendInput(data: ByteArray)
+    fun resize(cols: Int, rows: Int)
+    fun close()
+}
+
+class PtySession(
+    private val socket: UnixClientSocket,
+    private val server: UnixServerSocket,
+    private val sockFile: File,
+) : PtyHandle {
+    private val closed = AtomicBoolean(false)
+
+    override fun sendInput(data: ByteArray) {
+        if (closed.get()) return
+        val frame = ByteBuffer.allocate(5 + data.size)
+            .put(0x01.toByte())
+            .putInt(data.size)
+            .put(data)
+            .array()
+        synchronized(socket) {
+            runCatching { socket.outputStream.write(frame) }
+        }
+    }
+
+    override fun resize(cols: Int, rows: Int) {
+        if (closed.get()) return
+        val frame = ByteBuffer.allocate(5)
+            .put(0x02.toByte())
+            .putShort(cols.coerceIn(10, 500).toShort())
+            .putShort(rows.coerceIn(4, 200).toShort())
+            .array()
+        synchronized(socket) {
+            runCatching { socket.outputStream.write(frame) }
+        }
+    }
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            runCatching { socket.close() }
+            runCatching { server.close() }
+            runCatching { sockFile.delete() }
+        }
+    }
+}
+
+/**
+ * Clean injectable gateway to privileged `aegisd` RPCs & streams.
+ * Implemented by [DaemonClient] in production and faked in pure-JVM `runTest` unit tests.
+ */
+interface DaemonGateway {
+    val isConnected: Boolean
+
+    fun clearStatusListener(expected: ((Boolean, String) -> Unit)? = null)
+    fun startServerAndConnect(dnsPort: Int, onStatusChanged: ((Boolean, String) -> Unit)? = null)
+    fun probeRawJson(): String
+    fun listInstances(): List<LiveInstanceStatus>
+    fun updateNetRelay(sockPath: String?, token: String?)
+    fun createPod(
+        podId: String,
+        name: String,
+        dnsPort: Int,
+        proxyUrl: String?,
+        netRelaySockPath: String?,
+        netRelayToken: String?,
+    ): LivePodStatus
+    fun stopPod(podId: String)
+    fun listPods(): List<LivePodStatus>
+    fun formatExt4(imagePath: String, label: String)
+    fun extractRootfs(imagePath: String, tarPath: String, instId: Int, username: String = "aegis")
+    fun applyOciLayers(imagePath: String, layers: List<Pair<String, String>>, instId: Int, ociUidBase: Int)
+    fun formatVolume(volumeName: String, volumeImagePath: String)
+    fun startOciContainer(
+        cfg: OciContainerConfig,
+        dnsPort: Int,
+        proxyUrl: String?,
+        vaultMgr: VaultStore,
+        resolvedEnv: List<String> = cfg.env,
+        netRelaySockPath: String? = null,
+        netRelayToken: String? = null,
+    )
+    fun startInstance(
+        cfg: InstanceConfig,
+        dnsPort: Int,
+        audioToken: String? = null,
+        driverOverlayDir: String? = null,
+        sudoToken: String? = null,
+        proxyUrl: String? = null,
+        ociCtlToken: String? = null,
+    )
+    fun updateProxyUrl(id: Int, proxyUrl: String?)
+    fun setPowerProfile(id: Int, profile: String)
+    fun exportBackupToStream(cfg: InstanceConfig, output: OutputStream, onBytes: (Long) -> Unit = {}): BackupManifestDto
+    fun importBackupFromStream(imagePath: String, input: InputStream, onBytes: (Long) -> Unit = {}): BackupManifestDto
+    fun createCheckpoint(deltaPath: String, label: String)
+    fun commitCheckpoint(id: Int, imagePath: String, deltaPath: String)
+    fun copyExchangeFile(id: Int, hostSrcPath: String, guestFilename: String): String
+    fun launchPresenter(
+        id: Int,
+        displaySockPath: String,
+        width: Int,
+        height: Int,
+        token: String,
+        testPattern: Boolean = false,
+        refreshHz: Int = 60,
+    ): String
+    fun stopPresenter(id: Int)
+    fun stopInstance(id: Int)
+    fun freezeInstance(id: Int)
+    fun thawInstance(id: Int)
+    fun trimInstance(id: Int): String
+    fun execCommand(id: Int, laneB: Boolean, argv: List<String>, cwd: String = "/"): DaemonExecResult
+    fun openPty(
+        id: Int,
+        cols: Int,
+        rows: Int,
+        onOutputBytes: (ByteArray) -> Unit,
+        onExit: (Int) -> Unit,
+    ): PtyHandle
+    fun shutdownDaemon()
+    fun closeLocalServer()
+}
+
+/* ==================== Wire Response DTOs (exact match to runtime/aegis-proto/src/lib.rs) ==================== */
+
+@Serializable
+data class ExecResultWire(
+    @SerialName("exit_code") val exitCode: Int,
+    val stdout: String,
+    val stderr: String,
+) {
+    fun toDomain(): DaemonExecResult = DaemonExecResult(exitCode, stdout, stderr)
+}
+
+@Serializable
+data class InstanceSummaryWire(
+    val id: Int,
+    val name: String,
+    val state: String,
+    @SerialName("lane_a_uid") val laneAUid: Int,
+    @SerialName("security_tier") val securityTier: String,
+    @SerialName("leader_pid") val leaderPid: Int? = null,
+    @SerialName("task_count") val taskCount: Int = 0,
+    @SerialName("memory_bytes") val memoryBytes: Long = 0L,
+    @SerialName("overlay_active") val overlayActive: Boolean = false,
+    @SerialName("presenter_pid") val presenterPid: Int? = null,
+    @SerialName("xlorie_pid") val xloriePid: Int? = null,
+    @SerialName("gpu_mode_active") val gpuModeActive: String = "auto",
+    @SerialName("virgl_pid") val virglPid: Int? = null,
+    @SerialName("power_profile") val powerProfile: String = "balanced",
+    @SerialName("pid_ns_active") val pidNsActive: Boolean = false,
+    @SerialName("is_oci") val isOci: Boolean = false,
+    @SerialName("oci_network_mode") val ociNetworkMode: String? = null,
+    @SerialName("oci_uid_base") val ociUidBase: Int? = null,
+    @SerialName("oci_exit_code") val ociExitCode: Int? = null,
+    @SerialName("oci_restart_count") val ociRestartCount: Int = 0,
+    @SerialName("oci_crash_loop") val ociCrashLoop: Boolean = false,
+    @SerialName("oci_pod_id") val ociPodId: String? = null,
+    @SerialName("oci_service_name") val ociServiceName: String? = null,
+    @SerialName("oci_tun_active") val ociTunActive: Boolean = false,
+    @SerialName("oci_health_status") val ociHealthStatus: String? = null,
+    @SerialName("oci_health_failing_streak") val ociHealthFailingStreak: Int = 0,
+    @SerialName("oci_ctl_enabled") val ociCtlEnabled: Boolean = false,
+) {
+    fun toDomain(): LiveInstanceStatus = LiveInstanceStatus(
+        id = id,
+        name = name,
+        state = state,
+        laneAUid = laneAUid,
+        securityTier = securityTier,
+        leaderPid = leaderPid,
+        taskCount = taskCount,
+        memoryBytes = memoryBytes,
+        overlayActive = overlayActive,
+        presenterPid = presenterPid,
+        xloriePid = xloriePid,
+        gpuModeActive = gpuModeActive,
+        virglPid = virglPid,
+        powerProfile = powerProfile,
+        pidNsActive = pidNsActive,
+        isOci = isOci,
+        ociNetworkMode = ociNetworkMode,
+        ociUidBase = ociUidBase,
+        ociExitCode = ociExitCode,
+        ociRestartCount = ociRestartCount,
+        ociCrashLoop = ociCrashLoop,
+        ociPodId = ociPodId?.takeIf { it.isNotBlank() },
+        ociServiceName = ociServiceName?.takeIf { it.isNotBlank() },
+        ociTunActive = ociTunActive,
+        ociHealthStatus = ociHealthStatus?.takeIf { it.isNotBlank() },
+        ociHealthFailingStreak = ociHealthFailingStreak,
+        ociCtlEnabled = ociCtlEnabled,
+    )
+}
+
+@Serializable
+data class PodSummaryWire(
+    @SerialName("pod_id") val podId: String,
+    val name: String = "",
+    @SerialName("holder_pid") val holderPid: Int = 0,
+    @SerialName("member_ids") val memberIds: List<Int> = emptyList(),
+    @SerialName("service_hosts") val serviceHosts: List<String> = emptyList(),
+    @SerialName("tun_active") val tunActive: Boolean = false,
+) {
+    fun toDomain(): LivePodStatus = LivePodStatus(
+        podId = podId,
+        name = name.ifBlank { podId },
+        holderPid = holderPid,
+        memberIds = memberIds,
+        serviceHosts = serviceHosts.filter { it.isNotEmpty() },
+        tunActive = tunActive,
+    )
+}
+
+@Serializable
+data class RpcResponseWire(
+    val status: String,
+    val code: String? = null,
+    val message: String = "",
+    val probe: JsonObject? = null,
+    val instances: List<InstanceSummaryWire>? = null,
+    val exec: ExecResultWire? = null,
+    @SerialName("backup_manifest") val backupManifest: BackupManifestDto? = null,
+    val pods: List<PodSummaryWire>? = null,
+)

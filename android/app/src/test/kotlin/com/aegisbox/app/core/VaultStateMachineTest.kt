@@ -1,0 +1,366 @@
+package com.aegisbox.app.core
+
+import kotlinx.serialization.encodeToString
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+class VaultStateMachineTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private fun newPaths(): VaultPaths =
+        VaultPaths(tempFolder.newFolder("files"), tempFolder.newFolder("cache"))
+
+    private fun buildZip(entries: List<Pair<String, ByteArray>>): ByteArray {
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            for ((name, data) in entries) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(data)
+                zos.closeEntry()
+            }
+        }
+        return baos.toByteArray()
+    }
+
+    @Test
+    fun roundtripsAllVaultModelsThroughAegisJson() {
+        val inst = InstanceConfig(
+            id = 1,
+            name = "ubuntu-dev",
+            distro = "Ubuntu 24.04.5 LTS",
+            sizeGb = 8,
+            imagePath = "/vault/instances/inst_1/rootfs.img",
+            deltaImagePath = "/vault/instances/inst_1/delta.img",
+            hasCheckpoint = true,
+            hostSocketDir = "/cache/run/ct_1",
+            gpuMode = "track1_adreno_turnip",
+            driverProfile = "turnip_v25",
+            sudoPolicy = "require_token",
+            powerProfile = "performance",
+            autoStart = true,
+            enableOciCtl = true,
+        )
+        assertEquals(inst, AegisJson.decodeFromString<InstanceConfig>(AegisJson.encodeToString(inst)))
+
+        val hc = OciHealthCheckConfig(
+            testCmd = listOf("redis-cli", "ping"),
+            tcpPort = 6379,
+            intervalSecs = 15,
+            timeoutSecs = 5,
+            startPeriodSecs = 10,
+            retries = 4,
+        )
+        assertEquals(hc, AegisJson.decodeFromString<OciHealthCheckConfig>(AegisJson.encodeToString(hc)))
+
+        val img = OciImageRecord(
+            id = "img_1",
+            reference = "redis:7-alpine",
+            arch = "arm64",
+            configDigest = "sha256:" + "a".repeat(64),
+            layerDigests = listOf("sha256:" + "b".repeat(64)),
+            entrypoint = listOf("docker-entrypoint.sh"),
+            cmd = listOf("redis-server"),
+            env = listOf("PATH=/usr/bin"),
+            workingDir = "/data",
+            user = "redis",
+            exposedPorts = listOf(6379),
+            totalBytes = 12_345_678L,
+            healthcheck = hc,
+        )
+        assertEquals(img, AegisJson.decodeFromString<OciImageRecord>(AegisJson.encodeToString(img)))
+
+        val ct = OciContainerConfig(
+            id = 100,
+            name = "demo-cache",
+            imageRef = "redis:7-alpine",
+            sizeGb = 2,
+            ociUidBase = 200_008_000,
+            ports = listOf(OciPortConfig(16379, 6379, "tcp", false)),
+            volumes = listOf(OciVolumeMountConfig("redis_data", "/data", false)),
+            restartPolicy = "unless_stopped",
+            secretEnvKeys = listOf("REDIS_PASSWORD"),
+            podId = "pod_demo",
+            serviceName = "cache",
+            healthcheck = hc,
+        )
+        assertEquals(ct, AegisJson.decodeFromString<OciContainerConfig>(AegisJson.encodeToString(ct)))
+
+        val pod = OciPodRecord(podId = "pod_demo", name = "demo", memberIds = listOf(100, 101))
+        assertEquals(pod, AegisJson.decodeFromString<OciPodRecord>(AegisJson.encodeToString(pod)))
+
+        val vol = OciVolumeConfig(name = "redis_data", sizeGb = 4, imagePath = "/vault/volumes/redis_data.img")
+        assertEquals(vol, AegisJson.decodeFromString<OciVolumeConfig>(AegisJson.encodeToString(vol)))
+    }
+
+    @Test
+    fun enforcesTwoStrikeBootCircuitBreakerStateTransitions() {
+        val vault = InstanceVault(newPaths())
+        vault.setBootAutoStartGlobalEnabled(true)
+        assertFalse(vault.isBootCircuitBreakerTripped())
+
+        // Strike 1 and Strike 2 are allowed
+        assertTrue(vault.recordBootAttempt(nowMs = 1000L))
+        assertFalse(vault.isBootCircuitBreakerTripped())
+        assertTrue(vault.recordBootAttempt(nowMs = 2000L))
+        assertFalse(vault.isBootCircuitBreakerTripped())
+
+        // Strike 3 without markBootHealthy() MUST trip breaker AND disable global auto-start!
+        assertFalse(vault.recordBootAttempt(nowMs = 3000L))
+        assertTrue(vault.isBootCircuitBreakerTripped())
+        assertFalse(vault.isBootAutoStartGlobalEnabled())
+
+        // Subsequent attempts stay blocked until explicitly reset
+        assertFalse(vault.recordBootAttempt(nowMs = 4000L))
+
+        // Reset restores clean state
+        vault.resetBootCircuitBreaker()
+        assertFalse(vault.isBootCircuitBreakerTripped())
+        assertTrue(vault.recordBootAttempt(nowMs = 5000L))
+        vault.markBootHealthy(nowMs = 6000L)
+        // After markBootHealthy(), counter resets to 0 so 2 more attempts are allowed
+        assertTrue(vault.recordBootAttempt(nowMs = 7000L))
+        assertTrue(vault.recordBootAttempt(nowMs = 8000L))
+    }
+
+    @Test
+    fun persistsSettingsAcrossReloads() {
+        val paths = newPaths()
+        val vault1 = InstanceVault(paths)
+        assertEquals(60, vault1.getScreenOffFreezeDelaySec())
+        assertFalse(vault1.isBootAutoStartGlobalEnabled())
+
+        vault1.setScreenOffFreezeDelaySec(300)
+        vault1.setBootAutoStartGlobalEnabled(true)
+
+        val vault2 = InstanceVault(paths)
+        assertEquals(300, vault2.getScreenOffFreezeDelaySec())
+        assertTrue(vault2.isBootAutoStartGlobalEnabled())
+    }
+
+    @Test
+    fun allocatesNonOverlappingNetdExemptOciUidBlocks() {
+        val seen = HashSet<Int>()
+        var prev = -1
+        for (instId in 100 until 400) {
+            val base = VaultPaths.computeOciUidBase(instId)
+            val max = base + 99
+            assertTrue("Expected base >= 200_008_000, got $base", base >= 200_008_000)
+            assertTrue("Expected max < Int.MAX_VALUE, got $max", max < Int.MAX_VALUE)
+            assertEquals(8_000, base % 100_000)
+            assertEquals(base / 100_000, max / 100_000)
+            assertTrue("Block base must increase monotonically", base > prev)
+            assertTrue("Block base must be unique", seen.add(base))
+            prev = base
+        }
+    }
+
+    @Test
+    fun rejectsZipSlipAndExcessiveEntriesInImportDriverProfile() {
+        val vault = InstanceVault(newPaths())
+
+        val slipZip = buildZip(listOf("../../evil.so" to "ELF".toByteArray()))
+        try {
+            vault.importDriverProfile("malicious.zip", ByteArrayInputStream(slipZip))
+            fail("Expected zip-slip rejection")
+        } catch (_: SecurityException) {
+            assertTrue(vault.listDriverProfiles().isEmpty())
+        }
+
+        val absZip = buildZip(listOf("/system/lib64/evil.so" to "ELF".toByteArray()))
+        try {
+            vault.importDriverProfile("abs.zip", ByteArrayInputStream(absZip))
+            fail("Expected absolute path zip-slip rejection")
+        } catch (_: SecurityException) {
+            assertTrue(vault.listDriverProfiles().isEmpty())
+        }
+
+        val bombZip = buildZip((1..35).map { "lib_$it.so" to byteArrayOf(1) })
+        try {
+            vault.importDriverProfile("bomb.zip", ByteArrayInputStream(bombZip))
+            fail("Expected zip entry-count cap rejection")
+        } catch (_: IllegalArgumentException) {
+            assertTrue(vault.listDriverProfiles().isEmpty())
+        }
+    }
+
+    @Test
+    fun importsValidDriverZipAndSkipsMetaJson() {
+        val paths = newPaths()
+        val vault = InstanceVault(paths)
+        val zip = buildZip(
+            listOf(
+                "turnip/libvulkan_freedreno.so" to "ELF_DATA".toByteArray(),
+                "turnip/freedreno_icd.json" to """{"ICD":{}}""".toByteArray(),
+                "meta.json" to """{"name":"adrenotools"}""".toByteArray(),
+            )
+        )
+        val profile = vault.importDriverProfile("turnip_25.zip", ByteArrayInputStream(zip))
+        assertEquals("turnip_25", profile)
+        val dir = vault.driverProfileDir(profile)
+        assertNotNull(dir)
+        assertTrue(File(dir, "libvulkan_freedreno.so").isFile)
+        assertTrue(File(dir, "freedreno_icd.json").isFile)
+        assertFalse(File(dir, "meta.json").exists())
+        // Path traversal lookup returns null
+        assertNull(vault.driverProfileDir("../instances"))
+    }
+
+    @Test
+    fun garbageCollectsUnreferencedOciBlobsWhileKeepingSharedBlobs() {
+        val paths = newPaths()
+        val ociVault = OciVault(paths)
+        val sharedHex = "1".repeat(64)
+        val onlyImg1Hex = "2".repeat(64)
+        val onlyImg2Hex = "3".repeat(64)
+        val cfg1Hex = "4".repeat(64)
+        val cfg2Hex = "5".repeat(64)
+        val partFile = File(paths.ociBlobsDir, "6".repeat(64) + ".part")
+
+        for (h in listOf(sharedHex, onlyImg1Hex, onlyImg2Hex, cfg1Hex, cfg2Hex)) {
+            File(paths.ociBlobsDir, h).writeText("blob-$h")
+        }
+        partFile.writeText("in-progress")
+
+        val img1 = OciImageRecord(
+            id = "img_1",
+            reference = "app:v1",
+            arch = "arm64",
+            configDigest = "sha256:$cfg1Hex",
+            layerDigests = listOf("sha256:$sharedHex", "sha256:$onlyImg1Hex"),
+            entrypoint = emptyList(),
+            cmd = listOf("/bin/sh"),
+            env = emptyList(),
+            workingDir = "/",
+            user = "",
+            exposedPorts = emptyList(),
+            totalBytes = 100L,
+        )
+        val img2 = img1.copy(
+            id = "img_2",
+            reference = "app:v2",
+            configDigest = "sha256:$cfg2Hex",
+            layerDigests = listOf("sha256:$sharedHex", "sha256:$onlyImg2Hex"),
+        )
+        ociVault.saveOrReplaceOciImage(img1)
+        ociVault.saveOrReplaceOciImage(img2)
+
+        ociVault.deleteOciImage("img_1")
+
+        // Unreferenced blobs of img_1 are deleted; shared + img_2 + in-progress .part survive!
+        assertFalse(File(paths.ociBlobsDir, onlyImg1Hex).exists())
+        assertFalse(File(paths.ociBlobsDir, cfg1Hex).exists())
+        assertTrue(File(paths.ociBlobsDir, sharedHex).exists())
+        assertTrue(File(paths.ociBlobsDir, onlyImg2Hex).exists())
+        assertTrue(File(paths.ociBlobsDir, cfg2Hex).exists())
+        assertTrue(partFile.exists())
+    }
+
+    @Test
+    fun persistsInstanceUpdatesAndCheckpointsCleanly() {
+        val paths = newPaths()
+        val vault = InstanceVault(paths)
+        val cfg = vault.allocateSparseInstance("devbox", "Ubuntu 24.04.5 LTS", 1)
+        assertEquals(1, cfg.id)
+        assertFalse(cfg.hasCheckpoint)
+
+        vault.updateInstanceGpu(cfg.id, "track1_adreno_turnip", "turnip_v25")
+        vault.updateInstanceSudoPolicy(cfg.id, "require_token")
+        vault.updateInstancePowerProfile(cfg.id, "server")
+        vault.updateInstanceAutoStart(cfg.id, true)
+        vault.updateInstanceOciCtl(cfg.id, true)
+        vault.allocateCheckpointDelta(cfg.id, 1)
+
+        val reloaded = vault.listConfigs().single()
+        assertEquals("track1_adreno_turnip", reloaded.gpuMode)
+        assertEquals("turnip_v25", reloaded.driverProfile)
+        assertEquals("require_token", reloaded.sudoPolicy)
+        assertEquals("server", reloaded.powerProfile)
+        assertTrue(reloaded.autoStart)
+        assertTrue(reloaded.enableOciCtl)
+        assertTrue(reloaded.hasCheckpoint)
+
+        assertTrue(vault.deleteCheckpointDelta(cfg.id))
+        assertFalse(vault.listConfigs().single().hasCheckpoint)
+    }
+
+    @Test
+    fun commitsAndSanitizesRestoredBackupManifestSlot() {
+        val paths = newPaths()
+        val vault = InstanceVault(paths)
+        val (slotId, _) = vault.prepareRestoreSlot()
+        val manifest = BackupManifestDto(
+            name = "my\u0000host\nname",
+            distro = "Debian 13",
+            sizeGb = 6,
+            gpuMode = "invalid_gpu",
+            sudoPolicy = "invalid_sudo",
+        )
+        val cfg = vault.commitRestoredSlot(slotId, manifest)
+        assertEquals("myhostname", cfg.name)
+        assertEquals("auto", cfg.gpuMode)
+        assertEquals("passwordless", cfg.sudoPolicy)
+        assertEquals(6, cfg.sizeGb)
+    }
+
+    @Test
+    fun rollsBackAndCommitsRecreatedOciRootfsLosslessly() {
+        val paths = newPaths()
+        val ociVault = OciVault(paths)
+        val imgFile = paths.instanceImageFile(100).apply {
+            parentFile?.mkdirs()
+            writeText("ORIGINAL_ROOTFS")
+        }
+
+        val (fresh, bak) = ociVault.beginRecreateOciRootfs(100, 1)
+        assertNotNull(bak)
+        assertTrue(fresh.exists())
+        ociVault.rollbackRecreateOciRootfs(100, bak)
+        assertEquals("ORIGINAL_ROOTFS", imgFile.readText())
+
+        val (_, bak2) = ociVault.beginRecreateOciRootfs(100, 1)
+        ociVault.commitRecreateOciRootfs(bak2)
+        assertFalse(bak2!!.exists())
+        assertTrue(imgFile.exists())
+    }
+
+    @Test
+    fun sanitizesAndDeduplicatesOciMirrors() {
+        val ociVault = OciVault(newPaths())
+        ociVault.saveOciMirrors(
+            listOf(
+                "https://mirror.gcr.io/",
+                "MIRROR.GCR.IO",
+                "http://docker.1ms.run",
+                "evil.com/path/inject",
+                "bad?query=1",
+                "user@evil.com",
+            )
+        )
+        assertEquals(listOf("mirror.gcr.io", "docker.1ms.run"), ociVault.listOciMirrors())
+    }
+
+    @Test
+    fun managesPodsAndRemovesEmptyPodsWhenLastMemberDeleted() {
+        val ociVault = OciVault(newPaths())
+        ociVault.saveOrReplaceOciPod(OciPodRecord("pod_a", "a", listOf(100, 101)))
+        ociVault.removeMemberFromOciPods(100)
+        assertEquals(listOf(101), ociVault.listOciPods().single().memberIds)
+
+        ociVault.removeMemberFromOciPods(101)
+        assertTrue(ociVault.listOciPods().isEmpty())
+    }
+}

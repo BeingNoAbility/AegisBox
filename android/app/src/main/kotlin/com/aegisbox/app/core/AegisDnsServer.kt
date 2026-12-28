@@ -24,6 +24,88 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Uses bounded worker threads (anti-thread-exhaustion DoS) and RFC 1035-compliant SERVFAIL responses.
  */
 class AegisDnsServer(private val context: Context) {
+    companion object {
+        /**
+         * Parse the first DNS question QNAME from an RFC 1035 query packet (returns `null` if malformed/truncated).
+         */
+        fun parseQueryName(query: ByteArray): String? {
+            if (query.size < 12) return null
+            val qdcount = ((query[4].toInt() and 0xFF) shl 8) or (query[5].toInt() and 0xFF)
+            if (qdcount < 1) return null
+            var pos = 12
+            var hops = 0
+            val labels = mutableListOf<String>()
+            while (true) {
+                if (pos >= query.size || hops > 128) return null
+                val len = query[pos].toInt() and 0xFF
+                if (len == 0) {
+                    pos += 1
+                    break
+                }
+                if ((len and 0xC0) != 0) return null
+                if (pos + 1 + len > query.size) return null
+                labels.add(String(query, pos + 1, len, Charsets.US_ASCII))
+                pos += 1 + len
+                hops++
+            }
+            if (pos + 4 > query.size) return null
+            return labels.joinToString(".")
+        }
+
+        /**
+         * Build an RFC 1035 compliant SERVFAIL response preserving the original Question section
+         * when valid, or setting QDCOUNT=0 when malformed, with ANCOUNT=NSCOUNT=ARCOUNT=0.
+         */
+        fun buildServFail(query: ByteArray): ByteArray {
+            if (query.size < 12) {
+                return ByteArray(12).apply {
+                    this[2] = 0x80.toByte()
+                    this[3] = (0x80 or 0x02).toByte()
+                }
+            }
+            val qdcount = ((query[4].toInt() and 0xFF) shl 8) or (query[5].toInt() and 0xFF)
+            var pos = 12
+            var questionsOk = qdcount in 1..4
+            if (questionsOk) {
+                var q = 0
+                while (q < qdcount && questionsOk) {
+                    var hops = 0
+                    while (true) {
+                        if (pos >= query.size || hops > 128) {
+                            questionsOk = false
+                            break
+                        }
+                        val len = query[pos].toInt() and 0xFF
+                        if (len == 0) {
+                            pos += 1
+                            break
+                        }
+                        if ((len and 0xC0) != 0) {
+                            questionsOk = false
+                            break
+                        }
+                        pos += 1 + len
+                        hops++
+                    }
+                    if (!questionsOk || pos + 4 > query.size) {
+                        questionsOk = false
+                        break
+                    }
+                    pos += 4
+                    q++
+                }
+            }
+            val resp = if (questionsOk) query.copyOf(pos) else query.copyOf(12).apply {
+                this[4] = 0
+                this[5] = 0
+            }
+            resp[2] = ((query[2].toInt() and 0x01) or 0x80).toByte() // QR=1, preserve RD
+            resp[3] = (0x80 or 0x02).toByte() // RA=1, RCODE=SERVFAIL
+            for (i in 6 until 12) resp[i] = 0
+            return resp
+        }
+    }
+
     private val running = AtomicBoolean(false)
     private val listenerExecutor = Executors.newFixedThreadPool(2)
     private val workerExecutor = Executors.newFixedThreadPool(16)
@@ -142,52 +224,5 @@ class AegisDnsServer(private val context: Context) {
             cancel.cancel()
             return buildServFail(query)
         }
-    }
-
-    /**
-     * Build an RFC 1035 compliant SERVFAIL response preserving the original Question section
-     * when valid, or setting QDCOUNT=0 when malformed, with ANCOUNT=NSCOUNT=ARCOUNT=0.
-     */
-    private fun buildServFail(query: ByteArray): ByteArray {
-        val qdcount = ((query[4].toInt() and 0xFF) shl 8) or (query[5].toInt() and 0xFF)
-        var pos = 12
-        var questionsOk = qdcount in 1..4
-        if (questionsOk) {
-            var q = 0
-            while (q < qdcount && questionsOk) {
-                var hops = 0
-                while (true) {
-                    if (pos >= query.size || hops > 128) {
-                        questionsOk = false
-                        break
-                    }
-                    val len = query[pos].toInt() and 0xFF
-                    if (len == 0) {
-                        pos += 1
-                        break
-                    }
-                    if ((len and 0xC0) != 0) {
-                        questionsOk = false
-                        break
-                    }
-                    pos += 1 + len
-                    hops++
-                }
-                if (!questionsOk || pos + 4 > query.size) {
-                    questionsOk = false
-                    break
-                }
-                pos += 4
-                q++
-            }
-        }
-        val resp = if (questionsOk) query.copyOf(pos) else query.copyOf(12).apply {
-            this[4] = 0
-            this[5] = 0
-        }
-        resp[2] = ((query[2].toInt() and 0x01) or 0x80).toByte() // QR=1, preserve RD
-        resp[3] = (0x80 or 0x02).toByte() // RA=1, RCODE=SERVFAIL
-        for (i in 6 until 12) resp[i] = 0
-        return resp
     }
 }

@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::storage::{check_host_data_reserve, offline_trim_ext4_image, run_e2fsck};
+use crate::unix_util::{constant_time_eq_bytes, verify_peer_uid};
 
 const AGSP_MAGIC: &[u8; 4] = b"AGSP";
 const AGSP_VERSION: u32 = 1;
@@ -40,41 +41,6 @@ const BACKUP_IO_TIMEOUT_SECS: u64 = 60;
 // Linux lseek whence constants for sparse hole/data scanning
 const SEEK_DATA: libc::c_int = 3;
 const SEEK_HOLE: libc::c_int = 4;
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn verify_peer_uid(fd: libc::c_int, expected_uid: u32) -> Result<(), String> {
-    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut cred as *mut libc::ucred as *mut libc::c_void,
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(format!("SO_PEERCRED failed: {}", io::Error::last_os_error()));
-    }
-    if cred.uid != expected_uid {
-        return Err(format!(
-            "backup peer UID mismatch: got {}, expected {}",
-            cred.uid, expected_uid
-        ));
-    }
-    Ok(())
-}
 
 /// Validate `image_path` is a non-symlink regular file strictly inside `<app_data_dir>/files/vault/instances/`
 /// and return its canonical `PathBuf`. Used across ALL image-mutating RPCs (`ipc.rs` + `backup.rs`).
@@ -156,7 +122,7 @@ fn connect_and_auth_backup_socket(
     stream
         .read_exact(&mut peer_tok)
         .map_err(|e| format!("read peer backup token failed: {e}"))?;
-    if !constant_time_eq(&peer_tok, token.as_bytes()) {
+    if !constant_time_eq_bytes(&peer_tok, token.as_bytes()) {
         return Err("mutual backup session token verification failed".into());
     }
     Ok(stream)
@@ -682,7 +648,7 @@ pub fn import_abox_backup(
                 manifest.rootfs_logical_bytes, logical_bytes
             ));
         }
-        if !constant_time_eq(
+        if !constant_time_eq_bytes(
             actual_sha.as_bytes(),
             manifest.rootfs_sha256.to_ascii_lowercase().as_bytes(),
         ) {
@@ -837,6 +803,45 @@ mod tests {
         trailing.extend_from_slice(&0u64.to_le_bytes());
         trailing.extend_from_slice(b"TRAILING_JUNK");
         assert!(decode_agsp_into_file(trailing.as_slice(), &mut dst, false).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agsp_rejects_unaligned_or_zero_logical_size_and_supports_all_hole_image() {
+        let dir = std::env::temp_dir().join(format!("aegis_agsp_hole_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dst_path = dir.join("hole.img");
+        let mut dst = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&dst_path)
+            .unwrap();
+
+        // Zero logical size & unaligned (not multiple of 4096) rejected
+        for bad_size in [0u64, 1024, 4097, MAX_RESTORE_LOGICAL_BYTES + 4096] {
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(b"AGSP");
+            pkt.extend_from_slice(&1u32.to_le_bytes());
+            pkt.extend_from_slice(&bad_size.to_le_bytes());
+            pkt.extend_from_slice(&AGSP_EOF_SENTINEL.to_le_bytes());
+            pkt.extend_from_slice(&0u64.to_le_bytes());
+            assert!(decode_agsp_into_file(pkt.as_slice(), &mut dst, false).is_err());
+        }
+
+        // Valid all-hole 64 KiB image (0 extents)
+        let mut all_hole = Vec::new();
+        all_hole.extend_from_slice(b"AGSP");
+        all_hole.extend_from_slice(&1u32.to_le_bytes());
+        all_hole.extend_from_slice(&(64 * 1024u64).to_le_bytes());
+        all_hole.extend_from_slice(&AGSP_EOF_SENTINEL.to_le_bytes());
+        all_hole.extend_from_slice(&0u64.to_le_bytes());
+        let (sz, sha) = decode_agsp_into_file(all_hole.as_slice(), &mut dst, false).unwrap();
+        assert_eq!(sz, 64 * 1024);
+        assert_eq!(sha.len(), 64);
 
         let _ = fs::remove_dir_all(&dir);
     }

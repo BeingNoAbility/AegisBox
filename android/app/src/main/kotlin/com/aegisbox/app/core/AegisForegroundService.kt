@@ -14,9 +14,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.aegisbox.app.MainActivity
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -277,14 +275,6 @@ class AegisForegroundService : Service() {
         }
     }
 
-    private fun deriveDeterministicToken(scope: String, instId: Int, trimLen: Int = 64): String {
-        val base = AegisRuntimeHolder.tokenManager.getOrCreateToken()
-        val hex = MessageDigest.getInstance("SHA-256")
-            .digest("$base:$scope:$instId".toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-        return if (trimLen < hex.length) hex.take(trimLen) else hex
-    }
-
     private fun runBootAutoStart() {
         val vault = AegisRuntimeHolder.vault
         val targets = vault.listConfigs().filter { it.autoStart }
@@ -317,18 +307,19 @@ class AegisForegroundService : Service() {
             null
         }
         val ociAlwaysProxyUrl = proxy.httpProxyUrl().takeIf { it.isNotBlank() }
+        val masterToken = AegisRuntimeHolder.tokenManager.getOrCreateToken()
         var started = 0
         for (cfg in targets) {
             runCatching {
                 val drvDir = vault.driverProfileDir(cfg.driverProfile)?.absolutePath
-                val audioTok = deriveDeterministicToken("audio", cfg.id, 64)
+                val audioTok = TokenDeriver.deriveAudioToken(masterToken, cfg.id)
                 val sudoTok = if (cfg.sudoPolicy == "require_token") {
-                    deriveDeterministicToken("sudo", cfg.id, 32)
+                    TokenDeriver.deriveSudoToken(masterToken, cfg.id)
                 } else {
                     null
                 }
                 val ociCtlTok = if (cfg.enableOciCtl) {
-                    deriveDeterministicToken("ocictl", cfg.id, 64)
+                    TokenDeriver.deriveOciCtlToken(masterToken, cfg.id)
                 } else {
                     null
                 }
@@ -451,67 +442,5 @@ class AegisForegroundService : Service() {
             .addAction(0, "Thaw", serviceActionPi(ACTION_THAW_ALL, 12))
             .addAction(0, "Stop All", serviceActionPi(ACTION_STOP_ALL, 13))
             .build()
-    }
-}
-
-/**
- * Process-wide singleton holding VaultManager, AegisDnsServer, DaemonClient, and runtime sync listeners
- * across configuration changes and background ForegroundService actions.
- */
-object AegisRuntimeHolder {
-    @Volatile
-    private var initialized = false
-
-    private val runtimeListeners = CopyOnWriteArrayList<(Boolean) -> Unit>()
-
-    lateinit var vault: VaultManager
-        private set
-    lateinit var tokenManager: KeystoreTokenManager
-        private set
-    lateinit var ociSecrets: OciSecretStore
-        private set
-    lateinit var dnsServer: AegisDnsServer
-        private set
-    lateinit var vpnProxy: AegisVpnProxy
-        private set
-    lateinit var netRelay: AegisNetRelay
-        private set
-    lateinit var daemon: DaemonClient
-        private set
-
-    @Synchronized
-    fun init(context: Context) {
-        if (initialized) return
-        val appCtx = context.applicationContext
-        vault = VaultManager(appCtx)
-        tokenManager = KeystoreTokenManager(appCtx)
-        ociSecrets = OciSecretStore(vault)
-        dnsServer = AegisDnsServer(appCtx)
-        vpnProxy = AegisVpnProxy(appCtx, tokenManager)
-        netRelay = AegisNetRelay(appCtx, vault, tokenManager)
-        daemon = DaemonClient(appCtx, vault, tokenManager)
-        initialized = true
-    }
-
-    fun addRuntimeListener(listener: (stoppedAll: Boolean) -> Unit) {
-        runtimeListeners.add(listener)
-    }
-
-    fun removeRuntimeListener(listener: (stoppedAll: Boolean) -> Unit) {
-        runtimeListeners.remove(listener)
-    }
-
-    fun notifyRuntimeEvent(stoppedAll: Boolean) {
-        for (l in runtimeListeners) {
-            runCatching { l(stoppedAll) }
-        }
-    }
-
-    fun onDeviceShutdown() {
-        if (!initialized) return
-        runCatching { daemon.shutdownDaemon() }
-        runCatching { dnsServer.stop() }
-        runCatching { vpnProxy.stop() }
-        runCatching { netRelay.stop() }
     }
 }

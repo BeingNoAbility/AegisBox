@@ -1,0 +1,551 @@
+package com.aegisbox.app.ui
+
+import android.app.Application
+import android.content.Context
+import android.hardware.display.DisplayManager
+import android.view.Display
+import android.view.Surface
+import com.aegisbox.app.core.DaemonGateway
+import com.aegisbox.app.core.DisplaySessionCallback
+import com.aegisbox.app.core.ExternalDisplayManager
+import com.aegisbox.app.core.GuestScripts
+import com.aegisbox.app.core.KeystoreTokenManager
+import com.aegisbox.app.core.LiveInstanceStatus
+import com.aegisbox.app.core.NativeAudioBridge
+import com.aegisbox.app.core.NativeDisplayBridge
+import com.aegisbox.app.core.TokenDeriver
+import com.aegisbox.app.core.VaultStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
+
+/**
+ * Owns zero-copy AHardwareBuffer desktop presentation, headless `Xlorie` desktop bootstrap,
+ * 3D GPU smoke test, pointer/keyboard input forwarding, USB-C DP external monitors, and
+ * low-latency per-instance AAudio bridge handles.
+ */
+class DesktopSessionController(
+    private val app: Application,
+    private val scope: CoroutineScope,
+    private val daemon: DaemonGateway,
+    private val vault: VaultStore,
+    private val tokenManager: KeystoreTokenManager,
+    private val liveStatusesProvider: () -> Map<Int, LiveInstanceStatus>,
+    private val onMirrorToUiState: (DesktopUiState) -> Unit,
+    private val onSelectTab: (Int) -> Unit,
+) {
+    private val _desktopState = MutableStateFlow(DesktopUiState(displayRefreshHz = detectDeviceRefreshHz()))
+    val desktopState: StateFlow<DesktopUiState> = _desktopState.asStateFlow()
+
+    private val externalDisplayMgr = ExternalDisplayManager(app)
+    private val audioHandles = ConcurrentHashMap<Int, Pair<Long, String>>() // instId -> (nativeHandle, token)
+    private val displayOpLock = Any()
+
+    @Volatile
+    private var displayHandle: Long = 0L
+
+    @Volatile
+    private var displayInstId: Int? = null
+
+    @Volatile
+    private var activeSurface: Surface? = null
+
+    @Volatile
+    private var lastSurfaceViewW: Int = 1280
+
+    @Volatile
+    private var lastSurfaceViewH: Int = 720
+
+    @Volatile
+    private var desktopTestPattern: Boolean = false
+
+    @Volatile
+    private var presenterReconnectAttempts: Int = 0
+
+    init {
+        externalDisplayMgr.startWatching()
+        scope.launch {
+            externalDisplayMgr.monitors.collect { mons ->
+                updateDesktop { it.copy(externalMonitors = mons) }
+            }
+        }
+    }
+
+    private fun updateDesktop(transform: (DesktopUiState) -> DesktopUiState) {
+        var nextState: DesktopUiState? = null
+        _desktopState.update { cur -> transform(cur).also { nextState = it } }
+        nextState?.let(onMirrorToUiState)
+    }
+
+    fun detectDeviceRefreshHz(displayId: Int = Display.DEFAULT_DISPLAY): Int {
+        val dm = app.getSystemService(DisplayManager::class.java)
+        val disp = dm?.getDisplay(displayId) ?: dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        val hz = disp?.mode?.refreshRate?.roundToInt() ?: 60
+        return hz.coerceIn(60, 144)
+    }
+
+    fun refreshDeviceHz(): Int {
+        val hz = detectDeviceRefreshHz()
+        updateDesktop { it.copy(displayRefreshHz = hz) }
+        return hz
+    }
+
+    fun openDesktopTab(instId: Int) {
+        onSelectTab(1)
+        updateDesktop {
+            it.copy(
+                desktopInstanceId = instId,
+                desktopStatus = "Waiting for SurfaceView to bind AHardwareBuffer swapchain...",
+            )
+        }
+    }
+
+    fun attachDesktopSurface(
+        instId: Int,
+        surface: Surface,
+        width: Int,
+        height: Int,
+        viewWidth: Int = width,
+        viewHeight: Int = height,
+        testPattern: Boolean = false,
+        allowCpuFallback: Boolean = false,
+        displayId: Int = Display.DEFAULT_DISPLAY,
+    ) {
+        activeSurface = surface
+        lastSurfaceViewW = viewWidth.coerceAtLeast(1)
+        lastSurfaceViewH = viewHeight.coerceAtLeast(1)
+        desktopTestPattern = testPattern
+        if (!allowCpuFallback) {
+            presenterReconnectAttempts = 0
+        }
+        scope.launch(Dispatchers.IO) {
+            synchronized(displayOpLock) {
+                attachDesktopSurfaceLocked(
+                    instId = instId,
+                    surface = surface,
+                    width = width,
+                    height = height,
+                    testPattern = testPattern,
+                    allowCpuFallback = allowCpuFallback,
+                    displayId = displayId,
+                )
+            }
+        }
+    }
+
+    private fun attachDesktopSurfaceLocked(
+        instId: Int,
+        surface: Surface,
+        width: Int,
+        height: Int,
+        testPattern: Boolean,
+        allowCpuFallback: Boolean,
+        displayId: Int = Display.DEFAULT_DISPLAY,
+    ) {
+        if (!surface.isValid) return
+        detachDesktopSurfaceLocked()
+        val targetW = width.coerceIn(640, 1920) and 0xFFFE
+        val targetH = height.coerceIn(360, 1200) and 0xFFFE
+        val sockPath = vault.displaySocketPath(instId)
+        val token = vault.newSessionToken64()
+
+        updateDesktop {
+            it.copy(
+                desktopInstanceId = instId,
+                desktopWidth = targetW,
+                desktopHeight = targetH,
+                desktopStatus = "Allocating 3x AHardwareBuffer ($targetW x $targetH) & launching aegis-presenter...",
+            )
+        }
+
+        val cb = object : DisplaySessionCallback {
+            override fun onGpuStatus(trackId: Int, hasDmabuf: Boolean, gpuName: String) {
+                presenterReconnectAttempts = 0
+                val label = when (trackId) {
+                    1 -> "Track 1: Adreno KGSL"
+                    2 -> "Track 2: Vulkan AHB"
+                    else -> "Track 3: CPU AHB"
+                }
+                if (trackId == 3 && !allowCpuFallback) {
+                    val surf = activeSurface
+                    if (surf != null && surf.isValid) {
+                        attachDesktopSurface(
+                            instId = instId,
+                            surface = surf,
+                            width = targetW,
+                            height = targetH,
+                            viewWidth = lastSurfaceViewW,
+                            viewHeight = lastSurfaceViewH,
+                            testPattern = testPattern,
+                            allowCpuFallback = true,
+                            displayId = displayId,
+                        )
+                        return
+                    }
+                }
+                updateDesktop {
+                    it.copy(
+                        desktopConnected = true,
+                        gpuTrackLabel = label,
+                        gpuName = gpuName,
+                        desktopStatus = "$label · $gpuName (${targetW}x${targetH})",
+                    )
+                }
+            }
+
+            override fun onFrameStats(fps: Int, totalFrames: Int) {
+                updateDesktop {
+                    it.copy(
+                        desktopConnected = fps > 0 || totalFrames > 0,
+                        desktopFps = fps,
+                        desktopTotalFrames = totalFrames,
+                    )
+                }
+            }
+
+            override fun onError(message: String) {
+                updateDesktop {
+                    it.copy(
+                        desktopConnected = false,
+                        desktopFps = 0,
+                        desktopStatus = if (message == "PRESENTER_DISCONNECTED") {
+                            "Presenter disconnected — attempting auto-reconnect..."
+                        } else {
+                            "Display error: $message"
+                        },
+                    )
+                }
+                if (message == "PRESENTER_DISCONNECTED" && displayInstId == instId && presenterReconnectAttempts < 3) {
+                    val attempt = ++presenterReconnectAttempts
+                    val surf = activeSurface
+                    if (surf != null && surf.isValid) {
+                        scope.launch(Dispatchers.IO) {
+                            Thread.sleep(350L * attempt)
+                            if (displayInstId == instId && surf.isValid && daemon.isConnected) {
+                                synchronized(displayOpLock) {
+                                    attachDesktopSurfaceLocked(
+                                        instId = instId,
+                                        surface = surf,
+                                        width = targetW,
+                                        height = targetH,
+                                        testPattern = testPattern,
+                                        allowCpuFallback = allowCpuFallback,
+                                        displayId = displayId,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val handle = NativeDisplayBridge.nativeCreateSession(
+            surface,
+            sockPath,
+            token,
+            targetW,
+            targetH,
+            lastSurfaceViewW.coerceAtLeast(1),
+            lastSurfaceViewH.coerceAtLeast(1),
+            allowCpuFallback,
+            cb,
+        )
+        if (handle == 0L) {
+            updateDesktop { it.copy(desktopStatus = "Failed to create ASurfaceControl + AHB swapchain") }
+            return
+        }
+        displayHandle = handle
+        displayInstId = instId
+
+        try {
+            val hz = detectDeviceRefreshHz(displayId)
+            updateDesktop { it.copy(displayRefreshHz = hz) }
+            daemon.launchPresenter(instId, sockPath, targetW, targetH, token, testPattern, hz)
+        } catch (e: Exception) {
+            detachDesktopSurfaceLocked()
+            updateDesktop { it.copy(desktopStatus = "Presenter launch failed: ${e.message}") }
+        }
+    }
+
+    fun updateDesktopSurfaceSize(viewWidth: Int, viewHeight: Int) {
+        if (viewWidth <= 0 || viewHeight <= 0) return
+        lastSurfaceViewW = viewWidth
+        lastSurfaceViewH = viewHeight
+        val h = displayHandle
+        if (h != 0L) NativeDisplayBridge.nativeUpdateSurfaceSize(h, viewWidth, viewHeight)
+    }
+
+    fun reconnectDesktopPresenter() {
+        val st = _desktopState.value
+        val instId = st.desktopInstanceId
+            ?: liveStatusesProvider().values.firstOrNull { !it.isOci && it.state == "Running" }?.id
+            ?: return
+        val surf = activeSurface ?: return
+        if (!surf.isValid) return
+        presenterReconnectAttempts = 0
+        attachDesktopSurface(
+            instId = instId,
+            surface = surf,
+            width = st.desktopWidth,
+            height = st.desktopHeight,
+            viewWidth = lastSurfaceViewW,
+            viewHeight = lastSurfaceViewH,
+            testPattern = desktopTestPattern,
+            allowCpuFallback = false,
+            displayId = st.activeExternalDisplayId ?: Display.DEFAULT_DISPLAY,
+        )
+    }
+
+    fun detachDesktopSurface() {
+        activeSurface = null
+        scope.launch(Dispatchers.IO) {
+            synchronized(displayOpLock) { detachDesktopSurfaceLocked() }
+        }
+    }
+
+    fun detachDesktopSurfaceSync() {
+        activeSurface = null
+        synchronized(displayOpLock) { detachDesktopSurfaceLocked() }
+    }
+
+    private fun detachDesktopSurfaceLocked() {
+        val h = displayHandle
+        val id = displayInstId
+        displayHandle = 0L
+        displayInstId = null
+        if (id != null) runCatching { daemon.stopPresenter(id) }
+        if (h != 0L) NativeDisplayBridge.nativeDestroySession(h)
+        updateDesktop { it.copy(desktopConnected = false, desktopFps = 0) }
+    }
+
+    fun toggleTouchpadMode() = updateDesktop { it.copy(touchpadMode = !it.touchpadMode) }
+
+    fun sendPointerAbsolute(x: Int, y: Int) {
+        val st = _desktopState.value
+        val cx = x.coerceIn(0, st.desktopWidth - 1)
+        val cy = y.coerceIn(0, st.desktopHeight - 1)
+        updateDesktop { it.copy(pointerX = cx, pointerY = cy) }
+        val handle = displayHandle
+        if (handle != 0L) NativeDisplayBridge.nativeSendPointerMove(handle, cx, cy)
+    }
+
+    fun sendPointerRelative(dx: Float, dy: Float) {
+        val st = _desktopState.value
+        val nx = (st.pointerX + (dx * 1.4f).toInt()).coerceIn(0, st.desktopWidth - 1)
+        val ny = (st.pointerY + (dy * 1.4f).toInt()).coerceIn(0, st.desktopHeight - 1)
+        sendPointerAbsolute(nx, ny)
+    }
+
+    fun sendPointerButton(button: Int, pressed: Boolean) {
+        val handle = displayHandle
+        if (handle != 0L) NativeDisplayBridge.nativeSendPointerButton(handle, button, pressed)
+    }
+
+    fun sendPointerClick(button: Int) {
+        scope.launch(Dispatchers.IO) {
+            val handle = displayHandle
+            if (handle != 0L) {
+                NativeDisplayBridge.nativeSendPointerButton(handle, button, true)
+                Thread.sleep(25)
+                NativeDisplayBridge.nativeSendPointerButton(handle, button, false)
+            }
+        }
+    }
+
+    fun sendX11KeySym(keysym: Int, pressed: Boolean) {
+        val handle = displayHandle
+        if (handle != 0L) NativeDisplayBridge.nativeSendKeyEvent(handle, keysym, pressed, true)
+    }
+
+    fun tapX11KeySym(keysym: Int) {
+        scope.launch(Dispatchers.IO) {
+            val handle = displayHandle
+            if (handle != 0L) {
+                NativeDisplayBridge.nativeSendKeyEvent(handle, keysym, true, true)
+                Thread.sleep(20)
+                NativeDisplayBridge.nativeSendKeyEvent(handle, keysym, false, true)
+            }
+        }
+    }
+
+    fun tapX11Chord(modifierKeySym: Int, keySym: Int) {
+        scope.launch(Dispatchers.IO) {
+            val handle = displayHandle
+            if (handle != 0L) {
+                NativeDisplayBridge.nativeSendKeyEvent(handle, modifierKeySym, true, true)
+                Thread.sleep(20)
+                NativeDisplayBridge.nativeSendKeyEvent(handle, keySym, true, true)
+                Thread.sleep(25)
+                NativeDisplayBridge.nativeSendKeyEvent(handle, keySym, false, true)
+                Thread.sleep(20)
+                NativeDisplayBridge.nativeSendKeyEvent(handle, modifierKeySym, false, true)
+            }
+        }
+    }
+
+    fun sendDesktopText(text: String) {
+        scope.launch(Dispatchers.IO) {
+            val handle = displayHandle
+            if (handle == 0L) return@launch
+            for (cp in text.codePoints().toArray()) {
+                val sym = NativeDisplayBridge.codePointToX11KeySym(cp) ?: continue
+                NativeDisplayBridge.nativeSendKeyEvent(handle, sym, true, true)
+                Thread.sleep(10)
+                NativeDisplayBridge.nativeSendKeyEvent(handle, sym, false, true)
+                Thread.sleep(10)
+            }
+        }
+    }
+
+    fun launchRealX11Desktop(instId: Int) {
+        scope.launch(Dispatchers.IO) {
+            val st = _desktopState.value
+            updateDesktop {
+                it.copy(
+                    x11Booting = true,
+                    desktopStatus = "Installing/starting real X11 desktop (Xlorie + openbox + xterm)...",
+                )
+            }
+            try {
+                val ins = daemon.execCommand(instId, true, listOf("/bin/sh", "-c", GuestScripts.installX11DesktopScript()))
+                if (ins.exitCode != 0) {
+                    updateDesktop {
+                        it.copy(
+                            x11Booting = false,
+                            desktopStatus = "X11 install failed (rc=${ins.exitCode}): ${(ins.stderr + ins.stdout).take(140)}",
+                        )
+                    }
+                    return@launch
+                }
+                val res = daemon.execCommand(instId, false, listOf("/bin/sh", "-c", GuestScripts.startX11DesktopScript()))
+                updateDesktop {
+                    it.copy(
+                        x11Booting = false,
+                        desktopStatus = if (res.stdout.contains("X11_DESKTOP_LAUNCHED")) {
+                            "Live Xlorie Desktop (${st.desktopWidth}x${st.desktopHeight} @ ${it.displayRefreshHz}Hz · ${it.gpuTrackLabel})"
+                        } else {
+                            "X11 launch output: ${(res.stdout + res.stderr).take(120)}"
+                        },
+                    )
+                }
+            } catch (e: Exception) {
+                updateDesktop { it.copy(x11Booting = false, desktopStatus = "X11 launch error: ${e.message}") }
+            }
+        }
+    }
+
+    fun launch3dGpuDemo(instId: Int) {
+        scope.launch(Dispatchers.IO) {
+            updateDesktop { it.copy(x11Booting = true, desktopStatus = "Bootstrapping Mesa 3D GPU drivers & glxgears...") }
+            try {
+                val ins = daemon.execCommand(instId, true, listOf("/bin/sh", "-c", GuestScripts.install3dGpuDemoScript()))
+                if (ins.exitCode != 0) {
+                    updateDesktop {
+                        it.copy(
+                            x11Booting = false,
+                            desktopStatus = "Mesa 3D install failed (rc=${ins.exitCode}): ${(ins.stderr + ins.stdout).take(120)}",
+                        )
+                    }
+                    return@launch
+                }
+                val res = daemon.execCommand(instId, false, listOf("/bin/sh", "-c", GuestScripts.run3dGpuDemoScript()))
+                val glLine = res.stdout.lines().firstOrNull { it.startsWith("GLINFO=") }
+                    ?.removePrefix("GLINFO=")
+                    ?.trim()
+                    ?.take(140)
+                    ?: (res.stdout + res.stderr).take(120)
+                updateDesktop { it.copy(x11Booting = false, desktopStatus = "3D GPU: $glLine") }
+            } catch (e: Exception) {
+                updateDesktop { it.copy(x11Booting = false, desktopStatus = "3D GPU error: ${e.message}") }
+            }
+        }
+    }
+
+    fun toggleExternalMonitor(activityContext: Context, displayId: Int) {
+        val instId = _desktopState.value.desktopInstanceId
+            ?: liveStatusesProvider().values.firstOrNull { !it.isOci && it.state == "Running" }?.id
+            ?: return
+        if (_desktopState.value.activeExternalDisplayId == displayId) {
+            externalDisplayMgr.dismiss()
+            updateDesktop { it.copy(activeExternalDisplayId = null, touchpadMode = false) }
+        } else {
+            val ok = externalDisplayMgr.showOnDisplay(
+                activityContext = activityContext,
+                displayId = displayId,
+                onSurfaceReady = { surface, w, h -> attachDesktopSurface(instId, surface, w, h, w, h, displayId = displayId) },
+                onSurfaceSizeChanged = { w, h -> updateDesktopSurfaceSize(w, h) },
+                onSurfaceDestroyed = { detachDesktopSurface() },
+            )
+            if (ok) {
+                updateDesktop {
+                    it.copy(
+                        activeExternalDisplayId = displayId,
+                        touchpadMode = true,
+                        desktopStatus = "Projecting to External DP Monitor #$displayId (phone screen = trackpad)",
+                    )
+                }
+            }
+        }
+    }
+
+    /* ==================== Low-Latency AAudio Bridge ==================== */
+
+    fun ensureAudioBridgeForInstance(instId: Int): String {
+        audioHandles[instId]?.let { return it.second }
+        return startAudioBridgeForInstance(instId)
+    }
+
+    fun startAudioBridgeForInstance(instId: Int): String {
+        stopAudioBridgeForInstance(instId)
+        val sockPath = vault.audioSocketPath(instId)
+        val token = TokenDeriver.deriveAudioToken(tokenManager.getOrCreateToken(), instId)
+        val handle = NativeAudioBridge.nativeStartServer(sockPath, token)
+        if (handle != 0L) {
+            audioHandles[instId] = handle to token
+        }
+        return token
+    }
+
+    fun stopAudioBridgeForInstance(instId: Int) {
+        audioHandles.remove(instId)?.let { (handle, _) ->
+            NativeAudioBridge.nativeStopServer(handle)
+        }
+    }
+
+    fun stopAllAudioBridges() {
+        audioHandles.keys.toList().forEach { runCatching { stopAudioBridgeForInstance(it) } }
+    }
+
+    fun stopWatchingExternalDisplays() {
+        runCatching { externalDisplayMgr.stopWatching() }
+    }
+
+    fun clearActiveSurfaceRef() {
+        activeSurface = null
+    }
+
+    fun testContainerAudio(instId: Int) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                daemon.execCommand(instId, false, listOf("/bin/sh", "-c", GuestScripts.audioSmokeTestScript()))
+                Thread.sleep(250)
+                val played = audioHandles[instId]?.first?.let { NativeAudioBridge.nativeBytesPlayed(it) } ?: 0L
+                updateDesktop {
+                    it.copy(
+                        audioBytesPlayed = played,
+                        desktopStatus = "AAudio bridge verified: $played PCM bytes streamed from container!",
+                    )
+                }
+            } catch (e: Exception) {
+                updateDesktop { it.copy(desktopStatus = "Audio test error: ${e.message}") }
+            }
+        }
+    }
+}

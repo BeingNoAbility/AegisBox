@@ -30,10 +30,11 @@ data class RegistryCredSummary(
  * 2. Encrypted private OCI Registry credentials (`registry_creds["host:port"] = {user, secret}`),
  *    strictly bound to exact `(host, effectivePort)` and NEVER transmitted to third-party mirrors.
  */
-class OciSecretStore(private val vault: VaultManager) {
+class OciSecretStore(private val vault: VaultStore) : SecretVault {
     companion object {
         private const val KEY_ALIAS = "aegisbox_oci_secrets_key_v1"
         private const val FILE_NAME = "oci_secrets.enc"
+        private val VALID_ENV_KEY_RE = Regex("^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
         private val SECRET_KEY_HINTS = listOf(
             "PASS", "SECRET", "TOKEN", "KEY", "PWD", "CRED", "AUTH", "PRIVATE",
@@ -44,13 +45,47 @@ class OciSecretStore(private val vault: VaultManager) {
             return SECRET_KEY_HINTS.any { u.contains(it) }
         }
 
+        fun isValidSecretEnvKey(key: String): Boolean = VALID_ENV_KEY_RE.matches(key)
+
+        fun redactSecretForLog(value: String): String =
+            if (value.isEmpty()) "<empty>" else "***REDACTED(${value.length})***"
+
+        fun validateRegistryCredentialInputs(username: String, password: String): String {
+            val u = username.trim()
+            if (u.isEmpty() || password.isEmpty()) {
+                throw IllegalArgumentException("Username and token/password must not be empty")
+            }
+            if (u.contains(':') || u.any { it < ' ' || it.code == 0x7F } ||
+                password.any { it < ' ' || it.code == 0x7F }
+            ) {
+                throw IllegalArgumentException("Invalid control characters or ':' in username")
+            }
+            return u
+        }
+
+        fun resolveEnvWithSecretsFailClosed(
+            cfg: OciContainerConfig,
+            secretMap: Map<String, String>,
+        ): List<String> {
+            val missing = cfg.secretEnvKeys.filter { it !in secretMap }
+            if (missing.isNotEmpty()) {
+                throw IllegalStateException(
+                    "Missing Keystore secret(s) for '${cfg.name}': ${missing.joinToString(", ")} (re-enter in Edit)"
+                )
+            }
+            val plainFiltered = cfg.env.filterNot { entry ->
+                entry.substringBefore('=') in secretMap
+            }
+            return plainFiltered + secretMap.map { (k, v) -> "$k=$v" }
+        }
+
         fun normalizeHostPort(rawHost: String, defaultPort: Int = 443): String {
             val cleaned = rawHost.trim()
+                .lowercase()
                 .removePrefix("https://")
                 .removePrefix("http://")
                 .substringBefore('/')
-                .lowercase()
-            if (cleaned.isEmpty() || cleaned.any {
+            if (cleaned.isEmpty() || cleaned.startsWith(':') || cleaned.any {
                     it <= ' ' || it == '?' || it == '#' || it == '@' || it == '\\' || it.code == 0x7F
                 }
             ) {
@@ -169,24 +204,13 @@ class OciSecretStore(private val vault: VaultManager) {
      * - Deduplicates plaintext `cfg.env` keys overridden by Keystore secrets.
      */
     @Synchronized
-    fun resolveContainerEnv(cfg: OciContainerConfig): List<String> {
-        val secretMap = getContainerSecrets(cfg.id)
-        val missing = cfg.secretEnvKeys.filter { it !in secretMap }
-        if (missing.isNotEmpty()) {
-            throw IllegalStateException(
-                "Missing Keystore secret(s) for '${cfg.name}': ${missing.joinToString(", ")} (re-enter in Edit)"
-            )
-        }
-        val plainFiltered = cfg.env.filterNot { entry ->
-            entry.substringBefore('=') in secretMap
-        }
-        return plainFiltered + secretMap.map { (k, v) -> "$k=$v" }
-    }
+    override fun resolveContainerEnv(cfg: OciContainerConfig): List<String> =
+        resolveEnvWithSecretsFailClosed(cfg, getContainerSecrets(cfg.id))
 
     /* ==================== Encrypted Container Secret `-e` Variables ==================== */
 
     @Synchronized
-    fun getContainerSecrets(containerId: Int): Map<String, String> {
+    override fun getContainerSecrets(containerId: Int): Map<String, String> {
         if (!secretFile.exists()) return emptyMap()
         val root = loadRootLocked()
         val ctObj = root.optJSONObject("container_secrets")?.optJSONObject(containerId.toString())
@@ -201,7 +225,7 @@ class OciSecretStore(private val vault: VaultManager) {
     }
 
     @Synchronized
-    fun setContainerSecrets(containerId: Int, secrets: Map<String, String>) {
+    override fun setContainerSecrets(containerId: Int, secrets: Map<String, String>) {
         val root = loadRootLocked()
         val all = root.getJSONObject("container_secrets")
         if (secrets.isEmpty()) {
@@ -217,7 +241,7 @@ class OciSecretStore(private val vault: VaultManager) {
     }
 
     @Synchronized
-    fun deleteContainerSecrets(containerId: Int) {
+    override fun deleteContainerSecrets(containerId: Int) {
         if (!secretFile.exists()) return
         runCatching {
             val root = loadRootLocked()
@@ -232,7 +256,7 @@ class OciSecretStore(private val vault: VaultManager) {
     /* ==================== Encrypted Private OCI Registry Credentials ==================== */
 
     @Synchronized
-    fun listRegistryCredentials(): List<RegistryCredSummary> {
+    override fun listRegistryCredentials(): List<RegistryCredSummary> {
         val root = runCatching { loadRootLocked() }.getOrNull() ?: return emptyList()
         val creds = root.optJSONObject("registry_creds") ?: return emptyList()
         val out = mutableListOf<RegistryCredSummary>()
@@ -246,7 +270,7 @@ class OciSecretStore(private val vault: VaultManager) {
     }
 
     @Synchronized
-    fun getRegistryCredential(host: String, effectivePort: Int): Pair<String, String>? {
+    override fun getRegistryCredential(host: String, effectivePort: Int): Pair<String, String>? {
         if (!secretFile.exists()) return null
         val key = runCatching { normalizeHostPort("$host:$effectivePort", effectivePort) }.getOrNull()
             ?: return null
@@ -260,15 +284,9 @@ class OciSecretStore(private val vault: VaultManager) {
     }
 
     @Synchronized
-    fun saveRegistryCredential(rawHost: String, username: String, password: String): String {
+    override fun saveRegistryCredential(rawHost: String, username: String, password: String): String {
         val key = normalizeHostPort(rawHost, 443)
-        val u = username.trim()
-        if (u.isEmpty() || password.isEmpty()) {
-            throw IllegalArgumentException("Username and token/password must not be empty")
-        }
-        if (u.contains(':') || u.any { it < ' ' || it.code == 0x7F } || password.any { it < ' ' || it.code == 0x7F }) {
-            throw IllegalArgumentException("Invalid control characters or ':' in username")
-        }
+        val u = validateRegistryCredentialInputs(username, password)
         val root = loadRootLocked()
         val creds = root.getJSONObject("registry_creds")
         creds.put(key, JSONObject().put("user", u).put("pass", password))
@@ -277,7 +295,7 @@ class OciSecretStore(private val vault: VaultManager) {
     }
 
     @Synchronized
-    fun deleteRegistryCredential(hostPortKey: String) {
+    override fun deleteRegistryCredential(hostPortKey: String) {
         if (!secretFile.exists()) return
         val root = loadRootLocked()
         val creds = root.optJSONObject("registry_creds") ?: return

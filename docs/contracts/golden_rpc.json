@@ -1,0 +1,171 @@
+{
+  "requests": {
+    "auth": {
+      "op": "auth",
+      "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    "probe": {
+      "op": "probe"
+    },
+    "list_instances": {
+      "op": "list_instances"
+    },
+    "list_pods": {
+      "op": "list_pods"
+    },
+    "create_pod": {
+      "op": "create_pod",
+      "pod_id": "pod_web",
+      "name": "web-stack",
+      "net_relay_sock_path": "/data/user/0/com.aegisbox.app/cache/run/net_relay.sock",
+      "net_relay_token": "relay_tok_64",
+      "proxy_url": "http://aegis:pw@127.0.0.1:44444",
+      "app_dns_port": 54321
+    },
+    "apply_oci_layers": {
+      "op": "apply_oci_layers",
+      "image_path": "/data/user/0/com.aegisbox.app/files/vault/instances/inst_100/rootfs.img",
+      "layers": [
+        {
+          "digest": "sha256:aaaa",
+          "blob_path": "/data/user/0/com.aegisbox.app/files/vault/oci_cache/blobs/sha256/aaaa"
+        }
+      ],
+      "inst_id": 100,
+      "oci_uid_base": 200008000
+    },
+    "start_desktop": {
+      "op": "start_instance",
+      "id": 1,
+      "name": "ubuntu-dev",
+      "image_path": "/data/user/0/com.aegisbox.app/files/vault/instances/inst_1/rootfs.img",
+      "overlay_delta_path": "/data/user/0/com.aegisbox.app/files/vault/instances/inst_1/delta.img",
+      "host_socket_dir": "/data/user/0/com.aegisbox.app/cache/run/ct_1",
+      "memory_limit_mb": 2048,
+      "gpu_mode": "track1_adreno_turnip",
+      "driver_overlay_dir": "/data/user/0/com.aegisbox.app/files/vault/drivers/turnip",
+      "app_dns_port": 54321,
+      "helper_bin_dir": "/data/app/lib/arm64",
+      "audio_token": "aud_tok",
+      "sudo_policy": "require_token",
+      "sudo_token": "sudo_tok",
+      "proxy_url": "http://aegis:pw@127.0.0.1:44444",
+      "power_profile": "performance",
+      "enable_oci_ctl": true,
+      "oci_ctl_token": "ctl_tok"
+    },
+    "start_oci": {
+      "op": "start_instance",
+      "id": 100,
+      "name": "web-cache",
+      "image_path": "/data/user/0/com.aegisbox.app/files/vault/instances/inst_100/rootfs.img",
+      "host_socket_dir": "/data/user/0/com.aegisbox.app/cache/run/ct_100",
+      "memory_limit_mb": 256,
+      "gpu_mode": "track3_software",
+      "app_dns_port": 54321,
+      "helper_bin_dir": "/data/app/lib/arm64",
+      "sudo_policy": "disabled",
+      "proxy_url": "http://aegis:pw@127.0.0.1:44444",
+      "power_profile": "server",
+      "net_relay_sock_path": "/data/user/0/com.aegisbox.app/cache/run/net_relay.sock",
+      "net_relay_token": "relay_tok_64",
+      "enable_oci_ctl": false,
+      "oci": {
+        "oci_uid_base": 200008000,
+        "entrypoint": ["docker-entrypoint.sh"],
+        "cmd": ["redis-server"],
+        "env": ["MODE=prod"],
+        "working_dir": "/data",
+        "user": "redis",
+        "network_mode": "isolated_net_ns",
+        "ports": [
+          {
+            "host_port": 16379,
+            "container_port": 6379,
+            "protocol": "udp",
+            "bind_lan": true
+          }
+        ],
+        "volumes": [
+          {
+            "volume_name": "redis_data",
+            "volume_image_path": "/data/user/0/com.aegisbox.app/files/vault/volumes/redis_data.img",
+            "target_path": "/data",
+            "read_only": false
+          }
+        ],
+        "restart_policy": "unless_stopped",
+        "pod_id": "pod_web",
+        "service_name": "cache",
+        "healthcheck": {
+          "test_cmd": ["redis-cli", "ping"],
+          "interval_secs": 10,
+          "timeout_secs": 3,
+          "start_period_secs": 5,
+          "retries": 3
+        }
+      }
+    }
+  },
+  "responses": {
+    "ok_full": {
+      "status": "ok",
+      "message": "ready",
+      "instances": [
+        {
+          "id": 100,
+          "name": "web-cache",
+          "state": "Running",
+          "lane_a_uid": 200008000,
+          "security_tier": "L3LandlockV6",
+          "leader_pid": 9876,
+          "task_count": 3,
+          "memory_bytes": 16777216,
+          "overlay_active": false,
+          "gpu_mode_active": "track3_software",
+          "power_profile": "server",
+          "pid_ns_active": false,
+          "is_oci": true,
+          "oci_network_mode": "isolated_net_ns",
+          "oci_ports": [
+            {
+              "host_port": 16379,
+              "container_port": 6379,
+              "protocol": "udp",
+              "bind_lan": true
+            }
+          ],
+          "oci_uid_base": 200008000,
+          "oci_restart_count": 1,
+          "oci_crash_loop": false,
+          "oci_pod_id": "pod_web",
+          "oci_service_name": "cache",
+          "oci_tun_active": true,
+          "oci_health_status": "healthy",
+          "oci_health_failing_streak": 0,
+          "oci_ctl_enabled": false
+        }
+      ],
+      "pods": [
+        {
+          "pod_id": "pod_web",
+          "name": "web-stack",
+          "holder_pid": 4321,
+          "member_ids": [100],
+          "service_hosts": ["cache"],
+          "tun_active": true
+        }
+      ],
+      "exec": {
+        "exit_code": 0,
+        "stdout": "ok\n",
+        "stderr": ""
+      }
+    },
+    "err_sample": {
+      "status": "err",
+      "code": "EINVAL",
+      "message": "bad pod"
+    }
+  }
+}

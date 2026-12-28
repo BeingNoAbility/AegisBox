@@ -15,6 +15,8 @@ mod oci_tun;
 mod probe;
 mod seccomp;
 mod storage;
+mod trust;
+mod unix_util;
 mod watchdog;
 
 use std::env;

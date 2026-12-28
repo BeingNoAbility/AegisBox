@@ -270,4 +270,88 @@ class OciComposeParserTest {
             assertEquals("block must stay inside one synthetic user", base / 100_000, max / 100_000)
         }
     }
+
+    @Test
+    fun parsesPosixArgvQuotingAndRejectsUnclosedQuotes() {
+        assertEquals(
+            listOf("/bin/sh", "-c", "echo 'hello world'"),
+            OciComposeParser.parsePosixArgv("""/bin/sh -c "echo 'hello world'""""),
+        )
+        assertEquals(
+            listOf("redis-server", "--save", "60 1"),
+            OciComposeParser.parsePosixArgv("redis-server --save '60 1'"),
+        )
+        try {
+            OciComposeParser.parsePosixArgv("sh -c 'unclosed")
+            fail("Expected unclosed quote rejection")
+        } catch (_: IllegalArgumentException) {
+            // Expected
+        }
+    }
+
+    @Test
+    fun parsesLongFormPortsVolumesAndTcpPortHealthcheck() {
+        val yaml = """
+            name: longform
+            services:
+              api:
+                image: ghcr.io/demo/api:1.0
+                ports:
+                  - target: 8080
+                    published: 18080
+                    protocol: tcp
+                    host_ip: 127.0.0.1
+                volumes:
+                  - type: volume
+                    source: api_data
+                    target: /var/lib/api
+                    read_only: false
+                healthcheck:
+                  tcp_port: 8080
+                  interval: 15s
+                  timeout: 4s
+        """.trimIndent()
+        val stack = OciComposeParser.parse(yaml)
+        val api = stack.services.single()
+        assertEquals(18080, api.ports.single().hostPort)
+        assertEquals(8080, api.ports.single().containerPort)
+        assertFalse(api.ports.single().bindLan)
+        assertEquals("api_data", api.volumes.single().volumeName)
+        assertEquals("/var/lib/api", api.volumes.single().targetPath)
+        val hc = api.healthcheck!!
+        assertEquals(8080, hc.tcpPort)
+        assertEquals(15, hc.intervalSecs)
+    }
+
+    @Test
+    fun rejectsDuplicateKeysAndBindVolumeTypeInLongForm() {
+        val dupKeys = """
+            services:
+              a:
+                image: alpine
+                image: busybox
+        """.trimIndent()
+        try {
+            OciComposeParser.parse(dupKeys)
+            fail("Expected duplicate YAML key rejection")
+        } catch (_: Exception) {
+            // Expected
+        }
+
+        val bindVol = """
+            services:
+              a:
+                image: alpine
+                volumes:
+                  - type: bind
+                    source: /tmp
+                    target: /mnt
+        """.trimIndent()
+        try {
+            OciComposeParser.parse(bindVol)
+            fail("Expected type: bind rejection")
+        } catch (_: SecurityException) {
+            // Expected
+        }
+    }
 }

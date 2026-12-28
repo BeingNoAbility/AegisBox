@@ -1,43 +1,29 @@
-//! M5a (v1.2a): Pure-Rust `smoltcp` Transparent `aegis0` TUN Engine inside Private `CLONE_NEWNET`.
-//!
-//! Architecture & Security Invariants:
-//! 1. **Zero `iptables`, zero `pasta`/`passt`, zero `USER_NS`, zero loopback UDP sockets**:
-//!    `aegis0` (`10.88.0.2/24`, gw `10.88.0.1`, MTU 1500) lives strictly inside the container/Pod's
-//!    private `CLONE_NEWNET` and is destroyed automatically by the kernel when `tun_fd` closes.
-//! 2. **App-UID `VpnService` Transparency**: every outbound TCP & UDP session connects inward to
-//!    the unprivileged Android App's `0700` `AF_UNIX` `net_relay.sock` (mode `0600`, `SO_PEERCRED == app_uid`,
-//!    mutual 256-bit Keystore token auth), so `netd` routes traffic seamlessly through Android's
-//!    active network / `VpnService` (`uidrange 10xxx`).
-//! 3. **Bounded Memory, Sockets & Zero Idle Wakeups**:
-//!    - Max 64 concurrent `smoltcp` TCP sockets (32 KiB RX + 32 KiB TX each -> <= 4 MiB worst-case).
-//!    - Max 64 concurrent UDP NAT sessions (60s LRU eviction).
-//!    - `poll(..., -1)` sleeps at 0% CPU whenever no tunnel or UDP session is active.
-//! 4. **Authentic `ECONNREFUSED` on Anti-SSRF / Refusal**:
-//!    Initial TCP SYN packets are held until App confirms `0x00 OK`; if App rejects (anti-SSRF /
-//!    quota / connect error), we synthesize a valid IPv4 TCP `RST+ACK` back into `aegis0`.
+//! Bounded `poll()`-driven `smoltcp` TCP + UDP NAT event loop for `aegis0` outbound traffic.
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{self, State as TcpState};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address};
 use std::collections::{HashMap, VecDeque};
-use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::container::{verify_peer_uid, zeroize_string};
+use crate::unix_util::drain_pipe;
 
-pub const TUN_GUEST_IP: [u8; 4] = [10, 88, 0, 2];
-pub const TUN_GW_IP: [u8; 4] = [10, 88, 0, 1];
-pub const TUN_MTU: usize = 1500;
+use super::packet::{
+    build_ipv4_tcp_rst, build_ipv4_udp_packet, is_disallowed_tun_ipv4, TunSmolDevice,
+};
+use super::tun_if::{open_app_relay_session, write_tun_raw};
+use super::{
+    NetRelayConfig, RELAY_HANDSHAKE_TIMEOUT_SECS, RELAY_OP_TCP_OPEN, RELAY_OP_UDP_SESSION,
+    RELAY_STATUS_QUOTA_EXCEEDED, TUN_GUEST_IP, TUN_GW_IP,
+};
 
 const MAX_TUN_TCP_SOCKETS: usize = 64;
 const MAX_TUN_UDP_SESSIONS: usize = 64;
@@ -46,434 +32,6 @@ const MAX_UDP_BUFFERED_PKTS: usize = 4;
 const TCP_RING_BYTES: usize = 32 * 1024;
 const TCP_IDLE_TIMEOUT_SECS: u64 = 120;
 const UDP_IDLE_TIMEOUT_SECS: u64 = 60;
-const RELAY_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
-
-pub const RELAY_OP_TCP_OPEN: u8 = 0x01;
-pub const RELAY_OP_UDP_SESSION: u8 = 0x02;
-pub const RELAY_STATUS_OK: u8 = 0x00;
-pub const RELAY_STATUS_SSRF_BLOCKED: u8 = 0x01;
-pub const RELAY_STATUS_QUOTA_EXCEEDED: u8 = 0x02;
-pub const RELAY_STATUS_CONNECT_ERR: u8 = 0x03;
-
-const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
-const IFF_TUN: libc::c_short = 0x0001;
-const IFF_NO_PI: libc::c_short = 0x1000;
-const SIOCSIFFLAGS: libc::c_ulong = 0x8914;
-const SIOCSIFADDR: libc::c_ulong = 0x8916;
-const SIOCSIFNETMASK: libc::c_ulong = 0x891c;
-const SIOCSIFMTU: libc::c_ulong = 0x8922;
-const SIOCADDRT: libc::c_ulong = 0x890b;
-const IFF_UP: libc::c_short = 0x1;
-const IFF_RUNNING: libc::c_short = 0x40;
-const RTF_UP: libc::c_ushort = 0x0001;
-const RTF_GATEWAY: libc::c_ushort = 0x0002;
-
-#[repr(C)]
-struct IfReqFlags {
-    ifr_name: [libc::c_char; 16],
-    ifr_flags: libc::c_short,
-    _pad: [u8; 22],
-}
-
-#[repr(C)]
-struct IfReqAddr {
-    ifr_name: [libc::c_char; 16],
-    ifr_addr: libc::sockaddr_in,
-    _pad: [u8; 8],
-}
-
-#[repr(C)]
-struct IfReqMtu {
-    ifr_name: [libc::c_char; 16],
-    ifr_mtu: libc::c_int,
-    _pad: [u8; 20],
-}
-
-#[repr(C)]
-struct RtEntry {
-    rt_pad1: libc::c_ulong,
-    rt_dst: libc::sockaddr,
-    rt_gateway: libc::sockaddr,
-    rt_genmask: libc::sockaddr,
-    rt_flags: libc::c_ushort,
-    rt_pad2: libc::c_short,
-    rt_pad3: libc::c_ulong,
-    rt_tos: libc::c_uchar,
-    rt_class: libc::c_uchar,
-    rt_pad4: [libc::c_short; 3],
-    rt_metric: libc::c_short,
-    rt_dev: *mut libc::c_char,
-    rt_mtu: libc::c_ulong,
-    rt_window: libc::c_ulong,
-    rt_irtt: libc::c_ushort,
-}
-
-#[derive(Clone)]
-pub struct NetRelayConfig {
-    pub sock_path: String,
-    pub token: String,
-    pub expected_app_uid: u32,
-}
-
-impl Drop for NetRelayConfig {
-    fn drop(&mut self) {
-        zeroize_string(&mut self.token);
-    }
-}
-
-fn fill_ifname(dst: &mut [libc::c_char; 16], name: &[u8]) {
-    for (i, b) in name.iter().take(15).enumerate() {
-        dst[i] = *b as libc::c_char;
-    }
-}
-
-fn sockaddr_in_v4(ip: [u8; 4]) -> libc::sockaddr_in {
-    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    sa.sin_family = libc::AF_INET as _;
-    sa.sin_port = 0;
-    sa.sin_addr = libc::in_addr {
-        s_addr: u32::from_ne_bytes(ip),
-    };
-    sa
-}
-
-/// Create and configure `aegis0` (`10.88.0.2/24`, MTU 1500, default gw `10.88.0.1`) inside the
-/// CALLER's current `CLONE_NEWNET` via pure kernel ioctls (zero external `ip` binary!).
-pub fn create_netns_tun_aegis0() -> Result<File, String> {
-    let tun_path = if Path::new("/dev/tun").exists() {
-        "/dev/tun"
-    } else if Path::new("/dev/net/tun").exists() {
-        "/dev/net/tun"
-    } else {
-        return Err("/dev/tun not present on this kernel".into());
-    };
-    let tun_c = CString::new(tun_path).unwrap();
-    let tfd = unsafe {
-        libc::open(
-            tun_c.as_ptr(),
-            libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if tfd < 0 {
-        return Err(format!(
-            "open({tun_path}) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let tun_file = unsafe { File::from_raw_fd(tfd) };
-
-    let mut ifr_tun: IfReqFlags = unsafe { std::mem::zeroed() };
-    fill_ifname(&mut ifr_tun.ifr_name, b"aegis0");
-    ifr_tun.ifr_flags = IFF_TUN | IFF_NO_PI;
-    if unsafe { libc::ioctl(tun_file.as_raw_fd(), TUNSETIFF as _, &mut ifr_tun) } != 0 {
-        return Err(format!(
-            "ioctl(TUNSETIFF, aegis0) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-
-    let sfd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-    if sfd < 0 {
-        return Err(format!(
-            "socket(AF_INET) for aegis0 config failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let sock_guard = unsafe { File::from_raw_fd(sfd) };
-    let sf = sock_guard.as_raw_fd();
-
-    // 1. Set IPv4 address 10.88.0.2
-    let mut ifr_addr: IfReqAddr = unsafe { std::mem::zeroed() };
-    fill_ifname(&mut ifr_addr.ifr_name, b"aegis0");
-    ifr_addr.ifr_addr = sockaddr_in_v4(TUN_GUEST_IP);
-    if unsafe { libc::ioctl(sf, SIOCSIFADDR as _, &mut ifr_addr) } != 0 {
-        return Err(format!(
-            "SIOCSIFADDR(aegis0) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-
-    // 2. Set netmask 255.255.255.0
-    let mut ifr_mask: IfReqAddr = unsafe { std::mem::zeroed() };
-    fill_ifname(&mut ifr_mask.ifr_name, b"aegis0");
-    ifr_mask.ifr_addr = sockaddr_in_v4([255, 255, 255, 0]);
-    if unsafe { libc::ioctl(sf, SIOCSIFNETMASK as _, &mut ifr_mask) } != 0 {
-        return Err(format!(
-            "SIOCSIFNETMASK(aegis0) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-
-    // 3. Set MTU 1500
-    let mut ifr_mtu: IfReqMtu = unsafe { std::mem::zeroed() };
-    fill_ifname(&mut ifr_mtu.ifr_name, b"aegis0");
-    ifr_mtu.ifr_mtu = TUN_MTU as libc::c_int;
-    let _ = unsafe { libc::ioctl(sf, SIOCSIFMTU as _, &mut ifr_mtu) };
-
-    // 4. Disable IPv6 on aegis0 before bringing link up (prevents unsolicited IPv6 RS packets!)
-    let _ = fs::write("/proc/sys/net/ipv6/conf/aegis0/disable_ipv6", "1");
-
-    // 5. Bring link UP
-    let mut ifr_up: IfReqFlags = unsafe { std::mem::zeroed() };
-    fill_ifname(&mut ifr_up.ifr_name, b"aegis0");
-    ifr_up.ifr_flags = IFF_UP | IFF_RUNNING;
-    if unsafe { libc::ioctl(sf, SIOCSIFFLAGS as _, &mut ifr_up) } != 0 {
-        return Err(format!(
-            "SIOCSIFFLAGS(aegis0, UP) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-
-    // 6. Add IPv4 default route 0.0.0.0/0 via 10.88.0.1 dev aegis0
-    let mut dev_name = *b"aegis0\0";
-    let mut rt: RtEntry = unsafe { std::mem::zeroed() };
-    let dst_in = sockaddr_in_v4([0, 0, 0, 0]);
-    let mask_in = sockaddr_in_v4([0, 0, 0, 0]);
-    let gw_in = sockaddr_in_v4(TUN_GW_IP);
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            &dst_in as *const libc::sockaddr_in as *const u8,
-            &mut rt.rt_dst as *mut libc::sockaddr as *mut u8,
-            std::mem::size_of::<libc::sockaddr>(),
-        );
-        std::ptr::copy_nonoverlapping(
-            &mask_in as *const libc::sockaddr_in as *const u8,
-            &mut rt.rt_genmask as *mut libc::sockaddr as *mut u8,
-            std::mem::size_of::<libc::sockaddr>(),
-        );
-        std::ptr::copy_nonoverlapping(
-            &gw_in as *const libc::sockaddr_in as *const u8,
-            &mut rt.rt_gateway as *mut libc::sockaddr as *mut u8,
-            std::mem::size_of::<libc::sockaddr>(),
-        );
-    }
-    rt.rt_flags = RTF_UP | RTF_GATEWAY;
-    rt.rt_dev = dev_name.as_mut_ptr() as *mut libc::c_char;
-    if unsafe { libc::ioctl(sf, SIOCADDRT as _, &mut rt) } != 0 {
-        return Err(format!(
-            "SIOCADDRT(default gw 10.88.0.1) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-
-    Ok(tun_file)
-}
-
-/// Defense-in-depth anti-SSRF IPv4 filter right inside `aegisd` (mirrored by App `AegisNetRelay.kt`
-/// which also checks all dynamic local Android `NetworkInterface` IPs!).
-pub fn is_disallowed_tun_ipv4(ip: [u8; 4]) -> bool {
-    let [b0, b1, b2, b3] = ip;
-    if b0 == 0 || b0 == 127 {
-        return true; // 0.0.0.0/8 unspecified, 127.0.0.0/8 loopback
-    }
-    if b0 == 169 && b1 == 254 {
-        return true; // 169.254.0.0/16 link-local / cloud metadata
-    }
-    if (b0 & 0xF0) == 0xE0 {
-        return true; // 224.0.0.0/4 multicast
-    }
-    if b0 >= 240 {
-        return true; // 240.0.0.0/4 reserved & 255.255.255.255 broadcast
-    }
-    if b0 == 10 && b1 == 88 && b2 == 0 {
-        return true; // 10.88.0.0/24 internal AegisBox TUN subnet
-    }
-    if b0 == 255 && b1 == 255 && b2 == 255 && b3 == 255 {
-        return true;
-    }
-    false
-}
-
-/// RFC 1071 ones'-complement internet checksum.
-fn internet_checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < data.len() {
-        sum += (data[i] as u32) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn transport_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    sum += u16::from_be_bytes([src[0], src[1]]) as u32;
-    sum += u16::from_be_bytes([src[2], src[3]]) as u32;
-    sum += u16::from_be_bytes([dst[0], dst[1]]) as u32;
-    sum += u16::from_be_bytes([dst[2], dst[3]]) as u32;
-    sum += proto as u32;
-    sum += payload.len() as u32;
-    let mut i = 0;
-    while i + 1 < payload.len() {
-        sum += u16::from_be_bytes([payload[i], payload[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < payload.len() {
-        sum += (payload[i] as u32) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    let res = !(sum as u16);
-    if proto == 17 && res == 0 {
-        0xFFFF
-    } else {
-        res
-    }
-}
-
-/// Build an authentic IPv4 TCP RST+ACK packet replying to an outbound SYN so the guest immediately
-/// receives `ECONNREFUSED` when App anti-SSRF or upstream rejects the connection!
-pub fn build_ipv4_tcp_rst(
-    remote_ip: [u8; 4],
-    remote_port: u16,
-    guest_ip: [u8; 4],
-    guest_port: u16,
-    syn_seq: u32,
-) -> Vec<u8> {
-    let mut pkt = vec![0u8; 40];
-    // IPv4 header (20 bytes)
-    pkt[0] = 0x45;
-    pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
-    pkt[6] = 0x40; // DF
-    pkt[8] = 64;   // TTL
-    pkt[9] = 6;    // TCP
-    pkt[12..16].copy_from_slice(&remote_ip);
-    pkt[16..20].copy_from_slice(&guest_ip);
-    let ip_cksum = internet_checksum(&pkt[..20]);
-    pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
-
-    // TCP header (20 bytes): RST (0x04) | ACK (0x10)
-    pkt[20..22].copy_from_slice(&remote_port.to_be_bytes());
-    pkt[22..24].copy_from_slice(&guest_port.to_be_bytes());
-    pkt[24..28].copy_from_slice(&0u32.to_be_bytes());
-    pkt[28..32].copy_from_slice(&syn_seq.wrapping_add(1).to_be_bytes());
-    pkt[32] = 0x50; // data offset = 5 (20 bytes)
-    pkt[33] = 0x14; // RST | ACK
-    let tcp_cksum = transport_checksum(remote_ip, guest_ip, 6, &pkt[20..40]);
-    pkt[36..38].copy_from_slice(&tcp_cksum.to_be_bytes());
-    pkt
-}
-
-/// Build a valid IPv4 + UDP reply datagram from `(remote_ip:remote_port)` -> `(guest_ip:guest_port)`.
-pub fn build_ipv4_udp_packet(
-    remote_ip: [u8; 4],
-    remote_port: u16,
-    guest_ip: [u8; 4],
-    guest_port: u16,
-    payload: &[u8],
-) -> Option<Vec<u8>> {
-    let udp_len = 8usize.checked_add(payload.len())?;
-    let total_len = 20usize.checked_add(udp_len)?;
-    if total_len > 65535 {
-        return None;
-    }
-    let mut pkt = vec![0u8; total_len];
-    pkt[0] = 0x45;
-    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
-    pkt[6] = 0x40;
-    pkt[8] = 64;
-    pkt[9] = 17; // UDP
-    pkt[12..16].copy_from_slice(&remote_ip);
-    pkt[16..20].copy_from_slice(&guest_ip);
-    let ip_cksum = internet_checksum(&pkt[..20]);
-    pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
-
-    pkt[20..22].copy_from_slice(&remote_port.to_be_bytes());
-    pkt[22..24].copy_from_slice(&guest_port.to_be_bytes());
-    pkt[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
-    pkt[28..].copy_from_slice(payload);
-    let udp_cksum = transport_checksum(remote_ip, guest_ip, 17, &pkt[20..]);
-    pkt[26..28].copy_from_slice(&udp_cksum.to_be_bytes());
-    Some(pkt)
-}
-
-/// `smoltcp::phy::Device` backed by an in-memory RX queue (fed selectively by our IPv4 packet
-/// classifier) and direct non-blocking writes into `tun_fd`!
-struct TunSmolDevice {
-    rx_queue: VecDeque<Vec<u8>>,
-    tun_fd: RawFd,
-}
-
-impl TunSmolDevice {
-    fn new(tun_fd: RawFd) -> Self {
-        Self {
-            rx_queue: VecDeque::with_capacity(64),
-            tun_fd,
-        }
-    }
-
-    fn enqueue_rx(&mut self, pkt: Vec<u8>) {
-        if self.rx_queue.len() < 256 {
-            self.rx_queue.push_back(pkt);
-        }
-    }
-
-    fn enqueue_rx_force(&mut self, pkt: Vec<u8>) {
-        self.rx_queue.push_back(pkt);
-    }
-}
-
-struct TunRxToken(Vec<u8>);
-impl RxToken for TunRxToken {
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&self.0)
-    }
-}
-
-struct TunTxToken {
-    tun_fd: RawFd,
-}
-impl TxToken for TunTxToken {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let mut buf = vec![0u8; len];
-        let res = f(&mut buf);
-        if !buf.is_empty() {
-            unsafe {
-                let _ = libc::write(
-                    self.tun_fd,
-                    buf.as_ptr() as *const libc::c_void,
-                    buf.len(),
-                );
-            }
-        }
-        res
-    }
-}
-
-impl Device for TunSmolDevice {
-    type RxToken<'a> = TunRxToken where Self: 'a;
-    type TxToken<'a> = TunTxToken where Self: 'a;
-
-    fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let pkt = self.rx_queue.pop_front()?;
-        Some((TunRxToken(pkt), TunTxToken { tun_fd: self.tun_fd }))
-    }
-
-    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(TunTxToken { tun_fd: self.tun_fd })
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ip;
-        caps.max_transmission_unit = TUN_MTU;
-        caps.max_burst_size = Some(64);
-        caps
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FlowKey {
@@ -518,176 +76,13 @@ enum ConnectOutcome {
     },
 }
 
-fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn volatile_zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(Ordering::SeqCst);
-}
-
-/// Connect inward to App's `0700` `net_relay.sock`, verify `SO_PEERCRED == expected_app_uid`,
-/// perform mutual 256-bit Keystore token handshake, and open a TCP or UDP relay session!
-fn open_app_relay_session(
-    cfg: &NetRelayConfig,
-    op: u8,
-    inst_id: u32,
-    dst_ip: [u8; 4],
-    dst_port: u16,
-) -> Result<UnixStream, u8> {
-    let mut stream = UnixStream::connect(&cfg.sock_path).map_err(|_| RELAY_STATUS_CONNECT_ERR)?;
-    if verify_peer_uid(stream.as_raw_fd(), cfg.expected_app_uid).is_err() {
-        return Err(RELAY_STATUS_SSRF_BLOCKED);
-    }
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(RELAY_HANDSHAKE_TIMEOUT_SECS)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-    let tok_bytes = cfg.token.as_bytes();
-    if tok_bytes.len() != 64 {
-        return Err(RELAY_STATUS_CONNECT_ERR);
-    }
-    // 1. Send 64-byte token + 11-byte command header in one write
-    let mut init = [0u8; 75];
-    init[..64].copy_from_slice(tok_bytes);
-    init[64] = op;
-    init[65..69].copy_from_slice(&inst_id.to_be_bytes());
-    init[69..73].copy_from_slice(&dst_ip);
-    init[73..75].copy_from_slice(&dst_port.to_be_bytes());
-    let write_ok = stream.write_all(&init).is_ok();
-    volatile_zeroize_bytes(&mut init);
-    if !write_ok {
-        return Err(RELAY_STATUS_CONNECT_ERR);
-    }
-
-    // 2. Receive mutual 64-byte token echo + 1-byte status
-    let mut reply = [0u8; 65];
-    if stream.read_exact(&mut reply).is_err() {
-        volatile_zeroize_bytes(&mut reply);
-        return Err(RELAY_STATUS_CONNECT_ERR);
-    }
-    let tok_ok = constant_time_eq_bytes(&reply[..64], tok_bytes);
-    let status = reply[64];
-    volatile_zeroize_bytes(&mut reply);
-    if !tok_ok {
-        return Err(RELAY_STATUS_SSRF_BLOCKED);
-    }
-    if status != RELAY_STATUS_OK {
-        return Err(status);
-    }
-    let _ = stream.set_read_timeout(None);
-    let _ = stream.set_write_timeout(None);
-    let _ = stream.set_nonblocking(true);
-    Ok(stream)
-}
-
-fn write_tun_raw(tun_fd: RawFd, pkt: &[u8]) {
-    if !pkt.is_empty() {
-        unsafe {
-            let _ = libc::write(tun_fd, pkt.as_ptr() as *const libc::c_void, pkt.len());
-        }
-    }
-}
-
-pub struct OciTunEngine {
-    stop: Arc<AtomicBool>,
-    wake_wr: Mutex<Option<File>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl OciTunEngine {
-    pub fn start(
-        inst_id: u32,
-        tun_file: File,
-        relay_cfg: Arc<Mutex<Option<NetRelayConfig>>>,
-    ) -> Result<Self, String> {
-        let mut stop_pipe = [-1i32; 2];
-        if unsafe { libc::pipe2(stop_pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-            return Err(format!(
-                "pipe2 for OciTunEngine stop wake failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let stop_rd = unsafe { File::from_raw_fd(stop_pipe[0]) };
-        let stop_wr = unsafe { File::from_raw_fd(stop_pipe[1]) };
-
-        let mut evt_pipe = [-1i32; 2];
-        if unsafe { libc::pipe2(evt_pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-            return Err(format!(
-                "pipe2 for OciTunEngine event wake failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let evt_rd = unsafe { File::from_raw_fd(evt_pipe[0]) };
-        let evt_wr = Arc::new(Mutex::new(unsafe { File::from_raw_fd(evt_pipe[1]) }));
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-
-        let handle = thread::Builder::new()
-            .name(format!("oci-tun-{inst_id}"))
-            .spawn(move || {
-                run_tun_event_loop(inst_id, tun_file, stop_rd, evt_rd, evt_wr, relay_cfg, stop_bg);
-            })
-            .map_err(|e| format!("spawn oci-tun thread failed: {e}"))?;
-
-        Ok(Self {
-            stop,
-            wake_wr: Mutex::new(Some(stop_wr)),
-            thread: Mutex::new(Some(handle)),
-        })
-    }
-
-    pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.wake_wr.lock() {
-            if let Some(mut wr) = guard.take() {
-                let _ = wr.write_all(b"S");
-                drop(wr);
-            }
-        }
-        if let Ok(mut guard) = self.thread.lock() {
-            if let Some(h) = guard.take() {
-                let _ = h.join();
-            }
-        }
-    }
-}
-
-impl Drop for OciTunEngine {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 fn signal_evt_pipe(evt_wr: &Arc<Mutex<File>>) {
     if let Ok(mut f) = evt_wr.lock() {
         let _ = f.write_all(b"E");
     }
 }
 
-fn drain_pipe(fd: RawFd) {
-    let mut b = [0u8; 64];
-    loop {
-        let n = unsafe { libc::read(fd, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
-        if n <= 0 {
-            break;
-        }
-    }
-}
-
-fn run_tun_event_loop(
+pub(super) fn run_tun_event_loop(
     inst_id: u32,
     tun_file: File,
     stop_rd: File,
@@ -754,11 +149,10 @@ fn run_tun_event_loop(
                             };
                             if sock.listen(ep).is_ok() {
                                 let handle = sockets.add(sock);
-                                // Force-enqueue held_syn (never dropped by 256-pkt cap) and IMMEDIATELY
-                                // poll smoltcp so this listener binds strictly to `held_syn`'s guest_port!
                                 device.enqueue_rx_force(held_syn);
                                 let _ = iface.poll(s_now, &mut device, &mut sockets);
-                                let bound = sockets.get::<tcp::Socket>(handle).state() != TcpState::Listen;
+                                let bound =
+                                    sockets.get::<tcp::Socket>(handle).state() != TcpState::Listen;
                                 if bound {
                                     tcp_tunnels.insert(
                                         key,
@@ -842,12 +236,13 @@ fn run_tun_event_loop(
         let _ = iface.poll(s_now, &mut device, &mut sockets);
 
         // 3. Reap closed/TimeWait or idle TCP tunnels & idle UDP sessions
-        // NEVER abort() while smoltcp TX buffer is still draining (e.g. half-close / LastAck / FinWait)!
         let mut dead_tcp: Vec<(FlowKey, Option<(SocketHandle, bool)>)> = Vec::new();
         for (&k, st) in &tcp_tunnels {
             match st {
                 TcpTunnelState::Connecting { started_at, .. } => {
-                    if now.duration_since(*started_at) > Duration::from_secs(RELAY_HANDSHAKE_TIMEOUT_SECS + 2) {
+                    if now.duration_since(*started_at)
+                        > Duration::from_secs(RELAY_HANDSHAKE_TIMEOUT_SECS + 2)
+                    {
                         dead_tcp.push((k, None));
                     }
                 }
@@ -858,7 +253,8 @@ fn run_tun_event_loop(
                 } => {
                     let s = sockets.get::<tcp::Socket>(*handle);
                     let finished = matches!(s.state(), TcpState::Closed | TcpState::TimeWait);
-                    let idle = now.duration_since(*last_active) >= Duration::from_secs(TCP_IDLE_TIMEOUT_SECS);
+                    let idle = now.duration_since(*last_active)
+                        >= Duration::from_secs(TCP_IDLE_TIMEOUT_SECS);
                     if finished || idle {
                         dead_tcp.push((k, Some((*handle, idle && !finished))));
                     }
@@ -874,7 +270,9 @@ fn run_tun_event_loop(
                 sockets.remove(h);
             }
         }
-        udp_sessions.retain(|_, s| now.duration_since(s.last_active) < Duration::from_secs(UDP_IDLE_TIMEOUT_SECS));
+        udp_sessions.retain(|_, s| {
+            now.duration_since(s.last_active) < Duration::from_secs(UDP_IDLE_TIMEOUT_SECS)
+        });
 
         // 4. Build single poll() FD set (ZERO idle wakeups when no active/pending sessions!)
         pfds.clear();
@@ -940,13 +338,12 @@ fn run_tun_event_loop(
         }
 
         let timeout_ms: libc::c_int = if tcp_tunnels.is_empty() && udp_sessions.is_empty() {
-            -1 // Zero idle CPU wakeups!
+            -1
         } else {
-            let smol_ms = iface
+            iface
                 .poll_delay(smol_now(Instant::now()), &sockets)
                 .map(|d| d.total_millis().clamp(5, 2000) as libc::c_int)
-                .unwrap_or(1000);
-            smol_ms
+                .unwrap_or(1000)
         };
 
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
@@ -1045,9 +442,9 @@ fn run_tun_event_loop(
                             Ok(n) => {
                                 sess.rx_buf.extend_from_slice(&io_buf[..n]);
                                 sess.last_active = wake_now;
-                                // Extract all complete [u16_be len][payload] UDP datagrams -> inject into aegis0!
                                 while sess.rx_buf.len() >= 2 {
-                                    let dlen = u16::from_be_bytes([sess.rx_buf[0], sess.rx_buf[1]]) as usize;
+                                    let dlen =
+                                        u16::from_be_bytes([sess.rx_buf[0], sess.rx_buf[1]]) as usize;
                                     if sess.rx_buf.len() < 2 + dlen {
                                         break;
                                     }
@@ -1094,7 +491,7 @@ fn run_tun_event_loop(
                 burst += 1;
                 let pkt = &pkt_buf[..n as usize];
                 if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
-                    continue; // Drop non-IPv4 packets (e.g. IPv6 RS) cleanly
+                    continue;
                 }
                 let ihl = ((pkt[0] & 0x0F) as usize) * 4;
                 if ihl < 20 || pkt.len() < ihl {
@@ -1105,7 +502,6 @@ fn run_tun_event_loop(
                 let payload = &pkt[ihl..];
 
                 if proto == 6 {
-                    // TCP
                     if payload.len() < 20 {
                         continue;
                     }
@@ -1122,7 +518,13 @@ fn run_tun_event_loop(
 
                     if is_disallowed_tun_ipv4(dst_ip) || dst_port == 0 {
                         if is_syn_only {
-                            let rst = build_ipv4_tcp_rst(dst_ip, dst_port, TUN_GUEST_IP, guest_port, seq_num);
+                            let rst = build_ipv4_tcp_rst(
+                                dst_ip,
+                                dst_port,
+                                TUN_GUEST_IP,
+                                guest_port,
+                                seq_num,
+                            );
                             write_tun_raw(tun_fd, &rst);
                         }
                         continue;
@@ -1131,10 +533,7 @@ fn run_tun_event_loop(
                     if is_syn_only {
                         if let Some(existing) = tcp_tunnels.get(&key) {
                             match existing {
-                                TcpTunnelState::Connecting { .. } => {
-                                    // Retransmitted SYN while App is still connecting; ignore safely.
-                                    continue;
-                                }
+                                TcpTunnelState::Connecting { .. } => continue,
                                 TcpTunnelState::Active { .. } => {
                                     device.enqueue_rx(pkt.to_vec());
                                     continue;
@@ -1144,13 +543,25 @@ fn run_tun_event_loop(
                         if tcp_tunnels.len() >= MAX_TUN_TCP_SOCKETS
                             || pending_connects.load(Ordering::Acquire) >= MAX_PENDING_CONNECTS
                         {
-                            let rst = build_ipv4_tcp_rst(dst_ip, dst_port, TUN_GUEST_IP, guest_port, seq_num);
+                            let rst = build_ipv4_tcp_rst(
+                                dst_ip,
+                                dst_port,
+                                TUN_GUEST_IP,
+                                guest_port,
+                                seq_num,
+                            );
                             write_tun_raw(tun_fd, &rst);
                             continue;
                         }
                         let cfg_opt = relay_cfg.lock().ok().and_then(|g| g.clone());
                         let Some(rcfg) = cfg_opt else {
-                            let rst = build_ipv4_tcp_rst(dst_ip, dst_port, TUN_GUEST_IP, guest_port, seq_num);
+                            let rst = build_ipv4_tcp_rst(
+                                dst_ip,
+                                dst_port,
+                                TUN_GUEST_IP,
+                                guest_port,
+                                seq_num,
+                            );
                             write_tun_raw(tun_fd, &rst);
                             continue;
                         };
@@ -1184,14 +595,19 @@ fn run_tun_event_loop(
                         {
                             pending_connects.fetch_sub(1, Ordering::AcqRel);
                             tcp_tunnels.remove(&key);
-                            let rst = build_ipv4_tcp_rst(dst_ip, dst_port, TUN_GUEST_IP, guest_port, seq_num);
+                            let rst = build_ipv4_tcp_rst(
+                                dst_ip,
+                                dst_port,
+                                TUN_GUEST_IP,
+                                guest_port,
+                                seq_num,
+                            );
                             write_tun_raw(tun_fd, &rst);
                         }
                     } else if matches!(tcp_tunnels.get(&key), Some(TcpTunnelState::Active { .. })) {
                         device.enqueue_rx(pkt.to_vec());
                     }
                 } else if proto == 17 {
-                    // UDP
                     if payload.len() < 8 {
                         continue;
                     }
@@ -1309,7 +725,6 @@ fn pump_tcp_tunnels(
                 }
             }
         }
-        // Flush immediately to non-blocking relay socket when possible
         if !to_relay.is_empty() {
             let (a, _) = to_relay.as_slices();
             match relay.write(a) {
@@ -1325,7 +740,6 @@ fn pump_tcp_tunnels(
                 }
             }
         }
-        // Propagate guest FIN -> relay half-close once buffer drained
         if !*guest_eof_sent && to_relay.is_empty() && sock.state() == TcpState::CloseWait {
             let _ = relay.shutdown(std::net::Shutdown::Write);
             *guest_eof_sent = true;
@@ -1341,45 +755,8 @@ fn pump_tcp_tunnels(
                 }
             }
         }
-        // Propagate relay EOF -> guest FIN once buffer drained
         if *relay_eof && to_guest.is_empty() && sock.may_send() {
             sock.close();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tun_anti_ssrf_blocks_loopback_link_local_multicast_and_tun_subnet() {
-        assert!(is_disallowed_tun_ipv4([127, 0, 0, 1]));
-        assert!(is_disallowed_tun_ipv4([0, 0, 0, 0]));
-        assert!(is_disallowed_tun_ipv4([169, 254, 169, 254]));
-        assert!(is_disallowed_tun_ipv4([224, 0, 0, 251]));
-        assert!(is_disallowed_tun_ipv4([255, 255, 255, 255]));
-        assert!(is_disallowed_tun_ipv4([10, 88, 0, 1]));
-        assert!(is_disallowed_tun_ipv4([10, 88, 0, 2]));
-        assert!(!is_disallowed_tun_ipv4([1, 1, 1, 1]));
-        assert!(!is_disallowed_tun_ipv4([8, 8, 8, 8]));
-        assert!(!is_disallowed_tun_ipv4([192, 168, 1, 50]));
-    }
-
-    #[test]
-    fn ipv4_tcp_rst_and_udp_packets_have_valid_headers_and_checksums() {
-        let rst = build_ipv4_tcp_rst([1, 1, 1, 1], 443, TUN_GUEST_IP, 54321, 1000);
-        assert_eq!(rst.len(), 40);
-        assert_eq!(rst[0], 0x45);
-        assert_eq!(rst[9], 6);
-        assert_eq!(internet_checksum(&rst[..20]), 0); // Valid IPv4 header checksum verifies to 0!
-        assert_eq!(rst[33], 0x14); // RST | ACK
-        assert_eq!(u32::from_be_bytes([rst[28], rst[29], rst[30], rst[31]]), 1001);
-
-        let udp = build_ipv4_udp_packet([8, 8, 8, 8], 53, TUN_GUEST_IP, 40000, b"hello").unwrap();
-        assert_eq!(udp.len(), 20 + 8 + 5);
-        assert_eq!(udp[9], 17);
-        assert_eq!(internet_checksum(&udp[..20]), 0);
-        assert_eq!(&udp[28..], b"hello");
     }
 }
