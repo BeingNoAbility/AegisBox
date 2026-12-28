@@ -56,37 +56,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         vault = container.vaultStore,
         tokenManager = container.tokenManager,
         liveStatusesProvider = { _state.value.liveStatuses },
-        onMirrorToUiState = { ds ->
-            _state.update {
-                it.copy(
-                    desktopInstanceId = ds.desktopInstanceId,
-                    desktopWidth = ds.desktopWidth,
-                    desktopHeight = ds.desktopHeight,
-                    desktopConnected = ds.desktopConnected,
-                    gpuTrackLabel = ds.gpuTrackLabel,
-                    gpuName = ds.gpuName,
-                    desktopFps = ds.desktopFps,
-                    desktopTotalFrames = ds.desktopTotalFrames,
-                    desktopStatus = ds.desktopStatus,
-                    touchpadMode = ds.touchpadMode,
-                    pointerX = ds.pointerX,
-                    pointerY = ds.pointerY,
-                    x11Booting = ds.x11Booting,
-                    audioBytesPlayed = ds.audioBytesPlayed,
-                    displayRefreshHz = ds.displayRefreshHz,
-                    externalMonitors = ds.externalMonitors,
-                    activeExternalDisplayId = ds.activeExternalDisplayId,
-                )
-            }
-        },
-        onSelectTab = { tab -> selectTab(tab) },
+        onOpenWorkspaceDesktop = { _state.update { it.copy(selectedTab = 2, workspaceMode = 1) } },
     )
 
     private val terminalController: TerminalSessionController = TerminalSessionController(
         scope = viewModelScope,
         daemon = container.daemonGateway,
         liveStatusesProvider = { _state.value.liveStatuses },
-        onSelectTab = { tab -> selectTab(tab) },
+        onOpenWorkspaceTerminal = { _state.update { it.copy(selectedTab = 2, workspaceMode = 0) } },
         onStateChanged = { activeId, logTransform ->
             _state.update { st -> st.copy(activePtyInstanceId = activeId, terminalLog = logTransform(st.terminalLog)) }
         },
@@ -221,31 +198,46 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     private fun ensureNetRelayPair(): Pair<String, String>? =
         runCatching { container.netRelay.start() }.getOrNull()
 
-    fun cycleVpnProxyMode() {
-        val order = listOf("auto", "on", "off")
-        val next = order[(order.indexOf(_state.value.vpnProxyMode) + 1) % order.size]
-        _state.update { it.copy(vpnProxyMode = next) }
+    fun setVpnProxyMode(mode: String) {
+        if (mode !in setOf("auto", "on", "off")) return
+        _state.update { it.copy(vpnProxyMode = mode) }
         viewModelScope.launch(Dispatchers.IO) {
             val proxy = container.vpnProxy
-            if (next != "off" && proxy.boundPort <= 0) proxy.start()
+            if (mode != "off" && proxy.boundPort <= 0) proxy.start()
             val url = effectiveProxyUrl()
             for ((id, st) in _state.value.liveStatuses.entries.toList()) {
                 if (st.isOci && st.ociNetworkMode == "isolated_net_ns") continue
                 runCatching { container.daemonGateway.updateProxyUrl(id, url) }
             }
+            val label = when (mode) {
+                "on" -> "Always On"
+                "off" -> "Off"
+                else -> "Auto"
+            }
             _state.update {
-                it.copy(
+                it.withBanner(
+                    "Loopback proxy set to $label" +
+                        if (url != null) " (active on 127.0.0.1:${proxy.boundPort})" else " (direct)",
+                ).copy(
                     vpnActive = proxy.isAndroidVpnActive(),
                     vpnProxyPort = proxy.boundPort,
-                    statusBanner = "VPN Proxy mode -> ${next.uppercase()}" +
-                        if (url != null) " (active on 127.0.0.1:${proxy.boundPort})" else " (direct)",
                 )
             }
         }
     }
 
+    fun cycleVpnProxyMode() {
+        val order = listOf("auto", "on", "off")
+        val next = order[(order.indexOf(_state.value.vpnProxyMode) + 1) % order.size]
+        setVpnProxyMode(next)
+    }
+
     fun selectTab(tab: Int) {
-        _state.update { it.copy(selectedTab = tab) }
+        _state.update { it.copy(selectedTab = tab.coerceIn(0, 3)) }
+    }
+
+    fun selectWorkspaceMode(mode: Int) {
+        _state.update { it.copy(workspaceMode = mode.coerceIn(0, 1)) }
     }
 
     fun refreshConfigs() {
@@ -287,7 +279,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             runCatching { AegisForegroundService.start(ctx, "DNS :$port · Connecting aegisd...") }
 
             val statusCb: (Boolean, String) -> Unit = { connected, msg ->
-                _state.update { it.copy(daemonConnected = connected, busy = false, statusBanner = msg) }
+                _state.update { it.withBanner(msg, busy = false).copy(daemonConnected = connected) }
                 if (connected) refreshDaemonState()
             }
             daemonStatusCallback = statusCb
@@ -345,7 +337,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }.onFailure { err ->
-                _state.update { it.copy(busy = false, statusBanner = "Refresh error: ${err.message}") }
+                _state.update { it.withBanner("Refresh error: ${err.message}", busy = false) }
             }
         }
     }
@@ -362,12 +354,20 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteInstance(id: Int) = instancesController.deleteInstance(id)
     fun toggleFreeze(id: Int, isFrozen: Boolean) = instancesController.toggleFreeze(id, isFrozen)
     fun trimInstance(id: Int) = instancesController.trimInstance(id)
+    fun setInstanceGpuMode(cfg: InstanceConfig, mode: String) = instancesController.setInstanceGpuMode(cfg, mode)
     fun cycleInstanceGpuMode(cfg: InstanceConfig) = instancesController.cycleInstanceGpuMode(cfg)
+    fun setInstanceDriverProfile(cfg: InstanceConfig, profile: String) =
+        instancesController.setInstanceDriverProfile(cfg, profile)
     fun cycleInstanceDriverProfile(cfg: InstanceConfig) = instancesController.cycleInstanceDriverProfile(cfg)
+    fun setInstanceSudoPolicy(cfg: InstanceConfig, policy: String) =
+        instancesController.setInstanceSudoPolicy(cfg, policy)
     fun cycleInstanceSudoPolicy(cfg: InstanceConfig) = instancesController.cycleInstanceSudoPolicy(cfg)
+    fun setInstancePowerProfile(cfg: InstanceConfig, profile: String) =
+        instancesController.setInstancePowerProfile(cfg, profile)
     fun cycleInstancePowerProfile(cfg: InstanceConfig) = instancesController.cycleInstancePowerProfile(cfg)
     fun toggleInstanceAutoStart(cfg: InstanceConfig) = instancesController.toggleInstanceAutoStart(cfg)
     fun toggleInstanceOciCtl(cfg: InstanceConfig) = instancesController.toggleInstanceOciCtl(cfg)
+    fun setScreenOffFreezeDelay(sec: Int) = instancesController.setScreenOffFreezeDelay(sec)
     fun cycleScreenOffFreezeDelay() = instancesController.cycleScreenOffFreezeDelay()
     fun toggleBootAutoStartGlobal() = instancesController.toggleBootAutoStartGlobal()
     fun resetBootCircuitBreaker() = instancesController.resetBootCircuitBreaker()
@@ -468,6 +468,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         restartAfter: Boolean = true,
     ) = ociController.recreateOciContainerRootfs(cfg, newImage, keepCustomCmd, restartAfter)
     fun startOciContainer(cfg: OciContainerConfig) = ociController.startOciContainer(cfg)
+    fun restartOciContainer(cfg: OciContainerConfig) = ociController.restartOciContainer(cfg)
     fun stopOciContainer(id: Int) = ociController.stopOciContainer(id)
     fun deleteOciContainer(id: Int) = ociController.deleteOciContainer(id)
     fun trimOciContainer(id: Int) = instancesController.trimInstance(id)

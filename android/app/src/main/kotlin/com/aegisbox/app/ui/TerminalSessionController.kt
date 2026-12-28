@@ -19,7 +19,7 @@ class TerminalSessionController(
     private val scope: CoroutineScope,
     private val daemon: DaemonGateway,
     private val liveStatusesProvider: () -> Map<Int, LiveInstanceStatus>,
-    private val onSelectTab: (Int) -> Unit,
+    private val onOpenWorkspaceTerminal: () -> Unit,
     private val onStateChanged: (activePtyId: Int?, logUpdate: (String) -> String) -> Unit,
 ) {
     private val _terminalBytes = MutableSharedFlow<ByteArray>(extraBufferCapacity = 256)
@@ -40,9 +40,9 @@ class TerminalSessionController(
             closePty()
             val uidLabel = liveStatusesProvider()[id]?.laneAUid ?: (60000 + id)
             activePtyInstanceId = id
-            onSelectTab(2)
+            onOpenWorkspaceTerminal()
             onStateChanged(id) {
-                "[AegisBox] Attaching interactive Lane A PTY (instance #$id, UID $uidLabel)...\n"
+                "[AegisBox] Attaching terminal session (#$id, UID $uidLabel)...\n"
             }
             try {
                 val session = daemon.openPty(

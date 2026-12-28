@@ -330,7 +330,7 @@ class OciController(
         scope.launch(Dispatchers.IO) {
             vault.deleteOciImage(id)
             refreshConfigs()
-            stateFlow.update { it.copy(statusBanner = "Removed OCI image & pruned unreferenced blobs") }
+            stateFlow.update { it.withBanner("Removed image & pruned unused layers") }
         }
     }
 
@@ -347,13 +347,11 @@ class OciController(
                 createdName = vol.name
                 daemon.formatVolume(vol.name, vol.imagePath)
                 refreshConfigs()
-                stateFlow.update {
-                    it.copy(busy = false, statusBanner = "Named Volume '${vol.name}' ready (${vol.sizeGb}GB ext4 -b 4096)")
-                }
+                stateFlow.update { it.withBanner("Volume '${vol.name}' ready (${vol.sizeGb}GB)", busy = false) }
             } catch (e: Exception) {
                 createdName?.let { runCatching { vault.deleteNamedVolume(it) } }
                 refreshConfigs()
-                stateFlow.update { it.copy(busy = false, statusBanner = "Volume create failed: ${e.message}") }
+                stateFlow.update { it.withBanner("Volume create failed: ${e.message}", busy = false) }
             }
         }
     }
@@ -364,13 +362,13 @@ class OciController(
             if (refs.isNotEmpty()) {
                 val names = refs.joinToString(", ") { it.name }
                 stateFlow.update {
-                    it.copy(statusBanner = "Cannot delete volume '$name': in use by OCI container(s): $names (delete container first)")
+                    it.withBanner("Volume '$name' is in use by: $names")
                 }
                 return@launch
             }
             vault.deleteNamedVolume(name)
             refreshConfigs()
-            stateFlow.update { it.copy(statusBanner = "Deleted Named Volume '$name'") }
+            stateFlow.update { it.withBanner("Deleted volume '$name'") }
         }
     }
 
@@ -604,25 +602,56 @@ class OciController(
                     netRelayToken = relay?.second,
                 )
                 vault.setOciContainerManuallyStopped(cfg.id, false)
-                stateFlow.update { it.copy(statusBanner = "OCI container '${cfg.name}' started") }
+            stateFlow.update { it.withBanner("OCI container '${cfg.name}' started") }
                 refreshDaemonState()
             } catch (e: Exception) {
-                stateFlow.update { it.copy(busy = false, statusBanner = "OCI start failed: ${e.message}") }
+                stateFlow.update { it.withBanner("OCI start failed: ${e.message}", busy = false) }
+            }
+        }
+    }
+
+    fun restartOciContainer(cfg: OciContainerConfig) {
+        if (!daemon.isConnected) {
+            stateFlow.update { it.withBanner("Connect to background service first.") }
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            stateFlow.update { it.copy(busy = true, statusBanner = "Restarting '${cfg.name}'...") }
+            closePtyIfAttached(cfg.id)
+            try {
+                runCatching { daemon.stopInstance(cfg.id) }
+                if (!cfg.podId.isNullOrBlank()) ensurePodRunning(cfg.podId)
+                val proxyUrl = if (cfg.networkMode == "isolated_net_ns") ociEgressProxyUrlProvider() else effectiveProxyUrlProvider()
+                val relay = netRelayProvider()
+                daemon.startOciContainer(
+                    cfg = cfg,
+                    dnsPort = dnsPortProvider(),
+                    proxyUrl = proxyUrl,
+                    vaultMgr = vault,
+                    resolvedEnv = secrets.resolveContainerEnv(cfg),
+                    netRelaySockPath = relay?.first,
+                    netRelayToken = relay?.second,
+                )
+                vault.setOciContainerManuallyStopped(cfg.id, false)
+                stateFlow.update { it.withBanner("Restarted '${cfg.name}'") }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                stateFlow.update { it.withBanner("Restart failed: ${e.message}", busy = false) }
             }
         }
     }
 
     fun stopOciContainer(id: Int) {
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Stopping OCI container #$id...") }
+            stateFlow.update { it.copy(busy = true, statusBanner = "Stopping container #$id...") }
             closePtyIfAttached(id)
             try {
                 vault.setOciContainerManuallyStopped(id, true)
                 daemon.stopInstance(id)
-                stateFlow.update { it.copy(statusBanner = "OCI container #$id stopped cleanly") }
+                stateFlow.update { it.withBanner("Container #$id stopped") }
                 refreshDaemonState()
             } catch (e: Exception) {
-                stateFlow.update { it.copy(busy = false, statusBanner = "OCI stop failed: ${e.message}") }
+                stateFlow.update { it.withBanner("Container stop failed: ${e.message}", busy = false) }
             }
         }
     }
@@ -635,7 +664,7 @@ class OciController(
             vault.deleteOciContainerFiles(id)
             vault.removeMemberFromOciPods(id)
             refreshDaemonState()
-            stateFlow.update { it.copy(statusBanner = "Deleted OCI container #$id cleanly") }
+            stateFlow.update { it.withBanner("Deleted container #$id") }
         }
     }
 
@@ -647,9 +676,9 @@ class OciController(
                 val os = app.contentResolver.openOutputStream(uri, "w")
                     ?: throw IllegalStateException("Cannot open SAF output stream")
                 os.use { it.write(text.toByteArray(Charsets.UTF_8)) }
-                stateFlow.update { it.copy(statusBanner = "Exported OCI #$id logs via SAF (${text.length} bytes)") }
+                stateFlow.update { it.withBanner("Exported logs for #$id (${text.length} bytes)") }
             } catch (e: Exception) {
-                stateFlow.update { it.copy(statusBanner = "Log export failed: ${e.message}") }
+                stateFlow.update { it.withBanner("Log export failed: ${e.message}") }
             }
         }
     }

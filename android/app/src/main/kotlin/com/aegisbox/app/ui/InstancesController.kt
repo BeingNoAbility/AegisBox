@@ -153,7 +153,7 @@ class InstancesController(
             runCatching { daemon.stopInstance(id) }
             vault.deleteInstanceFiles(id)
             refreshDaemonState()
-            stateFlow.update { it.copy(statusBanner = "Deleted instance #$id cleanly") }
+            stateFlow.update { it.withBanner("Deleted instance #$id cleanly") }
         }
     }
 
@@ -172,55 +172,85 @@ class InstancesController(
         scope.launch(Dispatchers.IO) {
             try {
                 val msg = daemon.trimInstance(id)
-                stateFlow.update { it.copy(statusBanner = "fstrim #$id: $msg") }
+                stateFlow.update { it.withBanner("Space reclaimed (#$id): $msg") }
             } catch (e: Exception) {
-                stateFlow.update { it.copy(statusBanner = "Trim error: ${e.message}") }
+                stateFlow.update { it.withBanner("Reclaim space error: ${e.message}") }
             }
         }
+    }
+
+    fun setInstanceGpuMode(cfg: InstanceConfig, mode: String) {
+        if (mode !in setOf("auto", "track2_virgl_venus", "track1_adreno_turnip", "track3_software")) return
+        vault.updateInstanceGpu(cfg.id, mode, cfg.driverProfile)
+        refreshConfigs()
+        val label = when (mode) {
+            "track1_adreno_turnip" -> "Adreno Turnip"
+            "track2_virgl_venus" -> "VirGL"
+            "track3_software" -> "Software"
+            else -> "Auto"
+        }
+        stateFlow.update { it.withBanner("Graphics for '${cfg.name}' set to $label (applies on next Start)") }
     }
 
     fun cycleInstanceGpuMode(cfg: InstanceConfig) {
         val order = listOf("auto", "track2_virgl_venus", "track1_adreno_turnip", "track3_software")
         val next = order[(order.indexOf(cfg.gpuMode) + 1) % order.size]
-        vault.updateInstanceGpu(cfg.id, next, cfg.driverProfile)
+        setInstanceGpuMode(cfg, next)
+    }
+
+    fun setInstanceDriverProfile(cfg: InstanceConfig, profile: String) {
+        vault.updateInstanceGpu(cfg.id, cfg.gpuMode, profile)
         refreshConfigs()
-        stateFlow.update { it.copy(statusBanner = "GPU mode for '${cfg.name}' -> $next (takes effect on next Start)") }
+        val label = profile.ifBlank { "System Default" }
+        stateFlow.update { it.withBanner("GPU driver for '${cfg.name}' set to $label") }
     }
 
     fun cycleInstanceDriverProfile(cfg: InstanceConfig) {
         val options = listOf("") + vault.listDriverProfiles()
         val next = options[(options.indexOf(cfg.driverProfile) + 1) % options.size]
-        vault.updateInstanceGpu(cfg.id, cfg.gpuMode, next)
+        setInstanceDriverProfile(cfg, next)
+    }
+
+    fun setInstanceSudoPolicy(cfg: InstanceConfig, policy: String) {
+        if (policy !in setOf("passwordless", "require_token", "disabled")) return
+        vault.updateInstanceSudoPolicy(cfg.id, policy)
         refreshConfigs()
-        val label = next.ifBlank { "System Mesa (No Overlay)" }
-        stateFlow.update { it.copy(statusBanner = "Driver overlay for '${cfg.name}' -> $label") }
+        val label = when (policy) {
+            "require_token" -> "Token Required"
+            "disabled" -> "Disabled"
+            else -> "Passwordless"
+        }
+        stateFlow.update { it.withBanner("Root elevation for '${cfg.name}' set to $label (applies on next Start)") }
     }
 
     fun cycleInstanceSudoPolicy(cfg: InstanceConfig) {
         val order = listOf("passwordless", "require_token", "disabled")
         val next = order[(order.indexOf(cfg.sudoPolicy) + 1) % order.size]
-        vault.updateInstanceSudoPolicy(cfg.id, next)
+        setInstanceSudoPolicy(cfg, next)
+    }
+
+    fun setInstancePowerProfile(cfg: InstanceConfig, profile: String) {
+        if (profile !in setOf("balanced", "performance", "server")) return
+        vault.updateInstancePowerProfile(cfg.id, profile)
         refreshConfigs()
-        stateFlow.update { it.copy(statusBanner = "Sudo policy for '${cfg.name}' -> $next (takes effect on next Start)") }
+        scope.launch(Dispatchers.IO) {
+            if (stateFlow.value.liveStatuses.containsKey(cfg.id) && daemon.isConnected) {
+                runCatching { daemon.setPowerProfile(cfg.id, profile) }
+                refreshDaemonState()
+            }
+            val desc = when (profile) {
+                "performance" -> "Performance"
+                "server" -> "Server"
+                else -> "Balanced"
+            }
+            stateFlow.update { it.withBanner("Power profile for '${cfg.name}' set to $desc") }
+        }
     }
 
     fun cycleInstancePowerProfile(cfg: InstanceConfig) {
         val order = listOf("balanced", "performance", "server")
         val next = order[(order.indexOf(cfg.powerProfile) + 1) % order.size]
-        vault.updateInstancePowerProfile(cfg.id, next)
-        refreshConfigs()
-        scope.launch(Dispatchers.IO) {
-            if (stateFlow.value.liveStatuses.containsKey(cfg.id) && daemon.isConnected) {
-                runCatching { daemon.setPowerProfile(cfg.id, next) }
-                refreshDaemonState()
-            }
-            val desc = when (next) {
-                "performance" -> "Performance (max CPU, no auto-freeze)"
-                "server" -> "Server (efficiency cores, 72h background)"
-                else -> "Balanced (screen-off auto-freeze)"
-            }
-            stateFlow.update { it.copy(statusBanner = "Power profile for '${cfg.name}' -> $desc") }
-        }
+        setInstancePowerProfile(cfg, next)
     }
 
     fun toggleInstanceAutoStart(cfg: InstanceConfig) {
@@ -228,9 +258,9 @@ class InstancesController(
         vault.updateInstanceAutoStart(cfg.id, next)
         refreshConfigs()
         stateFlow.update {
-            it.copy(
-                statusBanner = "Boot Auto-Start for '${cfg.name}' -> ${if (next) "ON" else "OFF"}" +
-                    if (next && !stateFlow.value.bootAutoStartEnabled) " (enable global opt-in in Diagnostics)" else "",
+            it.withBanner(
+                "Auto-start for '${cfg.name}' ${if (next) "enabled" else "disabled"}" +
+                    if (next && !stateFlow.value.bootAutoStartEnabled) " (enable global Boot Auto-Start in Settings)" else "",
             )
         }
     }
@@ -240,20 +270,24 @@ class InstancesController(
         vault.updateInstanceOciCtl(cfg.id, next)
         refreshConfigs()
         stateFlow.update {
-            it.copy(
-                statusBanner = "Opt-In OCI CLI (`aegis-oci`) for '${cfg.name}' -> ${if (next) "ON (restart instance to attach)" else "OFF"}",
+            it.withBanner(
+                "Container CLI bridge for '${cfg.name}' ${if (next) "enabled (restart to attach)" else "disabled"}",
             )
         }
+    }
+
+    fun setScreenOffFreezeDelay(sec: Int) {
+        vault.setScreenOffFreezeDelaySec(sec)
+        refreshConfigs()
+        val label = if (sec == 0) "Off" else "${sec}s after screen-off"
+        stateFlow.update { it.withBanner("Screen-off auto-freeze set to $label") }
     }
 
     fun cycleScreenOffFreezeDelay() {
         val order = listOf(60, 15, 300, 0)
         val cur = vault.getScreenOffFreezeDelaySec()
         val next = order[(order.indexOf(cur).coerceAtLeast(0) + 1) % order.size]
-        vault.setScreenOffFreezeDelaySec(next)
-        refreshConfigs()
-        val label = if (next == 0) "Disabled" else "${next}s after screen-off"
-        stateFlow.update { it.copy(statusBanner = "Balanced screen-off auto-freeze -> $label") }
+        setScreenOffFreezeDelay(next)
     }
 
     fun toggleBootAutoStartGlobal() {
@@ -262,12 +296,9 @@ class InstancesController(
         vault.setBootAutoStartGlobalEnabled(next)
         refreshConfigs()
         stateFlow.update {
-            it.copy(
-                statusBanner = if (next) {
-                    "Safe Opt-In Boot Auto-Start ENABLED (2-strike crash-loop circuit breaker armed)"
-                } else {
-                    "Boot Auto-Start DISABLED"
-                },
+            it.withBanner(
+                if (next) "Boot Auto-Start enabled (with crash-loop protection)"
+                else "Boot Auto-Start disabled",
             )
         }
     }
@@ -275,7 +306,7 @@ class InstancesController(
     fun resetBootCircuitBreaker() {
         vault.resetBootCircuitBreaker()
         refreshConfigs()
-        stateFlow.update { it.copy(statusBanner = "Boot 2-strike circuit breaker reset.") }
+        stateFlow.update { it.withBanner("Boot safety lock reset.") }
     }
 
     /* ==================== OverlayFS Checkpoints & SAF Exchange / Backups / Drivers ==================== */
@@ -340,12 +371,12 @@ class InstancesController(
                 val staged = vault.copySafTarballToCache(inp, "xchg_$displayName")
                 try {
                     val msg = daemon.copyExchangeFile(instId, staged.absolutePath, displayName)
-                    stateFlow.update { it.copy(busy = false, statusBanner = "SAF Exchange #$instId: $msg") }
+                    stateFlow.update { it.withBanner("Copied to ~/Exchange: $msg", busy = false) }
                 } finally {
                     staged.delete()
                 }
             } catch (e: Exception) {
-                stateFlow.update { it.copy(busy = false, statusBanner = "SAF Exchange failed: ${e.message}") }
+                stateFlow.update { it.withBanner("File transfer failed: ${e.message}", busy = false) }
             }
         }
     }
@@ -440,7 +471,7 @@ class InstancesController(
         }
         cm.setPrimaryClip(clip)
         stateFlow.update {
-            it.copy(statusBanner = "Copied `export AEGIS_SUDO_TOKEN=...` for instance #$instId (sensitive clipboard)")
+            it.withBanner("Copied elevation token command for host #$instId (sensitive clipboard)")
         }
     }
 
@@ -453,9 +484,9 @@ class InstancesController(
                     ?: throw IllegalStateException("Cannot open driver SAF URI")
                 val profile = vault.importDriverProfile(displayName, inp)
                 refreshConfigs()
-                stateFlow.update { it.copy(busy = false, statusBanner = "Driver profile '$profile' ready in /run/aegis/drivers!") }
+                stateFlow.update { it.withBanner("Driver profile '$profile' imported", busy = false) }
             } catch (e: Exception) {
-                stateFlow.update { it.copy(busy = false, statusBanner = "Driver import failed: ${e.message}") }
+                stateFlow.update { it.withBanner("Driver import failed: ${e.message}", busy = false) }
             }
         }
     }
@@ -463,7 +494,7 @@ class InstancesController(
     fun deleteDriverProfile(profile: String) {
         vault.deleteDriverProfile(profile)
         refreshConfigs()
-        stateFlow.update { it.copy(statusBanner = "Removed external driver overlay '$profile'") }
+        stateFlow.update { it.withBanner("Removed external GPU driver '$profile'") }
     }
 
     fun runIsolationSelfCheck(instId: Int) {

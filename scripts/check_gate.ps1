@@ -104,7 +104,7 @@ try {
     Write-Host "  Manifest & static red-line checks completed (failures so far: $($failures.Count))."
 
     # 5. Per-File LOC Soft & Hard Limits
-    Step-Header "5/5 Per-File LOC Gate (EnforceAll=$EnforceLoc; Rust/C++/KotlinCore/Test=ALWAYS ENFORCED)"
+    Step-Header "5/5 Per-File LOC Gate (ALL categories ALWAYS ENFORCED repo-wide)"
     $allSrc = Get-ChildItem -Recurse (Join-Path $RepoRoot "runtime"), (Join-Path $RepoRoot "android\app\src") `
         -Include *.rs,*.kt,*.c,*.cpp,*.h | Where-Object {
             $_.FullName -notmatch '\\target\\|\\build\\'
@@ -129,7 +129,7 @@ try {
         } elseif ($f.Extension -in @('.c', '.cpp', '.h')) {
             $cat = "C/C++"; $soft = 600; $hard = 1000
         } elseif ($rel -match '\\ui\\' -and $f.Name -notmatch 'ViewModel|Controller|State|Coordinator') {
-            $cat = "ComposeUI"; $soft = 400; $hard = 600; $alwaysEnforce = $false
+            $cat = "ComposeUI"; $soft = 400; $hard = 600; $alwaysEnforce = $true
         } else {
             $cat = "KotlinCore"; $soft = 500; $hard = 800
         }

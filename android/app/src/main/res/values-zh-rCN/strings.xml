@@ -1,0 +1,235 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AegisBox</string>
+
+    <!-- Bottom Navigation -->
+    <string name="nav_linux">Linux</string>
+    <string name="nav_containers">容器</string>
+    <string name="nav_workspace">工作台</string>
+    <string name="nav_settings">设置</string>
+
+    <!-- Top Bar & Daemon Status -->
+    <string name="status_online">已连接</string>
+    <string name="status_offline">未连接</string>
+    <string name="status_running">运行中</string>
+    <string name="status_stopped">已停止</string>
+    <string name="status_frozen">已暂停</string>
+    <string name="status_snapshot">快照中</string>
+    <string name="action_connect">连接</string>
+    <string name="action_reconnect">重新连接</string>
+    <string name="action_refresh">刷新</string>
+    <string name="action_cancel">取消</string>
+    <string name="action_confirm">确认</string>
+    <string name="action_delete">删除</string>
+    <string name="action_remove">移除</string>
+    <string name="action_save">保存</string>
+    <string name="action_done">完成</string>
+    <string name="action_copy">复制</string>
+    <string name="action_back">返回</string>
+    <string name="action_more">更多</string>
+    <string name="action_close">关闭</string>
+
+    <!-- Offline Banner & Host Overview -->
+    <string name="daemon_offline_banner">后台服务尚未连接，点击“连接”以启动 Linux 主机与容器服务。</string>
+    <string name="host_overview_title">宿主服务概览</string>
+    <string name="host_overview_open_diag">查看系统诊断</string>
+    <string name="host_overview_running_linux">运行中的 Linux 主机</string>
+    <string name="host_overview_running_oci">运行中的容器</string>
+    <string name="host_overview_dns_port">本地 DNS 转发</string>
+    <string name="host_overview_network_mode">网络代理模式</string>
+
+    <!-- Linux Tab -->
+    <string name="linux_empty_title">尚未创建 Linux 主机</string>
+    <string name="linux_empty_body">可下载官方发行版、还原 .abox 备份，或通过系统文件选择器导入自定义 rootfs 压缩包。</string>
+    <string name="linux_empty_cta">创建首个 Linux 主机</string>
+    <string name="linux_fab_desc">新建或导入 Linux 主机</string>
+    <string name="linux_create_sheet_title">新建 Linux 主机</string>
+    <string name="linux_mode_distro">官方发行版</string>
+    <string name="linux_mode_backup">还原 .abox</string>
+    <string name="linux_mode_tarball">导入 Tarball</string>
+    <string name="linux_deploy_hint">官方根文件系统包通过 HTTPS 下载并经 SHA-256 校验后写入稀疏虚拟磁盘。</string>
+    <string name="linux_instance_name">主机名称</string>
+    <string name="linux_disk_size">虚拟磁盘容量</string>
+    <string name="linux_deploy_btn">创建主机</string>
+    <string name="linux_restore_hint">选择此前导出的 .abox 备份文件，还原过程会自动校验完整性。</string>
+    <string name="linux_restore_btn">选择 .abox 备份</string>
+    <string name="linux_tarball_hint">通过系统文件选择器选择 ARM64 或 x86_64 架构的 .tar.gz 根文件系统压缩包。</string>
+    <string name="linux_tarball_btn">选择压缩包</string>
+    <string name="linux_action_start">启动</string>
+    <string name="linux_action_stop">停止</string>
+    <string name="linux_action_desktop">桌面</string>
+    <string name="linux_action_terminal">终端</string>
+    <string name="linux_menu_details">详情与设置</string>
+    <string name="linux_menu_send_file">发送文件到 ~/Exchange</string>
+    <string name="linux_menu_freeze">暂停（冻结）</string>
+    <string name="linux_menu_resume">恢复运行</string>
+
+    <!-- Instance Detail Screen -->
+    <string name="detail_title_fallback">Linux 主机详情</string>
+    <string name="detail_section_runtime">运行状态与资源</string>
+    <string name="detail_section_config">主机配置</string>
+    <string name="detail_stop_to_edit">请先停止该主机，再修改显卡、驱动或提权策略。</string>
+    <string name="detail_gpu_mode">图形加速模式</string>
+    <string name="detail_gpu_auto">自动</string>
+    <string name="detail_gpu_turnip">Adreno Turnip</string>
+    <string name="detail_gpu_virgl">VirGL</string>
+    <string name="detail_gpu_software">软件渲染</string>
+    <string name="detail_driver_profile">外置 GPU 驱动</string>
+    <string name="detail_driver_default">系统默认</string>
+    <string name="detail_sudo_policy">管理员提权 (sudo)</string>
+    <string name="detail_sudo_passwordless">免密提权</string>
+    <string name="detail_sudo_token">令牌校验</string>
+    <string name="detail_sudo_disabled">禁用</string>
+    <string name="detail_copy_sudo_token">复制提权令牌</string>
+    <string name="detail_power_profile">电源策略</string>
+    <string name="detail_power_balanced">均衡</string>
+    <string name="detail_power_performance">性能</string>
+    <string name="detail_power_server">后台服务</string>
+    <string name="detail_autostart_title">开机自启</string>
+    <string name="detail_autostart_subtitle">在设置中开启全局开机自启后，设备重启时自动启动本主机。</string>
+    <string name="detail_oci_cli_title">容器 CLI 桥接</string>
+    <string name="detail_oci_cli_subtitle">允许本主机内通过 aegis-oci 查看和控制容器。</string>
+    <string name="detail_oci_cli_confirm_title">启用容器 CLI 桥接？</string>
+    <string name="detail_oci_cli_confirm_body">开启后，“%1$s”内的进程可列出、查看非敏感元数据、读取日志、停止和重启本机所有运行中的容器。容器密钥与宿主文件挂载仍被严格禁止。</string>
+    <string name="detail_oci_cli_confirm_btn">确认启用</string>
+    <string name="detail_section_snapshots">系统快照</string>
+    <string name="detail_snapshot_idle_desc">在安装软件或系统改动前创建快照，后续写入将隔离在独立增量层中。</string>
+    <string name="detail_snapshot_active_desc">快照已启用：可秒级回滚并丢弃快照后的全部变更，或将变更永久合并入基础磁盘。</string>
+    <string name="detail_snapshot_create">创建快照</string>
+    <string name="detail_snapshot_rollback">回滚快照</string>
+    <string name="detail_snapshot_commit">合并快照</string>
+    <string name="detail_section_storage">存储与文件交换</string>
+    <string name="detail_exchange_hint">所选文件会安全复制到主机内 /home/aegis/Exchange，无需申请手机共享存储权限。</string>
+    <string name="detail_trim_btn">回收磁盘空间</string>
+    <string name="detail_export_btn">导出 .abox 备份</string>
+    <string name="detail_export_snapshot_hint">导出备份前，请先合并或回滚当前快照。</string>
+    <string name="detail_danger_zone">高危操作</string>
+    <string name="detail_delete_instance">删除 Linux 主机</string>
+
+    <!-- Containers Tab -->
+    <string name="oci_seg_containers">容器与 Pod</string>
+    <string name="oci_seg_images">镜像</string>
+    <string name="oci_seg_volumes">数据卷</string>
+    <string name="oci_action_compose">Compose</string>
+    <string name="oci_action_registries">镜像源与登录</string>
+    <string name="oci_action_pull">拉取镜像</string>
+    <string name="oci_action_import_archive">导入镜像包</string>
+    <string name="oci_action_create_volume">新建数据卷</string>
+    <string name="oci_action_cancel_deploy">取消部署</string>
+    <string name="oci_proxy_fallback_notice">当前内核不支持直连隧道，容器已自动回退至本地 HTTP 代理模式。</string>
+    <string name="oci_empty_containers_title">暂无容器</string>
+    <string name="oci_empty_containers_body">可在“镜像”分页拉取镜像后运行，或直接部署 Compose 多服务编排栈。</string>
+    <string name="oci_empty_images_title">暂无本地镜像</string>
+    <string name="oci_empty_images_body">通过 HTTPS 拉取 OCI 镜像，或通过系统文件选择器导入 docker save 压缩包。</string>
+    <string name="oci_empty_volumes_title">暂无命名数据卷</string>
+    <string name="oci_empty_volumes_body">创建持久化数据卷以独立保存数据库与应用数据，容器升级或删除时不会丢失。</string>
+    <string name="oci_pod_online">在线</string>
+    <string name="oci_pod_start">启动 Pod</string>
+    <string name="oci_pod_stop">停止 Pod</string>
+    <string name="oci_pod_delete">删除 Pod</string>
+    <string name="oci_ct_restart">重启</string>
+    <string name="oci_ct_shell">终端</string>
+    <string name="oci_ct_logs">日志</string>
+    <string name="oci_ct_details">详情</string>
+    <string name="oci_ct_configure">配置与升级</string>
+    <string name="oci_ct_trim">回收空间</string>
+    <string name="oci_ct_run">运行</string>
+    <string name="oci_ct_cancel_restart">取消重启</string>
+    <string name="oci_ct_open_port_hint">点击 TCP 端口标签可直接在浏览器中打开</string>
+
+    <!-- OCI Dialogs & Sub-screens -->
+    <string name="oci_pull_title">拉取容器镜像</string>
+    <string name="oci_pull_desc">通过 HTTPS 拉取多架构镜像并保存在应用私有去重缓存中。</string>
+    <string name="oci_pull_label">镜像名称与标签</string>
+    <string name="oci_volume_title">新建命名数据卷</string>
+    <string name="oci_volume_desc">创建独立持久化虚拟磁盘，容器重建或升级后数据依然保留。</string>
+    <string name="oci_volume_label">数据卷名称</string>
+    <string name="oci_form_create_title">新建容器</string>
+    <string name="oci_form_edit_title">配置容器</string>
+    <string name="oci_form_lan_warning">将端口绑定到 0.0.0.0 会使同一 Wi-Fi 或热点下的其他设备都能访问该服务。</string>
+    <string name="oci_form_lan_checkbox">我已知晓在局域网 (0.0.0.0) 暴露端口的安全风险</string>
+    <string name="oci_form_create_run">创建并运行</string>
+    <string name="oci_form_save_restart">保存并重启</string>
+    <string name="oci_compose_title">Compose 编排编辑器</string>
+    <string name="oci_compose_load_yaml">导入 .yaml</string>
+    <string name="oci_compose_deploy">部署编排栈</string>
+    <string name="oci_logs_title">容器日志</string>
+    <string name="oci_logs_auto_scroll">自动滚底</string>
+    <string name="oci_logs_auto_refresh">实时 2s</string>
+    <string name="oci_logs_export">导出 .log</string>
+    <string name="oci_detail_title">容器详情</string>
+
+    <!-- Workspace Tab -->
+    <string name="workspace_terminal">终端</string>
+    <string name="workspace_desktop">桌面</string>
+    <string name="workspace_no_sessions">请先启动 Linux 主机或容器，再在此处切换终端会话。</string>
+    <string name="workspace_clear">清屏</string>
+    <string name="workspace_cmd_placeholder">输入命令…</string>
+    <string name="workspace_send">发送</string>
+    <string name="workspace_desktop_empty">请先在 Linux 页启动主机，并点击“桌面”进入图形环境。</string>
+    <string name="workspace_touch_mode">触控</string>
+    <string name="workspace_trackpad_mode">触控板</string>
+    <string name="workspace_paste">粘贴</string>
+    <string name="workspace_keyboard">键盘</string>
+    <string name="workspace_start_desktop">启动桌面</string>
+    <string name="workspace_ime_placeholder">输入文本发送到桌面…</string>
+
+    <!-- Settings & Sub-screens -->
+    <string name="settings_network_title">网络与代理</string>
+    <string name="settings_vpn_mode_label">本地环回代理模式</string>
+    <string name="settings_vpn_auto">自动</string>
+    <string name="settings_vpn_on">始终开启</string>
+    <string name="settings_vpn_off">关闭</string>
+    <string name="settings_vpn_desc">开启 VPN 时通过应用本地代理转发 Linux 主机网络。在 Android 15 及以上系统中，“自动”模式会默认启用本地环回代理，确保后台 Linux 工具联网正常。</string>
+    <string name="settings_power_title">电源与启动</string>
+    <string name="settings_freeze_label">息屏自动冻结（均衡模式主机）</string>
+    <string name="settings_freeze_off">关闭</string>
+    <string name="settings_boot_autostart">开机自启</string>
+    <string name="settings_boot_autostart_desc">设备重启后自动拉起已勾选的主机，并内置连续崩溃熔断保护。</string>
+    <string name="settings_reset_breaker">重置自启熔断锁</string>
+    <string name="settings_graphics_title">图形与外置驱动</string>
+    <string name="settings_graphics_desc">通过系统文件选择器将 Linux glibc/musl Vulkan 驱动（.so、ICD .json 或 .zip）导入只读槽位。注意：Android Bionic 版 AdrenoTools 驱动包不兼容 Linux 容器。</string>
+    <string name="settings_import_driver">导入 GPU 驱动</string>
+    <string name="settings_no_drivers">未安装自定义驱动，当前使用内置图形加速。</string>
+    <string name="settings_registries_title">容器镜像源与登录</string>
+    <string name="settings_registries_subtitle">管理 HTTPS 加速镜像源与加密私有仓库凭据</string>
+    <string name="settings_diagnostics_title">系统诊断</string>
+    <string name="settings_diagnostics_subtitle">硬件与隔离能力清单、安全自检及原始探测数据</string>
+    <string name="settings_about_title">关于 AegisBox</string>
+    <string name="settings_about_subtitle">面向 Android 的强隔离原生 Linux 与 OCI 容器工作站</string>
+    <string name="settings_uninstall_title">一键无痕卸载</string>
+    <string name="settings_uninstall_desc">立即停止全部主机与容器，彻底清理应用私有数据并调起系统卸载界面，不留任何系统残留。</string>
+    <string name="settings_uninstall_btn">清理并卸载</string>
+    <string name="diag_capabilities_title">硬件与隔离能力清单</string>
+    <string name="diag_selftest_title">安全自检</string>
+    <string name="diag_selftest_run">运行安全自检</string>
+    <string name="diag_dev_smoke_title">开发者冒烟测试</string>
+    <string name="diag_smoke_gpu">3D GPU 齿轮测试</string>
+    <string name="diag_smoke_audio">测试音频桥接</string>
+    <string name="diag_raw_json_title">原始内核探测 JSON</string>
+
+    <!-- P0 Destructive Confirmations -->
+    <string name="confirm_delete_linux_title">删除 Linux 主机？</string>
+    <string name="confirm_delete_linux_body">将停止并永久删除“%1$s”及其虚拟磁盘与全部快照，操作不可恢复。</string>
+    <string name="confirm_rollback_title">回滚系统快照？</string>
+    <string name="confirm_rollback_body">将停止“%1$s”并丢弃创建快照后的所有磁盘改动，操作不可恢复。</string>
+    <string name="confirm_commit_title">合并系统快照？</string>
+    <string name="confirm_commit_body">将停止“%1$s”并将快照改动永久写入基础磁盘，合并后无法再回退至旧基础状态。</string>
+    <string name="confirm_delete_ct_title">删除容器？</string>
+    <string name="confirm_delete_ct_body">将移除容器“%1$s”及其可写层，已挂载的命名数据卷会被保留。</string>
+    <string name="confirm_delete_pod_title">删除 Pod？</string>
+    <string name="confirm_delete_pod_body">将停止并删除 Pod“%1$s”及其全部成员容器，命名数据卷会被保留。</string>
+    <string name="confirm_delete_image_title">删除本地镜像？</string>
+    <string name="confirm_delete_image_body">将从本地缓存中移除“%1$s”并清理未引用的镜像层。</string>
+    <string name="confirm_delete_image_refs_body">确定从本地缓存中移除“%1$s”？提示：当前有 %2$d 个现有容器引用了该镜像标签。</string>
+    <string name="confirm_delete_volume_title">删除命名数据卷？</string>
+    <string name="confirm_delete_volume_body">将永久清空数据卷“%1$s”及其中全部数据，操作不可恢复。</string>
+    <string name="confirm_recreate_title">升级 / 重建根文件系统？</string>
+    <string name="confirm_recreate_body">将停止“%1$s”并基于“%2$s”重建根文件系统。命名数据卷之外的容器改动会被清空，命名数据卷与加密密钥将完整保留。</string>
+    <string name="confirm_delete_driver_title">移除外置 GPU 驱动？</string>
+    <string name="confirm_delete_driver_body">将删除驱动配置“%1$s”，使用该驱动的主机下次启动时会回退至系统默认驱动。</string>
+    <string name="confirm_delete_cred_title">移除仓库登录凭据？</string>
+    <string name="confirm_delete_cred_body">确定移除“%1$s”已保存的加密登录凭据？</string>
+    <string name="confirm_uninstall_title">清理并无痕卸载 AegisBox？</string>
+    <string name="confirm_uninstall_body">此操作会立即停止所有 Linux 主机与容器，永久清除私有存储内的全部虚拟磁盘、数据卷和备份，并打开系统卸载界面。</string>
+</resources>

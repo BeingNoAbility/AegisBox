@@ -37,8 +37,7 @@ class DesktopSessionController(
     private val vault: VaultStore,
     private val tokenManager: KeystoreTokenManager,
     private val liveStatusesProvider: () -> Map<Int, LiveInstanceStatus>,
-    private val onMirrorToUiState: (DesktopUiState) -> Unit,
-    private val onSelectTab: (Int) -> Unit,
+    private val onOpenWorkspaceDesktop: () -> Unit,
 ) {
     private val _desktopState = MutableStateFlow(DesktopUiState(displayRefreshHz = detectDeviceRefreshHz()))
     val desktopState: StateFlow<DesktopUiState> = _desktopState.asStateFlow()
@@ -78,9 +77,7 @@ class DesktopSessionController(
     }
 
     private fun updateDesktop(transform: (DesktopUiState) -> DesktopUiState) {
-        var nextState: DesktopUiState? = null
-        _desktopState.update { cur -> transform(cur).also { nextState = it } }
-        nextState?.let(onMirrorToUiState)
+        _desktopState.update(transform)
     }
 
     fun detectDeviceRefreshHz(displayId: Int = Display.DEFAULT_DISPLAY): Int {
@@ -97,12 +94,20 @@ class DesktopSessionController(
     }
 
     fun openDesktopTab(instId: Int) {
-        onSelectTab(1)
+        onOpenWorkspaceDesktop()
+        val live = liveStatusesProvider()[instId]
+        val cur = _desktopState.value
+        val alreadyRunning = live?.xloriePid != null ||
+            (cur.desktopInstanceId == instId && (cur.desktopConnected || cur.x11Booting))
         updateDesktop {
             it.copy(
                 desktopInstanceId = instId,
-                desktopStatus = "Waiting for SurfaceView to bind AHardwareBuffer swapchain...",
+                desktopStatus = if (alreadyRunning) it.desktopStatus
+                else "Starting X11 desktop session & connecting display...",
             )
+        }
+        if (!alreadyRunning && daemon.isConnected) {
+            launchRealX11Desktop(instId)
         }
     }
 
@@ -168,9 +173,9 @@ class DesktopSessionController(
             override fun onGpuStatus(trackId: Int, hasDmabuf: Boolean, gpuName: String) {
                 presenterReconnectAttempts = 0
                 val label = when (trackId) {
-                    1 -> "Track 1: Adreno KGSL"
-                    2 -> "Track 2: Vulkan AHB"
-                    else -> "Track 3: CPU AHB"
+                    1 -> "Adreno Turnip"
+                    2 -> "Vulkan GPU"
+                    else -> "Software"
                 }
                 if (trackId == 3 && !allowCpuFallback) {
                     val surf = activeSurface

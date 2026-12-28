@@ -1,3 +1,235 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">AegisBox</string>
+
+    <!-- Bottom Navigation -->
+    <string name="nav_linux">Linux</string>
+    <string name="nav_containers">Containers</string>
+    <string name="nav_workspace">Workspace</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Top Bar & Daemon Status -->
+    <string name="status_online">Online</string>
+    <string name="status_offline">Offline</string>
+    <string name="status_running">Running</string>
+    <string name="status_stopped">Stopped</string>
+    <string name="status_frozen">Paused</string>
+    <string name="status_snapshot">Snapshot</string>
+    <string name="action_connect">Connect</string>
+    <string name="action_reconnect">Reconnect</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_confirm">Confirm</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_remove">Remove</string>
+    <string name="action_save">Save</string>
+    <string name="action_done">Done</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_back">Back</string>
+    <string name="action_more">More</string>
+    <string name="action_close">Close</string>
+
+    <!-- Offline Banner & Host Overview -->
+    <string name="daemon_offline_banner">Background service is offline. Tap Connect to start Linux hosts and containers.</string>
+    <string name="host_overview_title">Host Service Overview</string>
+    <string name="host_overview_open_diag">Open System Diagnostics</string>
+    <string name="host_overview_running_linux">Running Linux hosts</string>
+    <string name="host_overview_running_oci">Running containers</string>
+    <string name="host_overview_dns_port">Local DNS bridge</string>
+    <string name="host_overview_network_mode">Network proxy</string>
+
+    <!-- Linux Tab -->
+    <string name="linux_empty_title">No Linux Hosts Yet</string>
+    <string name="linux_empty_body">Create an official Linux distribution, restore an .abox backup, or import a custom rootfs archive using Android\'s file picker.</string>
+    <string name="linux_empty_cta">Create First Linux Host</string>
+    <string name="linux_fab_desc">Create or import Linux host</string>
+    <string name="linux_create_sheet_title">New Linux Host</string>
+    <string name="linux_mode_distro">Official Distro</string>
+    <string name="linux_mode_backup">Restore .abox</string>
+    <string name="linux_mode_tarball">Import Tarball</string>
+    <string name="linux_deploy_hint">Official rootfs archives are downloaded over HTTPS and SHA-256 verified before creating a sparse disk image.</string>
+    <string name="linux_instance_name">Host Name</string>
+    <string name="linux_disk_size">Virtual Disk Size</string>
+    <string name="linux_deploy_btn">Create Host</string>
+    <string name="linux_restore_hint">Select a previously exported .abox backup archive. Integrity is verified during restore.</string>
+    <string name="linux_restore_btn">Choose .abox Backup</string>
+    <string name="linux_tarball_hint">Select any ARM64 or x86_64 Linux rootfs .tar.gz archive via Android\'s system file picker.</string>
+    <string name="linux_tarball_btn">Choose Tarball</string>
+    <string name="linux_action_start">Start</string>
+    <string name="linux_action_stop">Stop</string>
+    <string name="linux_action_desktop">Desktop</string>
+    <string name="linux_action_terminal">Terminal</string>
+    <string name="linux_menu_details">Details &amp; Settings</string>
+    <string name="linux_menu_send_file">Send File to ~/Exchange</string>
+    <string name="linux_menu_freeze">Pause (Freeze)</string>
+    <string name="linux_menu_resume">Resume</string>
+
+    <!-- Instance Detail Screen -->
+    <string name="detail_title_fallback">Linux Host Details</string>
+    <string name="detail_section_runtime">Runtime &amp; Compute</string>
+    <string name="detail_section_config">Configuration</string>
+    <string name="detail_stop_to_edit">Stop this host to modify hardware, driver, or elevation settings.</string>
+    <string name="detail_gpu_mode">Graphics Acceleration</string>
+    <string name="detail_gpu_auto">Auto</string>
+    <string name="detail_gpu_turnip">Adreno Turnip</string>
+    <string name="detail_gpu_virgl">VirGL</string>
+    <string name="detail_gpu_software">Software</string>
+    <string name="detail_driver_profile">External GPU Driver</string>
+    <string name="detail_driver_default">System Default</string>
+    <string name="detail_sudo_policy">Root Elevation (sudo)</string>
+    <string name="detail_sudo_passwordless">Passwordless</string>
+    <string name="detail_sudo_token">Token Required</string>
+    <string name="detail_sudo_disabled">Disabled</string>
+    <string name="detail_copy_sudo_token">Copy Elevation Token</string>
+    <string name="detail_power_profile">Power Profile</string>
+    <string name="detail_power_balanced">Balanced</string>
+    <string name="detail_power_performance">Performance</string>
+    <string name="detail_power_server">Server</string>
+    <string name="detail_autostart_title">Auto-Start on Boot</string>
+    <string name="detail_autostart_subtitle">Automatically start this host after device boot when global auto-start is enabled.</string>
+    <string name="detail_oci_cli_title">Container CLI Bridge</string>
+    <string name="detail_oci_cli_subtitle">Allow tools inside this host to inspect and control OCI containers via aegis-oci.</string>
+    <string name="detail_oci_cli_confirm_title">Enable Container CLI Bridge?</string>
+    <string name="detail_oci_cli_confirm_body">Enabling this bridge lets processes inside \'%1$s\' list, inspect non-secret metadata, view logs, stop, and restart all running containers on this device. Container secrets and host file mounts remain strictly blocked.</string>
+    <string name="detail_oci_cli_confirm_btn">Enable Bridge</string>
+    <string name="detail_section_snapshots">Snapshots</string>
+    <string name="detail_snapshot_idle_desc">Capture a clean base state before installing packages or experimenting. Changes stay isolated in a separate delta layer.</string>
+    <string name="detail_snapshot_active_desc">Snapshot active. You can discard all changes since the snapshot in seconds, or merge them permanently into the base disk.</string>
+    <string name="detail_snapshot_create">Create Snapshot</string>
+    <string name="detail_snapshot_rollback">Rollback Snapshot</string>
+    <string name="detail_snapshot_commit">Commit Snapshot</string>
+    <string name="detail_section_storage">Storage &amp; File Exchange</string>
+    <string name="detail_exchange_hint">Selected files are copied into /home/aegis/Exchange inside this host without granting shared storage access.</string>
+    <string name="detail_trim_btn">Reclaim Free Space</string>
+    <string name="detail_export_btn">Export .abox Backup</string>
+    <string name="detail_export_snapshot_hint">Commit or roll back the active snapshot before exporting a backup.</string>
+    <string name="detail_danger_zone">Danger Zone</string>
+    <string name="detail_delete_instance">Delete Linux Host</string>
+
+    <!-- Containers Tab -->
+    <string name="oci_seg_containers">Containers &amp; Pods</string>
+    <string name="oci_seg_images">Images</string>
+    <string name="oci_seg_volumes">Volumes</string>
+    <string name="oci_action_compose">Compose</string>
+    <string name="oci_action_registries">Mirrors &amp; Logins</string>
+    <string name="oci_action_pull">Pull Image</string>
+    <string name="oci_action_import_archive">Import Archive</string>
+    <string name="oci_action_create_volume">Create Volume</string>
+    <string name="oci_action_cancel_deploy">Cancel Deploy</string>
+    <string name="oci_proxy_fallback_notice">Direct tunnel unavailable on this kernel; containers are using the local HTTP proxy fallback.</string>
+    <string name="oci_empty_containers_title">No Containers Yet</string>
+    <string name="oci_empty_containers_body">Pull an image from the Images tab or deploy a multi-service Compose stack to get started.</string>
+    <string name="oci_empty_images_title">No Cached Images</string>
+    <string name="oci_empty_images_body">Pull an OCI image over HTTPS or import a docker-save archive using Android\'s file picker.</string>
+    <string name="oci_empty_volumes_title">No Named Volumes</string>
+    <string name="oci_empty_volumes_body">Create persistent volumes to store database and application data independently of container lifecycles.</string>
+    <string name="oci_pod_online">Online</string>
+    <string name="oci_pod_start">Start Pod</string>
+    <string name="oci_pod_stop">Stop Pod</string>
+    <string name="oci_pod_delete">Delete Pod</string>
+    <string name="oci_ct_restart">Restart</string>
+    <string name="oci_ct_shell">Shell</string>
+    <string name="oci_ct_logs">Logs</string>
+    <string name="oci_ct_details">Details</string>
+    <string name="oci_ct_configure">Configure &amp; Upgrade</string>
+    <string name="oci_ct_trim">Reclaim Space</string>
+    <string name="oci_ct_run">Run</string>
+    <string name="oci_ct_cancel_restart">Cancel Restart</string>
+    <string name="oci_ct_open_port_hint">Tap a TCP port chip to open in browser</string>
+
+    <!-- OCI Dialogs & Sub-screens -->
+    <string name="oci_pull_title">Pull Container Image</string>
+    <string name="oci_pull_desc">Downloads multi-architecture images over HTTPS into the private deduplicated cache.</string>
+    <string name="oci_pull_label">Image Reference</string>
+    <string name="oci_volume_title">Create Named Volume</string>
+    <string name="oci_volume_desc">Creates a persistent virtual disk that survives container upgrades and removals.</string>
+    <string name="oci_volume_label">Volume Name</string>
+    <string name="oci_form_create_title">New Container</string>
+    <string name="oci_form_edit_title">Configure Container</string>
+    <string name="oci_form_lan_warning">Exposing a port on 0.0.0.0 makes this service reachable by other devices on your Wi-Fi or hotspot.</string>
+    <string name="oci_form_lan_checkbox">I understand the risk of exposing ports on the local network (0.0.0.0)</string>
+    <string name="oci_form_create_run">Create &amp; Run</string>
+    <string name="oci_form_save_restart">Save &amp; Restart</string>
+    <string name="oci_compose_title">Compose Stack Editor</string>
+    <string name="oci_compose_load_yaml">Load .yaml</string>
+    <string name="oci_compose_deploy">Deploy Stack</string>
+    <string name="oci_logs_title">Container Logs</string>
+    <string name="oci_logs_auto_scroll">Auto-Scroll</string>
+    <string name="oci_logs_auto_refresh">Live 2s</string>
+    <string name="oci_logs_export">Export .log</string>
+    <string name="oci_detail_title">Container Details</string>
+
+    <!-- Workspace Tab -->
+    <string name="workspace_terminal">Terminal</string>
+    <string name="workspace_desktop">Desktop</string>
+    <string name="workspace_no_sessions">Start a Linux host or container first, then select a session here.</string>
+    <string name="workspace_clear">Clear</string>
+    <string name="workspace_cmd_placeholder">Enter command…</string>
+    <string name="workspace_send">Send</string>
+    <string name="workspace_desktop_empty">Start a Linux host on the Linux tab and tap Desktop to begin.</string>
+    <string name="workspace_touch_mode">Touch</string>
+    <string name="workspace_trackpad_mode">Trackpad</string>
+    <string name="workspace_paste">Paste</string>
+    <string name="workspace_keyboard">Keyboard</string>
+    <string name="workspace_start_desktop">Start Desktop</string>
+    <string name="workspace_ime_placeholder">Type text to send to desktop…</string>
+
+    <!-- Settings & Sub-screens -->
+    <string name="settings_network_title">Network &amp; Proxy</string>
+    <string name="settings_vpn_mode_label">Loopback Proxy Mode</string>
+    <string name="settings_vpn_auto">Auto</string>
+    <string name="settings_vpn_on">Always On</string>
+    <string name="settings_vpn_off">Off</string>
+    <string name="settings_vpn_desc">Routes Linux host traffic through the app\'s local proxy when a VPN is active. On Android 15 and newer, Auto activates the loopback proxy automatically so background Linux tools stay online.</string>
+    <string name="settings_power_title">Power &amp; Boot</string>
+    <string name="settings_freeze_label">Screen-Off Auto-Freeze (Balanced hosts)</string>
+    <string name="settings_freeze_off">Off</string>
+    <string name="settings_boot_autostart">Boot Auto-Start</string>
+    <string name="settings_boot_autostart_desc">Starts selected hosts after device reboot with automatic crash-loop protection.</string>
+    <string name="settings_reset_breaker">Reset Boot Safety Lock</string>
+    <string name="settings_graphics_title">Graphics &amp; External Drivers</string>
+    <string name="settings_graphics_desc">Import Linux glibc/musl Vulkan driver packages (.so, ICD .json, or .zip) via the system file picker into an isolated read-only slot. Android Bionic AdrenoTools packages are not compatible with Linux containers.</string>
+    <string name="settings_import_driver">Import GPU Driver</string>
+    <string name="settings_no_drivers">No custom drivers installed. Using built-in graphics acceleration.</string>
+    <string name="settings_registries_title">Container Registries</string>
+    <string name="settings_registries_subtitle">HTTPS mirrors and encrypted private logins</string>
+    <string name="settings_diagnostics_title">System Diagnostics</string>
+    <string name="settings_diagnostics_subtitle">Hardware capabilities, security self-check, and raw telemetry</string>
+    <string name="settings_about_title">About AegisBox</string>
+    <string name="settings_about_subtitle">Isolated native Linux &amp; OCI workspace for Android</string>
+    <string name="settings_uninstall_title">One-Click Traceless Uninstall</string>
+    <string name="settings_uninstall_desc">Cleanly stops all running hosts and containers, clears private application storage, and launches Android\'s uninstall flow with zero residual files.</string>
+    <string name="settings_uninstall_btn">Wipe &amp; Uninstall</string>
+    <string name="diag_capabilities_title">Hardware &amp; Isolation Checklist</string>
+    <string name="diag_selftest_title">Security Self-Check</string>
+    <string name="diag_selftest_run">Run Self-Check</string>
+    <string name="diag_dev_smoke_title">Developer Smoke Tests</string>
+    <string name="diag_smoke_gpu">3D GPU Gears</string>
+    <string name="diag_smoke_audio">Test Audio Bridge</string>
+    <string name="diag_raw_json_title">Raw Kernel Probe JSON</string>
+
+    <!-- P0 Destructive Confirmations -->
+    <string name="confirm_delete_linux_title">Delete Linux Host?</string>
+    <string name="confirm_delete_linux_body">Permanently stop and delete \'%1$s\' along with its virtual disk and any snapshots. This cannot be undone.</string>
+    <string name="confirm_rollback_title">Rollback Snapshot?</string>
+    <string name="confirm_rollback_body">Stop \'%1$s\' and discard all filesystem changes made since the snapshot was created. This cannot be undone.</string>
+    <string name="confirm_commit_title">Commit Snapshot?</string>
+    <string name="confirm_commit_body">Stop \'%1$s\' and permanently merge snapshot changes into the base disk image. You will no longer be able to roll back to the previous base state.</string>
+    <string name="confirm_delete_ct_title">Delete Container?</string>
+    <string name="confirm_delete_ct_body">Remove container \'%1$s\' and its writable filesystem. Attached Named Volumes will be preserved.</string>
+    <string name="confirm_delete_pod_title">Delete Pod?</string>
+    <string name="confirm_delete_pod_body">Stop and delete Pod \'%1$s\' and all member containers. Attached Named Volumes will be preserved.</string>
+    <string name="confirm_delete_image_title">Delete Cached Image?</string>
+    <string name="confirm_delete_image_body">Remove \'%1$s\' from the local image cache and prune unused layers.</string>
+    <string name="confirm_delete_image_refs_body">Remove \'%1$s\' from the local cache? Note: %2$d existing container(s) reference this image tag.</string>
+    <string name="confirm_delete_volume_title">Delete Named Volume?</string>
+    <string name="confirm_delete_volume_body">Permanently erase volume \'%1$s\' and all data stored inside it. This cannot be undone.</string>
+    <string name="confirm_recreate_title">Upgrade / Recreate Rootfs?</string>
+    <string name="confirm_recreate_body">Stop \'%1$s\' and rebuild its root filesystem from \'%2$s\'. Changes outside Named Volumes will be erased, while Named Volumes and encrypted secrets are preserved.</string>
+    <string name="confirm_delete_driver_title">Remove External GPU Driver?</string>
+    <string name="confirm_delete_driver_body">Delete driver profile \'%1$s\' from private storage? Hosts using it will fall back to the default driver on next start.</string>
+    <string name="confirm_delete_cred_title">Remove Registry Login?</string>
+    <string name="confirm_delete_cred_body">Remove stored encrypted credentials for \'%1$s\'?</string>
+    <string name="confirm_uninstall_title">Wipe &amp; Uninstall AegisBox?</string>
+    <string name="confirm_uninstall_body">This will immediately stop all Linux hosts and containers, permanently erase every virtual disk, volume, and backup inside private app storage, and open Android Uninstall.</string>
 </resources>
