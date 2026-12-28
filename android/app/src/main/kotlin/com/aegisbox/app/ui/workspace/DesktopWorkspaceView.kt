@@ -76,7 +76,7 @@ internal fun DesktopWorkspaceView(
     val desktop by vm.desktopState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val density = LocalDensity.current
-    val instId = desktop.desktopInstanceId
+    val instId = desktop.desktopInstanceId?.takeIf { state.liveStatuses[it]?.state == "Running" }
         ?: state.liveStatuses.values.firstOrNull { !it.isOci && it.state == "Running" }?.id
     var showImeInput by remember { mutableStateOf(false) }
     var imeText by remember { mutableStateOf("") }
@@ -182,7 +182,7 @@ internal fun DesktopWorkspaceView(
         }
 
         // Compact monochrome standby actions when user opened Desktop directly without booting
-        if (instId != null && !showPreWarm && !desktop.desktopConnected && !desktop.x11Booting) {
+        if (instId != null && !showPreWarm && (!desktop.desktopConnected || desktop.desktopBootPhase == DesktopBootPhase.IDLE) && !desktop.x11Booting) {
             Row(
                 modifier = Modifier.align(Alignment.BottomStart).padding(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),

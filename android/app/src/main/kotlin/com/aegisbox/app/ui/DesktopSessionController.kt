@@ -364,7 +364,14 @@ class DesktopSessionController(
         autoFullscreenAppliedForSession = false
         synchronized(displayOpLock) {
             detachDesktopSurfaceLocked(resetFullscreen = true)
-            updateDesktop { it.copy(x11Booting = false, desktopBootPhase = DesktopBootPhase.IDLE, desktopBootError = null) }
+            updateDesktop {
+                it.copy(
+                    desktopInstanceId = null,
+                    x11Booting = false,
+                    desktopBootPhase = DesktopBootPhase.IDLE,
+                    desktopBootError = null,
+                )
+            }
         }
     }
 

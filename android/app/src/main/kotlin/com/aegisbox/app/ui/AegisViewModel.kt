@@ -235,11 +235,29 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTab(tab: Int) {
-        _state.update { it.copy(selectedTab = tab.coerceIn(0, 3)) }
+        val clamped = tab.coerceIn(0, 3)
+        _state.update { it.copy(selectedTab = clamped) }
+        if (clamped == 2 && _state.value.workspaceMode == 1) {
+            ensureDesktopBootIfRunning()
+        }
     }
 
     fun selectWorkspaceMode(mode: Int) {
-        _state.update { it.copy(workspaceMode = mode.coerceIn(0, 1)) }
+        val clamped = mode.coerceIn(0, 1)
+        _state.update { it.copy(workspaceMode = clamped) }
+        if (clamped == 1) {
+            ensureDesktopBootIfRunning()
+        }
+    }
+
+    private fun ensureDesktopBootIfRunning() {
+        val ds = desktopController.desktopState.value
+        if (ds.x11Booting || ds.desktopBootPhase != DesktopBootPhase.IDLE) return
+        val live = _state.value.liveStatuses
+        val targetId = ds.desktopInstanceId?.takeIf { live[it]?.state == "Running" }
+            ?: live.values.firstOrNull { !it.isOci && it.state == "Running" }?.id
+            ?: return
+        desktopController.openDesktopTab(targetId)
     }
 
     fun refreshConfigs() {
