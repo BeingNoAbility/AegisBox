@@ -18,6 +18,7 @@
     <string name="status_working">Working…</string>
     <string name="action_connect">Connect</string>
     <string name="action_reconnect">Reconnect</string>
+    <string name="action_retry">Retry</string>
     <string name="action_refresh">Refresh</string>
     <string name="action_cancel">Cancel</string>
     <string name="action_confirm">Confirm</string>
@@ -569,6 +570,12 @@
     <string name="desktop_status_ext_projecting">Projecting to external display #%1$d (screen acts as trackpad)</string>
     <string name="desktop_status_audio_ok">Audio bridge verified (%1$d bytes streamed)</string>
     <string name="desktop_status_audio_error">Audio test error: %1$s</string>
+    <string name="desktop_boot_connecting_display">Connecting display…</string>
+    <string name="desktop_boot_checking_env">Checking desktop environment…</string>
+    <string name="desktop_boot_installing">Preparing desktop components…</string>
+    <string name="desktop_boot_installing_hint">First-time setup takes about 15–30 seconds. Future launches will be instant.</string>
+    <string name="desktop_boot_starting">Starting desktop workspace…</string>
+    <string name="desktop_boot_failed">Unable to start desktop</string>
 
     <!-- Foreground Service Notifications -->
     <string name="notif_channel_name">AegisBox Background Service</string>

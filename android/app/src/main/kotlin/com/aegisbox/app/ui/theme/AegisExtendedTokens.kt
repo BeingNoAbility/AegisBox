@@ -24,6 +24,7 @@ data class AegisSemanticColors(
     val statusDanger: Color,
     val terminalCanvas: Color,
     val terminalInk: Color,
+    val terminalBorder: Color = Color(0xFF2B313B),
 )
 
 val AegisLightSemanticColors = AegisSemanticColors(
@@ -32,6 +33,7 @@ val AegisLightSemanticColors = AegisSemanticColors(
     statusDanger = Color(0xFFC43E3E),
     terminalCanvas = Color(0xFF101215),
     terminalInk = Color(0xFFE5E7EB),
+    terminalBorder = Color(0xFF2B313B),
 )
 
 val AegisDarkSemanticColors = AegisSemanticColors(
@@ -40,6 +42,7 @@ val AegisDarkSemanticColors = AegisSemanticColors(
     statusDanger = Color(0xFFE06C6C),
     terminalCanvas = Color(0xFF101215),
     terminalInk = Color(0xFFE5E7EB),
+    terminalBorder = Color(0xFF2B313B),
 )
 
 val LocalAegisSemanticColors = staticCompositionLocalOf { AegisDarkSemanticColors }

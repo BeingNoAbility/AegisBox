@@ -6,16 +6,17 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
@@ -42,13 +43,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.pointer.PointerEventType
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -58,7 +56,10 @@ import com.aegisbox.app.R
 import com.aegisbox.app.core.NativeDisplayBridge
 import com.aegisbox.app.ui.AegisUiState
 import com.aegisbox.app.ui.AegisViewModel
+import com.aegisbox.app.ui.DesktopBootPhase
 import com.aegisbox.app.ui.components.EmptyStateCard
+import com.aegisbox.app.ui.components.StatusDot
+import com.aegisbox.app.ui.theme.AegisRadius
 import com.aegisbox.app.ui.theme.AegisTheme
 import com.aegisbox.app.ui.theme.aegisTextFieldColors
 import kotlin.math.abs
@@ -88,14 +89,16 @@ internal fun DesktopWorkspaceView(
         }
     }
 
-    val shape = if (desktop.desktopFullscreen) RoundedCornerShape(0.dp) else RoundedCornerShape(10.dp)
+    val shape = if (desktop.desktopFullscreen) RoundedCornerShape(0.dp) else RoundedCornerShape(12.dp)
+    val showPreWarm = instId != null && desktop.desktopBootPhase != DesktopBootPhase.IDLE &&
+        desktop.desktopBootPhase != DesktopBootPhase.READY
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .heightIn(min = 180.dp)
             .background(semantic.terminalCanvas, shape)
-            .let { if (desktop.desktopFullscreen) it else it.border(1.dp, cs.outlineVariant, shape) },
+            .let { if (desktop.desktopFullscreen) it else it.border(0.75.dp, semantic.terminalBorder, shape) },
     ) {
         val containerW = with(density) { maxWidth.toPx() }
         val containerH = with(density) { maxHeight.toPx() }
@@ -128,63 +131,81 @@ internal fun DesktopWorkspaceView(
                     key(instId) {
                         AndroidView(
                             modifier = Modifier.size(fitW, fitH).testTag("desktop_surface_view"),
-                            factory = { ctx ->
-                                createDesktopSurfaceView(ctx, vm, instId)
-                            },
+                            factory = { ctx -> createDesktopSurfaceView(ctx, vm, instId) },
                         )
                     }
                 }
             }
         }
 
-        if (desktop.x11Booting) {
-            LinearProgressIndicator(
-                modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
-                color = cs.primary,
-                trackColor = cs.surfaceContainerHigh,
+        if (instId != null) {
+            DesktopPreWarmOverlay(
+                visible = showPreWarm,
+                desktop = desktop,
+                onRetry = { vm.launchRealX11Desktop(instId) },
             )
         }
 
-        // External USB-C DP badge chip when external display is detected
+        if (desktop.x11Booting && !showPreWarm) {
+            LinearProgressIndicator(
+                modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().height(3.dp),
+                color = cs.primary,
+                trackColor = semantic.terminalInk.copy(alpha = 0.14f),
+            )
+        }
+
+        // Matte monochrome USB-C DP badge when external display is detected
         desktop.externalMonitors.firstOrNull()?.let { mon ->
             val active = desktop.activeExternalDisplayId == mon.displayId
-            Button(
+            OutlinedButton(
                 onClick = { vm.toggleExternalMonitor(context, mon.displayId) },
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(10.dp)
-                    .testTag("desktop_dp_badge"),
+                modifier = Modifier.align(Alignment.TopStart).padding(10.dp).testTag("desktop_dp_badge"),
+                shape = RoundedCornerShape(AegisRadius.pill),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (active) semantic.statusPaused else cs.primary,
-                    contentColor = cs.onPrimary,
+                border = BorderStroke(0.75.dp, if (active) cs.primary else semantic.terminalBorder),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = if (active) cs.primary else semantic.terminalCanvas.copy(alpha = 0.86f),
+                    contentColor = if (active) cs.onPrimary else semantic.terminalInk,
                 ),
             ) {
-                Icon(Icons.Rounded.DesktopWindows, contentDescription = null, modifier = Modifier.size(14.dp))
+                if (active) {
+                    StatusDot(color = cs.onPrimary, size = 5.dp)
+                } else {
+                    Icon(Icons.Rounded.DesktopWindows, contentDescription = null, modifier = Modifier.size(14.dp))
+                }
                 Text(
                     text = if (active) " " + stringResource(R.string.workspace_dp_active) else " DP ${mon.width}×${mon.height}",
                     fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.Medium,
                 )
             }
         }
 
-        // Compact reconnect / start desktop action when standby
-        if (instId != null && !desktop.desktopConnected && !desktop.x11Booting) {
+        // Compact monochrome standby actions when user opened Desktop directly without booting
+        if (instId != null && !showPreWarm && !desktop.desktopConnected && !desktop.x11Booting) {
             Row(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(12.dp),
+                modifier = Modifier.align(Alignment.BottomStart).padding(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val btnColors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = semantic.terminalCanvas.copy(alpha = 0.86f),
+                    contentColor = semantic.terminalInk,
+                )
+                val btnBorder = BorderStroke(0.75.dp, semantic.terminalBorder)
                 OutlinedButton(
                     onClick = { vm.reconnectDesktopPresenter() },
+                    shape = RoundedCornerShape(AegisRadius.control),
+                    border = btnBorder,
+                    colors = btnColors,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) { Text(stringResource(R.string.action_reconnect), color = semantic.terminalInk, fontSize = 12.sp) }
+                ) { Text(stringResource(R.string.action_reconnect), fontSize = 12.sp) }
                 OutlinedButton(
                     onClick = { vm.launchRealX11Desktop(instId) },
+                    shape = RoundedCornerShape(AegisRadius.control),
+                    border = btnBorder,
+                    colors = btnColors,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) { Text(stringResource(R.string.workspace_start_desktop), color = semantic.terminalInk, fontSize = 12.sp) }
+                ) { Text(stringResource(R.string.workspace_start_desktop), fontSize = 12.sp) }
             }
         }
 
@@ -248,106 +269,6 @@ internal fun DesktopWorkspaceView(
     }
 }
 
-@Composable
-private fun ExternalMonitorTrackpadSurface(
-    pointerX: Int,
-    pointerY: Int,
-    onRelativeMove: (Float, Float) -> Unit,
-    onClick: (Int) -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    var maxPointers = 0
-                    var downTimeMs = 0L
-                    var totalDist = 0f
-                    var scrollAccumY = 0f
-                    var prevAvgX = 0f
-                    var prevAvgY = 0f
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val pressed = event.changes.filter { it.pressed }
-                        val count = pressed.size
-                        when (event.type) {
-                            PointerEventType.Press -> {
-                                if (maxPointers == 0) {
-                                    downTimeMs = System.currentTimeMillis()
-                                    totalDist = 0f
-                                    scrollAccumY = 0f
-                                }
-                                if (count > maxPointers) maxPointers = count
-                                if (count > 0) {
-                                    prevAvgX = pressed.map { it.position.x }.average().toFloat()
-                                    prevAvgY = pressed.map { it.position.y }.average().toFloat()
-                                }
-                            }
-                            PointerEventType.Move -> {
-                                if (count > 0) {
-                                    val avgX = pressed.map { it.position.x }.average().toFloat()
-                                    val avgY = pressed.map { it.position.y }.average().toFloat()
-                                    val dx = avgX - prevAvgX
-                                    val dy = avgY - prevAvgY
-                                    prevAvgX = avgX
-                                    prevAvgY = avgY
-                                    totalDist += hypot(dx, dy)
-                                    if (count >= 2) {
-                                        scrollAccumY += dy
-                                        while (abs(scrollAccumY) >= 28f) {
-                                            if (scrollAccumY > 0f) {
-                                                onClick(5)
-                                                scrollAccumY -= 28f
-                                            } else {
-                                                onClick(4)
-                                                scrollAccumY += 28f
-                                            }
-                                        }
-                                    } else if (maxPointers == 1) {
-                                        onRelativeMove(dx, dy)
-                                    }
-                                    pressed.forEach { it.consume() }
-                                }
-                            }
-                            PointerEventType.Release -> {
-                                if (count == 0) {
-                                    val elapsed = System.currentTimeMillis() - downTimeMs
-                                    if (elapsed < 260L && totalDist < 24f) {
-                                        if (maxPointers >= 2) onClick(3) else onClick(1)
-                                    }
-                                    maxPointers = 0
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        val semanticTrackpad = AegisTheme.semantic
-        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                text = stringResource(R.string.workspace_external_active_title),
-                color = semanticTrackpad.terminalInk,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 15.sp,
-            )
-            Text(
-                text = stringResource(R.string.workspace_trackpad_hint),
-                color = semanticTrackpad.terminalInk.copy(alpha = 0.72f),
-                fontSize = 12.sp,
-                modifier = Modifier.padding(horizontal = 24.dp),
-            )
-            Text(
-                text = stringResource(R.string.workspace_cursor_pos, pointerX, pointerY),
-                color = semanticTrackpad.terminalInk.copy(alpha = 0.85f),
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-            )
-        }
-    }
-}
-
 private fun createDesktopSurfaceView(
     ctx: Context,
     vm: AegisViewModel,
@@ -357,9 +278,7 @@ private fun createDesktopSurfaceView(
     isFocusableInTouchMode = true
     var surfaceAttached = false
     holder.addCallback(object : SurfaceHolder.Callback {
-        override fun surfaceCreated(holder: SurfaceHolder) {
-            surfaceAttached = false
-        }
+        override fun surfaceCreated(holder: SurfaceHolder) { surfaceAttached = false }
 
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
             if (w <= 0 || h <= 0) return
@@ -392,11 +311,7 @@ private fun createDesktopSurfaceView(
         val vh = v.height.coerceAtLeast(1)
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                lastX = ev.x
-                lastY = ev.y
-                maxPointers = 1
-                totalDist = 0f
-                scrollAccumY = 0f
+                lastX = ev.x; lastY = ev.y; maxPointers = 1; totalDist = 0f; scrollAccumY = 0f
                 if (!ds.touchpadMode) {
                     vm.sendPointerAbsolute((ev.x * ds.desktopWidth / vw).toInt(), (ev.y * ds.desktopHeight / vh).toInt())
                     vm.sendPointerButton(1, true)
@@ -405,10 +320,7 @@ private fun createDesktopSurfaceView(
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (ev.pointerCount > maxPointers) maxPointers = ev.pointerCount
-                if (directLeftDown) {
-                    vm.sendPointerButton(1, false)
-                    directLeftDown = false
-                }
+                if (directLeftDown) { vm.sendPointerButton(1, false); directLeftDown = false }
                 if (ev.pointerCount >= 2) {
                     lastX = (ev.getX(0) + ev.getX(1)) * 0.5f
                     lastY = (ev.getY(0) + ev.getY(1)) * 0.5f
@@ -418,49 +330,32 @@ private fun createDesktopSurfaceView(
                 if (ev.pointerCount >= 2) {
                     val midX = (ev.getX(0) + ev.getX(1)) * 0.5f
                     val midY = (ev.getY(0) + ev.getY(1)) * 0.5f
-                    val dx = midX - lastX
-                    val dy = midY - lastY
-                    lastX = midX
-                    lastY = midY
+                    val dx = midX - lastX; val dy = midY - lastY
+                    lastX = midX; lastY = midY
                     totalDist += hypot(dx, dy)
                     scrollAccumY += dy
                     while (abs(scrollAccumY) >= 28f) {
-                        if (scrollAccumY > 0f) {
-                            vm.sendPointerClick(5)
-                            scrollAccumY -= 28f
-                        } else {
-                            vm.sendPointerClick(4)
-                            scrollAccumY += 28f
-                        }
+                        if (scrollAccumY > 0f) { vm.sendPointerClick(5); scrollAccumY -= 28f }
+                        else { vm.sendPointerClick(4); scrollAccumY += 28f }
                     }
                 } else if (maxPointers == 1) {
-                    val dx = ev.x - lastX
-                    val dy = ev.y - lastY
+                    val dx = ev.x - lastX; val dy = ev.y - lastY
                     totalDist += hypot(dx, dy)
                     if (ds.touchpadMode) {
-                        vm.sendPointerRelative(dx, dy)
-                        lastX = ev.x
-                        lastY = ev.y
+                        vm.sendPointerRelative(dx, dy); lastX = ev.x; lastY = ev.y
                     } else {
                         vm.sendPointerAbsolute((ev.x * ds.desktopWidth / vw).toInt(), (ev.y * ds.desktopHeight / vh).toInt())
                     }
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (directLeftDown) {
-                    vm.sendPointerButton(1, false)
-                    directLeftDown = false
-                }
+                if (directLeftDown) { vm.sendPointerButton(1, false); directLeftDown = false }
                 if (ev.actionMasked == MotionEvent.ACTION_UP) {
                     val elapsed = ev.eventTime - ev.downTime
-                    if (maxPointers >= 2 && elapsed < 260L && totalDist < 24f) {
-                        vm.sendPointerClick(3) // 2-finger tap -> right click
-                    } else if (ds.touchpadMode && maxPointers == 1 && elapsed < 200L && totalDist < 18f) {
-                        vm.sendPointerClick(1) // 1-finger tap -> left click
-                    }
+                    if (maxPointers >= 2 && elapsed < 260L && totalDist < 24f) vm.sendPointerClick(3)
+                    else if (ds.touchpadMode && maxPointers == 1 && elapsed < 200L && totalDist < 18f) vm.sendPointerClick(1)
                 }
-                maxPointers = 0
-                scrollAccumY = 0f
+                maxPointers = 0; scrollAccumY = 0f
             }
         }
         true

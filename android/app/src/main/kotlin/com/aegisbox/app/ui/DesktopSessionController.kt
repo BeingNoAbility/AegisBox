@@ -8,16 +8,14 @@ import android.view.Surface
 import com.aegisbox.app.R
 import com.aegisbox.app.core.DaemonGateway
 import com.aegisbox.app.core.DisplaySessionCallback
-import com.aegisbox.app.core.ExternalDisplayManager
 import com.aegisbox.app.core.GuestScripts
 import com.aegisbox.app.core.KeystoreTokenManager
 import com.aegisbox.app.core.LiveInstanceStatus
-import com.aegisbox.app.core.NativeAudioBridge
 import com.aegisbox.app.core.NativeDisplayBridge
-import com.aegisbox.app.core.TokenDeriver
 import com.aegisbox.app.core.VaultStore
 import com.aegisbox.app.ui.workspace.DesktopResolutionPolicy
 import com.aegisbox.app.ui.workspace.DesktopResolutionPreset
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,9 +30,9 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /**
- * Owns zero-copy AHardwareBuffer desktop presentation, headless `Xlorie` desktop bootstrap,
- * 3D GPU smoke test, pointer/keyboard input forwarding, USB-C DP external monitors, and
- * low-latency per-instance AAudio bridge handles.
+ * Owns zero-copy AHardwareBuffer desktop presentation, deterministic 4-stage headless `Xlorie`
+ * desktop pre-warm ([DesktopBootPhase]), 3D GPU smoke test, and pointer/keyboard input forwarding.
+ * External DP displays and AAudio bridges are delegated to [DesktopAudioExternalBridge].
  */
 class DesktopSessionController(
     private val app: Application,
@@ -48,101 +46,64 @@ class DesktopSessionController(
     private val _desktopState = MutableStateFlow(DesktopUiState(displayRefreshHz = detectDeviceRefreshHz()))
     val desktopState: StateFlow<DesktopUiState> = _desktopState.asStateFlow()
 
-    private val externalDisplayMgr = ExternalDisplayManager(app)
-    private val audioHandles = ConcurrentHashMap<Int, Pair<Long, String>>() // instId -> (nativeHandle, token)
     private val displayOpLock = Any()
-
-    @Volatile
-    private var displayHandle: Long = 0L
-
-    @Volatile
-    private var displayInstId: Int? = null
-
-    @Volatile
-    private var activeSurface: Surface? = null
-
-    @Volatile
-    private var activeExternalSurface: Surface? = null
-
+    private val bootedDesktopInstances = ConcurrentHashMap.newKeySet<Int>()
     private val attachGeneration = AtomicLong(0L)
 
-    @Volatile
-    private var lastSurfaceViewW: Int = 1280
+    @Volatile private var displayHandle: Long = 0L
+    @Volatile private var displayInstId: Int? = null
+    @Volatile private var activeSurface: Surface? = null
+    @Volatile private var lastSurfaceViewW: Int = 1280
+    @Volatile private var lastSurfaceViewH: Int = 720
+    @Volatile private var attachedViewW: Int = 0
+    @Volatile private var attachedViewH: Int = 0
+    @Volatile private var autoFullscreenAppliedForSession: Boolean = false
+    @Volatile private var reconfigureJob: Job? = null
+    @Volatile private var x11BootJob: Job? = null
+    @Volatile private var desktopTestPattern: Boolean = false
+    @Volatile private var presenterReconnectAttempts: Int = 0
 
-    @Volatile
-    private var lastSurfaceViewH: Int = 720
+    private val audioExternalBridge = DesktopAudioExternalBridge(
+        app = app,
+        scope = scope,
+        daemon = daemon,
+        vault = vault,
+        tokenManager = tokenManager,
+        desktopStateProvider = { _desktopState.value },
+        liveStatusesProvider = liveStatusesProvider,
+        updateDesktop = ::updateDesktop,
+        onAttachExternalSurface = { instId, surface, w, h, displayId ->
+            attachDesktopSurface(instId, surface, w, h, w, h, displayId = displayId)
+        },
+        onUpdateSurfaceSize = ::updateDesktopSurfaceSize,
+        onDetachSurface = ::detachDesktopSurface,
+    )
 
-    @Volatile
-    private var attachedViewW: Int = 0
+    private fun updateDesktop(transform: (DesktopUiState) -> DesktopUiState) = _desktopState.update(transform)
 
-    @Volatile
-    private var attachedViewH: Int = 0
-
-    @Volatile
-    private var autoFullscreenAppliedForSession: Boolean = false
-
-    @Volatile
-    private var reconfigureJob: Job? = null
-
-    @Volatile
-    private var desktopTestPattern: Boolean = false
-
-    @Volatile
-    private var presenterReconnectAttempts: Int = 0
-
-    init {
-        externalDisplayMgr.startWatching()
-        scope.launch {
-            externalDisplayMgr.monitors.collect { mons ->
-                val activeExtId = _desktopState.value.activeExternalDisplayId
-                if (activeExtId != null && mons.none { it.displayId == activeExtId }) {
-                    val extSurf = activeExternalSurface
-                    activeExternalSurface = null
-                    externalDisplayMgr.dismiss()
-                    if (extSurf != null) {
-                        detachDesktopSurface(expectedSurface = extSurf)
-                    } else {
-                        detachDesktopSurface()
-                    }
-                    updateDesktop {
-                        it.copy(
-                            externalMonitors = mons,
-                            activeExternalDisplayId = null,
-                            touchpadMode = false,
-                            desktopStatus = UiText.Res(R.string.desktop_status_ext_disconnected),
-                        )
-                    }
-                } else {
-                    updateDesktop { it.copy(externalMonitors = mons) }
-                }
-            }
+    /** Enters fullscreen once per session ONLY when connected, non-external, and pre-warm is READY. */
+    private fun maybeAutoEnterFullscreen() {
+        val st = _desktopState.value
+        if (!autoFullscreenAppliedForSession &&
+            st.desktopConnected &&
+            st.activeExternalDisplayId == null &&
+            st.desktopBootPhase == DesktopBootPhase.READY
+        ) {
+            autoFullscreenAppliedForSession = true
+            updateDesktop { it.copy(desktopFullscreen = true) }
         }
-    }
-
-    private fun updateDesktop(transform: (DesktopUiState) -> DesktopUiState) {
-        _desktopState.update(transform)
     }
 
     fun detectDeviceRefreshHz(displayId: Int = Display.DEFAULT_DISPLAY): Int {
         val dm = app.getSystemService(DisplayManager::class.java)
         val disp = dm?.getDisplay(displayId) ?: dm?.getDisplay(Display.DEFAULT_DISPLAY)
-        val hz = disp?.mode?.refreshRate?.roundToInt() ?: 60
-        return hz.coerceIn(60, 144)
+        return (disp?.mode?.refreshRate?.roundToInt() ?: 60).coerceIn(60, 144)
     }
 
-    fun refreshDeviceHz(): Int {
-        val hz = detectDeviceRefreshHz()
-        updateDesktop { it.copy(displayRefreshHz = hz) }
-        return hz
-    }
-
-    fun setDesktopFullscreen(enabled: Boolean) {
-        updateDesktop { it.copy(desktopFullscreen = enabled) }
-    }
-
-    fun toggleFpsOverlay() {
-        updateDesktop { it.copy(showFpsOverlay = !it.showFpsOverlay) }
-    }
+    fun refreshDeviceHz(): Int = detectDeviceRefreshHz().also { hz -> updateDesktop { it.copy(displayRefreshHz = hz) } }
+    fun setDesktopFullscreen(enabled: Boolean) = updateDesktop { it.copy(desktopFullscreen = enabled) }
+    fun toggleFpsOverlay() = updateDesktop { it.copy(showFpsOverlay = !it.showFpsOverlay) }
+    fun toggleTouchpadMode() = updateDesktop { it.copy(touchpadMode = !it.touchpadMode) }
 
     fun setDesktopResolutionPreset(presetId: String) {
         val preset = DesktopResolutionPreset.fromId(presetId)
@@ -154,17 +115,7 @@ class DesktopSessionController(
         val target = DesktopResolutionPolicy.computeAdaptiveSize(lastSurfaceViewW, lastSurfaceViewH, preset)
         if (target.width != st.desktopWidth || target.height != st.desktopHeight) {
             reconfigureJob?.cancel()
-            attachDesktopSurface(
-                instId = instId,
-                surface = surf,
-                width = target.width,
-                height = target.height,
-                viewWidth = lastSurfaceViewW,
-                viewHeight = lastSurfaceViewH,
-                testPattern = desktopTestPattern,
-                allowCpuFallback = false,
-                displayId = Display.DEFAULT_DISPLAY,
-            )
+            attachDesktopSurface(instId, surf, target.width, target.height, lastSurfaceViewW, lastSurfaceViewH, desktopTestPattern)
         }
     }
 
@@ -179,36 +130,34 @@ class DesktopSessionController(
         val size = DesktopResolutionPolicy.computeAdaptiveSize(viewWidth, viewHeight, preset)
         attachedViewW = viewWidth.coerceAtLeast(1)
         attachedViewH = viewHeight.coerceAtLeast(1)
-        attachDesktopSurface(
-            instId = instId,
-            surface = surface,
-            width = size.width,
-            height = size.height,
-            viewWidth = viewWidth,
-            viewHeight = viewHeight,
-            testPattern = false,
-            allowCpuFallback = false,
-            displayId = displayId,
-        )
+        attachDesktopSurface(instId, surface, size.width, size.height, viewWidth, viewHeight, displayId = displayId)
     }
 
     fun openDesktopTab(instId: Int) {
         onOpenWorkspaceDesktop()
         val live = liveStatusesProvider()[instId]
         val cur = _desktopState.value
-        val alreadyRunning = live?.xloriePid != null ||
-            (cur.desktopInstanceId == instId && (cur.desktopConnected || cur.x11Booting))
-        if (cur.desktopInstanceId != instId) {
-            autoFullscreenAppliedForSession = false
-        }
+        val sameInstance = cur.desktopInstanceId == instId
+        val alreadyBooting = sameInstance && cur.x11Booting
+        val alreadyReady = (live?.xloriePid != null && bootedDesktopInstances.contains(instId)) ||
+            (sameInstance && cur.desktopConnected && cur.desktopBootPhase == DesktopBootPhase.READY)
+        if (!sameInstance) autoFullscreenAppliedForSession = false
         updateDesktop {
             it.copy(
                 desktopInstanceId = instId,
-                desktopStatus = if (alreadyRunning) it.desktopStatus
-                else UiText.Res(R.string.desktop_status_starting),
+                desktopBootPhase = when {
+                    alreadyBooting -> it.desktopBootPhase
+                    alreadyReady -> DesktopBootPhase.READY
+                    else -> DesktopBootPhase.CONNECTING_DISPLAY
+                },
+                desktopBootError = if (alreadyBooting) it.desktopBootError else null,
+                desktopStatus = if (alreadyReady || alreadyBooting) it.desktopStatus
+                else UiText.Res(R.string.desktop_boot_connecting_display),
             )
         }
-        if (!alreadyRunning && daemon.isConnected) {
+        if (alreadyReady) {
+            maybeAutoEnterFullscreen()
+        } else if (!alreadyBooting && daemon.isConnected) {
             launchRealX11Desktop(instId)
         }
     }
@@ -229,21 +178,11 @@ class DesktopSessionController(
         lastSurfaceViewW = viewWidth.coerceAtLeast(1)
         lastSurfaceViewH = viewHeight.coerceAtLeast(1)
         desktopTestPattern = testPattern
-        if (!allowCpuFallback) {
-            presenterReconnectAttempts = 0
-        }
+        if (!allowCpuFallback) presenterReconnectAttempts = 0
         scope.launch(Dispatchers.IO) {
             synchronized(displayOpLock) {
                 if (activeSurface !== surface) return@synchronized
-                attachDesktopSurfaceLocked(
-                    instId = instId,
-                    surface = surface,
-                    width = width,
-                    height = height,
-                    testPattern = testPattern,
-                    allowCpuFallback = allowCpuFallback,
-                    displayId = displayId,
-                )
+                attachDesktopSurfaceLocked(instId, surface, width, height, testPattern, allowCpuFallback, displayId)
             }
         }
     }
@@ -259,9 +198,7 @@ class DesktopSessionController(
     ) {
         if (!surface.isValid || activeSurface !== surface) return
         val prevInst = _desktopState.value.desktopInstanceId
-        if (prevInst != null && prevInst != instId) {
-            autoFullscreenAppliedForSession = false
-        }
+        if (prevInst != null && prevInst != instId) autoFullscreenAppliedForSession = false
         detachDesktopSurfaceLocked(resetFullscreen = false)
         val targetW = width.coerceIn(640, 1920) and 0xFFFE
         val targetH = height.coerceIn(360, 1200) and 0xFFFE
@@ -285,56 +222,36 @@ class DesktopSessionController(
                     val surf = activeSurface
                     if (surf != null && surf.isValid) {
                         attachDesktopSurface(
-                            instId = instId,
-                            surface = surf,
-                            width = targetW,
-                            height = targetH,
-                            viewWidth = lastSurfaceViewW,
-                            viewHeight = lastSurfaceViewH,
-                            testPattern = testPattern,
-                            allowCpuFallback = true,
-                            displayId = displayId,
+                            instId, surf, targetW, targetH, lastSurfaceViewW, lastSurfaceViewH,
+                            testPattern = testPattern, allowCpuFallback = true, displayId = displayId,
                         )
                         return
                     }
                 }
-                val shouldAutoFs = !autoFullscreenAppliedForSession &&
-                    displayId == Display.DEFAULT_DISPLAY &&
-                    _desktopState.value.activeExternalDisplayId == null
-                if (shouldAutoFs) autoFullscreenAppliedForSession = true
                 updateDesktop {
                     it.copy(
                         desktopConnected = true,
-                        desktopFullscreen = if (shouldAutoFs) true else it.desktopFullscreen,
                         gpuTrackLabel = label,
                         gpuName = gpuName,
                         desktopStatus = UiText.Res(R.string.desktop_status_connected, label, gpuName, targetW, targetH),
                     )
                 }
+                if (displayId == Display.DEFAULT_DISPLAY) maybeAutoEnterFullscreen()
             }
 
             override fun onFrameStats(fps: Int, totalFrames: Int) {
                 updateDesktop {
-                    it.copy(
-                        desktopConnected = fps > 0 || totalFrames > 0,
-                        desktopFps = fps,
-                        desktopTotalFrames = totalFrames,
-                    )
+                    it.copy(desktopConnected = fps > 0 || totalFrames > 0, desktopFps = fps, desktopTotalFrames = totalFrames)
                 }
             }
 
             override fun onError(message: String) {
-                updateDesktop {
-                    it.copy(
-                        desktopConnected = false,
-                        desktopFps = 0,
-                        desktopStatus = if (message == "PRESENTER_DISCONNECTED") {
-                            UiText.Res(R.string.desktop_status_reconnecting)
-                        } else {
-                            UiText.Res(R.string.desktop_status_error, message)
-                        },
-                    )
+                val status = if (message == "PRESENTER_DISCONNECTED") {
+                    UiText.Res(R.string.desktop_status_reconnecting)
+                } else {
+                    UiText.Res(R.string.desktop_status_error, message)
                 }
+                updateDesktop { it.copy(desktopConnected = false, desktopFps = 0, desktopStatus = status) }
                 if (message == "PRESENTER_DISCONNECTED" && displayInstId == instId && presenterReconnectAttempts < 3) {
                     val attempt = ++presenterReconnectAttempts
                     val surf = activeSurface
@@ -343,15 +260,7 @@ class DesktopSessionController(
                             Thread.sleep(350L * attempt)
                             if (displayInstId == instId && surf.isValid && daemon.isConnected) {
                                 synchronized(displayOpLock) {
-                                    attachDesktopSurfaceLocked(
-                                        instId = instId,
-                                        surface = surf,
-                                        width = targetW,
-                                        height = targetH,
-                                        testPattern = testPattern,
-                                        allowCpuFallback = allowCpuFallback,
-                                        displayId = displayId,
-                                    )
+                                    attachDesktopSurfaceLocked(instId, surf, targetW, targetH, testPattern, allowCpuFallback, displayId)
                                 }
                             }
                         }
@@ -361,15 +270,8 @@ class DesktopSessionController(
         }
 
         val handle = NativeDisplayBridge.nativeCreateSession(
-            surface,
-            sockPath,
-            token,
-            targetW,
-            targetH,
-            lastSurfaceViewW.coerceAtLeast(1),
-            lastSurfaceViewH.coerceAtLeast(1),
-            allowCpuFallback,
-            cb,
+            surface, sockPath, token, targetW, targetH,
+            lastSurfaceViewW.coerceAtLeast(1), lastSurfaceViewH.coerceAtLeast(1), allowCpuFallback, cb,
         )
         if (handle == 0L) {
             updateDesktop { it.copy(desktopStatus = UiText.Res(R.string.desktop_status_swapchain_failed)) }
@@ -377,7 +279,6 @@ class DesktopSessionController(
         }
         displayHandle = handle
         displayInstId = instId
-
         try {
             val hz = detectDeviceRefreshHz(displayId)
             updateDesktop { it.copy(displayRefreshHz = hz) }
@@ -392,20 +293,12 @@ class DesktopSessionController(
         if (viewWidth <= 0 || viewHeight <= 0) return
         lastSurfaceViewW = viewWidth
         lastSurfaceViewH = viewHeight
-        val h = displayHandle
-        if (h != 0L) NativeDisplayBridge.nativeUpdateSurfaceSize(h, viewWidth, viewHeight)
+        displayHandle.takeIf { it != 0L }?.let { NativeDisplayBridge.nativeUpdateSurfaceSize(it, viewWidth, viewHeight) }
 
         val st = _desktopState.value
         if (st.activeExternalDisplayId != null) return
         val preset = DesktopResolutionPreset.fromId(st.resolutionPreset)
-        if (!DesktopResolutionPolicy.shouldReconfigureForViewportChange(
-                prevViewW = attachedViewW,
-                prevViewH = attachedViewH,
-                newViewW = viewWidth,
-                newViewH = viewHeight,
-                preset = preset,
-            )
-        ) {
+        if (!DesktopResolutionPolicy.shouldReconfigureForViewportChange(attachedViewW, attachedViewH, viewWidth, viewHeight, preset)) {
             return
         }
         val instId = st.desktopInstanceId ?: return
@@ -416,21 +309,11 @@ class DesktopSessionController(
             if (!surf.isValid || _desktopState.value.activeExternalDisplayId != null) return@launch
             val curPreset = DesktopResolutionPreset.fromId(_desktopState.value.resolutionPreset)
             val newSize = DesktopResolutionPolicy.computeAdaptiveSize(lastSurfaceViewW, lastSurfaceViewH, curPreset)
-            if (newSize.width == _desktopState.value.desktopWidth && newSize.height == _desktopState.value.desktopHeight) {
-                return@launch
-            }
+            if (newSize.width == _desktopState.value.desktopWidth && newSize.height == _desktopState.value.desktopHeight) return@launch
             attachedViewW = lastSurfaceViewW
             attachedViewH = lastSurfaceViewH
             synchronized(displayOpLock) {
-                attachDesktopSurfaceLocked(
-                    instId = instId,
-                    surface = surf,
-                    width = newSize.width,
-                    height = newSize.height,
-                    testPattern = desktopTestPattern,
-                    allowCpuFallback = false,
-                    displayId = Display.DEFAULT_DISPLAY,
-                )
+                attachDesktopSurfaceLocked(instId, surf, newSize.width, newSize.height, desktopTestPattern, false, Display.DEFAULT_DISPLAY)
             }
         }
     }
@@ -444,15 +327,8 @@ class DesktopSessionController(
         if (!surf.isValid) return
         presenterReconnectAttempts = 0
         attachDesktopSurface(
-            instId = instId,
-            surface = surf,
-            width = st.desktopWidth,
-            height = st.desktopHeight,
-            viewWidth = lastSurfaceViewW,
-            viewHeight = lastSurfaceViewH,
-            testPattern = desktopTestPattern,
-            allowCpuFallback = false,
-            displayId = st.activeExternalDisplayId ?: Display.DEFAULT_DISPLAY,
+            instId, surf, st.desktopWidth, st.desktopHeight, lastSurfaceViewW, lastSurfaceViewH,
+            testPattern = desktopTestPattern, displayId = st.activeExternalDisplayId ?: Display.DEFAULT_DISPLAY,
         )
     }
 
@@ -460,21 +336,15 @@ class DesktopSessionController(
         if (expectedSurface != null && activeSurface !== expectedSurface) return
         val genAtDetach = attachGeneration.get()
         if (expectedSurface == null) {
-            reconfigureJob?.cancel()
-            reconfigureJob = null
-            activeSurface = null
-            attachedViewW = 0
-            attachedViewH = 0
+            reconfigureJob?.cancel(); reconfigureJob = null
+            activeSurface = null; attachedViewW = 0; attachedViewH = 0
         }
         scope.launch(Dispatchers.IO) {
             synchronized(displayOpLock) {
                 if (expectedSurface != null) {
                     if (activeSurface !== expectedSurface) return@synchronized
-                    reconfigureJob?.cancel()
-                    reconfigureJob = null
-                    activeSurface = null
-                    attachedViewW = 0
-                    attachedViewH = 0
+                    reconfigureJob?.cancel(); reconfigureJob = null
+                    activeSurface = null; attachedViewW = 0; attachedViewH = 0
                 } else if (attachGeneration.get() != genAtDetach) {
                     return@synchronized
                 }
@@ -486,14 +356,16 @@ class DesktopSessionController(
 
     fun detachDesktopSurfaceSync() {
         attachGeneration.incrementAndGet()
-        reconfigureJob?.cancel()
-        reconfigureJob = null
+        reconfigureJob?.cancel(); reconfigureJob = null
+        x11BootJob?.cancel(); x11BootJob = null
         activeSurface = null
-        activeExternalSurface = null
-        attachedViewW = 0
-        attachedViewH = 0
+        audioExternalBridge.clearExternalSurfaceRef()
+        attachedViewW = 0; attachedViewH = 0
         autoFullscreenAppliedForSession = false
-        synchronized(displayOpLock) { detachDesktopSurfaceLocked(resetFullscreen = true) }
+        synchronized(displayOpLock) {
+            detachDesktopSurfaceLocked(resetFullscreen = true)
+            updateDesktop { it.copy(x11Booting = false, desktopBootPhase = DesktopBootPhase.IDLE, desktopBootError = null) }
+        }
     }
 
     private fun detachDesktopSurfaceLocked(resetFullscreen: Boolean = true) {
@@ -512,256 +384,164 @@ class DesktopSessionController(
         }
     }
 
-    fun toggleTouchpadMode() = updateDesktop { it.copy(touchpadMode = !it.touchpadMode) }
-
     fun sendPointerAbsolute(x: Int, y: Int) {
         val st = _desktopState.value
         val cx = x.coerceIn(0, st.desktopWidth - 1)
         val cy = y.coerceIn(0, st.desktopHeight - 1)
         updateDesktop { it.copy(pointerX = cx, pointerY = cy) }
-        val handle = displayHandle
-        if (handle != 0L) NativeDisplayBridge.nativeSendPointerMove(handle, cx, cy)
+        displayHandle.takeIf { it != 0L }?.let { NativeDisplayBridge.nativeSendPointerMove(it, cx, cy) }
     }
 
     fun sendPointerRelative(dx: Float, dy: Float) {
         val st = _desktopState.value
-        val nx = (st.pointerX + (dx * 1.4f).toInt()).coerceIn(0, st.desktopWidth - 1)
-        val ny = (st.pointerY + (dy * 1.4f).toInt()).coerceIn(0, st.desktopHeight - 1)
-        sendPointerAbsolute(nx, ny)
+        sendPointerAbsolute(
+            (st.pointerX + (dx * 1.4f).toInt()).coerceIn(0, st.desktopWidth - 1),
+            (st.pointerY + (dy * 1.4f).toInt()).coerceIn(0, st.desktopHeight - 1),
+        )
     }
 
     fun sendPointerButton(button: Int, pressed: Boolean) {
-        val handle = displayHandle
-        if (handle != 0L) NativeDisplayBridge.nativeSendPointerButton(handle, button, pressed)
+        displayHandle.takeIf { it != 0L }?.let { NativeDisplayBridge.nativeSendPointerButton(it, button, pressed) }
     }
 
-    fun sendPointerClick(button: Int) {
-        scope.launch(Dispatchers.IO) {
-            val handle = displayHandle
-            if (handle != 0L) {
-                NativeDisplayBridge.nativeSendPointerButton(handle, button, true)
-                Thread.sleep(25)
-                NativeDisplayBridge.nativeSendPointerButton(handle, button, false)
-            }
-        }
+    fun sendPointerClick(button: Int) = scope.launch(Dispatchers.IO) {
+        val h = displayHandle.takeIf { it != 0L } ?: return@launch
+        NativeDisplayBridge.nativeSendPointerButton(h, button, true)
+        Thread.sleep(25)
+        NativeDisplayBridge.nativeSendPointerButton(h, button, false)
     }
 
     fun sendX11KeySym(keysym: Int, pressed: Boolean) {
-        val handle = displayHandle
-        if (handle != 0L) NativeDisplayBridge.nativeSendKeyEvent(handle, keysym, pressed, true)
+        displayHandle.takeIf { it != 0L }?.let { NativeDisplayBridge.nativeSendKeyEvent(it, keysym, pressed, true) }
     }
 
-    fun tapX11KeySym(keysym: Int) {
-        scope.launch(Dispatchers.IO) {
-            val handle = displayHandle
-            if (handle != 0L) {
-                NativeDisplayBridge.nativeSendKeyEvent(handle, keysym, true, true)
-                Thread.sleep(20)
-                NativeDisplayBridge.nativeSendKeyEvent(handle, keysym, false, true)
-            }
+    fun tapX11KeySym(keysym: Int) = scope.launch(Dispatchers.IO) {
+        val h = displayHandle.takeIf { it != 0L } ?: return@launch
+        NativeDisplayBridge.nativeSendKeyEvent(h, keysym, true, true)
+        Thread.sleep(20)
+        NativeDisplayBridge.nativeSendKeyEvent(h, keysym, false, true)
+    }
+
+    fun tapX11Chord(modifierKeySym: Int, keySym: Int) = scope.launch(Dispatchers.IO) {
+        val h = displayHandle.takeIf { it != 0L } ?: return@launch
+        NativeDisplayBridge.nativeSendKeyEvent(h, modifierKeySym, true, true); Thread.sleep(20)
+        NativeDisplayBridge.nativeSendKeyEvent(h, keySym, true, true); Thread.sleep(25)
+        NativeDisplayBridge.nativeSendKeyEvent(h, keySym, false, true); Thread.sleep(20)
+        NativeDisplayBridge.nativeSendKeyEvent(h, modifierKeySym, false, true)
+    }
+
+    fun sendDesktopText(text: String) = scope.launch(Dispatchers.IO) {
+        val h = displayHandle.takeIf { it != 0L } ?: return@launch
+        for (cp in text.codePoints().toArray()) {
+            val sym = NativeDisplayBridge.codePointToX11KeySym(cp) ?: continue
+            NativeDisplayBridge.nativeSendKeyEvent(h, sym, true, true); Thread.sleep(10)
+            NativeDisplayBridge.nativeSendKeyEvent(h, sym, false, true); Thread.sleep(10)
         }
     }
 
-    fun tapX11Chord(modifierKeySym: Int, keySym: Int) {
-        scope.launch(Dispatchers.IO) {
-            val handle = displayHandle
-            if (handle != 0L) {
-                NativeDisplayBridge.nativeSendKeyEvent(handle, modifierKeySym, true, true)
-                Thread.sleep(20)
-                NativeDisplayBridge.nativeSendKeyEvent(handle, keySym, true, true)
-                Thread.sleep(25)
-                NativeDisplayBridge.nativeSendKeyEvent(handle, keySym, false, true)
-                Thread.sleep(20)
-                NativeDisplayBridge.nativeSendKeyEvent(handle, modifierKeySym, false, true)
-            }
-        }
-    }
-
-    fun sendDesktopText(text: String) {
-        scope.launch(Dispatchers.IO) {
-            val handle = displayHandle
-            if (handle == 0L) return@launch
-            for (cp in text.codePoints().toArray()) {
-                val sym = NativeDisplayBridge.codePointToX11KeySym(cp) ?: continue
-                NativeDisplayBridge.nativeSendKeyEvent(handle, sym, true, true)
-                Thread.sleep(10)
-                NativeDisplayBridge.nativeSendKeyEvent(handle, sym, false, true)
-                Thread.sleep(10)
-            }
-        }
+    private fun failDesktopBoot(err: UiText) = updateDesktop {
+        it.copy(x11Booting = false, desktopBootPhase = DesktopBootPhase.FAILED, desktopBootError = err, desktopStatus = err)
     }
 
     fun launchRealX11Desktop(instId: Int) {
-        scope.launch(Dispatchers.IO) {
-            val st = _desktopState.value
+        x11BootJob?.cancel()
+        x11BootJob = scope.launch(Dispatchers.IO) {
             updateDesktop {
                 it.copy(
+                    desktopInstanceId = instId,
                     x11Booting = true,
-                    desktopStatus = UiText.Res(R.string.desktop_status_x11_booting),
+                    desktopBootPhase = DesktopBootPhase.CONNECTING_DISPLAY,
+                    desktopBootError = null,
+                    desktopStatus = UiText.Res(R.string.desktop_boot_connecting_display),
                 )
             }
             try {
-                val ins = daemon.execCommand(instId, true, listOf("/bin/sh", "-c", GuestScripts.installX11DesktopScript()))
-                if (ins.exitCode != 0) {
+                // Stage 1: bounded handshake window for zero-copy presenter connection
+                var waitedMs = 0L
+                while (!_desktopState.value.desktopConnected && waitedMs < 2500L) {
+                    delay(100L)
+                    waitedMs += 100L
+                }
+
+                // Stage 2: fast environment check
+                updateDesktop {
+                    it.copy(
+                        desktopBootPhase = DesktopBootPhase.CHECKING_ENV,
+                        desktopStatus = UiText.Res(R.string.desktop_boot_checking_env),
+                    )
+                }
+                val check = daemon.execCommand(instId, false, listOf("/bin/sh", "-c", GuestScripts.checkX11DesktopInstalledScript()))
+
+                // Stage 3: first-time package setup (skipped on subsequent launches)
+                if (check.exitCode != 0) {
                     updateDesktop {
                         it.copy(
-                            x11Booting = false,
-                            desktopStatus = UiText.Res(
-                                R.string.desktop_status_x11_install_failed,
-                                ins.exitCode,
-                                (ins.stderr + ins.stdout).take(140),
-                            ),
+                            desktopBootPhase = DesktopBootPhase.INSTALLING_DESKTOP,
+                            desktopStatus = UiText.Res(R.string.desktop_boot_installing),
                         )
                     }
-                    return@launch
+                    val ins = daemon.execCommand(instId, true, listOf("/bin/sh", "-c", GuestScripts.installX11DesktopScript()))
+                    if (ins.exitCode != 0) {
+                        failDesktopBoot(UiText.Res(R.string.desktop_status_x11_install_failed, ins.exitCode, (ins.stderr + ins.stdout).trim().take(140)))
+                        return@launch
+                    }
+                }
+
+                // Stage 4: start calm matte-graphite openbox + xterm workspace
+                updateDesktop {
+                    it.copy(
+                        desktopBootPhase = DesktopBootPhase.STARTING_DESKTOP,
+                        desktopStatus = UiText.Res(R.string.desktop_boot_starting),
+                    )
                 }
                 val res = daemon.execCommand(instId, false, listOf("/bin/sh", "-c", GuestScripts.startX11DesktopScript()))
-                updateDesktop {
-                    it.copy(
-                        x11Booting = false,
-                        desktopStatus = if (res.stdout.contains("X11_DESKTOP_LAUNCHED")) {
-                            UiText.Res(
-                                R.string.desktop_status_live,
-                                st.desktopWidth,
-                                st.desktopHeight,
-                                it.displayRefreshHz,
-                                it.gpuTrackLabel,
-                            )
-                        } else {
-                            UiText.Res(R.string.desktop_status_x11_output, (res.stdout + res.stderr).take(120))
-                        },
-                    )
-                }
-            } catch (e: Exception) {
-                updateDesktop {
-                    it.copy(x11Booting = false, desktopStatus = UiText.Res(R.string.desktop_status_x11_error, e.message.orEmpty()))
-                }
-            }
-        }
-    }
-
-    fun launch3dGpuDemo(instId: Int) {
-        scope.launch(Dispatchers.IO) {
-            updateDesktop { it.copy(x11Booting = true, desktopStatus = UiText.Res(R.string.desktop_status_gpu_demo_boot)) }
-            try {
-                val ins = daemon.execCommand(instId, true, listOf("/bin/sh", "-c", GuestScripts.install3dGpuDemoScript()))
-                if (ins.exitCode != 0) {
+                if (res.exitCode == 0 && res.stdout.contains("X11_DESKTOP_LAUNCHED")) {
+                    bootedDesktopInstances.add(instId)
                     updateDesktop {
                         it.copy(
                             x11Booting = false,
-                            desktopStatus = UiText.Res(
-                                R.string.desktop_status_gpu_demo_install_failed,
-                                ins.exitCode,
-                                (ins.stderr + ins.stdout).take(120),
-                            ),
+                            desktopBootPhase = DesktopBootPhase.READY,
+                            desktopBootError = null,
+                            desktopStatus = UiText.Res(R.string.desktop_status_live, it.desktopWidth, it.desktopHeight, it.displayRefreshHz, it.gpuTrackLabel),
                         )
                     }
-                    return@launch
+                    maybeAutoEnterFullscreen()
+                } else {
+                    failDesktopBoot(UiText.Res(R.string.desktop_status_x11_output, (res.stdout + res.stderr).trim().take(140)))
                 }
-                val res = daemon.execCommand(instId, false, listOf("/bin/sh", "-c", GuestScripts.run3dGpuDemoScript()))
-                val glLine = res.stdout.lines().firstOrNull { it.startsWith("GLINFO=") }
-                    ?.removePrefix("GLINFO=")
-                    ?.trim()
-                    ?.take(140)
-                    ?: (res.stdout + res.stderr).take(120)
-                updateDesktop { it.copy(x11Booting = false, desktopStatus = UiText.Res(R.string.desktop_status_gpu_demo_result, glLine)) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                updateDesktop {
-                    it.copy(x11Booting = false, desktopStatus = UiText.Res(R.string.desktop_status_gpu_demo_error, e.message.orEmpty()))
-                }
+                failDesktopBoot(UiText.Res(R.string.desktop_status_x11_error, e.message.orEmpty()))
             }
         }
     }
 
-    fun toggleExternalMonitor(activityContext: Context, displayId: Int) {
-        val instId = _desktopState.value.desktopInstanceId
-            ?: liveStatusesProvider().values.firstOrNull { !it.isOci && it.state == "Running" }?.id
-            ?: return
-        if (_desktopState.value.activeExternalDisplayId == displayId) {
-            val extSurf = activeExternalSurface
-            activeExternalSurface = null
-            externalDisplayMgr.dismiss()
-            if (extSurf != null) detachDesktopSurface(expectedSurface = extSurf)
-            updateDesktop { it.copy(activeExternalDisplayId = null, touchpadMode = false) }
-        } else {
-            val ok = externalDisplayMgr.showOnDisplay(
-                activityContext = activityContext,
-                displayId = displayId,
-                onSurfaceReady = { surface, w, h ->
-                    activeExternalSurface = surface
-                    attachDesktopSurface(instId, surface, w, h, w, h, displayId = displayId)
-                },
-                onSurfaceSizeChanged = { w, h -> updateDesktopSurfaceSize(w, h) },
-                onSurfaceDestroyed = {
-                    val s = activeExternalSurface
-                    activeExternalSurface = null
-                    detachDesktopSurface(expectedSurface = s)
-                },
-            )
-            if (ok) {
+    fun launch3dGpuDemo(instId: Int) = scope.launch(Dispatchers.IO) {
+        updateDesktop { it.copy(x11Booting = true, desktopStatus = UiText.Res(R.string.desktop_status_gpu_demo_boot)) }
+        try {
+            val ins = daemon.execCommand(instId, true, listOf("/bin/sh", "-c", GuestScripts.install3dGpuDemoScript()))
+            if (ins.exitCode != 0) {
                 updateDesktop {
-                    it.copy(
-                        activeExternalDisplayId = displayId,
-                        desktopFullscreen = false,
-                        touchpadMode = true,
-                        desktopStatus = UiText.Res(R.string.desktop_status_ext_projecting, displayId),
-                    )
+                    it.copy(x11Booting = false, desktopStatus = UiText.Res(R.string.desktop_status_gpu_demo_install_failed, ins.exitCode, (ins.stderr + ins.stdout).take(120)))
                 }
+                return@launch
             }
+            val res = daemon.execCommand(instId, false, listOf("/bin/sh", "-c", GuestScripts.run3dGpuDemoScript()))
+            val glLine = res.stdout.lines().firstOrNull { it.startsWith("GLINFO=") }?.removePrefix("GLINFO=")?.trim()?.take(140)
+                ?: (res.stdout + res.stderr).take(120)
+            updateDesktop { it.copy(x11Booting = false, desktopStatus = UiText.Res(R.string.desktop_status_gpu_demo_result, glLine)) }
+        } catch (e: Exception) {
+            updateDesktop { it.copy(x11Booting = false, desktopStatus = UiText.Res(R.string.desktop_status_gpu_demo_error, e.message.orEmpty())) }
         }
     }
 
-    /* ==================== Low-Latency AAudio Bridge ==================== */
-
-    fun ensureAudioBridgeForInstance(instId: Int): String {
-        audioHandles[instId]?.let { return it.second }
-        return startAudioBridgeForInstance(instId)
-    }
-
-    fun startAudioBridgeForInstance(instId: Int): String {
-        stopAudioBridgeForInstance(instId)
-        val sockPath = vault.audioSocketPath(instId)
-        val token = TokenDeriver.deriveAudioToken(tokenManager.getOrCreateToken(), instId)
-        val handle = NativeAudioBridge.nativeStartServer(sockPath, token)
-        if (handle != 0L) {
-            audioHandles[instId] = handle to token
-        }
-        return token
-    }
-
-    fun stopAudioBridgeForInstance(instId: Int) {
-        audioHandles.remove(instId)?.let { (handle, _) ->
-            NativeAudioBridge.nativeStopServer(handle)
-        }
-    }
-
-    fun stopAllAudioBridges() {
-        audioHandles.keys.toList().forEach { runCatching { stopAudioBridgeForInstance(it) } }
-    }
-
-    fun stopWatchingExternalDisplays() {
-        runCatching { externalDisplayMgr.stopWatching() }
-    }
-
-    fun clearActiveSurfaceRef() {
-        activeSurface = null
-    }
-
-    fun testContainerAudio(instId: Int) {
-        scope.launch(Dispatchers.IO) {
-            try {
-                daemon.execCommand(instId, false, listOf("/bin/sh", "-c", GuestScripts.audioSmokeTestScript()))
-                Thread.sleep(250)
-                val played = audioHandles[instId]?.first?.let { NativeAudioBridge.nativeBytesPlayed(it) } ?: 0L
-                updateDesktop {
-                    it.copy(
-                        audioBytesPlayed = played,
-                        desktopStatus = UiText.Res(R.string.desktop_status_audio_ok, played),
-                    )
-                }
-            } catch (e: Exception) {
-                updateDesktop { it.copy(desktopStatus = UiText.Res(R.string.desktop_status_audio_error, e.message.orEmpty())) }
-            }
-        }
-    }
+    fun toggleExternalMonitor(activityContext: Context, displayId: Int) = audioExternalBridge.toggleExternalMonitor(activityContext, displayId)
+    fun ensureAudioBridgeForInstance(instId: Int): String = audioExternalBridge.ensureAudioBridgeForInstance(instId)
+    fun startAudioBridgeForInstance(instId: Int): String = audioExternalBridge.startAudioBridgeForInstance(instId)
+    fun stopAudioBridgeForInstance(instId: Int) { bootedDesktopInstances.remove(instId); audioExternalBridge.stopAudioBridgeForInstance(instId) }
+    fun stopAllAudioBridges() { bootedDesktopInstances.clear(); audioExternalBridge.stopAllAudioBridges() }
+    fun stopWatchingExternalDisplays() = audioExternalBridge.stopWatchingExternalDisplays()
+    fun clearActiveSurfaceRef() { activeSurface = null }
+    fun testContainerAudio(instId: Int) = audioExternalBridge.testContainerAudio(instId)
 }

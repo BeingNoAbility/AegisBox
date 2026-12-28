@@ -37,6 +37,8 @@ import com.aegisbox.app.ui.oci.OciContainerCard
 import com.aegisbox.app.ui.settings.SettingsTab
 import com.aegisbox.app.ui.theme.AegisBoxTheme
 import com.aegisbox.app.ui.theme.AegisThemeMode
+import com.aegisbox.app.ui.workspace.DesktopFpsOverlayPill
+import com.aegisbox.app.ui.workspace.DesktopPreWarmOverlay
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -461,5 +463,61 @@ class AegisNarrowScreenLayoutUiTest {
         rule.onNodeWithTag("aegis_bottom_nav").assertIsDisplayed()
         assertEquals("Exiting fullscreen must not dispose content slot", 0, disposeCount)
         assertTrue("Remembered state token must stay identical after cycle", observedTokens.all { it === initialToken })
+    }
+
+    @Test
+    fun desktopPreWarmCardAndDefaultHiddenFpsPillBehaveDeterministically() {
+        val stateHolder = mutableStateOf(
+            DesktopUiState(
+                desktopInstanceId = 1,
+                desktopBootPhase = DesktopBootPhase.INSTALLING_DESKTOP,
+                desktopConnected = true,
+                desktopFps = 60,
+                desktopWidth = 1280,
+                desktopHeight = 720,
+            ),
+        )
+        var retryClicks = 0
+
+        setNarrowContent {
+            val ds = stateHolder.value
+            val showPreWarm = ds.desktopBootPhase != DesktopBootPhase.IDLE && ds.desktopBootPhase != DesktopBootPhase.READY
+            Box(Modifier.fillMaxSize()) {
+                DesktopPreWarmOverlay(visible = showPreWarm, desktop = ds, onRetry = { retryClicks++ })
+                DesktopFpsOverlayPill(desktop = ds)
+            }
+        }
+
+        // FPS pill defaults OFF; Pre-Warm card shows installing headline + 15-30s hint
+        rule.onNodeWithTag("desktop_fps_pill").assertDoesNotExist()
+        rule.onNodeWithTag("desktop_prewarm_card").assertIsDisplayed()
+        rule.onNodeWithText("Preparing desktop components…").assertIsDisplayed()
+        rule.onNodeWithText("First-time setup takes about 15–30 seconds. Future launches will be instant.").assertIsDisplayed()
+
+        // Transition to FAILED -> Retry button appears and invokes callback
+        rule.runOnIdle {
+            stateHolder.value = stateHolder.value.copy(
+                desktopBootPhase = DesktopBootPhase.FAILED,
+                desktopBootError = UiText.Dynamic("X11 socket timeout"),
+            )
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("Unable to start desktop").assertIsDisplayed()
+        rule.onNodeWithText("X11 socket timeout").assertIsDisplayed()
+        rule.onNodeWithTag("desktop_boot_retry_btn").assertIsDisplayed().performClick()
+        assertEquals(1, retryClicks)
+
+        // Transition to READY + toggle FPS ON -> Pre-Warm card disappears, FPS pill renders
+        rule.runOnIdle {
+            stateHolder.value = stateHolder.value.copy(
+                desktopBootPhase = DesktopBootPhase.READY,
+                desktopBootError = null,
+                showFpsOverlay = true,
+            )
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("desktop_prewarm_card").assertDoesNotExist()
+        rule.onNodeWithTag("desktop_fps_pill").assertIsDisplayed()
+        rule.onNodeWithText("60 fps · 1280×720").assertIsDisplayed()
     }
 }

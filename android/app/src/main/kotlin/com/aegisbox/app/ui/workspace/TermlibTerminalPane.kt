@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Typeface
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -62,27 +64,28 @@ import org.connectbot.terminal.Terminal
 import org.connectbot.terminal.TerminalEmulator
 import org.connectbot.terminal.TerminalEmulatorFactory
 
-private val AEGIS_ANSI_16_PALETTE = intArrayOf(
-    0xFF0B0F14.toInt(), // 0 Black
-    0xFFF87171.toInt(), // 1 Red
-    0xFF34D399.toInt(), // 2 Green (Emerald)
-    0xFFFBBF24.toInt(), // 3 Yellow (Amber)
-    0xFF60A5FA.toInt(), // 4 Blue
-    0xFFC084FC.toInt(), // 5 Magenta
-    0xFF22D3EE.toInt(), // 6 Cyan
-    0xFFCBD5E1.toInt(), // 7 White
-    0xFF475569.toInt(), // 8 Bright Black
-    0xFFFCA5A5.toInt(), // 9 Bright Red
-    0xFF6EE7B7.toInt(), // 10 Bright Green
-    0xFFFDE68A.toInt(), // 11 Bright Yellow
-    0xFF93C5FD.toInt(), // 12 Bright Blue
-    0xFFD8B4FE.toInt(), // 13 Bright Magenta
-    0xFF67E8F9.toInt(), // 14 Bright Cyan
-    0xFFF8FAFC.toInt(), // 15 Bright White
+/** Calm low-glare studio precision ANSI-16 palette calibrated for `#101215` matte graphite canvas. */
+internal val AEGIS_ANSI_16_PALETTE = intArrayOf(
+    0xFF1B1F26.toInt(), // 0 Black
+    0xFFC96862.toInt(), // 1 Red
+    0xFF63A683.toInt(), // 2 Green
+    0xFFC89B52.toInt(), // 3 Yellow
+    0xFF6F95C4.toInt(), // 4 Blue
+    0xFF9E82B8.toInt(), // 5 Magenta
+    0xFF629EA4.toInt(), // 6 Cyan
+    0xFFCFD5DE.toInt(), // 7 White
+    0xFF5C6573.toInt(), // 8 Bright Black
+    0xFFDC7D76.toInt(), // 9 Bright Red
+    0xFF78BE98.toInt(), // 10 Bright Green
+    0xFFDAAE66.toInt(), // 11 Bright Yellow
+    0xFF86ACE0.toInt(), // 12 Bright Blue
+    0xFFB69BD0.toInt(), // 13 Bright Magenta
+    0xFF79B6BC.toInt(), // 14 Bright Cyan
+    0xFFF2F4F7.toInt(), // 15 Bright White
 )
 
-private const val DEFAULT_FG_ARGB = 0xFFE2E8F0.toInt()
-private const val DEFAULT_BG_ARGB = 0xFF070B10.toInt()
+internal const val STUDIO_TERM_FG_ARGB = 0xFFE5E7EB.toInt()
+internal const val STUDIO_TERM_BG_ARGB = 0xFF101215.toInt()
 private const val MIN_TERM_FONT_SP = 10
 private const val MAX_TERM_FONT_SP = 22
 
@@ -112,7 +115,7 @@ internal fun TermlibTerminalPane(
         val runningIds = state.liveStatuses.values.filter { it.state == "Running" }.map { it.id }
         (runningIds + openSessions).distinct().sorted().map { id ->
             val name = linuxNames[id] ?: ociNames[id] ?: state.liveStatuses[id]?.name ?: "#$id"
-            Triple(id, name, openSessions.contains(id))
+            id to name
         }
     }
 
@@ -145,7 +148,7 @@ internal fun TermlibTerminalPane(
                     boldAsBright = true,
                     maxScrollbackLines = 4000,
                 ).also { emu ->
-                    emu.applyColorScheme(AEGIS_ANSI_16_PALETTE, DEFAULT_FG_ARGB, DEFAULT_BG_ARGB)
+                    emu.applyColorScheme(AEGIS_ANSI_16_PALETTE, STUDIO_TERM_FG_ARGB, STUDIO_TERM_BG_ARGB)
                 }
             }
         }
@@ -155,9 +158,7 @@ internal fun TermlibTerminalPane(
     var jvmFallbackText by remember(activeId) { mutableStateOf("") }
 
     DisposableEffect(emulator) {
-        onDispose {
-            runCatching { emulator?.close() }
-        }
+        onDispose { runCatching { emulator?.close() } }
     }
 
     LaunchedEffect(activeId, emulator) {
@@ -194,7 +195,7 @@ internal fun TermlibTerminalPane(
     }
 
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        // Multi-session tabs & compact terminal controls
+        // Multi-session tabs & monochrome terminal controls (primary reserved for active session only)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -215,16 +216,31 @@ internal fun TermlibTerminalPane(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    sessionTargets.forEach { (id, label, isOpen) ->
+                    sessionTargets.forEach { (id, label) ->
+                        val selected = activeId == id
                         FilterChip(
                             modifier = Modifier.testTag("pty_tab_$id"),
-                            selected = activeId == id,
+                            selected = selected,
                             onClick = { vm.attachTerminal(id, lastCols, lastRows) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = cs.surfaceContainerLow,
+                                labelColor = cs.onSurface,
+                                iconColor = cs.onSurfaceVariant,
+                                selectedContainerColor = cs.primary,
+                                selectedLabelColor = cs.onPrimary,
+                                selectedLeadingIconColor = cs.onPrimary,
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = cs.outlineVariant,
+                                selectedBorderColor = cs.primary,
+                                borderWidth = 0.75.dp,
+                            ),
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Rounded.Terminal,
                                     contentDescription = null,
-                                    tint = if (isOpen) semantic.statusRunning else cs.onSurfaceVariant,
                                     modifier = Modifier.size(14.dp),
                                 )
                             },
@@ -243,11 +259,15 @@ internal fun TermlibTerminalPane(
             OutlinedButton(
                 onClick = { fontSizeSp = (fontSizeSp - 1).coerceAtLeast(MIN_TERM_FONT_SP) },
                 enabled = fontSizeSp > MIN_TERM_FONT_SP,
+                border = BorderStroke(0.75.dp, cs.outlineVariant),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
                 contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp),
             ) { Text("A-", fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
             OutlinedButton(
                 onClick = { fontSizeSp = (fontSizeSp + 1).coerceAtMost(MAX_TERM_FONT_SP) },
                 enabled = fontSizeSp < MAX_TERM_FONT_SP,
+                border = BorderStroke(0.75.dp, cs.outlineVariant),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
                 contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp),
             ) { Text("A+", fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
             IconButton(
@@ -261,7 +281,7 @@ internal fun TermlibTerminalPane(
                 Icon(
                     Icons.Rounded.Keyboard,
                     contentDescription = stringResource(R.string.workspace_keyboard),
-                    tint = if (showSoftKeyboard) cs.primary else cs.onSurfaceVariant,
+                    tint = if (showSoftKeyboard) cs.onSurface else cs.onSurfaceVariant,
                     modifier = Modifier.size(18.dp),
                 )
             }
@@ -273,7 +293,7 @@ internal fun TermlibTerminalPane(
                     Icon(Icons.Rounded.Refresh, stringResource(R.string.action_reconnect), tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
                 }
                 IconButton(onClick = { vm.closePty(activeId) }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Rounded.Close, stringResource(R.string.workspace_close_session), tint = cs.error, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.Close, stringResource(R.string.workspace_close_session), tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -283,8 +303,8 @@ internal fun TermlibTerminalPane(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .background(semantic.terminalCanvas, RoundedCornerShape(10.dp))
-                .border(1.dp, cs.outlineVariant, RoundedCornerShape(10.dp))
+                .background(semantic.terminalCanvas, RoundedCornerShape(12.dp))
+                .border(0.75.dp, semantic.terminalBorder, RoundedCornerShape(12.dp))
                 .padding(4.dp),
         ) {
             when {
@@ -292,7 +312,7 @@ internal fun TermlibTerminalPane(
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
                             text = stringResource(R.string.workspace_no_sessions),
-                            color = cs.onSurfaceVariant,
+                            color = semantic.terminalInk.copy(alpha = 0.60f),
                             fontFamily = FontFamily.Monospace,
                             fontSize = 12.sp,
                         )
@@ -347,7 +367,7 @@ internal fun TermlibTerminalPane(
             }
         }
 
-        // Mobile extra-keys bar with sticky CTRL & ALT
+        // Mobile extra-keys bar: strictly monochrome neutral except sticky CTRL / ALT in primary
         val attached = activeId != null
         Row(
             modifier = Modifier
@@ -382,19 +402,18 @@ private fun ExtraKeyChip(
     OutlinedButton(
         onClick = onClick,
         enabled = enabled,
+        border = BorderStroke(0.75.dp, if (active) cs.primary else cs.outlineVariant),
         contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
-        colors = if (active) {
-            ButtonDefaults.outlinedButtonColors(containerColor = cs.primaryContainer)
-        } else {
-            ButtonDefaults.outlinedButtonColors()
-        },
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = if (active) cs.primary else cs.surfaceContainerLow,
+            contentColor = if (active) cs.onPrimary else cs.onSurface,
+        ),
     ) {
         Text(
             text = label,
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
             fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-            color = if (active) cs.onPrimaryContainer else cs.onSurface,
         )
     }
 }

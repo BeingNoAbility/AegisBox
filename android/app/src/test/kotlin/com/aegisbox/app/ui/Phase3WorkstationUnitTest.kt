@@ -12,12 +12,18 @@ import com.aegisbox.app.core.ProgressEvent
 import com.aegisbox.app.core.PtyHandle
 import com.aegisbox.app.core.VaultStore
 import com.aegisbox.app.ui.oci.isValidOciVolumeName
+import com.aegisbox.app.ui.workspace.AEGIS_ANSI_16_PALETTE
 import com.aegisbox.app.ui.workspace.DesktopResolution
 import com.aegisbox.app.ui.workspace.DesktopResolutionPolicy
 import com.aegisbox.app.ui.workspace.DesktopResolutionPreset
+import com.aegisbox.app.ui.workspace.STUDIO_TERM_BG_ARGB
+import com.aegisbox.app.ui.workspace.STUDIO_TERM_FG_ARGB
 import com.aegisbox.app.ui.workspace.TerminalExtraKey
 import com.aegisbox.app.ui.workspace.TerminalKeyEncoder
 import com.aegisbox.app.ui.workspace.TerminalModifierState
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -425,6 +431,75 @@ class Phase3WorkstationUnitTest {
         assertFalse(isValidOciVolumeName("bad/slash"))
         assertFalse(isValidOciVolumeName("has space"))
         assertFalse(isValidOciVolumeName("a".repeat(65)))
+    }
+
+    /* ==================== Phase U3 Desktop Pre-Warm & Studio ANSI-16 Tests ==================== */
+
+    @Test
+    fun desktopBootPhaseProgressIsStrictlyMonotonicAndFpsOverlayDefaultsOff() {
+        val ordered = listOf(
+            DesktopBootPhase.IDLE,
+            DesktopBootPhase.CONNECTING_DISPLAY,
+            DesktopBootPhase.CHECKING_ENV,
+            DesktopBootPhase.INSTALLING_DESKTOP,
+            DesktopBootPhase.STARTING_DESKTOP,
+            DesktopBootPhase.READY,
+        )
+        assertEquals(0f, DesktopBootPhase.IDLE.progress, 0.0001f)
+        assertEquals(1f, DesktopBootPhase.READY.progress, 0.0001f)
+        assertEquals(0f, DesktopBootPhase.FAILED.progress, 0.0001f)
+        for (i in 0 until ordered.lastIndex) {
+            assertTrue(
+                "Expected ${ordered[i]} (${ordered[i].progress}) < ${ordered[i + 1]} (${ordered[i + 1].progress})",
+                ordered[i].progress < ordered[i + 1].progress,
+            )
+        }
+
+        val defaults = DesktopUiState()
+        assertFalse("FPS overlay pill must default OFF in Calm Precision", defaults.showFpsOverlay)
+        assertEquals(DesktopBootPhase.IDLE, defaults.desktopBootPhase)
+        assertNull(defaults.desktopBootError)
+    }
+
+    @Test
+    fun studioAnsi16PaletteMaintainsCleanContrastOnMatteCanvas() {
+        fun linearize(byteVal: Int): Double {
+            val c = byteVal / 255.0
+            return if (c <= 0.03928) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
+        }
+        fun luminance(argb: Int): Double {
+            val r = (argb ushr 16) and 0xFF
+            val g = (argb ushr 8) and 0xFF
+            val b = argb and 0xFF
+            return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+        }
+        fun contrast(fg: Int, bg: Int): Double {
+            val l1 = luminance(fg)
+            val l2 = luminance(bg)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+        }
+
+        assertEquals(16, AEGIS_ANSI_16_PALETTE.size)
+        assertEquals(0xFF101215.toInt(), STUDIO_TERM_BG_ARGB)
+        assertEquals(0xFFE5E7EB.toInt(), STUDIO_TERM_FG_ARGB)
+
+        val fgRatio = contrast(STUDIO_TERM_FG_ARGB, STUDIO_TERM_BG_ARGB)
+        assertTrue("Default terminal fg contrast %.2f:1 must be >= 14.0:1".format(fgRatio), fgRatio >= 14.0)
+
+        // Normal colors 1..7 and Bright colors 9..15 must clear WCAG 2.1 AA (>= 4.5:1) on #101215
+        for (idx in (1..7) + (9..15)) {
+            val ratio = contrast(AEGIS_ANSI_16_PALETTE[idx], STUDIO_TERM_BG_ARGB)
+            assertTrue(
+                "Studio ANSI[$idx] (#%06X) contrast %.2f:1 failed >= 4.5:1 on #101215".format(
+                    AEGIS_ANSI_16_PALETTE[idx] and 0xFFFFFF,
+                    ratio,
+                ),
+                ratio >= 4.5,
+            )
+        }
+        // Bright Black (index 8, comments/dimmed UI) must maintain >= 3.0:1 readability
+        val dimRatio = contrast(AEGIS_ANSI_16_PALETTE[8], STUDIO_TERM_BG_ARGB)
+        assertTrue("Studio ANSI[8] contrast %.2f:1 must be >= 3.0:1".format(dimRatio), dimRatio >= 3.0)
     }
 
     private class FakePtyHandle(

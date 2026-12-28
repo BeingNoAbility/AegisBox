@@ -13,6 +13,17 @@ import com.aegisbox.app.core.RegistryCredSummary
 import com.aegisbox.app.ui.theme.AegisThemeMode
 import org.json.JSONObject
 
+/** Deterministic 4-stage graphical desktop pre-warm lifecycle. */
+enum class DesktopBootPhase(val progress: Float) {
+    IDLE(0f),
+    CONNECTING_DISPLAY(0.20f),
+    CHECKING_ENV(0.35f),
+    INSTALLING_DESKTOP(0.60f),
+    STARTING_DESKTOP(0.85f),
+    READY(1.0f),
+    FAILED(0f),
+}
+
 /**
  * Isolated high-frequency desktop/presenter telemetry state so 60/120Hz FPS & pointer
  * updates never force unrelated tabs/cards to recompose.
@@ -23,13 +34,15 @@ data class DesktopUiState(
     val desktopHeight: Int = 720,
     val desktopConnected: Boolean = false,
     val desktopFullscreen: Boolean = false,
-    val showFpsOverlay: Boolean = true,
+    val showFpsOverlay: Boolean = false,
     val resolutionPreset: String = "auto", // "auto", "720p", "900p", "1080p"
     val gpuTrackLabel: UiText = UiText.Res(R.string.desktop_gpu_standby),
     val gpuName: String = "",
     val desktopFps: Int = 0,
     val desktopTotalFrames: Int = 0,
     val desktopStatus: UiText = UiText.Res(R.string.desktop_status_idle),
+    val desktopBootPhase: DesktopBootPhase = DesktopBootPhase.IDLE,
+    val desktopBootError: UiText? = null,
     val touchpadMode: Boolean = false,
     val pointerX: Int = 640,
     val pointerY: Int = 360,

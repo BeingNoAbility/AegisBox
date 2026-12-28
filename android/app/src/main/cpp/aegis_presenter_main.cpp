@@ -27,6 +27,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -42,31 +43,45 @@ static void on_signal(int) {
     g_stop.store(true, std::memory_order_relaxed);
 }
 
-/* Crisp animated Vulkan/AHB standby pattern while waiting for headless Xlorie */
+/* Calm matte obsidian graphite (#111315) standby canvas with minimal breathing monochrome ring */
 static void render_standby_pattern(uint8_t *rgba, uint32_t w, uint32_t h, uint32_t seq, bool vk_ok) {
-    uint32_t bar_x = (seq * 7u) % (w > 64 ? w - 64 : 1);
-    for (uint32_t y = 0; y < h; y++) {
+    (void)vk_ok;
+    const uint8_t bg_bytes[4] = {0x11, 0x13, 0x15, 0xFF};
+    uint32_t bg_px = 0;
+    memcpy(&bg_px, bg_bytes, sizeof(bg_px));
+    uint32_t *pixels = reinterpret_cast<uint32_t *>(rgba);
+    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+    for (size_t i = 0; i < total; i++) {
+        pixels[i] = bg_px;
+    }
+    if (w < 48 || h < 48) return;
+
+    const double phase = 0.5 - 0.5 * std::cos(static_cast<double>(seq) * 0.055);
+    const double ring_r = 38.0 + phase * (74.0 - 38.0);   /* #26 -> #4A */
+    const double ring_g = 43.0 + phase * (85.0 - 43.0);   /* #2B -> #55 */
+    const double ring_b = 50.0 + phase * (100.0 - 50.0);  /* #32 -> #64 */
+
+    const double cx = (static_cast<double>(w) - 1.0) * 0.5;
+    const double cy = (static_cast<double>(h) - 1.0) * 0.5;
+    constexpr double kRadius = 18.0;
+    constexpr int kBound = 22;
+
+    const uint32_t x0 = (w / 2u > static_cast<uint32_t>(kBound)) ? (w / 2u - kBound) : 0u;
+    const uint32_t y0 = (h / 2u > static_cast<uint32_t>(kBound)) ? (h / 2u - kBound) : 0u;
+    const uint32_t x1 = (w / 2u + kBound < w) ? (w / 2u + kBound) : (w - 1u);
+    const uint32_t y1 = (h / 2u + kBound < h) ? (h / 2u + kBound) : (h - 1u);
+
+    for (uint32_t y = y0; y <= y1; y++) {
         uint8_t *row = rgba + static_cast<size_t>(y) * w * 4u;
-        uint8_t bg_r = static_cast<uint8_t>(11 + (y * 14) / (h ? h : 1));
-        uint8_t bg_g = static_cast<uint8_t>(18 + (y * 26) / (h ? h : 1));
-        uint8_t bg_b = static_cast<uint8_t>(28 + (y * 42) / (h ? h : 1));
-        bool grid_y = (y % 48 == 0);
-        for (uint32_t x = 0; x < w; x++) {
-            uint8_t r = bg_r, g = bg_g, b = bg_b;
-            if (grid_y || (x % 48 == 0)) {
-                r += 10; g += 18; b += 24;
-            }
-            if (y >= h / 2 - 28 && y <= h / 2 + 28 && x >= bar_x && x < bar_x + 64) {
-                r = vk_ok ? 16 : 245;
-                g = vk_ok ? 185 : 158;
-                b = vk_ok ? 129 : 11;
-            }
-            if (y < 6 || y >= h - 6 || x < 6 || x >= w - 6) {
-                r = 56; g = 189; b = 248;
-            }
-            row[x * 4 + 0] = r;
-            row[x * 4 + 1] = g;
-            row[x * 4 + 2] = b;
+        const double dy = static_cast<double>(y) - cy;
+        for (uint32_t x = x0; x <= x1; x++) {
+            const double dx = static_cast<double>(x) - cx;
+            const double edge = std::fabs(std::sqrt(dx * dx + dy * dy) - kRadius);
+            if (edge >= 1.5) continue;
+            const double alpha = (edge <= 0.5) ? 1.0 : (1.5 - edge);
+            row[x * 4 + 0] = static_cast<uint8_t>(17.0 + alpha * (ring_r - 17.0) + 0.5);
+            row[x * 4 + 1] = static_cast<uint8_t>(19.0 + alpha * (ring_g - 19.0) + 0.5);
+            row[x * 4 + 2] = static_cast<uint8_t>(21.0 + alpha * (ring_b - 21.0) + 0.5);
             row[x * 4 + 3] = 0xFF;
         }
     }

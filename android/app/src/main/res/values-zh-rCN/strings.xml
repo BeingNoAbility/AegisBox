@@ -18,6 +18,7 @@
     <string name="status_working">处理中…</string>
     <string name="action_connect">连接</string>
     <string name="action_reconnect">重新连接</string>
+    <string name="action_retry">重试</string>
     <string name="action_refresh">刷新</string>
     <string name="action_cancel">取消</string>
     <string name="action_confirm">确认</string>
@@ -569,6 +570,12 @@
     <string name="desktop_status_ext_projecting">正在投屏至外接显示器 #%1$d（手机屏幕已切换为触控板）</string>
     <string name="desktop_status_audio_ok">音频桥接正常（已传输 %1$d 字节）</string>
     <string name="desktop_status_audio_error">音频测试失败：%1$s</string>
+    <string name="desktop_boot_connecting_display">正在连接显示通道…</string>
+    <string name="desktop_boot_checking_env">正在检测桌面环境…</string>
+    <string name="desktop_boot_installing">首次准备桌面组件…</string>
+    <string name="desktop_boot_installing_hint">首次初始化约需 15–30 秒，后续启动将瞬时完成。</string>
+    <string name="desktop_boot_starting">正在启动图形桌面…</string>
+    <string name="desktop_boot_failed">桌面启动未完成</string>
 
     <!-- Foreground Service Notifications -->
     <string name="notif_channel_name">AegisBox 后台服务</string>
