@@ -30,6 +30,8 @@ fn main_impl() -> i32 {
     use std::process::{Command, Stdio};
 
     let args: Vec<String> = env::args().collect();
+    let pkg_name = parse_arg(&args, "--pkg").unwrap_or_else(|| "io.github.beingnoability.aegisbox.github.debug".into());
+    let app_data_dir = format!("/data/user/0/{pkg_name}");
     let aegisd_bin = parse_arg(&args, "--aegisd").unwrap_or_else(|| "/data/local/tmp/libaegisd.so".into());
     let helper_dir = parse_arg(&args, "--helper-dir").unwrap_or_else(|| "/data/local/tmp".into());
     let tar_path = parse_arg(&args, "--tar").unwrap_or_else(|| "/data/local/tmp/alpine.tar.gz".into());
@@ -61,7 +63,7 @@ fn main_impl() -> i32 {
             "--app-uid",
             &my_uid.to_string(),
             "--pkg",
-            "com.aegisbox.app",
+            &pkg_name,
             "--ctrl-sock",
             &sock_path,
             "--dns-port",
@@ -100,7 +102,8 @@ fn main_impl() -> i32 {
         other => panic!("probe failed: {other:?}"),
     };
     println!(
-        "=== TARGET PROBE: kernel={} page={}B tier={:?} landlock_abi={} selinux_enforcing={} label={} suite={:?} ===",
+        "=== TARGET PROBE: pkg={} kernel={} page={}B tier={:?} landlock_abi={} selinux_enforcing={} label={} suite={:?} ===",
+        pkg_name,
         probe.kernel_release,
         probe.page_size,
         probe.security_tier,
@@ -110,7 +113,9 @@ fn main_impl() -> i32 {
         suite,
     );
 
-    let vault_img_dir = "/data/user/0/com.aegisbox.app/files/vault/instances/rt".to_string();
+    let vault_img_dir = format!("{app_data_dir}/files/vault/instances/rt");
+    let oci_cache_dir = format!("{app_data_dir}/files/vault/oci_cache/blobs/sha256");
+    let oci_vol_dir = format!("{app_data_dir}/files/vault/volumes");
     let _ = fs::remove_dir_all(&vault_img_dir);
     fs::create_dir_all(&vault_img_dir).expect("mkdir vault_img_dir");
     let img1 = format!("{vault_img_dir}/rootfs1.img");
@@ -120,6 +125,9 @@ fn main_impl() -> i32 {
         probe: probe.clone(),
         aegisd_pid,
         token: token.into(),
+        app_data_dir,
+        oci_cache_dir,
+        oci_vol_dir,
         work_dir: work_dir.clone(),
         vault_img_dir: vault_img_dir.clone(),
         img1: img1.clone(),

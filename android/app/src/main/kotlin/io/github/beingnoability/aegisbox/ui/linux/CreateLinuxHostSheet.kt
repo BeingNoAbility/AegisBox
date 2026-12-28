@@ -1,0 +1,212 @@
+package io.github.beingnoability.aegisbox.ui.linux
+
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.VaultManager
+import io.github.beingnoability.aegisbox.ui.UiMessageMapper
+import io.github.beingnoability.aegisbox.ui.components.AegisCard
+import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
+import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
+import io.github.beingnoability.aegisbox.ui.theme.aegisTextFieldColors
+import io.github.beingnoability.aegisbox.ui.theme.tabular
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun CreateLinuxHostSheet(
+    daemonConnected: Boolean,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onDeployDistro: (distroId: String, name: String, sizeGb: Int) -> Unit,
+    onPickBackup: () -> Unit,
+    onPickTarball: (name: String, sizeGb: Int) -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    var mode by remember { mutableIntStateOf(0) } // 0=Distro, 1=Backup, 2=Tarball
+    var selectedDistroId by remember { mutableStateOf("ubuntu_24_04") }
+    val selectedSpec = VaultManager.DISTRO_CATALOG.first { it.id == selectedDistroId }
+    var customName by remember(selectedDistroId) { mutableStateOf(selectedSpec.defaultInstanceName) }
+    var tarName by remember { mutableStateOf("custom-linux") }
+    var sizeGb by remember { mutableIntStateOf(8) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(topStart = AegisRadius.sheet, topEnd = AegisRadius.sheet),
+        containerColor = cs.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SingleLineTitle(stringResource(R.string.linux_create_sheet_title), fontSize = 18.sp)
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                val modes = listOf(
+                    stringResource(R.string.linux_mode_distro),
+                    stringResource(R.string.linux_mode_backup),
+                    stringResource(R.string.linux_mode_tarball),
+                )
+                modes.forEachIndexed { idx, label ->
+                    SegmentedButton(
+                        selected = mode == idx,
+                        onClick = { mode = idx },
+                        shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
+                    ) {
+                        Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+
+            when (mode) {
+                0 -> {
+                    Text(stringResource(R.string.linux_deploy_hint), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    VaultManager.DISTRO_CATALOG.forEach { spec ->
+                        val active = spec.id == selectedDistroId
+                        val descRes = UiMessageMapper.distroDescriptionRes(spec.id)
+                        AegisCard(
+                            containerColor = if (active) cs.primaryContainer.copy(alpha = 0.45f) else cs.surfaceContainer,
+                            onClick = { selectedDistroId = spec.id },
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (active) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = cs.primary,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    Text(
+                                        spec.displayName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = cs.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Text(
+                                    "~${spec.approxSizeMb} MB",
+                                    style = MaterialTheme.typography.labelMedium.tabular(),
+                                    color = cs.onSurfaceVariant,
+                                )
+                            }
+                            Text(
+                                text = if (descRes != null) stringResource(descRes) else spec.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = customName,
+                        onValueChange = { customName = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(AegisRadius.control),
+                        label = { Text(stringResource(R.string.linux_instance_name)) },
+                        colors = aegisTextFieldColors(),
+                    )
+                    DiskSizeRow(sizeGb = sizeGb, onSelect = { sizeGb = it })
+                    Button(
+                        onClick = { onDeployDistro(selectedDistroId, customName, sizeGb) },
+                        enabled = daemonConnected && !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(AegisRadius.control),
+                    ) { Text(stringResource(R.string.linux_deploy_btn), fontWeight = FontWeight.SemiBold) }
+                }
+                1 -> {
+                    Text(stringResource(R.string.linux_restore_hint), style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+                    Button(
+                        onClick = onPickBackup,
+                        enabled = daemonConnected && !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(AegisRadius.control),
+                    ) { Text(stringResource(R.string.linux_restore_btn), fontWeight = FontWeight.SemiBold) }
+                }
+                else -> {
+                    Text(stringResource(R.string.linux_tarball_hint), style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+                    OutlinedTextField(
+                        value = tarName,
+                        onValueChange = { tarName = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(AegisRadius.control),
+                        label = { Text(stringResource(R.string.linux_instance_name)) },
+                        colors = aegisTextFieldColors(),
+                    )
+                    DiskSizeRow(sizeGb = sizeGb, onSelect = { sizeGb = it })
+                    Button(
+                        onClick = { onPickTarball(tarName, sizeGb) },
+                        enabled = daemonConnected && !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(AegisRadius.control),
+                    ) { Text(stringResource(R.string.linux_tarball_btn), fontWeight = FontWeight.SemiBold) }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun DiskSizeRow(sizeGb: Int, onSelect: (Int) -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(stringResource(R.string.linux_disk_size), style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            listOf(4, 8, 16, 32).forEach { gb ->
+                FilterChip(selected = sizeGb == gb, onClick = { onSelect(gb) }, label = { Text("$gb GB") })
+            }
+        }
+    }
+}

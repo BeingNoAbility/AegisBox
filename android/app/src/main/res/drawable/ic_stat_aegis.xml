@@ -2,28 +2,22 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
-    android:viewportWidth="24"
-    android:viewportHeight="24">
-    <!-- Minimalist chamfered monochrome Aegis shield -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M12,3.4 L18.4,5.9 L18.4,11.6 C18.4,15.8 15.6,19.0 12,20.6 C8.4,19.0 5.6,15.8 5.6,11.6 L5.6,5.9 Z"
-        android:strokeWidth="1.7"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineJoin="round" />
-    <!-- Precision chevron -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M8.8,9.5 L11.7,12.0 L8.8,14.5"
-        android:strokeWidth="1.75"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round" />
-    <!-- Precision tick bar -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M12.7,14.5 L15.5,14.5"
-        android:strokeWidth="1.7"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineCap="round" />
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- L3+ Refined 24dp monochrome status-bar notification icon -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="1.28"
+        android:scaleY="1.28">
+        <!-- Penguin silhouette with clean negative-space belly & enlarged eye for 18-24px clarity -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M24,76 L24,45 C24,31.2 34.0,23.5 45.8,23.5 C56.2,23.5 62.5,30.6 62.5,41.2 L62.5,76 C62.5,80.8 58.7,84.5 54,84.5 L32.5,84.5 C27.8,84.5 24,80.8 24,76 Z M50.5,49.5 C57.2,49.5 60.5,54.8 60.5,64.2 L60.5,76.5 C60.5,79.8 57.8,82.5 54.2,82.5 L44.2,82.5 C42.2,82.5 40.6,80.8 40.6,78.4 C40.6,61.0 44.4,49.5 50.5,49.5 Z M51.2,33.0 a3.0,3.0 0 1,0 0,6.0 a3.0,3.0 0 1,0 0,-6.0 Z" />
+        <!-- Crisp separated '>' chevron beak -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M65.8,33.2 L73.0,33.2 L84.6,40.8 C86.1,41.7 86.1,43.7 84.6,44.6 L73.0,52.2 L65.8,52.2 L75.0,42.7 Z" />
+    </group>
 </vector>

@@ -227,9 +227,9 @@ pub fn run(ctx: &mut RedTeamCtx) {
 
     // M3: Streaming `.abox` (tar.zst + AGSP sparse extents + SHA-256) Export, Restore, Confinement & Tamper Reject
     {
-        let vault_bak_dir = "/data/user/0/com.aegisbox.app/files/vault/instances/rt_bak";
-        let _ = fs::remove_dir_all(vault_bak_dir);
-        fs::create_dir_all(vault_bak_dir).expect("mkdir rt_bak");
+        let vault_bak_dir = format!("{}/files/vault/instances/rt_bak", ctx.app_data_dir);
+        let _ = fs::remove_dir_all(&vault_bak_dir);
+        fs::create_dir_all(&vault_bak_dir).expect("mkdir rt_bak");
         let bak_src_img = format!("{vault_bak_dir}/src.img");
         let bak_restored_img = format!("{vault_bak_dir}/restored.img");
         let bak_tampered_img = format!("{vault_bak_dir}/tampered.img");

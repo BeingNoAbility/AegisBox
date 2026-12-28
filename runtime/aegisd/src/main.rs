@@ -215,7 +215,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let pkg_name = pkg_name.unwrap_or_else(|| "com.aegisbox.app".into());
+    let pkg_name = pkg_name.unwrap_or_else(|| "io.github.beingnoability.aegisbox".into());
     let ctrl_sock = ctrl_sock.unwrap_or_else(|| format!("/data/user/0/{pkg_name}/cache/run/ctrl.sock"));
     let auth_token = match token_arg {
         Some(t) if t.len() >= 32 => t,

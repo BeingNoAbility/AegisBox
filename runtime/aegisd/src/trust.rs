@@ -454,7 +454,8 @@ mod tests {
 
     #[test]
     fn validate_helper_and_presenter_fail_closed_without_native_lib_dir() {
-        assert!(validate_helper_bin_dir(None, "/data/user/0/com.aegisbox.app", "/tmp").is_err());
-        assert!(validate_presenter_bin(None, "/data/user/0/com.aegisbox.app", "/tmp/libaegis_presenter.so").is_err());
+        assert!(validate_helper_bin_dir(None, "/data/user/0/io.github.beingnoability.aegisbox", "/tmp").is_err());
+        assert!(validate_presenter_bin(None, "/data/user/0/io.github.beingnoability.aegisbox", "/tmp/libaegis_presenter.so").is_err());
+        assert!(validate_helper_bin_dir(None, "/data/user/0/io.github.beingnoability.aegisbox.github.debug", "/tmp").is_err());
     }
 }

@@ -2,7 +2,7 @@
 
 #![cfg(unix)]
 
-use crate::harness::{make_sparse_file, RedTeamCtx, OCI_VOL_DIR};
+use crate::harness::{make_sparse_file, RedTeamCtx};
 use aegis_proto::{
     oci_uid_block_for_instance, ControlRequest, ControlResponse, ExecResult, InstanceState,
     OciNetworkMode, OciPortMapping, OciPortProtocol, OciRestartPolicy, OciRunSpec, OciVolumeMount,
@@ -160,7 +160,7 @@ pub fn run(ctx: &mut RedTeamCtx) {
     );
 
     // Test 6 (M4.5 v1.1.1): Custom -e + Multi-Volume RW+RO + UDP -p NAT + symlink oci.log + --restart CrashLoopBackOff
-    let vol_ro_path = format!("{OCI_VOL_DIR}/m4_vol_ro.img");
+    let vol_ro_path = format!("{}/m4_vol_ro.img", ctx.oci_vol_dir);
     make_sparse_file(&vol_ro_path, 32 * 1024 * 1024).expect("make m4_vol_ro.img");
     let r_fmt_ro = ctx
         .client

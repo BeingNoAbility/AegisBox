@@ -5,58 +5,82 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Subtle cast shadow beneath hardware badge -->
-    <path
-        android:fillColor="#33000000"
-        android:pathData="M54,28.5 L76.5,36.8 L76.5,56.2 C76.5,68.6 67.2,78.1 54,83.2 C40.8,78.1 31.5,68.6 31.5,56.2 L31.5,36.8 Z" />
-    <!-- Precision chamfered shield badge in warm brushed porcelain / titanium -->
-    <path android:pathData="M54,26.5 L76,34.8 L76,54.2 C76,66.6 66.8,76.0 54,81.0 C41.2,76.0 32,66.6 32,54.2 L32,34.8 Z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endX="54"
-                android:endY="81"
-                android:startX="54"
-                android:startY="26.5"
-                android:type="linear">
-                <item
-                    android:color="#F4F7FA"
-                    android:offset="0.0" />
-                <item
-                    android:color="#E5EBF2"
-                    android:offset="0.58" />
-                <item
-                    android:color="#D6DFE8"
-                    android:offset="1.0" />
-            </gradient>
-        </aapt:attr>
-    </path>
-    <!-- Crisp outer brushed titanium bevel -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M54,26.5 L76,34.8 L76,54.2 C76,66.6 66.8,76.0 54,81.0 C41.2,76.0 32,66.6 32,54.2 L32,34.8 Z"
-        android:strokeWidth="1.2"
-        android:strokeColor="#FFFFFF"
-        android:strokeLineJoin="round" />
-    <!-- Recessed inner chamfer plate -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M54,31.2 L71.4,37.8 L71.4,53.8 C71.4,63.6 64.1,71.2 54,75.4 C43.9,71.2 36.6,63.6 36.6,53.8 L36.6,37.8 Z"
-        android:strokeWidth="1.15"
-        android:strokeColor="#C7D1DC"
-        android:strokeLineJoin="round" />
-    <!-- Precision mineral slate-blue engraved chevron -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M43.2,46.0 L52.0,53.4 L43.2,60.8"
-        android:strokeWidth="4.0"
-        android:strokeColor="#2C5B8A"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round" />
-    <!-- Understated machined graphite tick bar -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M55.8,60.8 L65.2,60.8"
-        android:strokeWidth="3.8"
-        android:strokeColor="#536070"
-        android:strokeLineCap="round" />
+    <!-- L3+ Refined: Sculpted minimalist Tux + solid '>' chevron beak scaled strictly within 66dp circular safe zone -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.82"
+        android:scaleY="0.82">
+        <!-- Subtle cast shadow beneath silhouette -->
+        <group android:translateY="2.4">
+            <path
+                android:fillColor="#16141B24"
+                android:pathData="M62.5,33.2 L70.2,33.2 L82.6,40.8 C84.1,41.7 84.1,43.7 82.6,44.6 L70.2,52.2 L62.5,52.2 L72.4,42.7 Z" />
+            <path
+                android:fillColor="#16141B24"
+                android:pathData="M24,76 L24,45 C24,31.2 34.0,23.5 45.8,23.5 C56.2,23.5 62.5,30.6 62.5,41.2 L62.5,76 C62.5,80.8 58.7,84.5 54,84.5 L32.5,84.5 C27.8,84.5 24,80.8 24,76 Z" />
+        </group>
+
+        <!-- Solid Mineral Slate-Blue '>' chevron beak emerging harmoniously from Tux's face -->
+        <path android:pathData="M62.5,33.2 L70.2,33.2 L82.6,40.8 C84.1,41.7 84.1,43.7 82.6,44.6 L70.2,52.2 L62.5,52.2 L72.4,42.7 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="83"
+                    android:endY="49"
+                    android:startX="63"
+                    android:startY="33"
+                    android:type="linear">
+                    <item
+                        android:color="#3A71A8"
+                        android:offset="0.0" />
+                    <item
+                        android:color="#224970"
+                        android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Swiss-minimalist right-facing geometric penguin profile -->
+        <path android:pathData="M24,76 L24,45 C24,31.2 34.0,23.5 45.8,23.5 C56.2,23.5 62.5,30.6 62.5,41.2 L62.5,76 C62.5,80.8 58.7,84.5 54,84.5 L32.5,84.5 C27.8,84.5 24,80.8 24,76 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="43"
+                    android:endY="85"
+                    android:startX="43"
+                    android:startY="22"
+                    android:type="linear">
+                    <item
+                        android:color="#252C36"
+                        android:offset="0.0" />
+                    <item
+                        android:color="#13171D"
+                        android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Sculpted porcelain belly curve -->
+        <path android:pathData="M50.5,49.5 C57.2,49.5 60.5,54.8 60.5,64.2 L60.5,76.5 C60.5,79.8 57.8,82.5 54.2,82.5 L44.2,82.5 C42.2,82.5 40.6,80.8 40.6,78.4 C40.6,61.0 44.4,49.5 50.5,49.5 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="52"
+                    android:endY="83"
+                    android:startX="52"
+                    android:startY="48"
+                    android:type="linear">
+                    <item
+                        android:color="#FFFFFF"
+                        android:offset="0.0" />
+                    <item
+                        android:color="#ECF1F6"
+                        android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Quiet precision eye -->
+        <path
+            android:fillColor="#F4F7FA"
+            android:pathData="M51.2,33.6 a2.4,2.4 0 1,0 0,4.8 a2.4,2.4 0 1,0 0,-4.8 Z" />
+    </group>
 </vector>

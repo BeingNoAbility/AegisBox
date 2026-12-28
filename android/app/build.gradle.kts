@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-  namespace = "com.aegisbox.app"
+  namespace = "io.github.beingnoability.aegisbox"
   compileSdk {
     version = release(37) {
       minorApiLevel = 1
@@ -14,11 +14,12 @@ android {
   ndkVersion = "28.2.13676358"
 
   defaultConfig {
-    applicationId = "com.aegisbox.app"
+    applicationId = "io.github.beingnoability.aegisbox"
     minSdk = 33
     targetSdk = 35
     versionCode = 120
     versionName = "1.2.0"
+    manifestPlaceholders["appLabel"] = "AegisBox"
 
     ndk {
       abiFilters += listOf("arm64-v8a", "x86_64")
@@ -37,7 +38,24 @@ android {
     }
   }
 
+  flavorDimensions += "distribution"
+  productFlavors {
+    create("standard") {
+      dimension = "distribution"
+      isDefault = true
+    }
+    create("github") {
+      dimension = "distribution"
+      applicationIdSuffix = ".github"
+    }
+  }
+
   buildTypes {
+    debug {
+      applicationIdSuffix = ".debug"
+      versionNameSuffix = "-debug"
+      manifestPlaceholders["appLabel"] = "AegisBox Debug"
+    }
     release {
       isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

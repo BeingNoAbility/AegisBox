@@ -17,18 +17,18 @@
       "op": "create_pod",
       "pod_id": "pod_web",
       "name": "web-stack",
-      "net_relay_sock_path": "/data/user/0/com.aegisbox.app/cache/run/net_relay.sock",
+      "net_relay_sock_path": "/data/user/0/io.github.beingnoability.aegisbox/cache/run/net_relay.sock",
       "net_relay_token": "relay_tok_64",
       "proxy_url": "http://aegis:pw@127.0.0.1:44444",
       "app_dns_port": 54321
     },
     "apply_oci_layers": {
       "op": "apply_oci_layers",
-      "image_path": "/data/user/0/com.aegisbox.app/files/vault/instances/inst_100/rootfs.img",
+      "image_path": "/data/user/0/io.github.beingnoability.aegisbox/files/vault/instances/inst_100/rootfs.img",
       "layers": [
         {
           "digest": "sha256:aaaa",
-          "blob_path": "/data/user/0/com.aegisbox.app/files/vault/oci_cache/blobs/sha256/aaaa"
+          "blob_path": "/data/user/0/io.github.beingnoability.aegisbox/files/vault/oci_cache/blobs/sha256/aaaa"
         }
       ],
       "inst_id": 100,
@@ -38,12 +38,12 @@
       "op": "start_instance",
       "id": 1,
       "name": "ubuntu-dev",
-      "image_path": "/data/user/0/com.aegisbox.app/files/vault/instances/inst_1/rootfs.img",
-      "overlay_delta_path": "/data/user/0/com.aegisbox.app/files/vault/instances/inst_1/delta.img",
-      "host_socket_dir": "/data/user/0/com.aegisbox.app/cache/run/ct_1",
+      "image_path": "/data/user/0/io.github.beingnoability.aegisbox/files/vault/instances/inst_1/rootfs.img",
+      "overlay_delta_path": "/data/user/0/io.github.beingnoability.aegisbox/files/vault/instances/inst_1/delta.img",
+      "host_socket_dir": "/data/user/0/io.github.beingnoability.aegisbox/cache/run/ct_1",
       "memory_limit_mb": 2048,
       "gpu_mode": "track1_adreno_turnip",
-      "driver_overlay_dir": "/data/user/0/com.aegisbox.app/files/vault/drivers/turnip",
+      "driver_overlay_dir": "/data/user/0/io.github.beingnoability.aegisbox/files/vault/drivers/turnip",
       "app_dns_port": 54321,
       "helper_bin_dir": "/data/app/lib/arm64",
       "audio_token": "aud_tok",
@@ -58,8 +58,8 @@
       "op": "start_instance",
       "id": 100,
       "name": "web-cache",
-      "image_path": "/data/user/0/com.aegisbox.app/files/vault/instances/inst_100/rootfs.img",
-      "host_socket_dir": "/data/user/0/com.aegisbox.app/cache/run/ct_100",
+      "image_path": "/data/user/0/io.github.beingnoability.aegisbox/files/vault/instances/inst_100/rootfs.img",
+      "host_socket_dir": "/data/user/0/io.github.beingnoability.aegisbox/cache/run/ct_100",
       "memory_limit_mb": 256,
       "gpu_mode": "track3_software",
       "app_dns_port": 54321,
@@ -67,7 +67,7 @@
       "sudo_policy": "disabled",
       "proxy_url": "http://aegis:pw@127.0.0.1:44444",
       "power_profile": "server",
-      "net_relay_sock_path": "/data/user/0/com.aegisbox.app/cache/run/net_relay.sock",
+      "net_relay_sock_path": "/data/user/0/io.github.beingnoability.aegisbox/cache/run/net_relay.sock",
       "net_relay_token": "relay_tok_64",
       "enable_oci_ctl": false,
       "oci": {
@@ -89,7 +89,7 @@
         "volumes": [
           {
             "volume_name": "redis_data",
-            "volume_image_path": "/data/user/0/com.aegisbox.app/files/vault/volumes/redis_data.img",
+            "volume_image_path": "/data/user/0/io.github.beingnoability.aegisbox/files/vault/volumes/redis_data.img",
             "target_path": "/data",
             "read_only": false
           }

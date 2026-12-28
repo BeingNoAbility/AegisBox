@@ -92,8 +92,8 @@ pub fn run(ctx: &mut RedTeamCtx) {
         })
         .expect("copy_exchange_file outside rpc");
 
-    let app_cache_dir = "/data/user/0/com.aegisbox.app/cache";
-    let _ = fs::create_dir_all(app_cache_dir);
+    let app_cache_dir = format!("{}/cache", ctx.app_data_dir);
+    let _ = fs::create_dir_all(&app_cache_dir);
     let host_xchg = format!("{app_cache_dir}/rt_sample_m2a.txt");
     fs::write(&host_xchg, b"AEGIS_SAF_EXCHANGE_M2A_OK\n").expect("write host_sample");
     let r_xchg_rpc = ctx

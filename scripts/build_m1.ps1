@@ -1,8 +1,12 @@
 <#
 .SYNOPSIS
-  One-command reproducible build for AegisBox M1 (Rust 16KB cross-arch runtime + Android Debug APK).
+  One-command reproducible build for AegisBox (Rust 16KB cross-arch runtime + Android flavored APK).
 #>
 param(
+    [ValidateSet('github', 'standard')]
+    [string]$Flavor = 'github',
+    [ValidateSet('debug', 'release')]
+    [string]$BuildType = 'debug',
     [switch]$Verify16KB
 )
 $ErrorActionPreference = 'Stop'
@@ -110,17 +114,25 @@ if ($needXlorie) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-Write-Host ">>> Building Android Debug APK..." -ForegroundColor Cyan
+$flavorCap = $Flavor.Substring(0, 1).ToUpper() + $Flavor.Substring(1)
+$typeCap = $BuildType.Substring(0, 1).ToUpper() + $BuildType.Substring(1)
+$assembleTask = "assemble${flavorCap}${typeCap}"
+
+Write-Host ">>> Building Android APK ($assembleTask)..." -ForegroundColor Cyan
 if (-not $env:JAVA_HOME) {
     $jdk = Get-ChildItem 'C:\Program Files\Eclipse Adoptium' -Directory | Sort-Object Name -Descending | Select-Object -First 1
     $env:JAVA_HOME = $jdk.FullName
     $env:Path = "$($jdk.FullName)\bin;$env:Path"
 }
 Set-Location (Join-Path $root 'android')
-.\gradlew.bat assembleDebug
+.\gradlew.bat $assembleTask
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$apk = Join-Path $root 'android\app\build\outputs\apk\debug\app-debug.apk'
+$apkName = if ($BuildType -eq 'release') { "app-$Flavor-release-unsigned.apk" } else { "app-$Flavor-debug.apk" }
+$apk = Join-Path $root "android\app\build\outputs\apk\$Flavor\$BuildType\$apkName"
+if (-not (Test-Path $apk) -and $BuildType -eq 'release') {
+    $apk = Join-Path $root "android\app\build\outputs\apk\$Flavor\$BuildType\app-$Flavor-release.apk"
+}
 Write-Host ">>> APK ready: $apk" -ForegroundColor Green
 
 if ($Verify16KB) {

@@ -26,7 +26,7 @@ static void throw_io(JNIEnv *env, const char *msg, int err) {
 /* Bind and listen on a filesystem-path AF_UNIX socket (NOT abstract @socket, compatible with
  * SELinux Enforcing reverse-connect and Landlock ABI v6 LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET). */
 JNIEXPORT jint JNICALL
-Java_com_aegisbox_app_core_NativeUnixSocket_nativeBindListen(
+Java_io_github_beingnoability_aegisbox_core_NativeUnixSocket_nativeBindListen(
         JNIEnv *env, jclass clazz, jstring jpath, jint mode) {
     (void)clazz;
     if (!jpath) {
@@ -89,7 +89,7 @@ Java_com_aegisbox_app_core_NativeUnixSocket_nativeBindListen(
 /* Accept a client connection and return the client fd. Optionally enforce peer UID == expectedUid
  * when expectedUid >= 0 (e.g., 0 for privileged aegisd). */
 JNIEXPORT jint JNICALL
-Java_com_aegisbox_app_core_NativeUnixSocket_nativeAccept(
+Java_io_github_beingnoability_aegisbox_core_NativeUnixSocket_nativeAccept(
         JNIEnv *env, jclass clazz, jint serverFd, jint expectedUid) {
     (void)clazz;
     if (serverFd < 0) {
@@ -119,7 +119,7 @@ Java_com_aegisbox_app_core_NativeUnixSocket_nativeAccept(
 
 /* Uses stack bounce buffer + SetByteArrayRegion so Java heap is NEVER pinned across blocking read()! */
 JNIEXPORT jint JNICALL
-Java_com_aegisbox_app_core_NativeUnixSocket_nativeRead(
+Java_io_github_beingnoability_aegisbox_core_NativeUnixSocket_nativeRead(
         JNIEnv *env, jclass clazz, jint fd, jbyteArray jbuf, jint off, jint len) {
     (void)clazz;
     if (fd < 0) {
@@ -155,7 +155,7 @@ Java_com_aegisbox_app_core_NativeUnixSocket_nativeRead(
 
 /* Uses stack bounce buffer + GetByteArrayRegion so Java heap is NEVER pinned across blocking write()! */
 JNIEXPORT void JNICALL
-Java_com_aegisbox_app_core_NativeUnixSocket_nativeWriteAll(
+Java_io_github_beingnoability_aegisbox_core_NativeUnixSocket_nativeWriteAll(
         JNIEnv *env, jclass clazz, jint fd, jbyteArray jbuf, jint off, jint len) {
     (void)clazz;
     if (fd < 0) {
@@ -196,7 +196,7 @@ Java_com_aegisbox_app_core_NativeUnixSocket_nativeWriteAll(
 }
 
 JNIEXPORT void JNICALL
-Java_com_aegisbox_app_core_NativeUnixSocket_nativeShutdown(
+Java_io_github_beingnoability_aegisbox_core_NativeUnixSocket_nativeShutdown(
         JNIEnv *env, jclass clazz, jint fd) {
     (void)env;
     (void)clazz;
@@ -206,7 +206,7 @@ Java_com_aegisbox_app_core_NativeUnixSocket_nativeShutdown(
 }
 
 JNIEXPORT void JNICALL
-Java_com_aegisbox_app_core_NativeUnixSocket_nativeClose(
+Java_io_github_beingnoability_aegisbox_core_NativeUnixSocket_nativeClose(
         JNIEnv *env, jclass clazz, jint fd) {
     (void)env;
     (void)clazz;

@@ -3,7 +3,7 @@
     <style name="Theme.AegisBox" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">#101214</item>
         <item name="android:windowSplashScreenBackground">#101214</item>
-        <item name="android:windowSplashScreenIconBackgroundColor">#101214</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">#EAEFF5</item>
         <item name="android:statusBarColor">#101214</item>
         <item name="android:navigationBarColor">#101214</item>
         <item name="android:windowLightStatusBar">false</item>

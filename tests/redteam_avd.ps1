@@ -1,6 +1,9 @@
 param(
     [string]$Serial = "emulator-5554",
     [string]$TierLabel = "L1-Android13",
+    [ValidateSet('github', 'standard')]
+    [string]$Flavor = "github",
+    [string]$Pkg = "",
     [string]$KeepCrossPageImg = "",
     [string]$ReuseCrossPageImg = "",
     [string]$KeepAbox = "",
@@ -10,7 +13,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$apk = Join-Path $root 'android\app\build\outputs\apk\debug\app-debug.apk'
+if (-not $Pkg) {
+    $Pkg = if ($Flavor -eq 'github') { 'io.github.beingnoability.aegisbox.github.debug' } else { 'io.github.beingnoability.aegisbox.debug' }
+}
+$apk = Join-Path $root "android\app\build\outputs\apk\$Flavor\debug\app-$Flavor-debug.apk"
 $redteamBin = Join-Path $root 'runtime\target\x86_64-linux-android\release\aegis-redteam'
 $alpineTar = Join-Path $env:TEMP 'alpine-minirootfs-3.21.3-x86_64.tar.gz'
 
@@ -59,9 +65,9 @@ $pre | ForEach-Object { Write-Host "  $_" }
 $isX6416k = (($pre -join "`n") -match 'ARCH=x86_64') -and (($pre -join "`n") -match 'PAGESIZE=16384')
 
 # 2. Install fresh APK & push redteam runner + alpine tarball
-adb -s $Serial uninstall com.aegisbox.app 2>$null | Out-Null
+adb -s $Serial uninstall $Pkg 2>$null | Out-Null
 adb -s $Serial install $apk | Out-Null
-adb -s $Serial shell pm grant com.aegisbox.app android.permission.POST_NOTIFICATIONS 2>$null | Out-Null
+adb -s $Serial shell pm grant $Pkg android.permission.POST_NOTIFICATIONS 2>$null | Out-Null
 
 adb -s $Serial push $redteamBin /data/local/tmp/aegis-redteam | Out-Null
 if ($isX6416k) {
@@ -125,10 +131,11 @@ if ($ImportAbox -and (Test-Path $ImportAbox)) {
 $rtOut = Invoke-AdbRootScript @"
 set -e
 chmod 755 /data/local/tmp/aegis-redteam
-NATDIR=`$(dumpsys package com.aegisbox.app | grep -m1 'legacyNativeLibraryDir=' | sed 's/.*legacyNativeLibraryDir=//;s/ .*//')
+NATDIR=`$(dumpsys package $Pkg | grep -m1 'legacyNativeLibraryDir=' | sed 's/.*legacyNativeLibraryDir=//;s/ .*//')
 if [ -d "`$NATDIR/x86_64" ]; then HDIR="`$NATDIR/x86_64"; else HDIR="`$NATDIR"; fi
 echo "Using APK nativeLibraryDir: `$HDIR"
 /data/local/tmp/aegis-redteam \
+  --pkg "$Pkg" \
   --aegisd "`$HDIR/libaegisd.so" \
   --helper-dir "`$HDIR" \
   --tar /data/local/tmp/alpine.tar.gz \
@@ -148,17 +155,17 @@ if ($KeepAbox) {
 }
 
 # Clean up temporary redteam harness & root-owned redteam lock before testing real App Upgrade vs Forced Uninstall!
-Invoke-AdbRootScript 'rm -rf /data/local/tmp/aegis-redteam /data/local/tmp/crosspage.img /data/local/tmp/migrate_4k.abox /data/local/tmp/overlay16k.tar.gz /data/local/tmp/aegis_rt /data/user/0/com.aegisbox.app/files/vault' | Out-Null
+Invoke-AdbRootScript "rm -rf /data/local/tmp/aegis-redteam /data/local/tmp/crosspage.img /data/local/tmp/migrate_4k.abox /data/local/tmp/overlay16k.tar.gz /data/local/tmp/aegis_rt /data/user/0/$Pkg/files/vault" | Out-Null
 
 # 4. Real Unprivileged App <-> aegisd Upgrade vs Forced Uninstall WHILE RUNNING (Test #9)
 Write-Host ">>> Running Test #9 (Live App: APK Upgrade preservation vs Forced Uninstall while running)..." -ForegroundColor Yellow
 
 # Launch App, tap Connect Daemon, connect aegisd, deploy Quick Alpine, tap Start!
-Invoke-AdbUserScript @'
+Invoke-AdbUserScript @"
 input keyevent 224
 wm dismiss-keyguard
-am start -W -n com.aegisbox.app/.MainActivity
-'@ | Out-Null
+am start -W -n $Pkg/io.github.beingnoability.aegisbox.MainActivity
+"@ | Out-Null
 Start-Sleep -Seconds 2
 
 function Get-UiXmlLocal {
@@ -178,18 +185,18 @@ function Tap-UiText([string]$Text) {
 
 Tap-UiText "Connect Daemon"
 Start-Sleep -Seconds 2
-& (Join-Path $root 'scripts\avd_connect_daemon.ps1') -Serial $Serial | Out-Null
+& (Join-Path $root 'scripts\avd_connect_daemon.ps1') -Serial $Serial -Pkg $Pkg | Out-Null
 Start-Sleep -Seconds 2
 
 # Pre-seed real SHA-256-verified Alpine 3.21.3 tarball into App vault cache (aegis-init is 16KB static Bionic, so it runs on both 4KB and 16KB!)
 adb -s $Serial push $alpineTar /data/local/tmp/alpine_real.tar.gz | Out-Null
-$appUid = (Invoke-AdbRootScript "stat -c %u /data/user/0/com.aegisbox.app") | Select-Object -First 1
+$appUid = (Invoke-AdbRootScript "stat -c %u /data/user/0/$Pkg") | Select-Object -First 1
 Invoke-AdbRootScript @"
 set -e
-mkdir -p /data/user/0/com.aegisbox.app/files/vault/cache
-cp /data/local/tmp/alpine_real.tar.gz /data/user/0/com.aegisbox.app/files/vault/cache/alpine-minirootfs-3.21.3-x86_64.tar.gz
-chown -R ${appUid}:${appUid} /data/user/0/com.aegisbox.app/files/vault/cache
-chcon -R --reference=/data/user/0/com.aegisbox.app/files /data/user/0/com.aegisbox.app/files/vault/cache 2>/dev/null || true
+mkdir -p /data/user/0/$Pkg/files/vault/cache
+cp /data/local/tmp/alpine_real.tar.gz /data/user/0/$Pkg/files/vault/cache/alpine-minirootfs-3.21.3-x86_64.tar.gz
+chown -R ${appUid}:${appUid} /data/user/0/$Pkg/files/vault/cache
+chcon -R --reference=/data/user/0/$Pkg/files /data/user/0/$Pkg/files/vault/cache 2>/dev/null || true
 rm -f /data/local/tmp/alpine.tar.gz /data/local/tmp/alpine_real.tar.gz
 "@ | Out-Null
 
@@ -243,11 +250,11 @@ echo "POST_REBOOT_ZERO_RESIDUE_OK"
     Write-Host "  [PASS] RT10-HardRebootZeroResidue: $($postReboot -join ' ')" -ForegroundColor Green
 
     # Re-launch App & restart container + Desktop Xlorie so Test #9b tests forced uninstall WHILE RUNNING!
-    Invoke-AdbUserScript 'am start -W -n com.aegisbox.app/.MainActivity' | Out-Null
+    Invoke-AdbUserScript "am start -W -n $Pkg/io.github.beingnoability.aegisbox.MainActivity" | Out-Null
     Start-Sleep -Seconds 2
     Tap-UiText "Connect Daemon"
     Start-Sleep -Seconds 2
-    & (Join-Path $root 'scripts\avd_connect_daemon.ps1') -Serial $Serial | Out-Null
+    & (Join-Path $root 'scripts\avd_connect_daemon.ps1') -Serial $Serial -Pkg $Pkg | Out-Null
     Start-Sleep -Seconds 2
     Tap-UiText "Start"
     Start-Sleep -Seconds 3
@@ -255,12 +262,12 @@ echo "POST_REBOOT_ZERO_RESIDUE_OK"
     Start-Sleep -Seconds 3
 }
 
-# Test #9b: Forced `adb uninstall com.aegisbox.app` WHILE CONTAINER & XLORIE ARE ACTIVELY RUNNING!
+# Test #9b: Forced `adb uninstall $Pkg` WHILE CONTAINER & XLORIE ARE ACTIVELY RUNNING!
 Write-Host ">>> Running Test #9b (Forced adb uninstall WHILE container & Xlorie are actively running)..." -ForegroundColor Yellow
-adb -s $Serial uninstall com.aegisbox.app | Out-Null
+adb -s $Serial uninstall $Pkg | Out-Null
 Start-Sleep -Seconds 3
 
-$postUninstall = Invoke-AdbRootScript @'
+$postUninstall = Invoke-AdbRootScript @"
 set -e
 FAIL=0
 if pgrep -f libaegisd.so >/dev/null 2>&1; then echo "LEAK: libaegisd still alive"; FAIL=1; fi
@@ -270,23 +277,23 @@ if pgrep -f libaegis_virgl.so >/dev/null 2>&1; then echo "LEAK: libaegis_virgl s
 if pgrep -f aegis-init >/dev/null 2>&1; then echo "LEAK: aegis-init still alive"; FAIL=1; fi
 if [ -d /sys/fs/cgroup/aegis ]; then echo "LEAK: /sys/fs/cgroup/aegis exists"; FAIL=1; fi
 for d in /dev/cpuset/aegis /dev/memcg/aegis /dev/cpuctl/aegis; do
-  if [ -d "$d" ]; then echo "LEAK: $d exists"; FAIL=1; fi
+  if [ -d "`$d" ]; then echo "LEAK: `$d exists"; FAIL=1; fi
 done
-if [ -d /data/user/0/com.aegisbox.app ]; then echo "LEAK: /data/user/0/com.aegisbox.app exists"; FAIL=1; fi
+if [ -d /data/user/0/$Pkg ]; then echo "LEAK: /data/user/0/$Pkg exists"; FAIL=1; fi
 if grep -iE 'aegis|newroot' /proc/mounts >/dev/null 2>&1; then echo "LEAK: /proc/mounts residue"; FAIL=1; fi
 if [ -d /data/adb/modules ]; then
   if ls /data/adb/modules 2>/dev/null | grep -i aegis >/dev/null 2>&1; then echo "LEAK: /data/adb/modules"; FAIL=1; fi
 fi
-# Check loop devices for any backing_file referencing com.aegisbox.app
+# Check loop devices for any backing_file referencing $Pkg
 for bf in /sys/block/loop*/loop/backing_file; do
-  if [ -r "$bf" ] && grep -q 'com.aegisbox.app' "$bf" 2>/dev/null; then
-    echo "LEAK: loop backing_file $bf -> $(cat "$bf")"
+  if [ -r "`$bf" ] && grep -q '$Pkg' "`$bf" 2>/dev/null; then
+    echo "LEAK: loop backing_file `$bf -> `$(cat "`$bf")"
     FAIL=1
   fi
 done
-if [ "$FAIL" -ne 0 ]; then exit 1; fi
+if [ "`$FAIL" -ne 0 ]; then exit 1; fi
 echo "TRACELESS_UNINSTALL_100PCT_VERIFIED"
-'@
+"@
 Write-Host "  [PASS] RT8+RT9b-TracelessUninstallWhileRunning: $($postUninstall -join ' ')" -ForegroundColor Green
 
 # Test #11: Zero SELinux AVC denials attributable to AegisBox (check BOTH dmesg AND logcat -d)!

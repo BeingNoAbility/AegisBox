@@ -54,9 +54,9 @@ try {
     Push-Location (Join-Path $RepoRoot "android")
     try {
         if ($SkipBuild) {
-            .\gradlew.bat :app:testDebugUnitTest
+            .\gradlew.bat :app:testGithubDebugUnitTest
         } else {
-            .\gradlew.bat :app:testDebugUnitTest :app:lintDebug
+            .\gradlew.bat :app:testGithubDebugUnitTest :app:lintGithubDebug :app:assembleStandardDebug
         }
         if ($LASTEXITCODE -ne 0) { $failures.Add("Gradle test/lint failed ($LASTEXITCODE)") }
     } finally {
@@ -66,9 +66,12 @@ try {
     # 4. Three Non-Negotiable Red Lines & Dead-Compat Static Security Gate
     Step-Header "4/5 Three Red Lines & Pre-Release Self-Compat Regression Gate"
     $manifestPaths = @((Join-Path $RepoRoot "android\app\src\main\AndroidManifest.xml"))
-    $mergedManifest = Join-Path $RepoRoot "android\app\build\intermediates\merged_manifests\debug\processDebugManifest\AndroidManifest.xml"
-    if (-not $SkipBuild -and (Test-Path $mergedManifest)) {
-        $manifestPaths += $mergedManifest
+    foreach ($variant in @("githubDebug", "standardDebug")) {
+        $vCap = $variant.Substring(0, 1).ToUpper() + $variant.Substring(1)
+        $mergedManifest = Join-Path $RepoRoot "android\app\build\intermediates\merged_manifests\$variant\process${vCap}Manifest\AndroidManifest.xml"
+        if (-not $SkipBuild -and (Test-Path $mergedManifest)) {
+            $manifestPaths += $mergedManifest
+        }
     }
     foreach ($manifestPath in $manifestPaths) {
         [xml]$manifestXml = Get-Content $manifestPath -Raw

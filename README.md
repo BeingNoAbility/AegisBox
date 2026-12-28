@@ -17,7 +17,7 @@ Engineering invariants: [`GEMINI.md`](GEMINI.md)
    - Never mutates global Android `settings`, `device_config`, `iptables`, or `/etc/hosts`.
    - Ordinary container user runs as **`UID 60000 + inst_id`** (never colliding with `AID_SYSTEM 1000`).
 3. **100% traceless uninstall (including forced uninstall while running)**
-   - All persistent files live strictly inside `/data/user/0/com.aegisbox.app/files/vault/`.
+   - All persistent files live strictly inside `/data/user/0/io.github.beingnoability.aegisbox*/files/vault/`.
    - All container mounts live solely in `aegisd`'s private RAM Mount Namespace (`MS_PRIVATE` + `pivot_root`) with `LO_FLAGS_AUTOCLEAR`.
    - Dual-AND uninstall watchdog (`stat("/data/user/0/<pkg>") == ENOENT` / `IN_DELETE_SELF` **AND** package uninstalled) guarantees APK upgrades (`adb install -r`) preserve running containers while forced uninstall triggers complete teardown within 3 seconds.
 

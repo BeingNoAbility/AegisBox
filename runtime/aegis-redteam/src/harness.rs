@@ -14,9 +14,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
-pub const OCI_CACHE_DIR: &str = "/data/user/0/com.aegisbox.app/files/vault/oci_cache/blobs/sha256";
-pub const OCI_VOL_DIR: &str = "/data/user/0/com.aegisbox.app/files/vault/volumes";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuiteFilter {
     All,
@@ -101,6 +98,9 @@ pub struct RedTeamCtx {
     pub probe: ProbeReport,
     pub aegisd_pid: i32,
     pub token: String,
+    pub app_data_dir: String,
+    pub oci_cache_dir: String,
+    pub oci_vol_dir: String,
     pub work_dir: String,
     pub vault_img_dir: String,
     pub img1: String,
@@ -194,15 +194,17 @@ impl RedTeamCtx {
         if self.oci_fixture.is_some() {
             return;
         }
-        let _ = fs::create_dir_all(OCI_CACHE_DIR);
-        let _ = fs::create_dir_all(OCI_VOL_DIR);
+        let oci_cache_dir = self.oci_cache_dir.clone();
+        let oci_vol_dir = self.oci_vol_dir.clone();
+        let _ = fs::create_dir_all(&oci_cache_dir);
+        let _ = fs::create_dir_all(&oci_vol_dir);
 
         let base_sha = sha256_file(&self.tar_path);
-        let base_blob = format!("{OCI_CACHE_DIR}/{base_sha}");
+        let base_blob = format!("{oci_cache_dir}/{base_sha}");
         fs::copy(&self.tar_path, &base_blob).expect("copy base blob to oci_cache");
 
         // Synthetic OCI Layer 1: SUID 06755 owned by UID/GID 1000, whiteout target, opaque dir target
-        let l1_tar = format!("{OCI_CACHE_DIR}/rt_oci_l1.tar.gz");
+        let l1_tar = format!("{oci_cache_dir}/rt_oci_l1.tar.gz");
         let l1_sha = write_oci_layer_gz(
             &l1_tar,
             &[
@@ -213,7 +215,7 @@ impl RedTeamCtx {
         );
 
         // Synthetic OCI Layer 2: `.wh.to_delete.txt` + `.wh..wh..opq` + `fresh.txt`
-        let l2_tar = format!("{OCI_CACHE_DIR}/rt_oci_l2.tar.gz");
+        let l2_tar = format!("{oci_cache_dir}/rt_oci_l2.tar.gz");
         let l2_sha = write_oci_layer_gz(
             &l2_tar,
             &[
@@ -274,7 +276,7 @@ impl RedTeamCtx {
         let mut ov_blob_cleanup: Option<String> = None;
         if let Some(ref ov_tar) = self.overlay_tar {
             let ov_sha = sha256_file(ov_tar);
-            let ov_blob = format!("{OCI_CACHE_DIR}/{ov_sha}");
+            let ov_blob = format!("{oci_cache_dir}/{ov_sha}");
             fs::copy(ov_tar, &ov_blob).expect("copy 16k overlay blob");
             oci_layers.push(OciLayerSpec {
                 digest: format!("sha256:{ov_sha}"),
@@ -293,7 +295,7 @@ impl RedTeamCtx {
             })
             .expect("apply_oci_layers rpc");
 
-        let vol_path = format!("{OCI_VOL_DIR}/m4_vol.img");
+        let vol_path = format!("{oci_vol_dir}/m4_vol.img");
         make_sparse_file(&vol_path, 64 * 1024 * 1024).expect("make m4_vol.img");
         let r_fmt_vol = self
             .client

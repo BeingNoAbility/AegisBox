@@ -399,7 +399,7 @@ done:
 }
 
 JNIEXPORT jlong JNICALL
-Java_com_aegisbox_app_core_NativeDisplayBridge_nativeCreateSession(
+Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeCreateSession(
         JNIEnv *env, jclass clazz, jobject jsurface, jstring jsockPath, jstring jtoken,
         jint width, jint height, jint viewWidth, jint viewHeight, jboolean allowCpuFallback,
         jobject jcallback) {
@@ -541,7 +541,7 @@ fail:
 }
 
 JNIEXPORT void JNICALL
-Java_com_aegisbox_app_core_NativeDisplayBridge_nativeUpdateSurfaceSize(
+Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeUpdateSurfaceSize(
         JNIEnv *env, jclass clazz, jlong handle, jint viewWidth, jint viewHeight) {
     (void)env;
     (void)clazz;
@@ -565,7 +565,7 @@ Java_com_aegisbox_app_core_NativeDisplayBridge_nativeUpdateSurfaceSize(
 }
 
 JNIEXPORT void JNICALL
-Java_com_aegisbox_app_core_NativeDisplayBridge_nativeSendPointerMove(
+Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeSendPointerMove(
         JNIEnv *env, jclass clazz, jlong handle, jint x, jint y) {
     (void)env;
     (void)clazz;
@@ -578,7 +578,7 @@ Java_com_aegisbox_app_core_NativeDisplayBridge_nativeSendPointerMove(
 }
 
 JNIEXPORT void JNICALL
-Java_com_aegisbox_app_core_NativeDisplayBridge_nativeSendPointerButton(
+Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeSendPointerButton(
         JNIEnv *env, jclass clazz, jlong handle, jint button, jboolean pressed) {
     (void)env;
     (void)clazz;
@@ -591,7 +591,7 @@ Java_com_aegisbox_app_core_NativeDisplayBridge_nativeSendPointerButton(
 }
 
 JNIEXPORT void JNICALL
-Java_com_aegisbox_app_core_NativeDisplayBridge_nativeSendKeyEvent(
+Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeSendKeyEvent(
         JNIEnv *env, jclass clazz, jlong handle, jint code, jboolean pressed, jboolean isKeysym) {
     (void)env;
     (void)clazz;
@@ -604,7 +604,7 @@ Java_com_aegisbox_app_core_NativeDisplayBridge_nativeSendKeyEvent(
 }
 
 JNIEXPORT void JNICALL
-Java_com_aegisbox_app_core_NativeDisplayBridge_nativeDestroySession(
+Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeDestroySession(
         JNIEnv *env, jclass clazz, jlong handle) {
     (void)clazz;
     if (handle == 0) return;

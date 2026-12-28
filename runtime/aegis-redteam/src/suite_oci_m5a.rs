@@ -32,8 +32,8 @@ fn run_test7_smoltcp_tun0(ctx: &mut RedTeamCtx) {
     let work_dir = ctx.work_dir.clone();
     let oci_img1 = ctx.oci_fixture.as_ref().unwrap().oci_img1.clone();
 
-    let app_run_dir = "/data/user/0/com.aegisbox.app/cache/run";
-    let _ = fs::create_dir_all(app_run_dir);
+    let app_run_dir = format!("{}/cache/run", ctx.app_data_dir);
+    let _ = fs::create_dir_all(&app_run_dir);
     let relay_sock = format!("{app_run_dir}/rt_net_relay.sock");
     let _ = fs::remove_file(&relay_sock);
     let relay_listener = UnixListener::bind(&relay_sock).expect("bind rt_net_relay.sock");

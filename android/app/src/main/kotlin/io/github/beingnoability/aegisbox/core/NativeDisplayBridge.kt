@@ -1,0 +1,115 @@
+package io.github.beingnoability.aegisbox.core
+
+import android.view.KeyEvent
+import android.view.Surface
+
+interface DisplaySessionCallback {
+    fun onGpuStatus(trackId: Int, hasDmabuf: Boolean, gpuName: String)
+    fun onFrameStats(fps: Int, totalFrames: Int)
+    fun onError(message: String)
+}
+
+object NativeDisplayBridge {
+    init {
+        System.loadLibrary("aegis_ipc")
+    }
+
+    @JvmStatic
+    external fun nativeCreateSession(
+        surface: Surface,
+        sockPath: String,
+        token: String,
+        width: Int,
+        height: Int,
+        viewWidth: Int,
+        viewHeight: Int,
+        allowCpuFallback: Boolean,
+        callback: DisplaySessionCallback,
+    ): Long
+
+    @JvmStatic
+    external fun nativeUpdateSurfaceSize(handle: Long, viewWidth: Int, viewHeight: Int)
+
+    @JvmStatic
+    external fun nativeSendPointerMove(handle: Long, x: Int, y: Int)
+
+    @JvmStatic
+    external fun nativeSendPointerButton(handle: Long, button: Int, pressed: Boolean)
+
+    @JvmStatic
+    external fun nativeSendKeyEvent(handle: Long, code: Int, pressed: Boolean, isKeysym: Boolean)
+
+    @JvmStatic
+    external fun nativeDestroySession(handle: Long)
+
+    /** Map Android KeyCodes & Unicode chars (including CJK / non-ASCII via 0x01000000 | codepoint) to X11 KeySyms. */
+    fun androidKeyToX11KeySym(event: KeyEvent): Int? {
+        return when (event.keyCode) {
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0xFF0D
+            KeyEvent.KEYCODE_DEL -> 0xFF08
+            KeyEvent.KEYCODE_FORWARD_DEL -> 0xFFFF
+            KeyEvent.KEYCODE_TAB -> 0xFF09
+            KeyEvent.KEYCODE_ESCAPE -> 0xFF1B
+            KeyEvent.KEYCODE_DPAD_LEFT -> 0xFF51
+            KeyEvent.KEYCODE_DPAD_UP -> 0xFF52
+            KeyEvent.KEYCODE_DPAD_RIGHT -> 0xFF53
+            KeyEvent.KEYCODE_DPAD_DOWN -> 0xFF54
+            KeyEvent.KEYCODE_MOVE_HOME -> 0xFF50
+            KeyEvent.KEYCODE_MOVE_END -> 0xFF57
+            KeyEvent.KEYCODE_PAGE_UP -> 0xFF55
+            KeyEvent.KEYCODE_PAGE_DOWN -> 0xFF56
+            KeyEvent.KEYCODE_CTRL_LEFT -> 0xFFE3
+            KeyEvent.KEYCODE_CTRL_RIGHT -> 0xFFE4
+            KeyEvent.KEYCODE_ALT_LEFT -> 0xFFE9
+            KeyEvent.KEYCODE_ALT_RIGHT -> 0xFFEA
+            KeyEvent.KEYCODE_SHIFT_LEFT -> 0xFFE1
+            KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xFFE2
+            KeyEvent.KEYCODE_META_LEFT -> 0xFFEB
+            KeyEvent.KEYCODE_F1 -> 0xFFBE
+            KeyEvent.KEYCODE_F2 -> 0xFFBF
+            KeyEvent.KEYCODE_F3 -> 0xFFC0
+            KeyEvent.KEYCODE_F4 -> 0xFFC1
+            KeyEvent.KEYCODE_F5 -> 0xFFC2
+            KeyEvent.KEYCODE_F6 -> 0xFFC3
+            KeyEvent.KEYCODE_F7 -> 0xFFC4
+            KeyEvent.KEYCODE_F8 -> 0xFFC5
+            KeyEvent.KEYCODE_F9 -> 0xFFC6
+            KeyEvent.KEYCODE_F10 -> 0xFFC7
+            KeyEvent.KEYCODE_F11 -> 0xFFC8
+            KeyEvent.KEYCODE_F12 -> 0xFFC9
+            else -> {
+                val u = event.unicodeChar
+                when {
+                    u in 0x20..0x7E -> u
+                    u >= 0x100 && u <= 0x10FFFF -> 0x01000000 or u
+                    else -> null
+                }
+            }
+        }
+    }
+
+    /** Convert any Unicode codepoint (ASCII + CJK / IME) to standard X11 KeySym. */
+    fun codePointToX11KeySym(cp: Int): Int? = when {
+        cp == '\n'.code -> 0xFF0D
+        cp == '\t'.code -> 0xFF09
+        cp in 0x20..0x7E -> cp
+        cp in 0xA0..0xFF -> cp // Latin-1 direct X11 KeySyms
+        cp in 0x100..0x10FFFF -> 0x01000000 or cp
+        else -> null
+    }
+}
+
+object NativeAudioBridge {
+    init {
+        System.loadLibrary("aegis_ipc")
+    }
+
+    @JvmStatic
+    external fun nativeStartServer(sockPath: String, token: String): Long
+
+    @JvmStatic
+    external fun nativeBytesPlayed(handle: Long): Long
+
+    @JvmStatic
+    external fun nativeStopServer(handle: Long)
+}

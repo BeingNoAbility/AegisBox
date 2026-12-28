@@ -64,11 +64,11 @@ pub fn run(ctx: &mut RedTeamCtx) {
     );
 
     // M25-P0-1 + M25-P1-D + Proxy URL Sanitization Regression Test (runs cleanly against #1 before stop!)
-    let pwn_dir = "/data/user/0/com.aegisbox.app/cache/pwn_m25";
+    let pwn_dir = format!("{}/cache/pwn_m25", ctx.app_data_dir);
     let pwn_marker = "/data/local/tmp/pwn_m25_rce_triggered";
-    let _ = fs::remove_dir_all(pwn_dir);
+    let _ = fs::remove_dir_all(&pwn_dir);
     let _ = fs::remove_file(pwn_marker);
-    fs::create_dir_all(pwn_dir).expect("mkdir pwn_m25");
+    fs::create_dir_all(&pwn_dir).expect("mkdir pwn_m25");
     let _ = std::os::unix::fs::symlink(
         format!("{}/libaegis_presenter.so", ctx.helper_dir),
         format!("{pwn_dir}/libaegis_presenter.so"),

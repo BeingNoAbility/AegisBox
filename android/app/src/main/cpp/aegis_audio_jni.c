@@ -378,7 +378,7 @@ static void *audio_worker_thread(void *arg) {
 }
 
 JNIEXPORT jlong JNICALL
-Java_com_aegisbox_app_core_NativeAudioBridge_nativeStartServer(
+Java_io_github_beingnoability_aegisbox_core_NativeAudioBridge_nativeStartServer(
         JNIEnv *env, jclass clazz, jstring jsockPath, jstring jtoken) {
     (void)clazz;
     if (!jsockPath || !jtoken) return 0;
@@ -454,7 +454,7 @@ fail:
 }
 
 JNIEXPORT jlong JNICALL
-Java_com_aegisbox_app_core_NativeAudioBridge_nativeBytesPlayed(JNIEnv *env, jclass clazz, jlong handle) {
+Java_io_github_beingnoability_aegisbox_core_NativeAudioBridge_nativeBytesPlayed(JNIEnv *env, jclass clazz, jlong handle) {
     (void)env;
     (void)clazz;
     int slot = -1;
@@ -466,7 +466,7 @@ Java_com_aegisbox_app_core_NativeAudioBridge_nativeBytesPlayed(JNIEnv *env, jcla
 }
 
 JNIEXPORT void JNICALL
-Java_com_aegisbox_app_core_NativeAudioBridge_nativeStopServer(JNIEnv *env, jclass clazz, jlong handle) {
+Java_io_github_beingnoability_aegisbox_core_NativeAudioBridge_nativeStopServer(JNIEnv *env, jclass clazz, jlong handle) {
     (void)env;
     (void)clazz;
     if (handle == 0) return;
