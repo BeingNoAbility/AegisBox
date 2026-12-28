@@ -236,11 +236,18 @@ PYEOF
   local jni_dst="$jni_dst_dir/libaegis_virgl.so"
   cp "$virgl_build/vtest/virgl_test_server" "$jni_dst"
 
-  "$READELF" -l "$jni_dst" | grep -E '^\s*LOAD\s' | awk '{
-    align = strtonum($NF);
-    if (align < 16384 || (align % 16384) != 0) { exit 1 }
-  }' || { echo "16KB alignment FAILED on $jni_dst" >&2; exit 1; }
-  "$READELF" -l "$jni_dst" | grep -q 'INTERP' || { echo "PT_INTERP missing on $jni_dst" >&2; exit 1; }
+  python3 - "$READELF" "$jni_dst" <<'PYEOF'
+import re, subprocess, sys
+out = subprocess.check_output([sys.argv[1], "-l", sys.argv[2]], text=True)
+loads = [l.strip() for l in out.splitlines() if re.match(r"^\s*LOAD\s", l)]
+assert loads, f"No LOAD segments in {sys.argv[2]}"
+for l in loads:
+    cols = l.split()
+    align = int(cols[-1], 16)
+    assert align >= 16384 and align % 16384 == 0, f"Bad 16KB align {hex(align)} in {sys.argv[2]}"
+    assert int(cols[1], 16) % 16384 == int(cols[2], 16) % 16384, f"Bad mod-16KB offset/vaddr in {sys.argv[2]}"
+assert any("INTERP" in l for l in out.splitlines()), f"PT_INTERP missing in {sys.argv[2]}"
+PYEOF
   echo "  [OK] $abi/libaegis_virgl.so (16KB aligned PIE)"
 }
 

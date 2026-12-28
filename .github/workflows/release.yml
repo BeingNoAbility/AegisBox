@@ -73,10 +73,10 @@ jobs:
           echo "dry_run=${DRY_RUN}" >> "$GITHUB_OUTPUT"
           echo ">>> Resolved release: tag=${TAG} versionName=${VERSION_NAME} versionCode=${VERSION_CODE} prerelease=${IS_PRERELEASE} dry_run=${DRY_RUN}"
 
-      - name: Install native build dependencies (meson, ninja, patch, pkg-config)
+      - name: Install native build dependencies (meson, ninja, patch, pkg-config, python3-mako)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends meson ninja-build patch pkg-config python3
+          sudo apt-get install -y --no-install-recommends meson ninja-build patch pkg-config python3 python3-mako python3-yaml python3-packaging flex bison
 
       - name: Setup JDK 21
         uses: actions/setup-java@v6
