@@ -77,6 +77,18 @@ data class AegisUiState(
     // Diagnostics state
     val selfTestLog: String = "",
 ) {
+    fun withBusy(
+        label: String,
+        progress: Float? = null,
+        canCancel: Boolean = false,
+    ): AegisUiState = copy(
+        busy = true,
+        busyProgress = progress,
+        busyLabel = label,
+        canCancelBusy = canCancel,
+        statusBanner = label,
+    )
+
     fun withBanner(
         msg: String,
         busy: Boolean = this.busy,

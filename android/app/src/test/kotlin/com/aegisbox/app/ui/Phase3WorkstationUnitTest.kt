@@ -9,6 +9,7 @@ import com.aegisbox.app.core.LivePodStatus
 import com.aegisbox.app.core.OciContainerConfig
 import com.aegisbox.app.core.PtyHandle
 import com.aegisbox.app.core.VaultStore
+import com.aegisbox.app.ui.oci.isValidOciVolumeName
 import com.aegisbox.app.ui.workspace.DesktopResolution
 import com.aegisbox.app.ui.workspace.DesktopResolutionPolicy
 import com.aegisbox.app.ui.workspace.DesktopResolutionPreset
@@ -19,14 +20,18 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.onSubscription
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -272,6 +277,137 @@ class Phase3WorkstationUnitTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun terminalSessionReplaySnapshotWithSeqDeduplicatesWithoutDropsOrDuplicates() {
+        val handles = ConcurrentHashMap<Int, FakePtyHandle>()
+        val openedLatch = CountDownLatch(1)
+        val fakeDaemon = object : MinimalStubDaemon() {
+            override fun openPty(
+                id: Int,
+                cols: Int,
+                rows: Int,
+                onOutputBytes: (ByteArray) -> Unit,
+                onExit: (Int) -> Unit,
+            ): PtyHandle {
+                val h = FakePtyHandle(id, onOutputBytes)
+                handles[id] = h
+                onOutputBytes("PROMPT-INIT> ".toByteArray())
+                openedLatch.countDown()
+                return h
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val ctrl = TerminalSessionController(
+                scope = scope,
+                daemon = fakeDaemon,
+                liveStatusesProvider = { emptyMap() },
+                onOpenWorkspaceTerminal = {},
+                onActiveSessionChanged = {},
+            )
+
+            ctrl.attachTerminal(7, cols = 80, rows = 24)
+            assertTrue(openedLatch.await(3, TimeUnit.SECONDS))
+            val handle = handles[7]!!
+
+            // Verify seq increases monotonically across emissions
+            val (seq1, snap1) = ctrl.replaySnapshotWithSeq(7)
+            assertTrue("Initial snapshot seq must be > 0", seq1 > 0L)
+            assertTrue(String(snap1, Charsets.UTF_8).contains("PROMPT-INIT> "))
+
+            handle.onOutput("PRE-SUB-CHUNK\r\n".toByteArray())
+            val (seq2, _) = ctrl.replaySnapshotWithSeq(7)
+            assertTrue("seq must increase monotonically ($seq2 > $seq1)", seq2 > seq1)
+
+            // Subscribe using exact TermlibTerminalPane onSubscription + seq > maxReplayedSeq protocol
+            val delivered = Collections.synchronizedList(mutableListOf<String>())
+            val liveSeqs = Collections.synchronizedList(mutableListOf<Long>())
+            val liveLatch = CountDownLatch(2)
+            val collectorJob = scope.launch {
+                var maxReplayedSeq = 0L
+                ctrl.terminalChunks
+                    .onSubscription {
+                        val (replayedSeq, snap) = ctrl.replaySnapshotWithSeq(7)
+                        maxReplayedSeq = replayedSeq
+                        if (snap.isNotEmpty()) delivered.add(String(snap, Charsets.UTF_8))
+                        // Emit immediately after snapshot while already subscribed
+                        handle.onOutput("LIVE-1\r\n".toByteArray())
+                    }
+                    .collect { chunk ->
+                        if (chunk.instanceId == 7 && chunk.seq > maxReplayedSeq) {
+                            liveSeqs.add(chunk.seq)
+                            delivered.add(String(chunk.bytes, Charsets.UTF_8))
+                            liveLatch.countDown()
+                        }
+                    }
+            }
+
+            handle.onOutput("LIVE-2\r\n".toByteArray())
+            assertTrue(liveLatch.await(3, TimeUnit.SECONDS))
+            collectorJob.cancel()
+
+            val fullStream = delivered.joinToString("")
+            fun countOccurrences(needle: String): Int =
+                fullStream.windowed(needle.length).count { it == needle }
+
+            assertEquals("Initial prompt must appear exactly once", 1, countOccurrences("PROMPT-INIT> "))
+            assertEquals("Pre-sub chunk must appear exactly once", 1, countOccurrences("PRE-SUB-CHUNK\r\n"))
+            assertEquals("LIVE-1 must appear exactly once", 1, countOccurrences("LIVE-1\r\n"))
+            assertEquals("LIVE-2 must appear exactly once", 1, countOccurrences("LIVE-2\r\n"))
+            assertEquals("Expected 2 live chunks", 2, liveSeqs.size)
+            assertTrue("Live chunk seqs must be strictly monotonic", liveSeqs[0] > seq2 && liveSeqs[1] > liveSeqs[0])
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun uiStateWithBannerBumpsEventIdAndClearsBusyFieldsCleanly() {
+        val busyState = AegisUiState().withBusy(
+            label = "Pulling nginx:alpine...",
+            progress = 0.65f,
+            canCancel = true,
+        )
+        assertTrue(busyState.busy)
+        assertEquals(0.65f, busyState.busyProgress!!, 0.001f)
+        assertEquals("Pulling nginx:alpine...", busyState.busyLabel)
+        assertTrue(busyState.canCancelBusy)
+        assertEquals(0L, busyState.statusEventId)
+
+        val doneState = busyState.withBanner("Pulled nginx:alpine", busy = false)
+        assertEquals(1L, doneState.statusEventId)
+        assertEquals("Pulled nginx:alpine", doneState.statusBanner)
+        assertFalse(doneState.busy)
+        assertNull(doneState.busyProgress)
+        assertEquals("", doneState.busyLabel)
+        assertFalse(doneState.canCancelBusy)
+
+        val nextErrState = doneState.withBanner("Start failed: boom", busy = false)
+        assertEquals(2L, nextErrState.statusEventId)
+        assertEquals("Start failed: boom", nextErrState.statusBanner)
+    }
+
+    @Test
+    fun createVolumeNameValidatorRejectsInvalidAndAcceptsValidNames() {
+        // Valid names
+        assertTrue(isValidOciVolumeName("pg_data-1.vol"))
+        assertTrue(isValidOciVolumeName("a"))
+        assertTrue(isValidOciVolumeName("0data"))
+        assertTrue(isValidOciVolumeName("a".repeat(64)))
+        assertTrue(isValidOciVolumeName("  valid_name-2.0  "))
+
+        // Invalid names
+        assertFalse(isValidOciVolumeName(""))
+        assertFalse(isValidOciVolumeName("   "))
+        assertFalse(isValidOciVolumeName("../evil"))
+        assertFalse(isValidOciVolumeName(".hidden"))
+        assertFalse(isValidOciVolumeName("-dashstart"))
+        assertFalse(isValidOciVolumeName("_underscore"))
+        assertFalse(isValidOciVolumeName("bad/slash"))
+        assertFalse(isValidOciVolumeName("has space"))
+        assertFalse(isValidOciVolumeName("a".repeat(65)))
     }
 
     private class FakePtyHandle(

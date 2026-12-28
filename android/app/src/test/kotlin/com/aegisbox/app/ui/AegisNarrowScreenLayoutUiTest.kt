@@ -3,7 +3,10 @@ package com.aegisbox.app.ui
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -332,5 +335,60 @@ class AegisNarrowScreenLayoutUiTest {
         rule.onNodeWithText("42%").assertIsDisplayed()
         rule.onNodeWithTag("busy_cancel_btn").assertIsDisplayed().performClick()
         assertEquals(1, cancelClicks)
+    }
+
+    @Test
+    fun togglingHideChromeOnAegisMainScaffoldPreservesRememberedContentState() {
+        val hideChrome = mutableStateOf(false)
+        val observedTokens = mutableListOf<Any>()
+        var disposeCount = 0
+
+        rule.setContent {
+            AegisBoxTheme {
+                AegisMainScaffold(
+                    selectedTab = 2,
+                    daemonConnected = true,
+                    busy = true,
+                    busyLabel = "Connecting display...",
+                    snackbarHostState = null,
+                    onSelectTab = {},
+                    onConnect = {},
+                    onOpenHostOverview = {},
+                    hideChrome = hideChrome.value,
+                ) {
+                    val stableToken = remember { Any() }
+                    observedTokens.add(stableToken)
+                    DisposableEffect(Unit) {
+                        onDispose { disposeCount++ }
+                    }
+                    Text(
+                        text = if (hideChrome.value) "fullscreen-slot" else "windowed-slot",
+                        modifier = Modifier.testTag("stable_desktop_slot"),
+                    )
+                }
+            }
+        }
+
+        rule.onNodeWithTag("stable_desktop_slot").assertIsDisplayed()
+        rule.onNodeWithTag("aegis_bottom_nav").assertIsDisplayed()
+        rule.onNodeWithTag("busy_progress_strip").assertIsDisplayed()
+        val initialToken = observedTokens.first()
+
+        // Enter fullscreen (hideChrome = true): chrome hides, content slot is NOT disposed
+        rule.runOnIdle { hideChrome.value = true }
+        rule.waitForIdle()
+        rule.onNodeWithTag("stable_desktop_slot").assertIsDisplayed()
+        rule.onNodeWithTag("aegis_bottom_nav").assertDoesNotExist()
+        rule.onNodeWithTag("busy_progress_strip").assertDoesNotExist()
+        assertEquals("Entering fullscreen must not dispose content slot", 0, disposeCount)
+        assertTrue("Remembered state token must stay identical", observedTokens.all { it === initialToken })
+
+        // Exit fullscreen (hideChrome = false): chrome restores, content slot STILL not disposed
+        rule.runOnIdle { hideChrome.value = false }
+        rule.waitForIdle()
+        rule.onNodeWithTag("stable_desktop_slot").assertIsDisplayed()
+        rule.onNodeWithTag("aegis_bottom_nav").assertIsDisplayed()
+        assertEquals("Exiting fullscreen must not dispose content slot", 0, disposeCount)
+        assertTrue("Remembered state token must stay identical after cycle", observedTokens.all { it === initialToken })
     }
 }

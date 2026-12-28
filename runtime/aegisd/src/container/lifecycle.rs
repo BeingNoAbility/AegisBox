@@ -336,6 +336,8 @@ impl ContainerRuntime {
         }
 
         if pid == 0 {
+            // Child never runs parent's StartRollbackGuard Drop (defense-in-depth for debug builds).
+            rollback.disarm();
             unsafe {
                 libc::close(ready_pipe[0]);
                 if anchor_pair[0] >= 0 {

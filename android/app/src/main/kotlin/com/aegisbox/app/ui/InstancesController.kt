@@ -141,11 +141,11 @@ class InstancesController(
 
     fun importSafTarball(uri: Uri, name: String = "custom-linux", sizeGb: Int = 8) {
         if (!daemon.isConnected) {
-            stateFlow.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            stateFlow.update { it.withBanner("Connect to aegisd first.", busy = false) }
             return
         }
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Importing rootfs tarball via Android SAF...") }
+            stateFlow.update { it.withBusy("Importing rootfs tarball via Android SAF...") }
             var tarFile: File? = null
             var createdId: Int? = null
             try {
@@ -154,14 +154,16 @@ class InstancesController(
                 tarFile = vault.copySafTarballToCache(inp, "saf_${System.currentTimeMillis()}.tar.gz")
                 val cfg = vault.allocateSparseInstance(name, "SAF Custom Rootfs", sizeGb)
                 createdId = cfg.id
+                stateFlow.update { it.withBusy("Formatting ext4 disk for '${cfg.name}'...") }
                 daemon.formatExt4(cfg.imagePath, cfg.name)
+                stateFlow.update { it.withBusy("Extracting rootfs for '${cfg.name}'...") }
                 daemon.extractRootfs(cfg.imagePath, tarFile.absolutePath, cfg.id, "aegis")
-                stateFlow.update { it.copy(statusBanner = "Imported '${cfg.name}' via SAF!") }
+                stateFlow.update { it.withBanner("Imported '${cfg.name}' via SAF!", busy = false) }
                 refreshDaemonState()
             } catch (e: Exception) {
                 createdId?.let { runCatching { vault.deleteInstanceFiles(it) } }
                 refreshConfigs()
-                stateFlow.update { it.copy(busy = false, statusBanner = "SAF import failed: ${e.message}") }
+                stateFlow.update { it.withBanner("SAF import failed: ${e.message}", busy = false) }
             } finally {
                 runCatching { tarFile?.delete() }
             }
@@ -171,7 +173,7 @@ class InstancesController(
     fun startInstance(cfg: InstanceConfig) {
         scope.launch(Dispatchers.IO) {
             val modeTxt = if (cfg.hasCheckpoint) "OverlayFS" else "ext4"
-            stateFlow.update { it.copy(busy = true, statusBanner = "Starting '${cfg.name}' ($modeTxt · GPU:${cfg.gpuMode})...") }
+            stateFlow.update { it.withBusy("Starting '${cfg.name}' ($modeTxt · GPU:${cfg.gpuMode})...") }
             try {
                 val audioToken = desktopController.startAudioBridgeForInstance(cfg.id)
                 val drvDir = vault.driverProfileDir(cfg.driverProfile)?.absolutePath
@@ -187,24 +189,28 @@ class InstancesController(
                     proxyUrl = effectiveProxyUrlProvider(),
                     ociCtlToken = ociCtlTok,
                 )
-                stateFlow.update { it.copy(statusBanner = "Instance '${cfg.name}' running (UID ${60000 + cfg.id})") }
+                stateFlow.update {
+                    it.withBanner("Instance '${cfg.name}' running (UID ${60000 + cfg.id})", busy = false)
+                }
                 refreshDaemonState()
             } catch (e: Exception) {
-                stateFlow.update { it.copy(busy = false, statusBanner = "Start failed: ${e.message}") }
+                stateFlow.update { it.withBanner("Start failed: ${e.message}", busy = false) }
             }
         }
     }
 
     fun stopInstance(id: Int) {
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Stopping instance #$id (atomic cgroup.kill)...") }
+            stateFlow.update { it.withBusy("Stopping instance #$id (atomic cgroup.kill)...") }
             detachResourcesForInstance(id)
             try {
                 daemon.stopInstance(id)
-                stateFlow.update { it.copy(statusBanner = "Instance #$id stopped cleanly (0 residual tasks)") }
+                stateFlow.update {
+                    it.withBanner("Instance #$id stopped cleanly (0 residual tasks)", busy = false)
+                }
                 refreshDaemonState()
             } catch (e: Exception) {
-                stateFlow.update { it.copy(busy = false, statusBanner = "Stop error: ${e.message}") }
+                stateFlow.update { it.withBanner("Stop error: ${e.message}", busy = false) }
             }
         }
     }
@@ -215,7 +221,7 @@ class InstancesController(
             runCatching { daemon.stopInstance(id) }
             vault.deleteInstanceFiles(id)
             refreshDaemonState()
-            stateFlow.update { it.withBanner("Deleted instance #$id cleanly") }
+            stateFlow.update { it.withBanner("Deleted instance #$id cleanly", busy = false) }
         }
     }
 
@@ -224,8 +230,14 @@ class InstancesController(
             try {
                 if (isFrozen) daemon.thawInstance(id) else daemon.freezeInstance(id)
                 refreshDaemonState()
+                stateFlow.update {
+                    it.withBanner(
+                        if (isFrozen) "Resumed instance #$id" else "Paused instance #$id",
+                        busy = false,
+                    )
+                }
             } catch (e: Exception) {
-                stateFlow.update { it.copy(statusBanner = "Freeze/Thaw error: ${e.message}") }
+                stateFlow.update { it.withBanner("Freeze/Thaw error: ${e.message}", busy = false) }
             }
         }
     }
@@ -254,23 +266,11 @@ class InstancesController(
         stateFlow.update { it.withBanner("Graphics for '${cfg.name}' set to $label (applies on next Start)") }
     }
 
-    fun cycleInstanceGpuMode(cfg: InstanceConfig) {
-        val order = listOf("auto", "track2_virgl_venus", "track1_adreno_turnip", "track3_software")
-        val next = order[(order.indexOf(cfg.gpuMode) + 1) % order.size]
-        setInstanceGpuMode(cfg, next)
-    }
-
     fun setInstanceDriverProfile(cfg: InstanceConfig, profile: String) {
         vault.updateInstanceGpu(cfg.id, cfg.gpuMode, profile)
         refreshConfigs()
         val label = profile.ifBlank { "System Default" }
         stateFlow.update { it.withBanner("GPU driver for '${cfg.name}' set to $label") }
-    }
-
-    fun cycleInstanceDriverProfile(cfg: InstanceConfig) {
-        val options = listOf("") + vault.listDriverProfiles()
-        val next = options[(options.indexOf(cfg.driverProfile) + 1) % options.size]
-        setInstanceDriverProfile(cfg, next)
     }
 
     fun setInstanceSudoPolicy(cfg: InstanceConfig, policy: String) {
@@ -283,12 +283,6 @@ class InstancesController(
             else -> "Passwordless"
         }
         stateFlow.update { it.withBanner("Root elevation for '${cfg.name}' set to $label (applies on next Start)") }
-    }
-
-    fun cycleInstanceSudoPolicy(cfg: InstanceConfig) {
-        val order = listOf("passwordless", "require_token", "disabled")
-        val next = order[(order.indexOf(cfg.sudoPolicy) + 1) % order.size]
-        setInstanceSudoPolicy(cfg, next)
     }
 
     fun setInstancePowerProfile(cfg: InstanceConfig, profile: String) {
@@ -307,12 +301,6 @@ class InstancesController(
             }
             stateFlow.update { it.withBanner("Power profile for '${cfg.name}' set to $desc") }
         }
-    }
-
-    fun cycleInstancePowerProfile(cfg: InstanceConfig) {
-        val order = listOf("balanced", "performance", "server")
-        val next = order[(order.indexOf(cfg.powerProfile) + 1) % order.size]
-        setInstancePowerProfile(cfg, next)
     }
 
     fun toggleInstanceAutoStart(cfg: InstanceConfig) {
@@ -345,13 +333,6 @@ class InstancesController(
         stateFlow.update { it.withBanner("Screen-off auto-freeze set to $label") }
     }
 
-    fun cycleScreenOffFreezeDelay() {
-        val order = listOf(60, 15, 300, 0)
-        val cur = vault.getScreenOffFreezeDelaySec()
-        val next = order[(order.indexOf(cur).coerceAtLeast(0) + 1) % order.size]
-        setScreenOffFreezeDelay(next)
-    }
-
     fun toggleBootAutoStartGlobal() {
         val next = !vault.isBootAutoStartGlobalEnabled()
         if (next && vault.isBootCircuitBreakerTripped()) vault.resetBootCircuitBreaker()
@@ -375,7 +356,7 @@ class InstancesController(
 
     fun createCheckpoint(cfg: InstanceConfig) {
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Creating OverlayFS checkpoint delta.img for '${cfg.name}'...") }
+            stateFlow.update { it.withBusy("Creating OverlayFS checkpoint delta.img for '${cfg.name}'...") }
             try {
                 if (stateFlow.value.liveStatuses.containsKey(cfg.id)) {
                     detachResourcesForInstance(cfg.id)
@@ -383,49 +364,55 @@ class InstancesController(
                 }
                 val deltaFile = vault.allocateCheckpointDelta(cfg.id, 2)
                 daemon.createCheckpoint(deltaFile.absolutePath, "ov_${cfg.id}")
-                stateFlow.update { it.copy(statusBanner = "Checkpoint active! Start '${cfg.name}' to write safely into delta.img.") }
+                stateFlow.update {
+                    it.withBanner("Checkpoint active! Start '${cfg.name}' to write safely into delta.img.", busy = false)
+                }
                 refreshDaemonState()
             } catch (e: Exception) {
-                stateFlow.update { it.copy(busy = false, statusBanner = "Checkpoint failed: ${e.message}") }
+                stateFlow.update { it.withBanner("Checkpoint failed: ${e.message}", busy = false) }
             }
         }
     }
 
     fun rollbackCheckpoint(cfg: InstanceConfig) {
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Rolling back '${cfg.name}' to clean base.img (1s)...") }
+            stateFlow.update { it.withBusy("Rolling back '${cfg.name}' to clean base.img (1s)...") }
             try {
                 if (stateFlow.value.liveStatuses.containsKey(cfg.id)) {
                     detachResourcesForInstance(cfg.id)
                     daemon.stopInstance(cfg.id)
                 }
                 vault.deleteCheckpointDelta(cfg.id)
-                stateFlow.update { it.copy(statusBanner = "Rolled back '${cfg.name}' cleanly! delta.img discarded.") }
+                stateFlow.update {
+                    it.withBanner("Rolled back '${cfg.name}' cleanly! delta.img discarded.", busy = false)
+                }
                 refreshDaemonState()
             } catch (e: Exception) {
-                stateFlow.update { it.copy(busy = false, statusBanner = "Rollback failed: ${e.message}") }
+                stateFlow.update { it.withBanner("Rollback failed: ${e.message}", busy = false) }
             }
         }
     }
 
     fun commitCheckpoint(cfg: InstanceConfig) {
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Cold-merging delta.img into base.img...") }
+            stateFlow.update { it.withBusy("Cold-merging delta.img into base.img...") }
             try {
                 detachResourcesForInstance(cfg.id)
                 daemon.commitCheckpoint(cfg.id, cfg.imagePath, cfg.deltaImagePath)
                 vault.deleteCheckpointDelta(cfg.id)
-                stateFlow.update { it.copy(statusBanner = "Checkpoint committed into base.img cleanly!") }
+                stateFlow.update {
+                    it.withBanner("Checkpoint committed into base.img cleanly!", busy = false)
+                }
                 refreshDaemonState()
             } catch (e: Exception) {
-                stateFlow.update { it.copy(busy = false, statusBanner = "Commit failed: ${e.message}") }
+                stateFlow.update { it.withBanner("Commit failed: ${e.message}", busy = false) }
             }
         }
     }
 
     fun sendSafFileToExchange(instId: Int, uri: Uri) {
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Copying SAF file into ~/Exchange...") }
+            stateFlow.update { it.withBusy("Copying SAF file into ~/Exchange...") }
             try {
                 val cr = app.contentResolver
                 val displayName = resolveSafDisplayName(uri, "shared_${System.currentTimeMillis()}.bin")
@@ -445,18 +432,21 @@ class InstancesController(
 
     fun exportBackupViaSaf(cfg: InstanceConfig, safUri: Uri) {
         if (!daemon.isConnected) {
-            stateFlow.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            stateFlow.update { it.withBanner("Connect to aegisd first.", busy = false) }
             return
         }
         if (cfg.hasCheckpoint) {
             runCatching { DocumentsContract.deleteDocument(app.contentResolver, safUri) }
             stateFlow.update {
-                it.copy(statusBanner = "Commit or Rollback active OverlayFS snapshot on '${cfg.name}' before exporting .abox!")
+                it.withBanner(
+                    "Commit or Rollback active OverlayFS snapshot on '${cfg.name}' before exporting .abox!",
+                    busy = false,
+                )
             }
             return
         }
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Preparing '${cfg.name}' for .abox streaming backup...") }
+            stateFlow.update { it.withBusy("Preparing '${cfg.name}' for .abox streaming backup...") }
             val cr = app.contentResolver
             try {
                 if (stateFlow.value.liveStatuses.containsKey(cfg.id)) {
@@ -467,30 +457,29 @@ class InstancesController(
                 val manifest = os.use { out ->
                     daemon.exportBackupToStream(cfg, out) { bytes ->
                         val mb = bytes / (1024.0 * 1024.0)
-                        stateFlow.update {
-                            it.copy(statusBanner = String.format(Locale.US, "Exporting '%s.abox': %.1f MB streamed...", cfg.name, mb))
-                        }
+                        val label = String.format(Locale.US, "Exporting '%s.abox': %.1f MB streamed...", cfg.name, mb)
+                        stateFlow.update { it.withBusy(label) }
                     }
                 }
                 val sha = manifest.rootfsSha256.take(12)
                 stateFlow.update {
-                    it.copy(busy = false, statusBanner = "Exported '${cfg.name}.abox' cleanly (zstd sparse, sha256=$sha...)")
+                    it.withBanner("Exported '${cfg.name}.abox' cleanly (zstd sparse, sha256=$sha...)", busy = false)
                 }
                 refreshDaemonState()
             } catch (e: Exception) {
                 runCatching { DocumentsContract.deleteDocument(cr, safUri) }
-                stateFlow.update { it.copy(busy = false, statusBanner = "Backup export failed: ${e.message}") }
+                stateFlow.update { it.withBanner("Backup export failed: ${e.message}", busy = false) }
             }
         }
     }
 
     fun importBackupViaSaf(safUri: Uri) {
         if (!daemon.isConnected) {
-            stateFlow.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            stateFlow.update { it.withBanner("Connect to aegisd first.", busy = false) }
             return
         }
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Opening .abox backup stream via SAF...") }
+            stateFlow.update { it.withBusy("Opening .abox backup stream via SAF...") }
             val (slotId, imgFile) = vault.prepareRestoreSlot()
             try {
                 val inp = app.contentResolver.openInputStream(safUri)
@@ -498,24 +487,23 @@ class InstancesController(
                 val manifest = inp.use { stream ->
                     daemon.importBackupFromStream(imgFile.absolutePath, stream) { bytes ->
                         val mb = bytes / (1024.0 * 1024.0)
-                        stateFlow.update {
-                            it.copy(statusBanner = String.format(Locale.US, "Restoring .abox (SHA-256 streaming): %.1f MB...", mb))
-                        }
+                        val label = String.format(Locale.US, "Restoring .abox (SHA-256 streaming): %.1f MB...", mb)
+                        stateFlow.update { it.withBusy(label) }
                     }
                 }
                 val cfg = vault.commitRestoredSlot(slotId, manifest)
                 val srcPage = manifest.sourcePageSize / 1024
                 stateFlow.update {
-                    it.copy(
+                    it.withBanner(
+                        "Restored '${cfg.name}' (${cfg.distro}, from ${srcPage}KB host, SHA-256 verified)!",
                         busy = false,
-                        statusBanner = "Restored '${cfg.name}' (${cfg.distro}, from ${srcPage}KB host, SHA-256 verified)!",
                     )
                 }
                 refreshDaemonState()
             } catch (e: Exception) {
                 vault.discardRestoreSlot(slotId)
                 refreshConfigs()
-                stateFlow.update { it.copy(busy = false, statusBanner = "Backup restore failed: ${e.message}") }
+                stateFlow.update { it.withBanner("Backup restore failed: ${e.message}", busy = false) }
             }
         }
     }
@@ -539,7 +527,7 @@ class InstancesController(
 
     fun importDriverOverlayViaSaf(uri: Uri) {
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Importing external GPU driver into read-only vault slot...") }
+            stateFlow.update { it.withBusy("Importing external GPU driver into read-only vault slot...") }
             try {
                 val displayName = resolveSafDisplayName(uri, "turnip_driver_${System.currentTimeMillis()}.so")
                 val inp = app.contentResolver.openInputStream(uri)
@@ -577,7 +565,7 @@ class InstancesController(
     }
 
     fun prepareTracelessUninstall(onReady: (Intent) -> Unit) {
-        stateFlow.update { it.copy(busy = true, statusBanner = "Stopping daemon & cleaning up tracelessly...") }
+        stateFlow.update { it.withBusy("Stopping daemon & cleaning up tracelessly...") }
         scope.launch(Dispatchers.IO) {
             runCatching { daemon.shutdownDaemon() }
             runCatching { terminalController.closeAllPtys() }

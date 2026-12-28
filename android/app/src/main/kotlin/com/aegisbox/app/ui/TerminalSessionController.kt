@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Tagged unmodified raw byte chunk emitted by a live PTY session for VT100/xterm emulators.
@@ -21,14 +22,20 @@ import java.util.concurrent.ConcurrentHashMap
 data class PtyChunk(
     val instanceId: Int,
     val bytes: ByteArray,
+    val seq: Long = 0L,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is PtyChunk) return false
-        return instanceId == other.instanceId && bytes.contentEquals(other.bytes)
+        return instanceId == other.instanceId && seq == other.seq && bytes.contentEquals(other.bytes)
     }
 
-    override fun hashCode(): Int = 31 * instanceId + bytes.contentHashCode()
+    override fun hashCode(): Int {
+        var result = instanceId
+        result = 31 * result + bytes.contentHashCode()
+        result = 31 * result + seq.hashCode()
+        return result
+    }
 }
 
 /**
@@ -57,10 +64,16 @@ class TerminalSessionController(
     ) {
         private val lock = Any()
         private val replay = ByteArrayOutputStream(4096)
+        private var lastSeq: Long = 0L
 
-        fun appendReplay(data: ByteArray) {
+        fun appendReplayAndEmit(
+            data: ByteArray,
+            seqGenerator: AtomicLong,
+            emit: (PtyChunk) -> Unit,
+        ) {
             if (data.isEmpty()) return
             synchronized(lock) {
+                val seq = seqGenerator.incrementAndGet()
                 replay.write(data)
                 if (replay.size() > REPLAY_CAPACITY_BYTES) {
                     val all = replay.toByteArray()
@@ -68,20 +81,24 @@ class TerminalSessionController(
                     replay.reset()
                     replay.write(keep)
                 }
+                lastSeq = seq
+                emit(PtyChunk(id, data, seq))
             }
         }
 
-        fun snapshotReplay(): ByteArray = synchronized(lock) { replay.toByteArray() }
+        fun snapshotReplayWithSeq(): Pair<Long, ByteArray> =
+            synchronized(lock) { lastSeq to replay.toByteArray() }
 
         fun clearReplay() = synchronized(lock) { replay.reset() }
     }
 
     private val entries = ConcurrentHashMap<Int, SessionEntry>()
+    private val chunkSeq = AtomicLong(0L)
 
     private val _sessions = MutableStateFlow<List<Int>>(emptyList())
     val sessions: StateFlow<List<Int>> = _sessions.asStateFlow()
 
-    private val _terminalChunks = MutableSharedFlow<PtyChunk>(extraBufferCapacity = 512)
+    private val _terminalChunks = MutableSharedFlow<PtyChunk>(replay = 0, extraBufferCapacity = 512)
     val terminalChunks: SharedFlow<PtyChunk> = _terminalChunks.asSharedFlow()
 
     private val _terminalBytes = MutableSharedFlow<ByteArray>(extraBufferCapacity = 256)
@@ -91,8 +108,11 @@ class TerminalSessionController(
     var activePtyInstanceId: Int? = null
         private set
 
+    fun replaySnapshotWithSeq(instanceId: Int): Pair<Long, ByteArray> =
+        entries[instanceId]?.snapshotReplayWithSeq() ?: (0L to ByteArray(0))
+
     fun replayBytesFor(instanceId: Int): ByteArray =
-        entries[instanceId]?.snapshotReplay() ?: ByteArray(0)
+        replaySnapshotWithSeq(instanceId).second
 
     fun hasOpenSession(instanceId: Int): Boolean =
         entries[instanceId]?.handle != null
@@ -222,8 +242,9 @@ class TerminalSessionController(
     }
 
     private fun emitOutput(entry: SessionEntry, bytes: ByteArray) {
-        entry.appendReplay(bytes)
-        _terminalChunks.tryEmit(PtyChunk(entry.id, bytes))
+        entry.appendReplayAndEmit(bytes, chunkSeq) { chunk ->
+            _terminalChunks.tryEmit(chunk)
+        }
         if (activePtyInstanceId == entry.id) {
             _terminalBytes.tryEmit(bytes)
         }

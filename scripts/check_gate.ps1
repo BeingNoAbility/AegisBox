@@ -65,19 +65,25 @@ try {
 
     # 4. Three Non-Negotiable Red Lines & Dead-Compat Static Security Gate
     Step-Header "4/5 Three Red Lines & Pre-Release Self-Compat Regression Gate"
-    $manifestPath = Join-Path $RepoRoot "android\app\src\main\AndroidManifest.xml"
-    [xml]$manifestXml = Get-Content $manifestPath -Raw
-    $nsMgr = New-Object System.Xml.XmlNamespaceManager($manifestXml.NameTable)
-    $nsMgr.AddNamespace("android", "http://schemas.android.com/apk/res/android")
-    $declaredPerms = $manifestXml.SelectNodes("//uses-permission/@android:name", $nsMgr) | ForEach-Object { $_.Value }
-    foreach ($perm in $declaredPerms) {
-        if ($perm -match 'MANAGE_EXTERNAL_STORAGE|READ_MEDIA_|READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE') {
-            $failures.Add("Red Line #2 violation: AndroidManifest.xml declares forbidden permission $perm")
-        }
+    $manifestPaths = @((Join-Path $RepoRoot "android\app\src\main\AndroidManifest.xml"))
+    $mergedManifest = Join-Path $RepoRoot "android\app\build\intermediates\merged_manifests\debug\processDebugManifest\AndroidManifest.xml"
+    if (-not $SkipBuild -and (Test-Path $mergedManifest)) {
+        $manifestPaths += $mergedManifest
     }
-    $allowBackup = $manifestXml.SelectSingleNode("/manifest/application/@android:allowBackup", $nsMgr)
-    if (-not $allowBackup -or $allowBackup.Value -ne "false") {
-        $failures.Add('Red Line #3 violation: AndroidManifest.xml missing android:allowBackup="false"')
+    foreach ($manifestPath in $manifestPaths) {
+        [xml]$manifestXml = Get-Content $manifestPath -Raw
+        $nsMgr = New-Object System.Xml.XmlNamespaceManager($manifestXml.NameTable)
+        $nsMgr.AddNamespace("android", "http://schemas.android.com/apk/res/android")
+        $declaredPerms = $manifestXml.SelectNodes("//uses-permission/@android:name", $nsMgr) | ForEach-Object { $_.Value }
+        foreach ($perm in $declaredPerms) {
+            if ($perm -match 'MANAGE_EXTERNAL_STORAGE|READ_MEDIA_|READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE') {
+                $failures.Add("Red Line #2 violation: $manifestPath declares forbidden permission $perm")
+            }
+        }
+        $allowBackup = $manifestXml.SelectSingleNode("/manifest/application/@android:allowBackup", $nsMgr)
+        if (-not $allowBackup -or $allowBackup.Value -ne "false") {
+            $failures.Add("Red Line #3 violation: $manifestPath missing android:allowBackup=`"false`"")
+        }
     }
 
     $prodFiles = Get-ChildItem -Recurse (Join-Path $RepoRoot "runtime"), (Join-Path $RepoRoot "android\app\src\main") `
@@ -116,7 +122,7 @@ try {
 
     foreach ($f in $allSrc) {
         $rel = $f.FullName.Replace($RepoRoot + '\', '')
-        $lines = (Get-Content $f.FullName | Measure-Object -Line).Lines
+        $lines = (Get-Content $f.FullName).Count
         $cat = ""
         $soft = 0
         $hard = 0

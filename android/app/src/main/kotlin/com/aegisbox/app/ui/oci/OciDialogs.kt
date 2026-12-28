@@ -109,6 +109,11 @@ fun PullOciImageDialog(
     )
 }
 
+private val OCI_VOLUME_NAME_REGEX = Regex("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+
+internal fun isValidOciVolumeName(raw: String): Boolean =
+    OCI_VOLUME_NAME_REGEX.matches(raw.trim())
+
 @Composable
 fun CreateVolumeDialog(
     onDismiss: () -> Unit,
@@ -116,6 +121,8 @@ fun CreateVolumeDialog(
 ) {
     var name by remember { mutableStateOf("data_vol") }
     var sizeGb by remember { mutableIntStateOf(2) }
+    val trimmed = name.trim()
+    val validName = isValidOciVolumeName(trimmed)
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = AegisColors.Surface,
@@ -126,11 +133,20 @@ fun CreateVolumeDialog(
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("create_volume_name_input"),
                     singleLine = true,
+                    isError = !validName,
                     label = { Text(stringResource(R.string.oci_volume_label), fontSize = 12.sp) },
                     colors = aegisTextFieldColors(),
                 )
+                if (!validName) {
+                    Text(
+                        text = stringResource(R.string.oci_volume_name_invalid),
+                        color = AegisColors.Red,
+                        fontSize = 11.sp,
+                        modifier = Modifier.testTag("create_volume_name_error"),
+                    )
+                }
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -147,7 +163,9 @@ fun CreateVolumeDialog(
         },
         confirmButton = {
             Button(
-                onClick = { if (name.isNotBlank()) onCreate(name.trim(), sizeGb) },
+                modifier = Modifier.testTag("create_volume_confirm_btn"),
+                onClick = { if (validName) onCreate(trimmed, sizeGb) },
+                enabled = validName,
                 colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Emerald, contentColor = AegisColors.Bg),
             ) {
                 Text(stringResource(R.string.oci_action_create_volume), fontWeight = FontWeight.Bold)

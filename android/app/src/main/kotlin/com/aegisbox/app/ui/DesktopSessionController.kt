@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /**
@@ -60,6 +61,11 @@ class DesktopSessionController(
     private var activeSurface: Surface? = null
 
     @Volatile
+    private var activeExternalSurface: Surface? = null
+
+    private val attachGeneration = AtomicLong(0L)
+
+    @Volatile
     private var lastSurfaceViewW: Int = 1280
 
     @Volatile
@@ -87,7 +93,27 @@ class DesktopSessionController(
         externalDisplayMgr.startWatching()
         scope.launch {
             externalDisplayMgr.monitors.collect { mons ->
-                updateDesktop { it.copy(externalMonitors = mons) }
+                val activeExtId = _desktopState.value.activeExternalDisplayId
+                if (activeExtId != null && mons.none { it.displayId == activeExtId }) {
+                    val extSurf = activeExternalSurface
+                    activeExternalSurface = null
+                    externalDisplayMgr.dismiss()
+                    if (extSurf != null) {
+                        detachDesktopSurface(expectedSurface = extSurf)
+                    } else {
+                        detachDesktopSurface()
+                    }
+                    updateDesktop {
+                        it.copy(
+                            externalMonitors = mons,
+                            activeExternalDisplayId = null,
+                            touchpadMode = false,
+                            desktopStatus = "External display disconnected — returned to device screen.",
+                        )
+                    }
+                } else {
+                    updateDesktop { it.copy(externalMonitors = mons) }
+                }
             }
         }
     }
@@ -197,6 +223,7 @@ class DesktopSessionController(
         allowCpuFallback: Boolean = false,
         displayId: Int = Display.DEFAULT_DISPLAY,
     ) {
+        attachGeneration.incrementAndGet()
         activeSurface = surface
         lastSurfaceViewW = viewWidth.coerceAtLeast(1)
         lastSurfaceViewH = viewHeight.coerceAtLeast(1)
@@ -206,6 +233,7 @@ class DesktopSessionController(
         }
         scope.launch(Dispatchers.IO) {
             synchronized(displayOpLock) {
+                if (activeSurface !== surface) return@synchronized
                 attachDesktopSurfaceLocked(
                     instId = instId,
                     surface = surface,
@@ -228,8 +256,12 @@ class DesktopSessionController(
         allowCpuFallback: Boolean,
         displayId: Int = Display.DEFAULT_DISPLAY,
     ) {
-        if (!surface.isValid) return
-        detachDesktopSurfaceLocked()
+        if (!surface.isValid || activeSurface !== surface) return
+        val prevInst = _desktopState.value.desktopInstanceId
+        if (prevInst != null && prevInst != instId) {
+            autoFullscreenAppliedForSession = false
+        }
+        detachDesktopSurfaceLocked(resetFullscreen = false)
         val targetW = width.coerceIn(640, 1920) and 0xFFFE
         val targetH = height.coerceIn(360, 1200) and 0xFFFE
         val sockPath = vault.displaySocketPath(instId)
@@ -354,7 +386,7 @@ class DesktopSessionController(
             updateDesktop { it.copy(displayRefreshHz = hz) }
             daemon.launchPresenter(instId, sockPath, targetW, targetH, token, testPattern, hz)
         } catch (e: Exception) {
-            detachDesktopSurfaceLocked()
+            detachDesktopSurfaceLocked(resetFullscreen = false)
             updateDesktop { it.copy(desktopStatus = "Presenter launch failed: ${e.message}") }
         }
     }
@@ -427,36 +459,60 @@ class DesktopSessionController(
         )
     }
 
-    fun detachDesktopSurface() {
-        reconfigureJob?.cancel()
-        reconfigureJob = null
-        activeSurface = null
-        attachedViewW = 0
-        attachedViewH = 0
-        autoFullscreenAppliedForSession = false
+    fun detachDesktopSurface(expectedSurface: Surface? = null) {
+        if (expectedSurface != null && activeSurface !== expectedSurface) return
+        val genAtDetach = attachGeneration.get()
+        if (expectedSurface == null) {
+            reconfigureJob?.cancel()
+            reconfigureJob = null
+            activeSurface = null
+            attachedViewW = 0
+            attachedViewH = 0
+        }
         scope.launch(Dispatchers.IO) {
-            synchronized(displayOpLock) { detachDesktopSurfaceLocked() }
+            synchronized(displayOpLock) {
+                if (expectedSurface != null) {
+                    if (activeSurface !== expectedSurface) return@synchronized
+                    reconfigureJob?.cancel()
+                    reconfigureJob = null
+                    activeSurface = null
+                    attachedViewW = 0
+                    attachedViewH = 0
+                } else if (attachGeneration.get() != genAtDetach) {
+                    return@synchronized
+                }
+                autoFullscreenAppliedForSession = false
+                detachDesktopSurfaceLocked(resetFullscreen = true)
+            }
         }
     }
 
     fun detachDesktopSurfaceSync() {
+        attachGeneration.incrementAndGet()
         reconfigureJob?.cancel()
         reconfigureJob = null
         activeSurface = null
+        activeExternalSurface = null
         attachedViewW = 0
         attachedViewH = 0
         autoFullscreenAppliedForSession = false
-        synchronized(displayOpLock) { detachDesktopSurfaceLocked() }
+        synchronized(displayOpLock) { detachDesktopSurfaceLocked(resetFullscreen = true) }
     }
 
-    private fun detachDesktopSurfaceLocked() {
+    private fun detachDesktopSurfaceLocked(resetFullscreen: Boolean = true) {
         val h = displayHandle
         val id = displayInstId
         displayHandle = 0L
         displayInstId = null
         if (id != null) runCatching { daemon.stopPresenter(id) }
         if (h != 0L) NativeDisplayBridge.nativeDestroySession(h)
-        updateDesktop { it.copy(desktopConnected = false, desktopFps = 0, desktopFullscreen = false) }
+        updateDesktop {
+            it.copy(
+                desktopConnected = false,
+                desktopFps = 0,
+                desktopFullscreen = if (resetFullscreen) false else it.desktopFullscreen,
+            )
+        }
     }
 
     fun toggleTouchpadMode() = updateDesktop { it.copy(touchpadMode = !it.touchpadMode) }
@@ -607,15 +663,25 @@ class DesktopSessionController(
             ?: liveStatusesProvider().values.firstOrNull { !it.isOci && it.state == "Running" }?.id
             ?: return
         if (_desktopState.value.activeExternalDisplayId == displayId) {
+            val extSurf = activeExternalSurface
+            activeExternalSurface = null
             externalDisplayMgr.dismiss()
+            if (extSurf != null) detachDesktopSurface(expectedSurface = extSurf)
             updateDesktop { it.copy(activeExternalDisplayId = null, touchpadMode = false) }
         } else {
             val ok = externalDisplayMgr.showOnDisplay(
                 activityContext = activityContext,
                 displayId = displayId,
-                onSurfaceReady = { surface, w, h -> attachDesktopSurface(instId, surface, w, h, w, h, displayId = displayId) },
+                onSurfaceReady = { surface, w, h ->
+                    activeExternalSurface = surface
+                    attachDesktopSurface(instId, surface, w, h, w, h, displayId = displayId)
+                },
                 onSurfaceSizeChanged = { w, h -> updateDesktopSurfaceSize(w, h) },
-                onSurfaceDestroyed = { detachDesktopSurface() },
+                onSurfaceDestroyed = {
+                    val s = activeExternalSurface
+                    activeExternalSurface = null
+                    detachDesktopSurface(expectedSurface = s)
+                },
             )
             if (ok) {
                 updateDesktop {

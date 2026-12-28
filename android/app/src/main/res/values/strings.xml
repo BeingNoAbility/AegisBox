@@ -28,6 +28,9 @@
     <string name="action_back">Back</string>
     <string name="action_more">More</string>
     <string name="action_close">Close</string>
+    <string name="action_add">Add</string>
+    <string name="action_show">Show</string>
+    <string name="action_hide">Hide</string>
 
     <!-- Offline Banner & Host Overview -->
     <string name="daemon_offline_banner">Background service is offline. Tap Connect to start Linux hosts and containers.</string>
@@ -144,6 +147,7 @@
     <string name="oci_volume_title">Create Named Volume</string>
     <string name="oci_volume_desc">Creates a persistent virtual disk that survives container upgrades and removals.</string>
     <string name="oci_volume_label">Volume Name</string>
+    <string name="oci_volume_name_invalid">Must start with a letter or digit and use only letters, digits, _, ., or - (max 64 chars).</string>
     <string name="oci_form_create_title">New Container</string>
     <string name="oci_form_edit_title">Configure Container</string>
     <string name="oci_form_lan_warning">Exposing a port on 0.0.0.0 makes this service reachable by other devices on your Wi-Fi or hotspot.</string>
@@ -219,6 +223,39 @@
     <string name="diag_smoke_gpu">3D GPU Gears</string>
     <string name="diag_smoke_audio">Test Audio Bridge</string>
     <string name="diag_raw_json_title">Raw Kernel Probe JSON</string>
+    <string name="diag_connect_hint">Connect to background service to inspect device capabilities.</string>
+    <string name="diag_start_linux_first">Start a Linux host first</string>
+    <string name="diag_cap_kernel">Kernel Release</string>
+    <string name="diag_cap_page_size">Memory Page Size</string>
+    <string name="diag_cap_selinux">SELinux Mode</string>
+    <string name="diag_cap_tier">Isolation Level</string>
+    <string name="diag_cap_tunnel">Container Tunnel</string>
+    <string name="diag_cap_uts">Hostname Isolation</string>
+    <string name="diag_cap_pid_ns">PID Namespace</string>
+    <string name="diag_val_unknown">Unknown</string>
+    <string name="diag_val_enforcing">Enforcing</string>
+    <string name="diag_val_permissive">Permissive</string>
+    <string name="diag_val_tunnel_direct">Direct Tunnel Active</string>
+    <string name="diag_val_tunnel_proxy">HTTP Proxy Fallback</string>
+    <string name="diag_val_supported">Supported</string>
+    <string name="diag_val_unavailable">Unavailable</string>
+    <string name="diag_val_host_filtered">Host-Filtered</string>
+    <string name="reg_mirrors_title">Docker Hub HTTPS Mirrors</string>
+    <string name="reg_mirrors_desc">Used in failover order for public Docker Hub pulls. Private credentials are never sent to mirrors.</string>
+    <string name="reg_mirrors_empty">No mirrors configured (pulling directly from Docker Hub).</string>
+    <string name="reg_mirror_hostname_label">Mirror hostname</string>
+    <string name="reg_mirror_err_empty">Enter a mirror hostname</string>
+    <string name="reg_mirror_err_invalid">Invalid mirror host (hostname[:port] only)</string>
+    <string name="reg_mirror_err_duplicate">Mirror \'%1$s\' already added</string>
+    <string name="reg_creds_title">Encrypted Private Registry Logins</string>
+    <string name="reg_creds_desc">Encrypted using Android Keystore and scoped strictly to each exact host:port.</string>
+    <string name="reg_creds_empty">No saved private registry credentials.</string>
+    <string name="reg_cred_user_prefix">User: %1$s</string>
+    <string name="reg_cred_host_label">Registry Host (e.g. ghcr.io)</string>
+    <string name="reg_cred_user_label">Username</string>
+    <string name="reg_cred_pass_label">Password / Access Token</string>
+    <string name="reg_cred_err_required">Host, username, and token/password are required</string>
+    <string name="reg_cred_save_btn">Save Encrypted Login</string>
 
     <!-- P0 Destructive Confirmations -->
     <string name="confirm_delete_linux_title">Delete Linux Host?</string>

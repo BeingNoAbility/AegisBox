@@ -28,6 +28,9 @@
     <string name="action_back">返回</string>
     <string name="action_more">更多</string>
     <string name="action_close">关闭</string>
+    <string name="action_add">添加</string>
+    <string name="action_show">展开</string>
+    <string name="action_hide">收起</string>
 
     <!-- Offline Banner & Host Overview -->
     <string name="daemon_offline_banner">后台服务尚未连接，点击“连接”以启动 Linux 主机与容器服务。</string>
@@ -144,6 +147,7 @@
     <string name="oci_volume_title">新建命名数据卷</string>
     <string name="oci_volume_desc">创建独立持久化虚拟磁盘，容器重建或升级后数据依然保留。</string>
     <string name="oci_volume_label">数据卷名称</string>
+    <string name="oci_volume_name_invalid">必须以字母或数字开头，仅支持字母、数字、_、. 或 -（最多 64 个字符）。</string>
     <string name="oci_form_create_title">新建容器</string>
     <string name="oci_form_edit_title">配置容器</string>
     <string name="oci_form_lan_warning">将端口绑定到 0.0.0.0 会使同一 Wi-Fi 或热点下的其他设备都能访问该服务。</string>
@@ -219,6 +223,39 @@
     <string name="diag_smoke_gpu">3D GPU 齿轮测试</string>
     <string name="diag_smoke_audio">测试音频桥接</string>
     <string name="diag_raw_json_title">原始内核探测 JSON</string>
+    <string name="diag_connect_hint">请先连接后台服务以查看设备能力清单。</string>
+    <string name="diag_start_linux_first">请先启动一台 Linux 主机</string>
+    <string name="diag_cap_kernel">内核版本</string>
+    <string name="diag_cap_page_size">内存页大小</string>
+    <string name="diag_cap_selinux">SELinux 模式</string>
+    <string name="diag_cap_tier">安全隔离等级</string>
+    <string name="diag_cap_tunnel">容器直连隧道</string>
+    <string name="diag_cap_uts">主机名隔离</string>
+    <string name="diag_cap_pid_ns">PID 命名空间</string>
+    <string name="diag_val_unknown">未知</string>
+    <string name="diag_val_enforcing">强制 (Enforcing)</string>
+    <string name="diag_val_permissive">宽容 (Permissive)</string>
+    <string name="diag_val_tunnel_direct">直连隧道已启用</string>
+    <string name="diag_val_tunnel_proxy">HTTP 代理回退</string>
+    <string name="diag_val_supported">支持</string>
+    <string name="diag_val_unavailable">不可用</string>
+    <string name="diag_val_host_filtered">宿主过滤</string>
+    <string name="reg_mirrors_title">Docker Hub HTTPS 镜像源</string>
+    <string name="reg_mirrors_desc">按顺序用于公共 Docker Hub 镜像拉取故障转移。私有仓库凭据绝不会发送至镜像源。</string>
+    <string name="reg_mirrors_empty">未配置镜像源（直连 Docker Hub）。</string>
+    <string name="reg_mirror_hostname_label">镜像源主机名</string>
+    <string name="reg_mirror_err_empty">请输入镜像源主机名</string>
+    <string name="reg_mirror_err_invalid">镜像源主机名无效（仅支持 主机名[:端口]）</string>
+    <string name="reg_mirror_err_duplicate">镜像源“%1$s”已存在</string>
+    <string name="reg_creds_title">加密私有仓库登录凭据</string>
+    <string name="reg_creds_desc">使用 Android 硬件 Keystore 加密，严格绑定至对应 host:port。</string>
+    <string name="reg_creds_empty">尚未保存私有仓库登录凭据。</string>
+    <string name="reg_cred_user_prefix">用户：%1$s</string>
+    <string name="reg_cred_host_label">仓库主机（例如 ghcr.io）</string>
+    <string name="reg_cred_user_label">用户名</string>
+    <string name="reg_cred_pass_label">密码 / 访问令牌</string>
+    <string name="reg_cred_err_required">主机名、用户名与密码/令牌均为必填项</string>
+    <string name="reg_cred_save_btn">保存加密登录</string>
 
     <!-- P0 Destructive Confirmations -->
     <string name="confirm_delete_linux_title">删除 Linux 主机？</string>

@@ -56,6 +56,7 @@ import com.aegisbox.app.R
 import com.aegisbox.app.ui.AegisUiState
 import com.aegisbox.app.ui.AegisViewModel
 import com.aegisbox.app.ui.theme.AegisColors
+import kotlinx.coroutines.flow.onSubscription
 import org.connectbot.terminal.Terminal
 import org.connectbot.terminal.TerminalEmulator
 import org.connectbot.terminal.TerminalEmulatorFactory
@@ -142,25 +143,13 @@ internal fun TermlibTerminalPane(
                     maxScrollbackLines = 4000,
                 ).also { emu ->
                     emu.applyColorScheme(AEGIS_ANSI_16_PALETTE, DEFAULT_FG_ARGB, DEFAULT_BG_ARGB)
-                    val replay = vm.replayTerminalBytesFor(activeId)
-                    if (replay.isNotEmpty()) {
-                        emu.writeInput(replay, 0, replay.size)
-                    }
                 }
             }
         }
     }
 
     val emulator: TerminalEmulator? = emulatorHolder?.getOrNull()
-    var jvmFallbackText by remember(activeId) {
-        mutableStateOf(
-            if (activeId != null && emulator == null) {
-                String(vm.replayTerminalBytesFor(activeId), Charsets.UTF_8)
-            } else {
-                ""
-            },
-        )
-    }
+    var jvmFallbackText by remember(activeId) { mutableStateOf("") }
 
     DisposableEffect(emulator) {
         onDispose {
@@ -170,15 +159,27 @@ internal fun TermlibTerminalPane(
 
     LaunchedEffect(activeId, emulator) {
         if (activeId == null) return@LaunchedEffect
-        vm.terminalChunks.collect { chunk ->
-            if (chunk.instanceId != activeId) return@collect
+        fun feed(bytes: ByteArray) {
+            if (bytes.isEmpty()) return
             if (emulator != null) {
-                emulator.writeInput(chunk.bytes, 0, chunk.bytes.size)
+                emulator.writeInput(bytes, 0, bytes.size)
             } else {
-                val combined = jvmFallbackText + String(chunk.bytes, Charsets.UTF_8)
+                val combined = jvmFallbackText + String(bytes, Charsets.UTF_8)
                 jvmFallbackText = if (combined.length > 16000) combined.takeLast(12000) else combined
             }
         }
+        var maxReplayedSeq = 0L
+        vm.terminalChunks
+            .onSubscription {
+                val (replayedSeq, snap) = vm.replayTerminalSnapshotWithSeq(activeId)
+                maxReplayedSeq = replayedSeq
+                if (snap.isNotEmpty()) feed(snap)
+            }
+            .collect { chunk ->
+                if (chunk.instanceId == activeId && chunk.seq > maxReplayedSeq) {
+                    feed(chunk.bytes)
+                }
+            }
     }
 
     fun sendExtraKey(key: TerminalExtraKey) {

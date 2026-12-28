@@ -98,7 +98,7 @@ fun AegisMainScaffold(
     selectedTab: Int,
     daemonConnected: Boolean,
     busy: Boolean,
-    snackbarHostState: SnackbarHostState,
+    snackbarHostState: SnackbarHostState? = null,
     onSelectTab: (Int) -> Unit,
     onConnect: () -> Unit,
     onOpenHostOverview: () -> Unit,
@@ -106,6 +106,7 @@ fun AegisMainScaffold(
     busyLabel: String = "",
     canCancelBusy: Boolean = false,
     onCancelBusy: () -> Unit = {},
+    hideChrome: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val configWide = LocalConfiguration.current.screenWidthDp >= 600
@@ -120,27 +121,33 @@ fun AegisMainScaffold(
         val isWideScreen = maxWidth >= 600.dp || (configWide && maxWidth >= 560.dp)
         Scaffold(
             modifier = Modifier.fillMaxSize(),
-            containerColor = AegisColors.Bg,
-            contentWindowInsets = WindowInsets.safeDrawing,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            containerColor = if (hideChrome) AegisColors.TerminalBg else AegisColors.Bg,
+            contentWindowInsets = if (hideChrome) WindowInsets(0, 0, 0, 0) else WindowInsets.safeDrawing,
+            snackbarHost = {
+                if (snackbarHostState != null) {
+                    SnackbarHost(hostState = snackbarHostState)
+                }
+            },
             topBar = {
-                TopAppBar(
-                    title = { SingleLineTitle(text = stringResource(R.string.app_name), fontSize = 20.sp) },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = AegisColors.Surface),
-                    actions = {
-                        StatusPill(
-                            modifier = Modifier.testTag("daemon_status_pill"),
-                            text = if (daemonConnected) stringResource(R.string.status_online)
-                            else stringResource(R.string.status_offline),
-                            color = if (daemonConnected) AegisColors.Emerald else AegisColors.Amber,
-                            onClick = { if (daemonConnected) onOpenHostOverview() else onConnect() },
-                        )
-                        Spacer(Modifier.width(12.dp))
-                    },
-                )
+                if (!hideChrome) {
+                    TopAppBar(
+                        title = { SingleLineTitle(text = stringResource(R.string.app_name), fontSize = 20.sp) },
+                        colors = TopAppBarDefaults.topAppBarColors(containerColor = AegisColors.Surface),
+                        actions = {
+                            StatusPill(
+                                modifier = Modifier.testTag("daemon_status_pill"),
+                                text = if (daemonConnected) stringResource(R.string.status_online)
+                                else stringResource(R.string.status_offline),
+                                color = if (daemonConnected) AegisColors.Emerald else AegisColors.Amber,
+                                onClick = { if (daemonConnected) onOpenHostOverview() else onConnect() },
+                            )
+                            Spacer(Modifier.width(12.dp))
+                        },
+                    )
+                }
             },
             bottomBar = {
-                if (!isWideScreen) {
+                if (!hideChrome && !isWideScreen) {
                     NavigationBar(
                         modifier = Modifier.testTag("aegis_bottom_nav"),
                         containerColor = AegisColors.Surface,
@@ -169,9 +176,9 @@ fun AegisMainScaffold(
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding),
+                    .padding(if (hideChrome) PaddingValues(0.dp) else innerPadding),
             ) {
-                if (isWideScreen) {
+                if (!hideChrome && isWideScreen) {
                     NavigationRail(
                         modifier = Modifier.fillMaxHeight().testTag("aegis_nav_rail"),
                         containerColor = AegisColors.Surface,
@@ -201,7 +208,7 @@ fun AegisMainScaffold(
                         .weight(1f)
                         .fillMaxHeight(),
                 ) {
-                    if (busy) {
+                    if (!hideChrome && busy) {
                         BusyProgressStrip(
                             progress = busyProgress,
                             label = busyLabel,
@@ -209,7 +216,7 @@ fun AegisMainScaffold(
                             onCancel = onCancelBusy,
                         )
                     }
-                    if (!daemonConnected) {
+                    if (!hideChrome && !daemonConnected) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()

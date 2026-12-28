@@ -263,7 +263,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connectDaemon() {
         val ctx = getApplication<Application>()
-        _state.update { it.copy(busy = true, statusBanner = "Starting local DNS/VPN bridges & aegisd via su...") }
+        _state.update { it.withBusy("Starting local DNS/VPN bridges & aegisd via su...") }
         viewModelScope.launch(Dispatchers.IO) {
             val port = container.dnsServer.start()
             val proxyPort = container.vpnProxy.start()
@@ -361,8 +361,6 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Instances & System delegates
-    fun quickDeployAlpine(name: String = "alpine-host", sizeGb: Int = 4) =
-        instancesController.deployDistro("alpine_3_21", name, sizeGb)
     fun deployDistro(distroId: String, name: String, sizeGb: Int = 8) =
         instancesController.deployDistro(distroId, name, sizeGb)
     fun importSafTarball(uri: Uri, name: String = "custom-linux", sizeGb: Int = 8) =
@@ -373,20 +371,15 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleFreeze(id: Int, isFrozen: Boolean) = instancesController.toggleFreeze(id, isFrozen)
     fun trimInstance(id: Int) = instancesController.trimInstance(id)
     fun setInstanceGpuMode(cfg: InstanceConfig, mode: String) = instancesController.setInstanceGpuMode(cfg, mode)
-    fun cycleInstanceGpuMode(cfg: InstanceConfig) = instancesController.cycleInstanceGpuMode(cfg)
     fun setInstanceDriverProfile(cfg: InstanceConfig, profile: String) =
         instancesController.setInstanceDriverProfile(cfg, profile)
-    fun cycleInstanceDriverProfile(cfg: InstanceConfig) = instancesController.cycleInstanceDriverProfile(cfg)
     fun setInstanceSudoPolicy(cfg: InstanceConfig, policy: String) =
         instancesController.setInstanceSudoPolicy(cfg, policy)
-    fun cycleInstanceSudoPolicy(cfg: InstanceConfig) = instancesController.cycleInstanceSudoPolicy(cfg)
     fun setInstancePowerProfile(cfg: InstanceConfig, profile: String) =
         instancesController.setInstancePowerProfile(cfg, profile)
-    fun cycleInstancePowerProfile(cfg: InstanceConfig) = instancesController.cycleInstancePowerProfile(cfg)
     fun toggleInstanceAutoStart(cfg: InstanceConfig) = instancesController.toggleInstanceAutoStart(cfg)
     fun toggleInstanceOciCtl(cfg: InstanceConfig) = instancesController.toggleInstanceOciCtl(cfg)
     fun setScreenOffFreezeDelay(sec: Int) = instancesController.setScreenOffFreezeDelay(sec)
-    fun cycleScreenOffFreezeDelay() = instancesController.cycleScreenOffFreezeDelay()
     fun toggleBootAutoStartGlobal() = instancesController.toggleBootAutoStartGlobal()
     fun resetBootCircuitBreaker() = instancesController.resetBootCircuitBreaker()
     fun createCheckpoint(cfg: InstanceConfig) = instancesController.createCheckpoint(cfg)
@@ -433,7 +426,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     ) = desktopController.attachDesktopSurface(instId, surface, width, height, viewWidth, viewHeight, testPattern, allowCpuFallback, displayId)
     fun updateDesktopSurfaceSize(viewWidth: Int, viewHeight: Int) = desktopController.updateDesktopSurfaceSize(viewWidth, viewHeight)
     fun reconnectDesktopPresenter() = desktopController.reconnectDesktopPresenter()
-    fun detachDesktopSurface() = desktopController.detachDesktopSurface()
+    fun detachDesktopSurface(expectedSurface: Surface? = null) = desktopController.detachDesktopSurface(expectedSurface)
     fun toggleTouchpadMode() = desktopController.toggleTouchpadMode()
     fun sendPointerAbsolute(x: Int, y: Int) = desktopController.sendPointerAbsolute(x, y)
     fun sendPointerRelative(dx: Float, dy: Float) = desktopController.sendPointerRelative(dx, dy)
@@ -451,6 +444,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     // Terminal delegates
     fun attachTerminal(id: Int, cols: Int = 80, rows: Int = 24, forceReconnect: Boolean = false) =
         terminalController.attachTerminal(id, cols, rows, forceReconnect)
+    fun replayTerminalSnapshotWithSeq(id: Int): Pair<Long, ByteArray> = terminalController.replaySnapshotWithSeq(id)
     fun replayTerminalBytesFor(id: Int): ByteArray = terminalController.replayBytesFor(id)
     fun sendTerminalBytes(text: String) = terminalController.sendTerminalBytes(text)
     fun sendRawTerminalBytes(bytes: ByteArray, instanceId: Int? = null) =

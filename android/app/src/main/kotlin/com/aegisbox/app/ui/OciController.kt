@@ -83,7 +83,9 @@ class OciController(
         daemon = daemon,
         vault = vault,
         secrets = secrets,
-        imagePuller = { ref, progress -> registryClientFactory().pullImage(ref, progress) },
+        imagePuller = { ref, progress ->
+            runInterruptible(Dispatchers.IO) { registryClientFactory().pullImage(ref, progress) }
+        },
         dnsPortProvider = dnsPortProvider,
         proxyUrlProvider = ociEgressProxyUrlProvider,
         netRelayProvider = netRelayProvider,
@@ -129,7 +131,7 @@ class OciController(
                 }
                 withContext(Dispatchers.Main) { onLoaded(String(bytes, Charsets.UTF_8)) }
             } catch (e: Exception) {
-                stateFlow.update { it.copy(statusBanner = "Compose YAML load failed: ${e.message}") }
+                stateFlow.update { it.withBanner("Compose YAML load failed: ${e.message}", busy = false) }
             }
         }
     }
@@ -153,18 +155,12 @@ class OciController(
         }
         composeDeployJob = scope.launch(Dispatchers.IO) {
             stateFlow.update {
-                it.copy(
-                    busy = true,
-                    busyProgress = null,
-                    busyLabel = "Validating compose.yaml...",
-                    canCancelBusy = true,
-                    composeDeployInProgress = true,
-                    statusBanner = "Validating compose.yaml...",
-                )
+                it.withBusy("Validating compose.yaml...", canCancel = true)
+                    .copy(composeDeployInProgress = true)
             }
             try {
                 val outcome = composeCoordinator.deploy(yamlText) { msg ->
-                    stateFlow.update { it.copy(busyLabel = msg, statusBanner = msg) }
+                    stateFlow.update { it.withBusy(msg, canCancel = true) }
                 }
                 val warnSuffix = if (outcome.warningCount > 0) " (${outcome.warningCount} LAN warning)" else ""
                 stateFlow.update {
@@ -177,7 +173,7 @@ class OciController(
             } catch (e: Throwable) {
                 if (e is Error && e !is AssertionError) throw e
                 refreshDaemonState()
-                val msg = if (e is CancellationException) {
+                val msg = if (e is CancellationException || e is InterruptedIOException) {
                     "Compose deployment cancelled and rolled back cleanly"
                 } else {
                     "Compose deploy failed: ${e.message}"
@@ -193,11 +189,11 @@ class OciController(
 
     fun startPod(podId: String) {
         if (!daemon.isConnected) {
-            stateFlow.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            stateFlow.update { it.withBanner("Connect to aegisd first.", busy = false) }
             return
         }
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Starting Pod '$podId' & member services...") }
+            stateFlow.update { it.withBusy("Starting Pod '$podId' & member services...") }
             try {
                 val podRec = vault.listOciPods().firstOrNull { it.podId == podId }
                 val allMembers = vault.listOciContainers().filter { it.podId == podId }
@@ -230,19 +226,22 @@ class OciController(
                     startedCount++
                 }
                 stateFlow.update {
-                    it.copy(statusBanner = "Pod '${podRec?.name ?: podId}' online ($startedCount/${orderedMembers.size} services)")
+                    it.withBanner(
+                        "Pod '${podRec?.name ?: podId}' online ($startedCount/${orderedMembers.size} services)",
+                        busy = false,
+                    )
                 }
                 refreshDaemonState()
             } catch (e: Exception) {
                 refreshDaemonState()
-                stateFlow.update { it.copy(busy = false, statusBanner = "Start Pod failed: ${e.message}") }
+                stateFlow.update { it.withBanner("Start Pod failed: ${e.message}", busy = false) }
             }
         }
     }
 
     fun stopPod(podId: String) {
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Stopping Pod '$podId' & all members...") }
+            stateFlow.update { it.withBusy("Stopping Pod '$podId' & all members...") }
             try {
                 val members = vault.listOciContainers().filter { it.podId == podId }
                 for (m in members) {
@@ -250,10 +249,10 @@ class OciController(
                     vault.setOciContainerManuallyStopped(m.id, true)
                 }
                 daemon.stopPod(podId)
-                stateFlow.update { it.copy(statusBanner = "Pod '$podId' stopped cleanly") }
+                stateFlow.update { it.withBanner("Pod '$podId' stopped cleanly", busy = false) }
                 refreshDaemonState()
             } catch (e: Exception) {
-                stateFlow.update { it.copy(busy = false, statusBanner = "Stop Pod failed: ${e.message}") }
+                stateFlow.update { it.withBanner("Stop Pod failed: ${e.message}", busy = false) }
             }
         }
     }
@@ -261,7 +260,7 @@ class OciController(
     fun deletePod(podId: String) {
         scope.launch(Dispatchers.IO) {
             stateFlow.update {
-                it.copy(busy = true, statusBanner = "Removing Pod '$podId' & member containers (keeping Named Volumes)...")
+                it.withBusy("Removing Pod '$podId' & member containers (keeping Named Volumes)...")
             }
             runCatching { daemon.stopPod(podId) }
             val members = vault.listOciContainers().filter { it.podId == podId }
@@ -273,7 +272,9 @@ class OciController(
             }
             vault.deleteOciPod(podId)
             refreshDaemonState()
-            stateFlow.update { it.copy(statusBanner = "Deleted Pod '$podId' cleanly (Named Volumes preserved)") }
+            stateFlow.update {
+                it.withBanner("Deleted Pod '$podId' cleanly (Named Volumes preserved)", busy = false)
+            }
         }
     }
 
@@ -285,15 +286,12 @@ class OciController(
             vault.saveOciMirrors(mirrors)
             refreshConfigs()
             val active = vault.listOciMirrors()
-            stateFlow.update {
-                it.copy(
-                    statusBanner = if (active.isEmpty()) {
-                        "OCI mirrors cleared (direct Docker Hub)"
-                    } else {
-                        "Saved ${active.size} HTTPS Docker Hub mirror(s): ${active.joinToString(", ")}"
-                    },
-                )
+            val msg = if (active.isEmpty()) {
+                "OCI mirrors cleared (direct Docker Hub)"
+            } else {
+                "Saved ${active.size} HTTPS Docker Hub mirror(s): ${active.joinToString(", ")}"
             }
+            stateFlow.update { it.withBanner(msg, busy = false) }
         }
     }
 
@@ -303,10 +301,10 @@ class OciController(
                 val key = secrets.saveRegistryCredential(rawHost, username, password)
                 refreshConfigs()
                 stateFlow.update {
-                    it.copy(statusBanner = "Saved Hardware Keystore login for '$key' (user: ${username.trim()})")
+                    it.withBanner("Saved Hardware Keystore login for '$key' (user: ${username.trim()})", busy = false)
                 }
             } catch (e: Exception) {
-                stateFlow.update { it.copy(statusBanner = "Registry login save failed: ${e.message}") }
+                stateFlow.update { it.withBanner("Registry login save failed: ${e.message}", busy = false) }
             }
         }
     }
@@ -315,7 +313,7 @@ class OciController(
         scope.launch(Dispatchers.IO) {
             runCatching { secrets.deleteRegistryCredential(hostPort) }
             refreshConfigs()
-            stateFlow.update { it.copy(statusBanner = "Removed Keystore login for '$hostPort'") }
+            stateFlow.update { it.withBanner("Removed Keystore login for '$hostPort'", busy = false) }
         }
     }
 
@@ -325,23 +323,15 @@ class OciController(
             return
         }
         pullImageJob = scope.launch(Dispatchers.IO) {
-            stateFlow.update {
-                it.copy(
-                    busy = true,
-                    busyProgress = 0.02f,
-                    busyLabel = "Pulling '$rawRef'...",
-                    canCancelBusy = true,
-                    statusBanner = "Pulling OCI image '$rawRef'...",
-                )
-            }
+            stateFlow.update { it.withBusy("Pulling '$rawRef'...", progress = 0.02f, canCancel = true) }
             try {
                 val record = runInterruptible(Dispatchers.IO) {
                     registryClientFactory().pullImage(rawRef) { progress ->
                         stateFlow.update { cur ->
-                            cur.copy(
-                                busyProgress = parseOciPullProgress(progress, cur.busyProgress),
-                                busyLabel = progress,
-                                statusBanner = progress,
+                            cur.withBusy(
+                                label = progress,
+                                progress = parseOciPullProgress(progress, cur.busyProgress),
+                                canCancel = true,
                             )
                         }
                     }
@@ -369,7 +359,7 @@ class OciController(
 
     fun importOciArchiveViaSaf(uri: Uri) {
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Importing docker save / oci-archive via SAF...") }
+            stateFlow.update { it.withBusy("Importing docker save / oci-archive via SAF...") }
             try {
                 val cr = app.contentResolver
                 var displayName = "oci_import.tar"
@@ -383,18 +373,18 @@ class OciController(
                 val inp = cr.openInputStream(uri) ?: throw IllegalStateException("Cannot open SAF URI")
                 val record = inp.use { stream ->
                     registryClientFactory().importArchiveTar(stream, displayName) { progress ->
-                        stateFlow.update { it.copy(statusBanner = progress) }
+                        stateFlow.update { it.withBusy(progress) }
                     }
                 }
                 refreshConfigs()
                 stateFlow.update {
-                    it.copy(
+                    it.withBanner(
+                        "Imported OCI image '${record.reference}' (${record.layerDigests.size} layers)",
                         busy = false,
-                        statusBanner = "Imported OCI image '${record.reference}' (${record.layerDigests.size} layers)",
                     )
                 }
             } catch (e: Exception) {
-                stateFlow.update { it.copy(busy = false, statusBanner = "OCI archive import failed: ${e.message}") }
+                stateFlow.update { it.withBanner("OCI archive import failed: ${e.message}", busy = false) }
             }
         }
     }
@@ -403,17 +393,17 @@ class OciController(
         scope.launch(Dispatchers.IO) {
             vault.deleteOciImage(id)
             refreshConfigs()
-            stateFlow.update { it.withBanner("Removed image & pruned unused layers") }
+            stateFlow.update { it.withBanner("Removed image & pruned unused layers", busy = false) }
         }
     }
 
     fun createNamedVolume(name: String, sizeGb: Int = 1) {
         if (!daemon.isConnected) {
-            stateFlow.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            stateFlow.update { it.withBanner("Connect to aegisd first.", busy = false) }
             return
         }
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Creating Named Volume '$name' (${sizeGb}GB sparse ext4)...") }
+            stateFlow.update { it.withBusy("Creating Named Volume '$name' (${sizeGb}GB sparse ext4)...") }
             var createdName: String? = null
             try {
                 val vol = vault.allocateNamedVolume(name, sizeGb)
@@ -434,14 +424,12 @@ class OciController(
             val refs = vault.listOciContainers().filter { ct -> ct.volumes.any { it.volumeName == name } }
             if (refs.isNotEmpty()) {
                 val names = refs.joinToString(", ") { it.name }
-                stateFlow.update {
-                    it.withBanner("Volume '$name' is in use by: $names")
-                }
+                stateFlow.update { it.withBanner("Volume '$name' is in use by: $names", busy = false) }
                 return@launch
             }
             vault.deleteNamedVolume(name)
             refreshConfigs()
-            stateFlow.update { it.withBanner("Deleted volume '$name'") }
+            stateFlow.update { it.withBanner("Deleted volume '$name'", busy = false) }
         }
     }
 
@@ -463,11 +451,11 @@ class OciController(
         sizeGb: Int = 2,
     ) {
         if (!daemon.isConnected) {
-            stateFlow.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            stateFlow.update { it.withBanner("Connect to aegisd first.", busy = false) }
             return
         }
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Provisioning OCI container from ${image.reference}...") }
+            stateFlow.update { it.withBusy("Provisioning OCI container from ${image.reference}...") }
             var createdId: Int? = null
             try {
                 val safePlainEnv = plainEnv.filterNot { it.substringBefore('=') in secretEnv.keys }
@@ -490,11 +478,11 @@ class OciController(
                 )
                 createdId = cfg.id
                 if (secretEnv.isNotEmpty()) secrets.setContainerSecrets(cfg.id, secretEnv)
-                stateFlow.update { it.copy(statusBanner = "Formatting ext4 -b 4096 for '${cfg.name}'...") }
+                stateFlow.update { it.withBusy("Formatting ext4 -b 4096 for '${cfg.name}'...") }
                 daemon.formatExt4(cfg.imagePath, cfg.name)
 
                 stateFlow.update {
-                    it.copy(statusBanner = "Applying ${image.layerDigests.size} verified OCI layers (UID ${cfg.ociUidBase}..${cfg.ociUidBase + 99})...")
+                    it.withBusy("Applying ${image.layerDigests.size} verified OCI layers (UID ${cfg.ociUidBase}..${cfg.ociUidBase + 99})...")
                 }
                 val layerPairs = image.layerDigests.map { dig ->
                     val bf = vault.ociBlobFile(dig)
@@ -503,7 +491,7 @@ class OciController(
                 }
                 daemon.applyOciLayers(cfg.imagePath, layerPairs, cfg.id, cfg.ociUidBase)
 
-                stateFlow.update { it.copy(statusBanner = "Starting OCI container '${cfg.name}' (${cfg.networkMode})...") }
+                stateFlow.update { it.withBusy("Starting OCI container '${cfg.name}' (${cfg.networkMode})...") }
                 val proxyUrl = if (cfg.networkMode == "isolated_net_ns") ociEgressProxyUrlProvider() else effectiveProxyUrlProvider()
                 val relay = netRelayProvider()
                 daemon.startOciContainer(
@@ -516,7 +504,10 @@ class OciController(
                     netRelayToken = relay?.second,
                 )
                 stateFlow.update {
-                    it.copy(statusBanner = "OCI container '${cfg.name}' running (UID block ${cfg.ociUidBase}..${cfg.ociUidBase + 99})")
+                    it.withBanner(
+                        "OCI container '${cfg.name}' running (UID block ${cfg.ociUidBase}..${cfg.ociUidBase + 99})",
+                        busy = false,
+                    )
                 }
                 refreshDaemonState()
             } catch (e: Exception) {
@@ -526,14 +517,14 @@ class OciController(
                     runCatching { vault.deleteOciContainerFiles(it) }
                 }
                 refreshConfigs()
-                stateFlow.update { it.copy(busy = false, statusBanner = "OCI run failed: ${e.message}") }
+                stateFlow.update { it.withBanner("OCI run failed: ${e.message}", busy = false) }
             }
         }
     }
 
     fun updateOciContainer(updated: OciContainerConfig, secretEnv: Map<String, String>, restartNow: Boolean) {
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Saving OCI config for '${updated.name}'...") }
+            stateFlow.update { it.withBusy("Saving OCI config for '${updated.name}'...") }
             try {
                 val safePlainEnv = updated.env.filterNot { it.substringBefore('=') in secretEnv.keys }
                 val cleanCfg = updated.copy(env = safePlainEnv, secretEnvKeys = secretEnv.keys.toList())
@@ -561,16 +552,18 @@ class OciController(
                         netRelayToken = relay?.second,
                     )
                     vault.setOciContainerManuallyStopped(cleanCfg.id, false)
-                    stateFlow.update { it.copy(statusBanner = "Updated & restarted '${cleanCfg.name}' (rootfs & volumes preserved)") }
+                    stateFlow.update {
+                        it.withBanner("Updated & restarted '${cleanCfg.name}' (rootfs & volumes preserved)", busy = false)
+                    }
                     refreshDaemonState()
                 } else {
                     refreshConfigs()
                     stateFlow.update {
-                        it.copy(busy = false, statusBanner = "Saved config for '${cleanCfg.name}' (takes effect on next Start)")
+                        it.withBanner("Saved config for '${cleanCfg.name}' (takes effect on next Start)", busy = false)
                     }
                 }
             } catch (e: Exception) {
-                stateFlow.update { it.copy(busy = false, statusBanner = "OCI update failed: ${e.message}") }
+                stateFlow.update { it.withBanner("OCI update failed: ${e.message}", busy = false) }
             }
         }
     }
@@ -582,12 +575,12 @@ class OciController(
         restartAfter: Boolean = true,
     ) {
         if (!daemon.isConnected) {
-            stateFlow.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            stateFlow.update { it.withBanner("Connect to aegisd first.", busy = false) }
             return
         }
         scope.launch(Dispatchers.IO) {
             stateFlow.update {
-                it.copy(busy = true, statusBanner = "Recreating rootfs of '${cfg.name}' from ${newImage.reference} (keeping Named Volumes)...")
+                it.withBusy("Recreating rootfs of '${cfg.name}' from ${newImage.reference} (keeping Named Volumes)...")
             }
             var backupFile: File? = null
             var rootfsStaged = false
@@ -637,28 +630,37 @@ class OciController(
                         netRelayToken = relay?.second,
                     )
                     vault.setOciContainerManuallyStopped(updated.id, false)
-                    stateFlow.update { it.copy(statusBanner = "Upgraded '${updated.name}' -> ${newImage.reference} (Named Volumes preserved!)") }
+                    stateFlow.update {
+                        it.withBanner(
+                            "Upgraded '${updated.name}' -> ${newImage.reference} (Named Volumes preserved!)",
+                            busy = false,
+                        )
+                    }
                     refreshDaemonState()
                 } else {
                     vault.setOciContainerManuallyStopped(updated.id, true)
                     refreshConfigs()
-                    stateFlow.update { it.copy(busy = false, statusBanner = "Recreated rootfs for '${updated.name}' (${newImage.reference})") }
+                    stateFlow.update {
+                        it.withBanner("Recreated rootfs for '${updated.name}' (${newImage.reference})", busy = false)
+                    }
                 }
             } catch (e: Exception) {
                 if (rootfsStaged) vault.rollbackRecreateOciRootfs(cfg.id, backupFile)
                 refreshDaemonState()
-                stateFlow.update { it.copy(busy = false, statusBanner = "OCI recreate failed (original rootfs preserved): ${e.message}") }
+                stateFlow.update {
+                    it.withBanner("OCI recreate failed (original rootfs preserved): ${e.message}", busy = false)
+                }
             }
         }
     }
 
     fun startOciContainer(cfg: OciContainerConfig) {
         if (!daemon.isConnected) {
-            stateFlow.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            stateFlow.update { it.withBanner("Connect to aegisd first.", busy = false) }
             return
         }
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Starting OCI '${cfg.name}'...") }
+            stateFlow.update { it.withBusy("Starting OCI '${cfg.name}'...") }
             try {
                 val prev = stateFlow.value.liveStatuses[cfg.id]
                 if (prev != null && prev.state != "Stopped") daemon.stopInstance(cfg.id)
@@ -675,7 +677,7 @@ class OciController(
                     netRelayToken = relay?.second,
                 )
                 vault.setOciContainerManuallyStopped(cfg.id, false)
-            stateFlow.update { it.withBanner("OCI container '${cfg.name}' started") }
+                stateFlow.update { it.withBanner("OCI container '${cfg.name}' started", busy = false) }
                 refreshDaemonState()
             } catch (e: Exception) {
                 stateFlow.update { it.withBanner("OCI start failed: ${e.message}", busy = false) }
@@ -685,11 +687,11 @@ class OciController(
 
     fun restartOciContainer(cfg: OciContainerConfig) {
         if (!daemon.isConnected) {
-            stateFlow.update { it.withBanner("Connect to background service first.") }
+            stateFlow.update { it.withBanner("Connect to background service first.", busy = false) }
             return
         }
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Restarting '${cfg.name}'...") }
+            stateFlow.update { it.withBusy("Restarting '${cfg.name}'...") }
             closePtyIfAttached(cfg.id)
             try {
                 runCatching { daemon.stopInstance(cfg.id) }
@@ -706,7 +708,7 @@ class OciController(
                     netRelayToken = relay?.second,
                 )
                 vault.setOciContainerManuallyStopped(cfg.id, false)
-                stateFlow.update { it.withBanner("Restarted '${cfg.name}'") }
+                stateFlow.update { it.withBanner("Restarted '${cfg.name}'", busy = false) }
                 refreshDaemonState()
             } catch (e: Exception) {
                 stateFlow.update { it.withBanner("Restart failed: ${e.message}", busy = false) }
@@ -716,12 +718,12 @@ class OciController(
 
     fun stopOciContainer(id: Int) {
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Stopping container #$id...") }
+            stateFlow.update { it.withBusy("Stopping container #$id...") }
             closePtyIfAttached(id)
             try {
                 vault.setOciContainerManuallyStopped(id, true)
                 daemon.stopInstance(id)
-                stateFlow.update { it.withBanner("Container #$id stopped") }
+                stateFlow.update { it.withBanner("Container #$id stopped", busy = false) }
                 refreshDaemonState()
             } catch (e: Exception) {
                 stateFlow.update { it.withBanner("Container stop failed: ${e.message}", busy = false) }

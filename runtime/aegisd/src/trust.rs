@@ -126,7 +126,7 @@ pub fn validate_presenter_bin(
         .map(|p| is_trusted_pkg_native_lib_dir(Some(own_dir), app_data_dir, p))
         .unwrap_or(false);
     let file_ok = is_root_or_system_unwritable_reg(&canon);
-    if !parent_ok || !file_ok || (fname != "libaegis_presenter.so" && fname != "aegis-presenter") {
+    if !parent_ok || !file_ok || fname != "libaegis_presenter.so" {
         return Err(format!(
             "presenter_bin {} must reside in trusted package nativeLibraryDir (startup: {})",
             canon.display(),

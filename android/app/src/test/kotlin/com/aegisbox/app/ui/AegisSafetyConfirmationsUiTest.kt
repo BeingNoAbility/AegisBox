@@ -7,6 +7,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
 import com.aegisbox.app.core.InstanceConfig
 import com.aegisbox.app.core.OciContainerConfig
 import com.aegisbox.app.core.OciImageRecord
@@ -15,6 +16,7 @@ import com.aegisbox.app.core.OciVolumeConfig
 import com.aegisbox.app.ui.linux.InstanceDetailScreen
 import com.aegisbox.app.ui.linux.LinuxInstanceCard
 import com.aegisbox.app.ui.oci.ComposeEditorScreen
+import com.aegisbox.app.ui.oci.CreateVolumeDialog
 import com.aegisbox.app.ui.oci.OciContainerCard
 import com.aegisbox.app.ui.oci.OciContainerFormScreen
 import com.aegisbox.app.ui.oci.OciImageCard
@@ -390,5 +392,31 @@ class AegisSafetyConfirmationsUiTest {
         rule.onNodeWithTag("oci_form_lan_checkbox").performScrollTo().performClick()
         rule.onNodeWithTag("oci_form_submit_primary").assertIsEnabled().performClick()
         assertEquals(1, createCount)
+    }
+
+    @Test
+    fun createVolumeDialogBlocksInvalidNamesAndAcceptsValidNames() {
+        var createdName: String? = null
+        rule.setContent {
+            AegisBoxTheme {
+                CreateVolumeDialog(
+                    onDismiss = {},
+                    onCreate = { name, _ -> createdName = name },
+                )
+            }
+        }
+
+        // Default "data_vol" is valid
+        rule.onNodeWithTag("create_volume_confirm_btn").assertIsEnabled()
+
+        // Invalid path traversal name disables confirm and shows inline error
+        rule.onNodeWithTag("create_volume_name_input").performTextReplacement("../evil")
+        rule.onNodeWithTag("create_volume_confirm_btn").assertIsNotEnabled()
+        rule.onNodeWithTag("create_volume_name_error").assertIsDisplayed()
+
+        // Valid name re-enables confirm and submits trimmed value
+        rule.onNodeWithTag("create_volume_name_input").performTextReplacement("pg_data-1.vol")
+        rule.onNodeWithTag("create_volume_confirm_btn").assertIsEnabled().performClick()
+        assertEquals("pg_data-1.vol", createdName)
     }
 }

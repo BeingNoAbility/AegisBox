@@ -73,11 +73,11 @@ fun RegistrySettingsScreen(
 ) {
     var mirrorList by remember(mirrors) { mutableStateOf(mirrors) }
     var mirrorInput by remember { mutableStateOf("") }
-    var mirrorError by remember { mutableStateOf<String?>(null) }
+    var mirrorErrorRes by remember { mutableStateOf<Pair<Int, String?>?>(null) }
     var credHost by remember { mutableStateOf("") }
     var credUser by remember { mutableStateOf("") }
     var credPass by remember { mutableStateOf("") }
-    var credError by remember { mutableStateOf<String?>(null) }
+    var credErrorRes by remember { mutableStateOf<Int?>(null) }
     var pendingDeleteCred by remember { mutableStateOf<String?>(null) }
 
     pendingDeleteCred?.let { host ->
@@ -119,9 +119,9 @@ fun RegistrySettingsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             AegisCard {
-                SectionHeader("Docker Hub HTTPS Mirrors", mirrorList.size)
+                SectionHeader(stringResource(R.string.reg_mirrors_title), mirrorList.size)
                 Text(
-                    "Used in failover order for public Docker Hub pulls. Private credentials are never sent to mirrors.",
+                    stringResource(R.string.reg_mirrors_desc),
                     color = AegisColors.Muted,
                     fontSize = 12.sp,
                 )
@@ -145,7 +145,7 @@ fun RegistrySettingsScreen(
                     }
                 }
                 if (mirrorList.isEmpty()) {
-                    Text("No mirrors configured (pulling directly from Docker Hub).", color = AegisColors.Muted, fontSize = 12.sp)
+                    Text(stringResource(R.string.reg_mirrors_empty), color = AegisColors.Muted, fontSize = 12.sp)
                 } else {
                     mirrorList.forEach { m ->
                         Row(
@@ -168,10 +168,10 @@ fun RegistrySettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = mirrorInput,
-                        onValueChange = { mirrorInput = it; mirrorError = null },
+                        onValueChange = { mirrorInput = it; mirrorErrorRes = null },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
-                        label = { Text("Mirror hostname", fontSize = 12.sp) },
+                        label = { Text(stringResource(R.string.reg_mirror_hostname_label), fontSize = 12.sp) },
                         colors = aegisTextFieldColors(),
                     )
                     Button(
@@ -182,36 +182,39 @@ fun RegistrySettingsScreen(
                                 .trimEnd('/')
                                 .lowercase()
                             if (clean.isEmpty()) {
-                                mirrorError = "Enter a mirror hostname"
+                                mirrorErrorRes = R.string.reg_mirror_err_empty to null
                             } else if (clean.contains('/') || clean.contains('?') || clean.contains('#') ||
                                 clean.contains('@') || clean.contains('\\') || clean.any { it <= ' ' }
                             ) {
-                                mirrorError = "Invalid mirror host (hostname[:port] only)"
+                                mirrorErrorRes = R.string.reg_mirror_err_invalid to null
                             } else if (clean in mirrorList) {
-                                mirrorError = "Mirror '$clean' already added"
+                                mirrorErrorRes = R.string.reg_mirror_err_duplicate to clean
                             } else {
                                 val next = mirrorList + clean
                                 mirrorList = next
                                 mirrorInput = ""
-                                mirrorError = null
+                                mirrorErrorRes = null
                                 onSaveMirrors(next)
                             }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Cyan, contentColor = AegisColors.Bg),
-                    ) { Text("Add", fontWeight = FontWeight.Bold) }
+                    ) { Text(stringResource(R.string.action_add), fontWeight = FontWeight.Bold) }
                 }
-                mirrorError?.let { Text(it, color = AegisColors.Red, fontSize = 12.sp) }
+                mirrorErrorRes?.let { (resId, arg) ->
+                    val errText = if (arg != null) stringResource(resId, arg) else stringResource(resId)
+                    Text(errText, color = AegisColors.Red, fontSize = 12.sp)
+                }
             }
 
             AegisCard {
-                SectionHeader("Encrypted Private Registry Logins", creds.size)
+                SectionHeader(stringResource(R.string.reg_creds_title), creds.size)
                 Text(
-                    "Encrypted using Android Keystore and scoped strictly to each exact host:port.",
+                    stringResource(R.string.reg_creds_desc),
                     color = AegisColors.Muted,
                     fontSize = 12.sp,
                 )
                 if (creds.isEmpty()) {
-                    Text("No saved private registry credentials.", color = AegisColors.Muted, fontSize = 12.sp)
+                    Text(stringResource(R.string.reg_creds_empty), color = AegisColors.Muted, fontSize = 12.sp)
                 } else {
                     creds.forEach { c ->
                         Row(
@@ -221,7 +224,7 @@ fun RegistrySettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(c.hostPort, color = AegisColors.OnSurface, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-                                Text("user: ${c.username}", color = AegisColors.Emerald, fontSize = 11.sp)
+                                Text(stringResource(R.string.reg_cred_user_prefix, c.username), color = AegisColors.Emerald, fontSize = 11.sp)
                             }
                             OutlinedButton(
                                 modifier = Modifier.testTag("cred_remove_${c.hostPort}"),
@@ -236,7 +239,7 @@ fun RegistrySettingsScreen(
                     onValueChange = { credHost = it },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    label = { Text("Registry Host (e.g. ghcr.io)") },
+                    label = { Text(stringResource(R.string.reg_cred_host_label)) },
                     colors = aegisTextFieldColors(),
                 )
                 OutlinedTextField(
@@ -244,7 +247,7 @@ fun RegistrySettingsScreen(
                     onValueChange = { credUser = it },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    label = { Text("Username") },
+                    label = { Text(stringResource(R.string.reg_cred_user_label)) },
                     colors = aegisTextFieldColors(),
                 )
                 OutlinedTextField(
@@ -253,16 +256,16 @@ fun RegistrySettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
-                    label = { Text("Password / Access Token") },
+                    label = { Text(stringResource(R.string.reg_cred_pass_label)) },
                     colors = aegisTextFieldColors(),
                 )
-                credError?.let { Text(it, color = AegisColors.Red, fontSize = 12.sp) }
+                credErrorRes?.let { Text(stringResource(it), color = AegisColors.Red, fontSize = 12.sp) }
                 Button(
                     onClick = {
                         if (credHost.isBlank() || credUser.isBlank() || credPass.isEmpty()) {
-                            credError = "Host, username, and token/password are required"
+                            credErrorRes = R.string.reg_cred_err_required
                         } else {
-                            credError = null
+                            credErrorRes = null
                             onSaveCred(credHost.trim(), credUser.trim(), credPass)
                             credHost = ""
                             credUser = ""
@@ -270,7 +273,7 @@ fun RegistrySettingsScreen(
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = AegisColors.Emerald, contentColor = AegisColors.Bg),
-                ) { Text("Save Encrypted Login", fontWeight = FontWeight.Bold) }
+                ) { Text(stringResource(R.string.reg_cred_save_btn), fontWeight = FontWeight.Bold) }
             }
             Spacer(Modifier.height(16.dp))
         }
@@ -318,7 +321,7 @@ fun SystemDiagnosticsScreen(
                 SectionHeader(stringResource(R.string.diag_capabilities_title))
                 val probe = state.probeJson
                 if (probe == null) {
-                    Text("Connect to background service to inspect device capabilities.", color = AegisColors.Muted, fontSize = 13.sp)
+                    Text(stringResource(R.string.diag_connect_hint), color = AegisColors.Muted, fontSize = 13.sp)
                 } else {
                     CapabilityChecklist(probe = probe, netRelayActive = state.netRelayActive)
                 }
@@ -333,7 +336,7 @@ fun SystemDiagnosticsScreen(
                 ) {
                     Text(
                         if (runningId != null) "${stringResource(R.string.diag_selftest_run)} (#$runningId)"
-                        else "Start a Linux host first",
+                        else stringResource(R.string.diag_start_linux_first),
                         fontWeight = FontWeight.Bold,
                     )
                 }
@@ -362,7 +365,7 @@ fun SystemDiagnosticsScreen(
                     OutlinedButton(
                         onClick = { showDevSmoke = !showDevSmoke },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                    ) { Text(if (showDevSmoke) "Hide" else "Show", fontSize = 11.sp) }
+                    ) { Text(stringResource(if (showDevSmoke) R.string.action_hide else R.string.action_show), fontSize = 11.sp) }
                 }
                 if (showDevSmoke) {
                     Row(
@@ -401,7 +404,7 @@ fun SystemDiagnosticsScreen(
                         OutlinedButton(
                             onClick = { showRawJson = !showRawJson },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                        ) { Text(if (showRawJson) "Hide" else "Show", fontSize = 11.sp) }
+                        ) { Text(stringResource(if (showRawJson) R.string.action_hide else R.string.action_show), fontSize = 11.sp) }
                     }
                 }
                 if (showRawJson && state.probeJson != null) {
@@ -428,23 +431,35 @@ private fun CapabilityChecklist(probe: JSONObject, netRelayActive: Boolean) {
     val selinuxEnforcing = probe.optBoolean("selinux_enforcing", false)
     val pageKb = probe.optLong("page_size", 4096L) / 1024L
     val tier = probe.optString("security_tier", "L1")
-    val kernel = probe.optString("kernel_release", "Unknown")
+    val kernel = probe.optString("kernel_release", stringResource(R.string.diag_val_unknown))
     val hasTun = probe.optBoolean("has_netns_tun", false)
     val hasUts = probe.optBoolean("has_uts_ns", false)
     val hasPidNs = probe.optBoolean("has_pid_ns", false)
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        CheckRow("Kernel Release", kernel, AegisColors.Cyan)
-        CheckRow("Memory Page Size", "${pageKb} KB", AegisColors.Cyan)
-        CheckRow("SELinux Mode", if (selinuxEnforcing) "Enforcing" else "Permissive", if (selinuxEnforcing) AegisColors.Emerald else AegisColors.Red)
-        CheckRow("Isolation Level", tier, AegisColors.Emerald)
+        CheckRow(stringResource(R.string.diag_cap_kernel), kernel, AegisColors.Cyan)
+        CheckRow(stringResource(R.string.diag_cap_page_size), "${pageKb} KB", AegisColors.Cyan)
         CheckRow(
-            "Container Tunnel",
-            if (hasTun && netRelayActive) "Direct Tunnel Active" else "HTTP Proxy Fallback",
+            stringResource(R.string.diag_cap_selinux),
+            stringResource(if (selinuxEnforcing) R.string.diag_val_enforcing else R.string.diag_val_permissive),
+            if (selinuxEnforcing) AegisColors.Emerald else AegisColors.Red,
+        )
+        CheckRow(stringResource(R.string.diag_cap_tier), tier, AegisColors.Emerald)
+        CheckRow(
+            stringResource(R.string.diag_cap_tunnel),
+            stringResource(if (hasTun && netRelayActive) R.string.diag_val_tunnel_direct else R.string.diag_val_tunnel_proxy),
             if (hasTun && netRelayActive) AegisColors.Emerald else AegisColors.Amber,
         )
-        CheckRow("Hostname Isolation", if (hasUts) "Supported" else "Unavailable", if (hasUts) AegisColors.Emerald else AegisColors.Muted)
-        CheckRow("PID Namespace", if (hasPidNs) "Supported" else "Host-Filtered", if (hasPidNs) AegisColors.Emerald else AegisColors.Muted)
+        CheckRow(
+            stringResource(R.string.diag_cap_uts),
+            stringResource(if (hasUts) R.string.diag_val_supported else R.string.diag_val_unavailable),
+            if (hasUts) AegisColors.Emerald else AegisColors.Muted,
+        )
+        CheckRow(
+            stringResource(R.string.diag_cap_pid_ns),
+            stringResource(if (hasPidNs) R.string.diag_val_supported else R.string.diag_val_host_filtered),
+            if (hasPidNs) AegisColors.Emerald else AegisColors.Muted,
+        )
     }
 }
 

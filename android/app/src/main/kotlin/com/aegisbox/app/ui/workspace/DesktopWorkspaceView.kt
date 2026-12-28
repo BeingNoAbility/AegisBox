@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -121,12 +122,14 @@ internal fun DesktopWorkspaceView(
                 val fitW = if (maxWidth / aspect <= maxHeight) maxWidth else maxHeight * aspect
                 val fitH = fitW / aspect
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    AndroidView(
-                        modifier = Modifier.size(fitW, fitH).testTag("desktop_surface_view"),
-                        factory = { ctx ->
-                            createDesktopSurfaceView(ctx, vm, instId)
-                        },
-                    )
+                    key(instId) {
+                        AndroidView(
+                            modifier = Modifier.size(fitW, fitH).testTag("desktop_surface_view"),
+                            factory = { ctx ->
+                                createDesktopSurfaceView(ctx, vm, instId)
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -367,7 +370,7 @@ private fun createDesktopSurfaceView(
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             surfaceAttached = false
-            vm.detachDesktopSurface()
+            vm.detachDesktopSurface(expectedSurface = holder.surface)
         }
     })
 

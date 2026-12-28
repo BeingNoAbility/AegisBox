@@ -34,39 +34,35 @@ fun WorkspaceTab(
     val desktop by vm.desktopState.collectAsStateWithLifecycle()
     val immersiveDesktop = state.workspaceMode == 1 && desktop.desktopFullscreen
 
-    if (immersiveDesktop) {
-        DesktopWorkspaceView(
-            vm = vm,
-            state = state,
-            modifier = Modifier.fillMaxSize(),
-        )
-        return
-    }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
             .let { if (state.workspaceMode == 0) it.imePadding() else it }
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(
+                horizontal = if (immersiveDesktop) 0.dp else 10.dp,
+                vertical = if (immersiveDesktop) 0.dp else 8.dp,
+            ),
+        verticalArrangement = Arrangement.spacedBy(if (immersiveDesktop) 0.dp else 8.dp),
     ) {
-        SingleChoiceSegmentedButtonRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("workspace_mode_row"),
-        ) {
-            val modes = listOf(
-                stringResource(R.string.workspace_terminal),
-                stringResource(R.string.workspace_desktop),
-            )
-            modes.forEachIndexed { idx, label ->
-                SegmentedButton(
-                    modifier = Modifier.testTag("workspace_mode_$idx"),
-                    selected = state.workspaceMode == idx,
-                    onClick = { onSelectMode(idx) },
-                    shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
-                ) {
-                    Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (!immersiveDesktop) {
+            SingleChoiceSegmentedButtonRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("workspace_mode_row"),
+            ) {
+                val modes = listOf(
+                    stringResource(R.string.workspace_terminal),
+                    stringResource(R.string.workspace_desktop),
+                )
+                modes.forEachIndexed { idx, label ->
+                    SegmentedButton(
+                        modifier = Modifier.testTag("workspace_mode_$idx"),
+                        selected = state.workspaceMode == idx,
+                        onClick = { onSelectMode(idx) },
+                        shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
+                    ) {
+                        Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }
