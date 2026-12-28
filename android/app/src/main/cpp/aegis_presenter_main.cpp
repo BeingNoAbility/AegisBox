@@ -9,7 +9,7 @@
  *    - Imports all 3 App AHBs as VkImages, blits guest frames via vkCmdCopyBufferToImage,
  *      waits vkWaitForFences strictly inside u:r:su:s0 (ZERO su-domain FDs ever sent to App!).
  *    - Falls back cleanly to AHardwareBuffer_lock/unlock CPU path if Vulkan AHB is unavailable.
- * 5. Ingests live Linux X11 desktop pixels via zero-copy RAM mmap of <host_dir>/Xvfb_screen0
+ * 5. Ingests live Linux X11 desktop pixels from headless Xlorie over dmabuf.sock (DMA-BUF / memfd)
  *    (XWD v7 framebuffer) AND injects real mouse/keyboard events via wire-level X11 + XTEST
  *    directly over <host_dir>/X11-unix/X0 (zero libX11 dependency!).
  */
@@ -1182,134 +1182,7 @@ private:
     }
 };
 
-/* ============================================================================
- * Zero-Copy Xvfb XWD v7 Framebuffer Reader (<host_dir>/Xvfb_screen0)
- * ============================================================================ */
-class XvfbMmapSource {
-public:
-    ~XvfbMmapSource() { unmap(); }
-
-    void set_path(const std::string &path) { path_ = path; }
-
-    bool refresh_mapping() {
-        struct stat st{};
-        if (stat(path_.c_str(), &st) != 0 || st.st_size < 104) {
-            unmap();
-            return false;
-        }
-        if (mapped_ && st.st_ino == ino_ && static_cast<size_t>(st.st_size) == map_size_) {
-            return true;
-        }
-        unmap();
-        int fd = open(path_.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return false;
-        void *p = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, fd, 0);
-        close(fd);
-        if (p == MAP_FAILED) return false;
-
-        mapped_ = static_cast<const uint8_t *>(p);
-        map_size_ = static_cast<size_t>(st.st_size);
-        ino_ = st.st_ino;
-
-        // Parse big-endian XWD v7 header (X11/XWDFile.h)
-        uint32_t hdr_size = be32(0);
-        uint32_t ver = be32(4);
-        fb_w_ = be32(16);
-        fb_h_ = be32(20);
-        bpp_ = be32(44);
-        bpl_ = be32(48);
-        uint32_t ncolors = be32(76);
-        pixel_off_ = static_cast<size_t>(hdr_size) + static_cast<size_t>(ncolors) * 12u;
-
-        if (ver != 7 || fb_w_ == 0 || fb_h_ == 0 || (bpp_ != 32 && bpp_ != 24) ||
-            pixel_off_ + static_cast<size_t>(bpl_) * fb_h_ > map_size_) {
-            unmap();
-            return false;
-        }
-        LOGI("Mapped live Xvfb framebuffer %s (%ux%u, bpp=%u, bpl=%u)",
-             path_.c_str(), fb_w_, fb_h_, bpp_, bpl_);
-        return true;
-    }
-
-    uint64_t sample_dirty_hash() const {
-        if (!mapped_) return 0;
-        const uint8_t *src = mapped_ + pixel_off_;
-        uint64_t h = 1469598103934665603ULL;
-        const size_t total = static_cast<size_t>(bpl_) * fb_h_;
-        const size_t step = (total > 65536) ? ((total / 4096) & ~7u) : 8u;
-        for (size_t off = 0; off + 8 <= total; off += (step ? step : 8)) {
-            uint64_t v = 0;
-            memcpy(&v, src + off, 8);
-            h ^= v;
-            h *= 1099511628211ULL;
-        }
-        return h;
-    }
-
-    bool copy_to_rgba(uint8_t *dst_rgba, uint32_t dst_w, uint32_t dst_h) {
-        if (!mapped_) return false;
-        const uint8_t *src = mapped_ + pixel_off_;
-
-        // Fast 32-bit word BGRX -> Android RGBA8888 swizzle (4-8x faster than byte loops)
-        for (uint32_t y = 0; y < dst_h; y++) {
-            uint32_t sy = (fb_h_ == dst_h) ? y : static_cast<uint32_t>((static_cast<uint64_t>(y) * fb_h_) / dst_h);
-            const uint8_t *srow = src + static_cast<size_t>(sy) * bpl_;
-            uint32_t *drow32 = reinterpret_cast<uint32_t *>(dst_rgba + static_cast<size_t>(y) * dst_w * 4u);
-            if (fb_w_ == dst_w && bpp_ == 32) {
-                const uint32_t *srow32 = reinterpret_cast<const uint32_t *>(srow);
-                for (uint32_t x = 0; x < dst_w; x++) {
-                    uint32_t px = srow32[x]; // 0xXXRRGGBB (little-endian B,G,R,X)
-                    drow32[x] = 0xFF000000u | ((px & 0x000000FFu) << 16) | (px & 0x0000FF00u) | ((px & 0x00FF0000u) >> 16);
-                }
-            } else {
-                uint8_t *drow = reinterpret_cast<uint8_t *>(drow32);
-                uint32_t spx = bpp_ / 8u;
-                for (uint32_t x = 0; x < dst_w; x++) {
-                    uint32_t sx = static_cast<uint32_t>((static_cast<uint64_t>(x) * fb_w_) / dst_w);
-                    drow[x * 4 + 0] = srow[sx * spx + 2];
-                    drow[x * 4 + 1] = srow[sx * spx + 1];
-                    drow[x * 4 + 2] = srow[sx * spx + 0];
-                    drow[x * 4 + 3] = 0xFF;
-                }
-            }
-        }
-        return true;
-    }
-
-    uint32_t width() const { return fb_w_; }
-    uint32_t height() const { return fb_h_; }
-    bool active() const { return mapped_ != nullptr; }
-
-private:
-    std::string path_;
-    const uint8_t *mapped_ = nullptr;
-    size_t map_size_ = 0;
-    ino_t ino_ = 0;
-    uint32_t fb_w_ = 0;
-    uint32_t fb_h_ = 0;
-    uint32_t bpp_ = 0;
-    uint32_t bpl_ = 0;
-    size_t pixel_off_ = 0;
-
-    uint32_t be32(size_t off) const {
-        return (static_cast<uint32_t>(mapped_[off]) << 24) |
-               (static_cast<uint32_t>(mapped_[off + 1]) << 16) |
-               (static_cast<uint32_t>(mapped_[off + 2]) << 8) |
-               static_cast<uint32_t>(mapped_[off + 3]);
-    }
-
-    void unmap() {
-        if (mapped_) {
-            munmap(const_cast<uint8_t *>(mapped_), map_size_);
-            mapped_ = nullptr;
-            map_size_ = 0;
-            ino_ = 0;
-            fb_w_ = fb_h_ = 0;
-        }
-    }
-};
-
-/* Crisp animated Vulkan/AHB diagnostic wallpaper when waiting for guest X11 Xvfb */
+/* Crisp animated Vulkan/AHB standby pattern while waiting for headless Xlorie */
 static void render_standby_pattern(uint8_t *rgba, uint32_t w, uint32_t h, uint32_t seq, bool vk_ok) {
     uint32_t bar_x = (seq * 7u) % (w > 64 ? w - 64 : 1);
     for (uint32_t y = 0; y < h; y++) {
@@ -1475,11 +1348,9 @@ int main(int argc, char **argv) {
     std::mutex sock_write_mtx;
     send_packet(sock, sock_write_mtx, AEGIS_DMSG_GPU_STATUS, &gpu_status, sizeof(gpu_status));
 
-    /* 5. Wire up X11 Xvfb mmap source + X11 XTEST input client */
-    XvfbMmapSource xvfb;
+    /* 5. Wire up X11 XTEST input client (headless Xlorie :0) */
     X11TestClient x11;
     if (!host_dir.empty()) {
-        xvfb.set_path(host_dir + "/fb/Xvfb_screen0");
         x11.set_socket_path(host_dir + "/X11-unix/X0");
     }
 
@@ -1517,10 +1388,6 @@ int main(int argc, char **argv) {
                 if (dmabuf_client_active.load(std::memory_order_acquire)) {
                     src_w = dmabuf_src_w.load(std::memory_order_acquire);
                     src_h = dmabuf_src_h.load(std::memory_order_acquire);
-                }
-                if ((src_w == 0 || src_h == 0) && xvfb.active()) {
-                    src_w = xvfb.width();
-                    src_h = xvfb.height();
                 }
                 if (src_w > 0 && src_h > 0 && sw_w > 0 && sw_h > 0) {
                     tx = static_cast<int32_t>((static_cast<int64_t>(mv.x) * src_w) / sw_w);
@@ -1802,15 +1669,13 @@ int main(int argc, char **argv) {
 
     std::vector<uint8_t> cpu_scratch(static_cast<size_t>(sw_w) * sw_h * 4u);
 
-    uint64_t last_fb_hash = 0;
-    uint32_t idle_ticks = 0;
-
     while (!g_stop.load(std::memory_order_relaxed)) {
         auto frame_start = std::chrono::steady_clock::now();
         auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             frame_start.time_since_epoch()).count();
-        bool dmabuf_active = dmabuf_client_active.load(std::memory_order_acquire) ||
-                             (now_ms - last_dmabuf_ms.load(std::memory_order_acquire)) < 2000;
+        bool dmabuf_active = !test_pattern &&
+                             (dmabuf_client_active.load(std::memory_order_acquire) ||
+                              (now_ms - last_dmabuf_ms.load(std::memory_order_acquire)) < 2000);
 
         if (dmabuf_active) {
             x11.ensure_connected();
@@ -1819,36 +1684,19 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        bool has_xvfb = !test_pattern && xvfb.refresh_mapping();
-        // Compose into cached RAM buffer OUTSIDE present_mtx so dmabuf_thread is NEVER starved!
+        // Compose standby pattern into cached RAM buffer OUTSIDE present_mtx so dmabuf_thread is NEVER starved!
         uint8_t *dst_buf = cpu_scratch.data();
+        render_standby_pattern(dst_buf, sw_w, sw_h, seq.load(), presenter.is_vulkan_active());
 
-        bool should_present = false;
-        if (has_xvfb) {
-            x11.ensure_connected();
-            uint64_t hash = xvfb.sample_dirty_hash();
-            if (hash != last_fb_hash || idle_ticks >= 30 || seq.load() <= 3) {
-                if (xvfb.copy_to_rgba(dst_buf, sw_w, sw_h)) {
-                    last_fb_hash = hash;
-                    idle_ticks = 0;
-                    should_present = true;
-                }
-            } else {
-                idle_ticks++;
-            }
-        } else {
-            render_standby_pattern(dst_buf, sw_w, sw_h, seq.load(), presenter.is_vulkan_active());
-            should_present = true;
-        }
-
-        if (should_present) {
+        {
             std::lock_guard<std::mutex> plk(present_mtx);
-            /* Re-check BOTH client_active and 2s window inside present_mtx so a stale standby/Xvfb
+            /* Re-check BOTH client_active and 2s window inside present_mtx so a stale standby
              * frame NEVER clobbers a freshly arrived or reconnecting Xlorie frame! */
             auto recheck_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (!dmabuf_client_active.load(std::memory_order_acquire) &&
-                (recheck_ms - last_dmabuf_ms.load(std::memory_order_acquire)) >= 2000) {
+            if (test_pattern ||
+                (!dmabuf_client_active.load(std::memory_order_acquire) &&
+                 (recheck_ms - last_dmabuf_ms.load(std::memory_order_acquire)) >= 2000)) {
                 uint32_t slot = acquire_free_slot();
                 if (presenter.present_rgba(slot, dst_buf)) {
                     inflight_mask.fetch_or(1u << slot, std::memory_order_release);

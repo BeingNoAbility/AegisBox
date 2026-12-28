@@ -400,9 +400,12 @@ fn main() {
     }
 
     // 6. Reverse-connect control loop to App's ctrl.sock
-    ipc::run_reverse_connect_loop(&ctrl_sock, app_uid, &auth_token, Arc::clone(&runtime), dns, Arc::clone(&shutdown));
+    ipc::run_reverse_connect_loop(&ctrl_sock, app_uid, &auth_token, Arc::clone(&runtime), dns.clone(), Arc::clone(&shutdown));
 
     // Final clean exit
+    if let Some(d) = dns {
+        d.stop();
+    }
     runtime.stop_all(1500);
     runtime.cgroups.cleanup_all_root_slices();
 }

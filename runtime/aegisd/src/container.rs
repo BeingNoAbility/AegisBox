@@ -10,8 +10,7 @@
 //! - Interactive PTY bridge over reverse-connected Unix socket to App
 
 use aegis_proto::{
-    instance_uid, is_allowed_oci_gid, is_allowed_oci_uid, is_oci_uid_block_tun_safe,
-    is_valid_oci_uid_block, ExecResult,
+    instance_uid, is_allowed_oci_gid, is_allowed_oci_uid, is_valid_oci_uid_block, ExecResult,
     GpuMode, InstanceState, InstanceSummary, OciCtlRequest, OciCtlResponse, OciHealthCheckSpec,
     OciHealthStatus, OciNetworkMode, OciPortMapping, OciRestartPolicy, OciVolumeMount, PodSummary,
     PowerProfile, ProbeReport, SecurityTier, StartInstanceParams, SudoPolicy, SudoProxyRequest,
@@ -295,6 +294,7 @@ pub struct RunningInstance {
     pub pid_ns_active: bool,
     pub sudo_inflight: Arc<AtomicUsize>,
     pub sudo_stop: Arc<AtomicBool>,
+    pub sudo_wake_wr: Mutex<Option<fs::File>>,
     /// Daemon-only directory FD to mounted `/mnt/ov_upper` ext4 (closed inside container; used by FITRIM on OverlayFS!)
     pub ov_upper_fd: Option<RawFd>,
     /// On L3 (Landlock ABI >= 6), holds serialized socketpair fd to aegis-anchor for spawning inside shared Landlock domain.
@@ -880,12 +880,10 @@ impl ContainerRuntime {
             .components()
             .filter_map(|c| c.as_os_str().to_str())
             .collect();
-        // Exact PackageManager hierarchy:
-        // Android 11+: /data/app/~~<rand>/<pkg>-<rand>/lib/<abi>  (4 components under /data/app)
-        // Legacy:      /data/app/<pkg>-<rand>/lib/<abi>           (3 components under /data/app)
+        // Exact PackageManager hierarchy (Android 13+ baseline):
+        // /data/app/~~<rand>/<pkg>-<rand>/lib/<abi> (4 components under /data/app)
         let (pkg_comp, lib_comp, abi_comp) = match comps.as_slice() {
             [rand_dir, pkg_c, lib_c, abi_c] if rand_dir.starts_with("~~") => (*pkg_c, *lib_c, *abi_c),
-            [pkg_c, lib_c, abi_c] => (*pkg_c, *lib_c, *abi_c),
             _ => return false,
         };
         if lib_comp != "lib" || !matches!(abi_comp, "arm64" | "arm64-v8a" | "x86_64") {
@@ -1184,21 +1182,12 @@ impl ContainerRuntime {
         unsafe {
             let _ = libc::chmod(dir_c.as_ptr(), 0o755);
         }
-        // Only desktop instances need X11-unix/ and fb/ directories under ct_<id>/
+        // Only desktop instances need X11-unix/ under ct_<id>/ for headless Xlorie
         if !is_oci {
             let x11_dir = format!("{}/X11-unix", params.host_socket_dir);
             let _ = fs::create_dir_all(&x11_dir);
             if let Ok(xc) = CString::new(x11_dir.as_str()) {
                 unsafe { let _ = libc::chmod(xc.as_ptr(), 0o1777); }
-            }
-            let fb_dir = format!("{}/fb", params.host_socket_dir);
-            let _ = fs::create_dir_all(&fb_dir);
-            let lane_a_uid_pre = instance_uid(params.id);
-            if let Ok(fc) = CString::new(fb_dir.as_str()) {
-                unsafe {
-                    let _ = libc::chown(fc.as_ptr(), lane_a_uid_pre, lane_a_uid_pre);
-                    let _ = libc::chmod(fc.as_ptr(), 0o755);
-                }
             }
         }
 
@@ -1378,9 +1367,7 @@ impl ContainerRuntime {
                     }
                 }
                 GpuMode::Auto => {
-                    if !params.enable_gpu_passthrough {
-                        GpuMode::Track3Software
-                    } else if self.probe.has_kgsl {
+                    if self.probe.has_kgsl {
                         GpuMode::Track1AdrenoTurnip
                     } else if virgl_bin_canon.is_some() {
                         GpuMode::Track2VirglVenus
@@ -1935,10 +1922,7 @@ impl ContainerRuntime {
                         pod.bridge.update_host_proxy_port(hp);
                     }
                 }
-                let uid_tun_safe = oci_uid_range
-                    .map(|(b, _)| is_oci_uid_block_tun_safe(b))
-                    .unwrap_or(false);
-                oci_tun_active = pod.bridge.tun_active && uid_tun_safe;
+                oci_tun_active = pod.bridge.tun_active;
                 oci_pod_id = Some(pod.pod_id.clone());
                 let eport_bytes = pod.bridge.egress_port.to_ne_bytes();
                 let sync_msg = [eport_bytes[0], eport_bytes[1], if oci_tun_active { 1 } else { 0 }];
@@ -1954,10 +1938,7 @@ impl ContainerRuntime {
             } else {
                 let host_proxy_port = extract_proxy_port(validated_proxy_url.as_deref()).unwrap_or(0);
                 let has_relay = self.net_relay_cfg.lock().unwrap().is_some();
-                let uid_tun_safe = oci_uid_range
-                    .map(|(b, _)| is_oci_uid_block_tun_safe(b))
-                    .unwrap_or(false);
-                let enable_tun = self.probe.has_netns_tun && has_relay && uid_tun_safe;
+                let enable_tun = self.probe.has_netns_tun && has_relay;
                 match OciNetBridge::start(
                     params.id,
                     leader_pid,
@@ -2075,6 +2056,19 @@ impl ContainerRuntime {
 
         let sudo_stop = Arc::new(AtomicBool::new(false));
         let sudo_inflight = Arc::new(AtomicUsize::new(0));
+        let (sudo_wake_rd, sudo_wake_wr) = if sudo_listener.is_some() {
+            let mut wp = [-1i32; 2];
+            if unsafe { libc::pipe2(wp.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0 {
+                (
+                    Some(unsafe { fs::File::from_raw_fd(wp[0]) }),
+                    Some(unsafe { fs::File::from_raw_fd(wp[1]) }),
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         let oci_ctl_stop = Arc::new(AtomicBool::new(false));
         let oci_ctl_inflight = Arc::new(AtomicUsize::new(0));
         let (oci_ctl_wake_rd, oci_ctl_wake_wr) = if oci_ctl_listener.is_some() {
@@ -2115,6 +2109,7 @@ impl ContainerRuntime {
             pid_ns_active: use_pid_ns,
             sudo_inflight: Arc::clone(&sudo_inflight),
             sudo_stop: Arc::clone(&sudo_stop),
+            sudo_wake_wr: Mutex::new(sudo_wake_wr),
             ov_upper_fd,
             anchor_ctrl_fd: if use_l3_anchor {
                 Some(Arc::new(Mutex::new(anchor_pair[0])))
@@ -2166,7 +2161,7 @@ impl ContainerRuntime {
             let _ = thread::Builder::new()
                 .name(format!("sudo-ct-{inst_id}"))
                 .spawn(move || {
-                    serve_sudo_socket(rt_clone, inst_id, lane_a_uid, listener, sudo_stop);
+                    serve_sudo_socket(rt_clone, inst_id, lane_a_uid, listener, sudo_stop, sudo_wake_rd);
                 });
         }
 
@@ -2528,6 +2523,12 @@ impl ContainerRuntime {
                 unsafe { libc::close(ov_fd); }
             }
             inst.sudo_stop.store(true, Ordering::SeqCst);
+            if let Ok(mut wg) = inst.sudo_wake_wr.lock() {
+                if let Some(mut wr) = wg.take() {
+                    let _ = wr.write_all(b"S");
+                    drop(wr);
+                }
+            }
             inst.oci_ctl_stop.store(true, Ordering::SeqCst);
             if let Ok(mut wg) = inst.oci_ctl_wake_wr.lock() {
                 if let Some(mut wr) = wg.take() {
@@ -2742,7 +2743,7 @@ impl ContainerRuntime {
     }
 
     /// Launch crash-isolated `aegis-presenter` (`u:r:su:s0` / `u:r:ksu:s0`, `PR_SET_DUMPABLE=0`)
-    /// connected inward to App's `display_sock_path` and reading container's `host_socket_dir` Xvfb/X11!
+    /// connected inward to App's `display_sock_path` and serving container's `host_socket_dir` Xlorie/X11!
     /// Attached to `helpers_<id>` cgroup v2 and continuously reaped in a waiter thread (zero zombies!).
     pub fn launch_presenter(
         self: &Arc<Self>,
@@ -3786,7 +3787,6 @@ fn run_container_leader_child(
         }
         let x11_host_src = format!("{}/X11-unix", params.host_socket_dir);
         let x11_dst = format!("{newroot}/tmp/.X11-unix");
-        let _ = fs::remove_file(&x11_dst); // remove any legacy symlink
         let _ = fs::create_dir_all(&x11_dst);
         bind_mount(&x11_host_src, &x11_dst, false, true)?;
     } else {
@@ -3797,16 +3797,13 @@ fn run_container_leader_child(
         }
     }
 
-    // Bind-mount read-only (but executable!) aegis-init, aegis-sudo, libaegis-sysvshm.so,
+    // Bind-mount read-only (but executable!) APK-bundled helpers (libaegis_*.so)
     // and strictly opt-in aegis-oci (ONLY when desktop instance has enable_oci_ctl == true!)
     for (src_name, dst_name) in [
         ("libaegis_init.so", "aegis-init"),
         ("libaegis_sudo.so", "aegis-sudo"),
         ("libaegis_oci.so", "aegis-oci"),
         ("libaegis_sysvshm.so", "libaegis-sysvshm.so"),
-        ("aegis-init", "aegis-init"),
-        ("aegis-sudo", "aegis-sudo"),
-        ("aegis-oci", "aegis-oci"),
     ] {
         if oci_spec.is_some() && (dst_name == "aegis-sudo" || dst_name == "aegis-oci") {
             continue;
@@ -4140,33 +4137,7 @@ fn run_container_leader_child(
         return Ok(());
     }
 
-    // 9B. Tier 2 (PID_NS active + opt-in systemd): boot native /sbin/init (systemd) as PID 1 Fail-Closed!
-    if use_pid_ns && params.enable_systemd {
-        let systemd_bin = if Path::new("/lib/systemd/systemd").exists() {
-            Some("/lib/systemd/systemd")
-        } else if Path::new("/sbin/init").exists() {
-            Some("/sbin/init")
-        } else {
-            None
-        };
-        if let Some(sb) = systemd_bin {
-            close_fds_from(3);
-            drop_to_lane_b()?;
-            if probe.landlock_abi >= 1 {
-                apply_container_landlock(probe.landlock_abi, false, probe.landlock_abi >= 6)?;
-            }
-            install_seccomp(SeccompProfile::LaneBL3Static)?;
-            let prog = CString::new(sb).unwrap();
-            let argv = [prog.as_ptr(), std::ptr::null()];
-            unsafe { libc::execv(prog.as_ptr(), argv.as_ptr()); }
-            return Err(format!(
-                "exec Tier 2 PID 1 {sb} failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-    }
-
-    // 9C. L1/L2 (GKI 5.15-6.6): drop directly into unprivileged Lane A aegis-init (zero elevated anchor in container!)
+    // 9B. L1/L2 (GKI 5.15-6.6): drop directly into unprivileged Lane A aegis-init (zero elevated anchor in container!)
     close_fds_from(3);
     exec_lane_a_init(lane_a_uid)
 }
@@ -4175,24 +4146,14 @@ fn exec_lane_a_init(lane_a_uid: u32) -> Result<(), String> {
     drop_to_lane_a(lane_a_uid, &[lane_a_uid, 3003])?;
     install_seccomp(SeccompProfile::LaneA)?;
 
-    let init_bin = if Path::new("/run/aegis/bin/aegis-init").exists() {
-        "/run/aegis/bin/aegis-init"
-    } else {
-        "/bin/sh"
-    };
-    let prog = CString::new(init_bin).unwrap();
-    let arg0 = CString::new(init_bin).unwrap();
-    let arg1 = CString::new("-c").unwrap();
-    let arg2 = CString::new("while true; do sleep 3600; done").unwrap();
-
-    if init_bin == "/bin/sh" {
-        let argv = [arg0.as_ptr(), arg1.as_ptr(), arg2.as_ptr(), std::ptr::null()];
-        unsafe { libc::execv(prog.as_ptr(), argv.as_ptr()); }
-    } else {
-        let argv = [arg0.as_ptr(), std::ptr::null()];
-        unsafe { libc::execv(prog.as_ptr(), argv.as_ptr()); }
+    const INIT_BIN: &str = "/run/aegis/bin/aegis-init";
+    if !Path::new(INIT_BIN).exists() {
+        return Err(format!("fail-closed: required {INIT_BIN} missing from container"));
     }
-    Err(format!("exec {init_bin} failed: {}", std::io::Error::last_os_error()))
+    let prog = CString::new(INIT_BIN).unwrap();
+    let argv = [prog.as_ptr(), std::ptr::null()];
+    unsafe { libc::execv(prog.as_ptr(), argv.as_ptr()); }
+    Err(format!("exec {INIT_BIN} failed: {}", std::io::Error::last_os_error()))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -4903,13 +4864,15 @@ fn enter_ns(pid: i32, ns_name: &str, nstype: libc::c_int) -> Result<(), String> 
 }
 
 /// Serve container-internal `/run/aegis/sudo.sock` (authenticates SO_PEERCRED == 60000+inst_id).
-/// Enforces bounded concurrency BEFORE `thread::spawn` so connection storms cannot spawn unbounded OS threads!
+/// Uses blocking `poll(-1)` + wake pipe (ZERO idle CPU wakeups!) and enforces bounded concurrency
+/// BEFORE `thread::spawn` so connection storms cannot spawn unbounded OS threads.
 fn serve_sudo_socket(
     rt: Arc<ContainerRuntime>,
     inst_id: u32,
     expected_uid: u32,
     listener: UnixListener,
     stop: Arc<AtomicBool>,
+    wake_rd: Option<fs::File>,
 ) {
     let inflight_counter = {
         let guard = rt.instances.lock().unwrap();
@@ -4919,7 +4882,37 @@ fn serve_sudo_socket(
             .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)))
     };
 
+    let lfd = listener.as_raw_fd();
+    let wfd = wake_rd.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
+
     while !stop.load(Ordering::Relaxed) {
+        if wfd >= 0 {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: lfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+            if stop.load(Ordering::Relaxed) || rc < 0 {
+                if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                break;
+            }
+            if (pfds[0].revents & libc::POLLIN) == 0 {
+                continue;
+            }
+        }
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
@@ -4945,10 +4938,15 @@ fn serve_sudo_socket(
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(50));
+                if wfd < 0 {
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
             Err(_) => {
-                thread::sleep(Duration::from_millis(100));
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
             }
         }
     }

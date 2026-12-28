@@ -52,7 +52,6 @@ pub const RELAY_OP_TCP_OPEN: u8 = 0x01;
 pub const RELAY_OP_UDP_SESSION: u8 = 0x02;
 pub const RELAY_STATUS_OK: u8 = 0x00;
 pub const RELAY_STATUS_SSRF_BLOCKED: u8 = 0x01;
-#[allow(dead_code)]
 pub const RELAY_STATUS_QUOTA_EXCEEDED: u8 = 0x02;
 pub const RELAY_STATUS_CONNECT_ERR: u8 = 0x03;
 
@@ -796,7 +795,14 @@ fn run_tun_event_loop(
                                 write_tun_raw(tun_fd, &rst);
                             }
                         }
-                        (TcpTunnelState::Connecting { syn_seq, .. }, Err(_)) => {
+                        (TcpTunnelState::Connecting { syn_seq, .. }, Err(code)) => {
+                            if code == RELAY_STATUS_QUOTA_EXCEEDED {
+                                eprintln!(
+                                    "[aegisd] oci-tun-{inst_id}: App net_relay quota exceeded for {}:{}",
+                                    Ipv4Address::from(key.dst_ip),
+                                    key.dst_port
+                                );
+                            }
                             let rst = build_ipv4_tcp_rst(
                                 key.dst_ip,
                                 key.dst_port,

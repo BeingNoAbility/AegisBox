@@ -1162,7 +1162,10 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_base);
         fs::create_dir_all(&tmp_base).unwrap();
 
-        let mut remapper = OciIdRemapper::new(61200, 61299).unwrap();
+        // Legacy 61000 block must be rejected fail-closed!
+        assert!(OciIdRemapper::new(61200, 61299).is_err());
+
+        let mut remapper = OciIdRemapper::new(200_208_000, 200_208_099).unwrap();
         let mut entries = 0usize;
         let mut bytes = 0u64;
         let mut check = 0u64;
@@ -1203,11 +1206,11 @@ mod tests {
         )
         .unwrap();
 
-        // Verify SUID/SGID bits stripped AND UID 1000 remapped into 61200..=61299!
+        // Verify SUID/SGID bits stripped AND UID 1000 remapped into 200_208_000..=200_208_099!
         let suid_meta = fs::symlink_metadata(tmp_base.join("usr/bin/suid_tool")).unwrap();
         assert_eq!(suid_meta.mode() & 0o6000, 0, "SUID/SGID bits must be stripped!");
         assert_eq!(suid_meta.mode() & 0o0777, 0o755);
-        assert!(suid_meta.uid() >= 61200 && suid_meta.uid() <= 61299);
+        assert!(suid_meta.uid() >= 200_208_000 && suid_meta.uid() <= 200_208_099);
         assert_ne!(suid_meta.uid(), 1000);
 
         // Layer 2: entry whiteout `.wh.old_file.txt`, opaque dir `.wh..wh..opq` in `var/cache`, + fresh file in `var/cache`
@@ -1238,8 +1241,8 @@ mod tests {
         let nginx_uid = remapper.lookup_or_deterministic_uid(101);
         let node_uid = remapper.lookup_or_deterministic_uid(1000);
         assert_ne!(nginx_uid, node_uid);
-        assert!(nginx_uid >= 61200 && nginx_uid <= 61299);
-        assert!(node_uid >= 61200 && node_uid <= 61299);
+        assert!(nginx_uid >= 200_208_000 && nginx_uid <= 200_208_099);
+        assert!(node_uid >= 200_208_000 && node_uid <= 200_208_099);
         let passwd_out = fs::read_to_string(tmp_base.join("etc/passwd")).unwrap();
         assert!(passwd_out.contains(&format!("nginx:x:{nginx_uid}:{nginx_uid}:")));
         assert!(passwd_out.contains(&format!("node:x:{node_uid}:{node_uid}:")));
@@ -1309,22 +1312,22 @@ mod tests {
         )
         .unwrap();
 
-        let (u, g) = resolve_oci_user_in_dir(&tmp, "1000:1000", 61200, 61299).unwrap();
-        assert!(u >= 61200 && u <= 61299, "poisoned UID 1000 escaped: {u}");
-        assert!(g >= 61200 && g <= 61299, "poisoned GID 65533 escaped: {g}");
+        let (u, g) = resolve_oci_user_in_dir(&tmp, "1000:1000", 200_208_000, 200_208_099).unwrap();
+        assert!(u >= 200_208_000 && u <= 200_208_099, "poisoned UID 1000 escaped: {u}");
+        assert!(g >= 200_208_000 && g <= 200_208_099, "poisoned GID 65533 escaped: {g}");
 
-        let (u_esc, g_esc) = resolve_oci_user_in_dir(&tmp, "2000:2000", 61200, 61299).unwrap();
-        assert!(u_esc >= 61200 && u_esc <= 61299 && u_esc != 0, "poisoned UID 2000->0 escalated: {u_esc}");
-        assert!(g_esc >= 61200 && g_esc <= 61299 && g_esc != 0, "poisoned GID 2000->0 escalated: {g_esc}");
+        let (u_esc, g_esc) = resolve_oci_user_in_dir(&tmp, "2000:2000", 200_208_000, 200_208_099).unwrap();
+        assert!(u_esc >= 200_208_000 && u_esc <= 200_208_099 && u_esc != 0, "poisoned UID 2000->0 escalated: {u_esc}");
+        assert!(g_esc >= 200_208_000 && g_esc <= 200_208_099 && g_esc != 0, "poisoned GID 2000->0 escalated: {g_esc}");
 
-        let (u2, g2) = resolve_oci_user_in_dir(&tmp, "appuser", 61200, 61299).unwrap();
-        assert!(u2 >= 61200 && u2 <= 61299, "passwd UID 1000 escaped: {u2}");
-        assert!(g2 >= 61200 && g2 <= 61299, "passwd GID 65533 escaped: {g2}");
+        let (u2, g2) = resolve_oci_user_in_dir(&tmp, "appuser", 200_208_000, 200_208_099).unwrap();
+        assert!(u2 >= 200_208_000 && u2 <= 200_208_099, "passwd UID 1000 escaped: {u2}");
+        assert!(g2 >= 200_208_000 && g2 <= 200_208_099, "passwd GID 65533 escaped: {g2}");
 
         // Unknown non-root username MUST fail closed (never fall back to UID 0!)
-        assert!(resolve_oci_user_in_dir(&tmp, "nonroot", 61200, 61299).is_err());
-        assert!(resolve_oci_user_in_dir(&tmp, "1000:nonexistentgrp", 61200, 61299).is_err());
-        assert_eq!(resolve_oci_user_in_dir(&tmp, "", 61200, 61299).unwrap(), (0, 0));
+        assert!(resolve_oci_user_in_dir(&tmp, "nonroot", 200_208_000, 200_208_099).is_err());
+        assert!(resolve_oci_user_in_dir(&tmp, "1000:nonexistentgrp", 200_208_000, 200_208_099).is_err());
+        assert_eq!(resolve_oci_user_in_dir(&tmp, "", 200_208_000, 200_208_099).unwrap(), (0, 0));
 
         let _ = fs::remove_dir_all(&tmp);
     }

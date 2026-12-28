@@ -9,7 +9,7 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::{AsRawFd, IntoRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -1790,15 +1790,4 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
-}
-
-/// Keep a file descriptor raw (helper used by loop consumers).
-#[allow(dead_code)]
-pub fn open_cloexec_rw(path: &str) -> Result<RawFd, String> {
-    let f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|e| format!("open {path} failed: {e}"))?;
-    Ok(f.into_raw_fd())
 }

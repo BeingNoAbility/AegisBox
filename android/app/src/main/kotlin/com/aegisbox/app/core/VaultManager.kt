@@ -38,7 +38,6 @@ data class InstanceConfig(
     val sudoPolicy: String = "passwordless",
     val powerProfile: String = "balanced",
     val autoStart: Boolean = false,
-    val enableSystemd: Boolean = false,
     val enableOciCtl: Boolean = false,
 )
 
@@ -375,7 +374,6 @@ class VaultManager(private val context: Context) {
                     sudoPolicy = o.optString("sudoPolicy", "passwordless"),
                     powerProfile = o.optString("powerProfile", "balanced"),
                     autoStart = o.optBoolean("autoStart", false),
-                    enableSystemd = o.optBoolean("enableSystemd", false),
                     enableOciCtl = o.optBoolean("enableOciCtl", false),
                 )
             }
@@ -399,7 +397,6 @@ class VaultManager(private val context: Context) {
                     put("sudoPolicy", c.sudoPolicy)
                     put("powerProfile", c.powerProfile)
                     put("autoStart", c.autoStart)
-                    put("enableSystemd", c.enableSystemd)
                     put("enableOciCtl", c.enableOciCtl)
                 }
             )
@@ -432,13 +429,6 @@ class VaultManager(private val context: Context) {
     fun updateInstanceAutoStart(id: Int, autoStart: Boolean) {
         val updated = listConfigs().map { cfg ->
             if (cfg.id == id) cfg.copy(autoStart = autoStart) else cfg
-        }
-        saveConfigs(updated)
-    }
-
-    fun updateInstanceSystemd(id: Int, enableSystemd: Boolean) {
-        val updated = listConfigs().map { cfg ->
-            if (cfg.id == id) cfg.copy(enableSystemd = enableSystemd) else cfg
         }
         saveConfigs(updated)
     }
@@ -891,7 +881,7 @@ class VaultManager(private val context: Context) {
                     sizeGb = o.optInt("sizeGb", 2),
                     imagePath = File(instancesRoot, "inst_$id/rootfs.img").absolutePath,
                     hostSocketDir = instanceSocketDir(id).absolutePath,
-                    ociUidBase = o.optInt("ociUidBase", allocateOciUidBase(id)),
+                    ociUidBase = o.getInt("ociUidBase"),
                     entrypoint = jsonArrayToStrings(o.optJSONArray("entrypoint")),
                     cmd = jsonArrayToStrings(o.optJSONArray("cmd")),
                     env = jsonArrayToStrings(o.optJSONArray("env")),
@@ -1395,10 +1385,6 @@ class VaultManager(private val context: Context) {
         }
         return spec to file
     }
-
-    /** Backwards-compatible helper for Quick Alpine button & UI automation. */
-    fun ensureAlpineMiniRootfs(onProgress: (String) -> Unit): File =
-        downloadAndVerifyDistro("alpine_3_21", onProgress).second
 
     fun copySafTarballToCache(input: InputStream, nameHint: String): File {
         val safe = nameHint.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "imported_rootfs.tar.gz" }

@@ -180,8 +180,6 @@ class OciRegistryClient(
                 if (v4 != null) {
                     val b0 = v4[0].toInt() and 0xFF
                     val b1 = v4[1].toInt() and 0xFF
-                    val b2 = v4[2].toInt() and 0xFF
-                    val b3 = v4[3].toInt() and 0xFF
                     // Unconditionally disallowed: 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 240.0.0.0/4 (incl. 255.255.255.255)
                     if (b0 == 0 || b0 == 127 || (b0 == 169 && b1 == 254) || b0 >= 224) {
                         return true
@@ -199,8 +197,6 @@ class OciRegistryClient(
                     if (isPrivateV4 && !sameHost) {
                         return true
                     }
-                    // Guard unused-variable lint cleanly
-                    if (b2 < 0 || b3 < 0) return true
                 } else if (raw.size == 16) {
                     val isUla = (raw[0].toInt() and 0xFE) == 0xFC
                     if (isUla && !sameHost) {
@@ -310,7 +306,7 @@ class OciRegistryClient(
                 connectTimeout = connectTimeoutMs
                 readTimeout = 60_000
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "AegisBox-OCI/1.1.1")
+                setRequestProperty("User-Agent", "AegisBox-OCI/${com.aegisbox.app.BuildConfig.VERSION_NAME}")
                 if (accept != null) setRequestProperty("Accept", accept)
                 if (hop == 0 && basicAuth != null && sameOrigin) {
                     val encoded = Base64.encodeToString(

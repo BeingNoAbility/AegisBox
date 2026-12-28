@@ -1024,19 +1024,22 @@ mod tests {
     fn lane_b_oci_service_uid_gid_fence_covers_all_syscalls_and_edge_cases() {
         let eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0xffff);
         let prog = build_filter(SeccompProfile::LaneBOciService {
-            uid_base: 61000,
-            uid_max: 61099,
+            uid_base: 200_008_000,
+            uid_max: 200_008_099,
             use_user_notif: true,
         });
 
-        // Allowed UIDs: 0, 65534, 61000..=61099
+        // Allowed UIDs: 0, 65534, 200_008_000..=200_008_099
         assert_eq!(eval_bpf(&prog, &mk_data(libc::SYS_setuid, [0, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
-        assert_eq!(eval_bpf(&prog, &mk_data(libc::SYS_setuid, [61000, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
-        assert_eq!(eval_bpf(&prog, &mk_data(libc::SYS_setuid, [61099, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
+        assert_eq!(eval_bpf(&prog, &mk_data(libc::SYS_setuid, [200_008_000, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
+        assert_eq!(eval_bpf(&prog, &mk_data(libc::SYS_setuid, [200_008_099, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
         assert_eq!(eval_bpf(&prog, &mk_data(libc::SYS_setuid, [65534, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
 
-        // Forbidden UIDs: 1..=59999 (incl. 1000 AID_SYSTEM, 3003 AID_INET, 10001 app), 60001 desktop, 65533 hidepid, 90001+
-        for bad_uid in [1u64, 33, 1000, 3003, 10001, 59999, 60001, 61100, 65533, 90001, 0xFFFF_FFFF] {
+        // Forbidden UIDs: Android system/app/legacy/hidepid/out-of-block
+        for bad_uid in [
+            1u64, 33, 1000, 3003, 8000, 10001, 59999, 60001, 61000, 65533, 90001,
+            200_007_999, 200_008_100, 0xFFFF_FFFF,
+        ] {
             assert_eq!(
                 eval_bpf(&prog, &mk_data(libc::SYS_setuid, [bad_uid, 0, 0, 0, 0, 0])),
                 eperm,
@@ -1045,17 +1048,17 @@ mod tests {
         }
         // High-32-bit smuggling must be rejected!
         assert_eq!(
-            eval_bpf(&prog, &mk_data(libc::SYS_setuid, [(1u64 << 32) | 61037, 0, 0, 0, 0, 0])),
+            eval_bpf(&prog, &mk_data(libc::SYS_setuid, [(1u64 << 32) | 200_008_037, 0, 0, 0, 0, 0])),
             eperm
         );
 
         // -1 sentinel allowed on setreuid / setresuid / setfsuid (both zero-extended and sign-extended!)
         assert_eq!(
-            eval_bpf(&prog, &mk_data(libc::SYS_setreuid, [0xFFFF_FFFF, 61037, 0, 0, 0, 0])),
+            eval_bpf(&prog, &mk_data(libc::SYS_setreuid, [0xFFFF_FFFF, 200_008_037, 0, 0, 0, 0])),
             SECCOMP_RET_ALLOW
         );
         assert_eq!(
-            eval_bpf(&prog, &mk_data(libc::SYS_setresuid, [u64::MAX, 61037, u64::MAX, 0, 0, 0])),
+            eval_bpf(&prog, &mk_data(libc::SYS_setresuid, [u64::MAX, 200_008_037, u64::MAX, 0, 0, 0])),
             SECCOMP_RET_ALLOW
         );
         assert_eq!(
@@ -1073,7 +1076,7 @@ mod tests {
 
         // GID syscalls: 3003 (AID_INET) allowed ONLY on GID syscalls; 65533 & 1000 & 3009 blocked!
         assert_eq!(eval_bpf(&prog, &mk_data(libc::SYS_setgid, [3003, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
-        assert_eq!(eval_bpf(&prog, &mk_data(libc::SYS_setgid, [61050, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
+        assert_eq!(eval_bpf(&prog, &mk_data(libc::SYS_setgid, [200_008_050, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
         assert_eq!(eval_bpf(&prog, &mk_data(libc::SYS_setgid, [65533, 0, 0, 0, 0, 0])), eperm);
         assert_eq!(eval_bpf(&prog, &mk_data(libc::SYS_setgid, [3009, 0, 0, 0, 0, 0])), eperm);
         assert_eq!(
@@ -1081,7 +1084,7 @@ mod tests {
             eperm
         );
         assert_eq!(
-            eval_bpf(&prog, &mk_data(libc::SYS_setresgid, [61050, 61050, u64::MAX, 0, 0, 0])),
+            eval_bpf(&prog, &mk_data(libc::SYS_setresgid, [200_008_050, 200_008_050, u64::MAX, 0, 0, 0])),
             SECCOMP_RET_ALLOW
         );
         assert_eq!(eval_bpf(&prog, &mk_data(libc::SYS_setfsgid, [65533, 0, 0, 0, 0, 0])), eperm);
@@ -1093,8 +1096,8 @@ mod tests {
             SECCOMP_RET_USER_NOTIF
         );
         let prog_l3 = build_filter(SeccompProfile::LaneBOciService {
-            uid_base: 61000,
-            uid_max: 61099,
+            uid_base: 200_008_000,
+            uid_max: 200_008_099,
             use_user_notif: false,
         });
         assert_eq!(
@@ -1118,24 +1121,5 @@ mod tests {
             eval_bpf(&prog_l3, &mk_data(libc::SYS_ptrace, [0 /* PTRACE_TRACEME */, 0, 0, 0, 0, 0])),
             SECCOMP_RET_ALLOW
         );
-
-        // Verify Android 15+ netd-exempt synthetic high-UserId OCI UID block (200_008_000..=200_008_099)
-        let prog_high = build_filter(SeccompProfile::LaneBOciService {
-            uid_base: 200_008_000,
-            uid_max: 200_008_099,
-            use_user_notif: true,
-        });
-        assert_eq!(eval_bpf(&prog_high, &mk_data(libc::SYS_setuid, [0, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
-        assert_eq!(eval_bpf(&prog_high, &mk_data(libc::SYS_setuid, [200_008_000, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
-        assert_eq!(eval_bpf(&prog_high, &mk_data(libc::SYS_setuid, [200_008_099, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
-        assert_eq!(eval_bpf(&prog_high, &mk_data(libc::SYS_setuid, [65534, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
-        assert_eq!(eval_bpf(&prog_high, &mk_data(libc::SYS_setgid, [3003, 0, 0, 0, 0, 0])), SECCOMP_RET_ALLOW);
-        for bad_uid in [1000u64, 8000, 10001, 61000, 65533, 200_007_999, 200_008_100, (1u64 << 32) | 200_008_000] {
-            assert_eq!(
-                eval_bpf(&prog_high, &mk_data(libc::SYS_setuid, [bad_uid, 0, 0, 0, 0, 0])),
-                eperm,
-                "high-uid block must reject setuid({bad_uid})"
-            );
-        }
     }
 }

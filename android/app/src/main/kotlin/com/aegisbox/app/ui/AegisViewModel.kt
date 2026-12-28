@@ -238,9 +238,11 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         val mode = _state.value.vpnProxyMode
         val proxy = AegisRuntimeHolder.vpnProxy
         val active = proxy.isAndroidVpnActive()
+        // On Android 15+ (SDK >= 35), netd eBPF BACKGROUND_MATCH blocks non-lo egress for
+        // desktop UID 60000+; AUTO automatically activates our 127.0.0.1 loopback proxy!
         val enabled = when (mode) {
             "on" -> true
-            "auto" -> active
+            "auto" -> active || android.os.Build.VERSION.SDK_INT >= 35
             else -> false
         }
         if (!enabled) return null
@@ -488,7 +490,6 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 // Start App-side AAudio low-latency server on ct_<id>/pulse.sock (0666 + Keystore-derived token)
                 val audioToken = startAudioBridgeForInstance(cfg.id)
-                val enableGpu = cfg.gpuMode != "track3_software"
                 val drvDir = AegisRuntimeHolder.vault.driverProfileDir(cfg.driverProfile)?.absolutePath
                 val sudoTok = if (cfg.sudoPolicy == "require_token") deriveSudoToken(cfg.id) else null
                 val ociCtlTok = if (cfg.enableOciCtl) deriveOciCtlToken(cfg.id) else null
@@ -496,7 +497,6 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 AegisRuntimeHolder.daemon.startInstance(
                     cfg = cfg,
                     dnsPort = AegisRuntimeHolder.dnsServer.boundPort,
-                    enableGpu = enableGpu,
                     audioToken = audioToken,
                     driverOverlayDir = drvDir,
                     sudoToken = sudoTok,
@@ -1297,9 +1297,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * One-click bootstrap & start of a real Linux X11 desktop (`openbox + xclock + xterm`).
-     * Uses standalone headless `libaegis_xlorie.so` (DRI3 + Present + XShm + dynamic 60/120Hz)
-     * whenever `/tmp/.X11-unix/X0` is already live, falling back cleanly to `Xvfb` only if absent!
+     * One-click bootstrap & start of a real Linux X11 desktop (`openbox + xclock + xterm`)
+     * running strictly on APK-bundled headless `libaegis_xlorie.so` (DRI3 + Present + XShm + 60/120Hz).
      */
     fun launchRealX11Desktop(instId: Int) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -1307,18 +1306,18 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             val h = _state.value.desktopHeight
             _state.update { it.copy(x11Booting = true, desktopStatus = "Installing/starting real X11 desktop (Xlorie + openbox + xterm)...") }
             try {
-                // Multi-distro X11 apps + xkeyboard-config (+ xvfb fallback) bootstrap via Lane B if missing
+                // Multi-distro X11 apps + xkeyboard-config bootstrap via Lane B if missing (zero Xvfb needed!)
                 val installScript = """
                     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
                     if ! command -v openbox >/dev/null 2>&1 || [ ! -d /usr/share/X11/xkb ]; then
                       if command -v apk >/dev/null 2>&1; then
-                        apk update && apk add --no-cache openbox xterm xclock xsetroot font-misc-misc xkeyboard-config xvfb mesa-dri-gallium mesa-gl mesa-gles
+                        apk update && apk add --no-cache openbox xterm xclock xsetroot font-misc-misc xkeyboard-config mesa-dri-gallium mesa-gl mesa-gles
                       elif command -v apt-get >/dev/null 2>&1; then
                         export DEBIAN_FRONTEND=noninteractive
-                        apt-get update && apt-get install -y --no-install-recommends openbox xterm x11-apps x11-xserver-utils xkb-data xfonts-base psmisc xvfb libgl1-mesa-dri libglx-mesa0
+                        apt-get update && apt-get install -y --no-install-recommends openbox xterm x11-apps x11-xserver-utils xkb-data xfonts-base psmisc libgl1-mesa-dri libglx-mesa0
                       elif command -v pacman >/dev/null 2>&1; then
                         [ -d /etc/pacman.d/gnupg ] || (pacman-key --init && pacman-key --populate)
-                        pacman -Sy --noconfirm openbox xterm xorg-xclock xorg-xsetroot xkeyboard-config xorg-server-xvfb psmisc mesa
+                        pacman -Sy --noconfirm openbox xterm xorg-xclock xorg-xsetroot xkeyboard-config psmisc mesa
                       fi
                     fi
                 """.trimIndent()
@@ -1333,7 +1332,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                // Launch openbox + xclock + xterm in Lane A (UID 60000+id); preserve live Xlorie :0!
+                // Launch openbox + xclock + xterm in Lane A (UID 60000+id) against live headless Xlorie :0
                 val startScript = """
                     export PATH=/usr/local/bin:/usr/bin:/bin
                     killall openbox xclock xterm 2>/dev/null || pkill -x openbox 2>/dev/null || true
@@ -1343,34 +1342,22 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     if [ -f /run/aegis/bin/libaegis-sysvshm.so ]; then
                       export LD_PRELOAD=/run/aegis/bin/libaegis-sysvshm.so
                     fi
-                    X_BACKEND="Xlorie"
                     if ! xsetroot -solid '#101d2e' 2>/dev/null; then
-                      X_BACKEND="Xvfb"
-                      killall Xvfb 2>/dev/null || pkill -x Xvfb 2>/dev/null || true
-                      rm -f /tmp/.X11-unix/X0 /run/aegis/host/fb/Xvfb_screen0
-                      nohup Xvfb :0 -screen 0 ${w}x${h}x24 +extension GLX +render -noreset -fbdir /run/aegis/host/fb -ac -nolisten tcp </dev/null >/tmp/xvfb.log 2>&1 &
-                      i=0; while [ ! -S /tmp/.X11-unix/X0 ] && [ ${'$'}i -lt 40 ]; do sleep 0.2; i=${'$'}((i+1)); done
-                      if [ ! -S /tmp/.X11-unix/X0 ]; then
-                        cat /tmp/xvfb.log
-                        exit 1
-                      fi
-                      xsetroot -solid '#101d2e' 2>/dev/null || true
+                      echo "Xlorie :0 display socket not ready"
+                      exit 1
                     fi
                     nohup openbox </dev/null >/tmp/openbox.log 2>&1 &
                     sleep 0.5
                     nohup xclock -geometry 260x260+36+48 -bg '#0f172a' -fg '#38bdf8' -hd '#10b981' -hl '#10b981' </dev/null >/dev/null 2>&1 &
-                    nohup xterm -geometry 74x22+330+48 -bg '#06090d' -fg '#d1fae5' -fn 10x20 -title "AegisBox ${'$'}X_BACKEND Native Terminal" -e /bin/sh -c 'echo "=== AegisBox v1.0 GA Real Linux X11 Desktop ==="; id; uname -a; exec /bin/sh' </dev/null >/dev/null 2>&1 &
-                    echo "X11_BACKEND=${'$'}X_BACKEND"
+                    nohup xterm -geometry 74x22+330+48 -bg '#06090d' -fg '#d1fae5' -fn 10x20 -title "AegisBox Xlorie Native Terminal" -e /bin/sh -c 'echo "=== AegisBox Native Linux Desktop ==="; id; uname -a; exec /bin/sh' </dev/null >/dev/null 2>&1 &
                     echo X11_DESKTOP_LAUNCHED
                 """.trimIndent()
                 val res = AegisRuntimeHolder.daemon.execCommand(instId, false, listOf("/bin/sh", "-c", startScript))
-                val backend = res.stdout.lines().firstOrNull { it.startsWith("X11_BACKEND=") }
-                    ?.removePrefix("X11_BACKEND=")?.trim() ?: "X11"
                 _state.update {
                     it.copy(
                         x11Booting = false,
                         desktopStatus = if (res.stdout.contains("X11_DESKTOP_LAUNCHED"))
-                            "Live $backend Desktop (${w}x${h} @ ${_state.value.displayRefreshHz}Hz · ${_state.value.gpuTrackLabel})"
+                            "Live Xlorie Desktop (${w}x${h} @ ${_state.value.displayRefreshHz}Hz · ${_state.value.gpuTrackLabel})"
                         else "X11 launch output: ${(res.stdout + res.stderr).take(120)}"
                     )
                 }
@@ -2208,27 +2195,18 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 backupFile = bak
                 rootfsStaged = true
 
-                // Upgrade legacy 61000..88999 OCI UID blocks to netd-exempt synthetic high-UserId
-                // blocks (200_008_000+) whenever recreating rootfs so transparent aegis0 TUN unlocks!
-                val targetUidBase = if (cfg.ociUidBase % 100_000 >= 10_000) {
-                    vault.allocateOciUidBase(cfg.id)
-                } else {
-                    cfg.ociUidBase
-                }
-
                 AegisRuntimeHolder.daemon.formatExt4(cfg.imagePath, cfg.name)
-                AegisRuntimeHolder.daemon.applyOciLayers(cfg.imagePath, layerPairs, cfg.id, targetUidBase)
+                AegisRuntimeHolder.daemon.applyOciLayers(cfg.imagePath, layerPairs, cfg.id, cfg.ociUidBase)
                 vault.commitRecreateOciRootfs(backupFile)
                 backupFile = null
                 rootfsStaged = false
 
-                // 4. Refresh imageRef + upgraded ociUidBase + image entrypoint/cmd/workingDir/user unless user kept custom cmd
+                // 4. Refresh imageRef + image entrypoint/cmd/workingDir/user unless user kept custom cmd
                 val updated = if (keepCustomCmd) {
-                    cfg.copy(imageRef = newImage.reference, ociUidBase = targetUidBase)
+                    cfg.copy(imageRef = newImage.reference)
                 } else {
                     cfg.copy(
                         imageRef = newImage.reference,
-                        ociUidBase = targetUidBase,
                         entrypoint = newImage.entrypoint,
                         cmd = newImage.cmd,
                         workingDir = newImage.workingDir,

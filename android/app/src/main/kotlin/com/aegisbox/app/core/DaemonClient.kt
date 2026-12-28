@@ -258,8 +258,10 @@ class DaemonClient(
                     runCatching {
                         val proxy = AegisRuntimeHolder.vpnProxy
                         val vpnUp = proxy.isAndroidVpnActive()
+                        // Android 15+ (SDK >= 35) netd BACKGROUND_MATCH blocks non-lo egress for desktop UID 60000+
+                        val desktopLoopbackProxy = vpnUp || android.os.Build.VERSION.SDK_INT >= 35
                         val liveInstances = listInstances()
-                        val needAlwaysProxy = vpnUp || liveInstances.any {
+                        val needAlwaysProxy = desktopLoopbackProxy || liveInstances.any {
                             it.isOci && it.ociNetworkMode == "isolated_net_ns"
                         }
                         if (needAlwaysProxy && proxy.boundPort <= 0) {
@@ -269,7 +271,7 @@ class DaemonClient(
                         for (inst in liveInstances) {
                             val urlForInst = when {
                                 inst.isOci && inst.ociNetworkMode == "isolated_net_ns" -> proxyUrl
-                                vpnUp -> proxyUrl
+                                desktopLoopbackProxy -> proxyUrl
                                 else -> null
                             }
                             runCatching { updateProxyUrl(inst.id, urlForInst) }
@@ -603,11 +605,9 @@ class DaemonClient(
             .put("name", cfg.name)
             .put("image_path", cfg.imagePath)
             .put("host_socket_dir", cfg.hostSocketDir)
-            .put("enable_gpu_passthrough", false)
             .put("gpu_mode", "track3_software")
             .put("sudo_policy", "disabled")
             .put("power_profile", cfg.powerProfile)
-            .put("enable_systemd", false)
             .put("app_dns_port", dnsPort)
             .put("helper_bin_dir", context.applicationInfo.nativeLibraryDir)
             .put("oci", ociObj)
@@ -630,7 +630,6 @@ class DaemonClient(
     fun startInstance(
         cfg: InstanceConfig,
         dnsPort: Int,
-        enableGpu: Boolean = true,
         audioToken: String? = null,
         driverOverlayDir: String? = null,
         sudoToken: String? = null,
@@ -643,11 +642,9 @@ class DaemonClient(
             .put("name", cfg.name)
             .put("image_path", cfg.imagePath)
             .put("host_socket_dir", cfg.hostSocketDir)
-            .put("enable_gpu_passthrough", enableGpu)
             .put("gpu_mode", cfg.gpuMode)
             .put("sudo_policy", cfg.sudoPolicy)
             .put("power_profile", cfg.powerProfile)
-            .put("enable_systemd", cfg.enableSystemd)
             .put("enable_oci_ctl", cfg.enableOciCtl && !ociCtlToken.isNullOrBlank())
             .put("app_dns_port", dnsPort)
             .put("helper_bin_dir", context.applicationInfo.nativeLibraryDir)

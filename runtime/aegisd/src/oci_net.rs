@@ -122,9 +122,10 @@ pub fn rewrite_proxy_url_for_netns(proxy_url: &str, egress_port: u16) -> Option<
 }
 
 enum NetNsCmd {
-    DialContainer {
+    /// Initiates a non-blocking TCP connect inside the container/Pod NetNS and returns the
+    /// in-progress socket immediately so a slow backend NEVER head-of-line blocks `oci-netns`!
+    InitiateTcpConnect {
         port: u16,
-        timeout: Duration,
         reply: mpsc::SyncSender<Result<TcpStream, String>>,
     },
     OpenUdpSession {
@@ -132,6 +133,90 @@ enum NetNsCmd {
         reply: mpsc::SyncSender<Result<UdpSocket, String>>,
     },
     Shutdown,
+}
+
+/// Initiate a non-blocking TCP `connect(127.0.0.1:<port>)` inside the caller's current NetNS.
+/// Returns immediately (0 or `EINPROGRESS`) so the single-threaded `oci-netns` loop never stalls.
+fn initiate_nonblocking_loopback_connect(port: u16) -> Result<TcpStream, String> {
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(format!("socket() failed: {}", std::io::Error::last_os_error()));
+    }
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    sa.sin_family = libc::AF_INET as _;
+    sa.sin_port = port.to_be();
+    sa.sin_addr = libc::in_addr {
+        s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+    };
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            &sa as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINPROGRESS) {
+            unsafe { libc::close(fd); }
+            return Err(format!("connect(127.0.0.1:{port}) failed: {err}"));
+        }
+    }
+    Ok(unsafe { TcpStream::from_raw_fd(fd) })
+}
+
+/// Complete a non-blocking TCP connect outside the `oci-netns` worker thread via `poll(POLLOUT)`
+/// + `SO_ERROR`, then switch the connected stream back to blocking mode for bidirectional pumping.
+fn finish_nonblocking_connect(stream: TcpStream, timeout: Duration) -> Result<TcpStream, String> {
+    let fd = stream.as_raw_fd();
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("TCP connect timed out".into());
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(i32::MAX as u128) as libc::c_int) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(format!("poll(POLLOUT) failed: {err}"));
+        }
+        if rc == 0 {
+            return Err("TCP connect timed out".into());
+        }
+        let mut so_err: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let g = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut so_err as *mut libc::c_int as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if g != 0 {
+            return Err(format!("getsockopt(SO_ERROR) failed: {}", std::io::Error::last_os_error()));
+        }
+        if so_err != 0 {
+            return Err(format!("TCP connect failed: {}", std::io::Error::from_raw_os_error(so_err)));
+        }
+        let _ = stream.set_nonblocking(false);
+        return Ok(stream);
+    }
 }
 
 struct ConnSlotGuard(Arc<AtomicUsize>);
@@ -307,18 +392,15 @@ impl OciNetBridge {
                     return;
                 }
 
-                // Serve container-netns outbound dials (TCP, healthcheck TCP, & UDP NAT) until Shutdown
+                // Serve container-netns outbound dials (non-blocking TCP, healthcheck TCP, & UDP NAT) until Shutdown
                 while let Ok(cmd) = dial_rx.recv() {
                     match cmd {
-                        NetNsCmd::DialContainer { port, timeout, reply } => {
+                        NetNsCmd::InitiateTcpConnect { port, reply } => {
                             if stop_dial.load(Ordering::Relaxed) {
                                 let _ = reply.send(Err("bridge stopping".into()));
                                 break;
                             }
-                            let target: SocketAddr =
-                                format!("127.0.0.1:{port}").parse().unwrap();
-                            let res = TcpStream::connect_timeout(&target, timeout)
-                                .map_err(|e| e.to_string());
+                            let res = initiate_nonblocking_loopback_connect(port);
                             let _ = reply.send(res);
                         }
                         NetNsCmd::OpenUdpSession { port, reply } => {
@@ -471,16 +553,12 @@ impl OciNetBridge {
                 .ok_or_else(|| "network bridge already stopped".to_string())?
         };
         let (rtx, rrx) = mpsc::sync_channel(1);
-        tx.send(NetNsCmd::DialContainer {
-            port,
-            timeout,
-            reply: rtx,
-        })
-        .map_err(|_| "netns dial worker terminated".to_string())?;
-        let res = rrx
-            .recv_timeout(timeout + Duration::from_secs(1))
-            .map_err(|_| "TCP healthcheck dial timed out".to_string())?;
-        res.map(|_stream| ())
+        tx.send(NetNsCmd::InitiateTcpConnect { port, reply: rtx })
+            .map_err(|_| "netns dial worker terminated".to_string())?;
+        let sock = rrx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "netns socket initiation timed out".to_string())??;
+        finish_nonblocking_connect(sock, timeout).map(|_stream| ())
     }
 
     /// Bind and serve published TCP/UDP ports belonging to member `member_id` (standalone container
@@ -978,15 +1056,16 @@ fn serve_published_port(
                 let _ = client.set_nonblocking(false);
                 let (rtx, rrx) = mpsc::sync_channel(1);
                 if tx_c
-                    .send(NetNsCmd::DialContainer {
+                    .send(NetNsCmd::InitiateTcpConnect {
                         port: container_port,
-                        timeout: Duration::from_secs(3),
                         reply: rtx,
                     })
                     .is_ok()
                 {
-                    if let Ok(Ok(ct_stream)) = rrx.recv_timeout(Duration::from_secs(4)) {
-                        pump_tcp_pair(client, ct_stream, st_w);
+                    if let Ok(Ok(in_progress)) = rrx.recv_timeout(Duration::from_secs(2)) {
+                        if let Ok(ct_stream) = finish_nonblocking_connect(in_progress, Duration::from_secs(3)) {
+                            pump_tcp_pair(client, ct_stream, st_w);
+                        }
                     }
                 }
             });

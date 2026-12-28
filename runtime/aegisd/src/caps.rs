@@ -141,7 +141,7 @@ pub fn drop_to_lane_b() -> Result<(), String> {
 }
 
 /// Permanently drop all host-dangerous capabilities for `LaneBOciService` (UID 0 OCI entrypoints
-/// that drop privileges to mapped safe UIDs `61000..=88999`).
+/// that drop privileges to mapped safe & `netd`-exempt UIDs `200_008_000..=1_999_908_099`).
 /// Sets supplementary groups strictly to `[3003]` (`AID_INET` ONLY — NEVER `0`, `3009`, `1015`, or `65533`!)
 /// so when workers drop via `setgid`/`setuid` (with `setgroups` fenced by Seccomp), zero root or
 /// Android-privileged supplementary group is ever retained!

@@ -125,27 +125,13 @@ class AegisForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         AegisRuntimeHolder.init(applicationContext)
         if (intent == null) {
-            // Self-recovery after Android START_STICKY process restart (keeps DNS, VPN proxy, NetRelay & daemon IPC alive!)
+            // Self-recovery after Android START_STICKY process restart (DaemonClient's reconnect hook
+            // automatically re-syncs live DNS port, net_relay.sock, and VPN/A15 proxy URLs!)
             val port = AegisRuntimeHolder.dnsServer.start()
             runCatching { AegisRuntimeHolder.vpnProxy.start() }
             runCatching { AegisRuntimeHolder.netRelay.start() }
             if (!AegisRuntimeHolder.daemon.isConnected) {
-                AegisRuntimeHolder.daemon.startServerAndConnect(port) { connected, _ ->
-                    if (connected) {
-                        worker.execute {
-                            runCatching {
-                                val proxyUrl = AegisRuntimeHolder.vpnProxy.httpProxyUrl().takeIf { it.isNotBlank() }
-                                if (proxyUrl != null) {
-                                    for (inst in AegisRuntimeHolder.daemon.listInstances()) {
-                                        if (inst.state == "Running" && inst.isOci && inst.ociNetworkMode == "isolated_net_ns") {
-                                            runCatching { AegisRuntimeHolder.daemon.updateProxyUrl(inst.id, proxyUrl) }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                AegisRuntimeHolder.daemon.startServerAndConnect(port)
             }
         }
 
@@ -325,7 +311,11 @@ class AegisForegroundService : Service() {
             updateNotification("Boot auto-start failed: aegisd unavailable")
             return
         }
-        val proxyUrl = if (proxy.isAndroidVpnActive()) proxy.httpProxyUrl().takeIf { it.isNotBlank() } else null
+        val proxyUrl = if (proxy.isAndroidVpnActive() || android.os.Build.VERSION.SDK_INT >= 35) {
+            proxy.httpProxyUrl().takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
         val ociAlwaysProxyUrl = proxy.httpProxyUrl().takeIf { it.isNotBlank() }
         var started = 0
         for (cfg in targets) {
@@ -345,7 +335,6 @@ class AegisForegroundService : Service() {
                 AegisRuntimeHolder.daemon.startInstance(
                     cfg = cfg,
                     dnsPort = dnsPort,
-                    enableGpu = cfg.gpuMode != "track3_software",
                     audioToken = audioTok,
                     driverOverlayDir = drvDir,
                     sudoToken = sudoTok,

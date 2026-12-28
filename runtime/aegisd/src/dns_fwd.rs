@@ -131,7 +131,6 @@ impl DnsForwarder {
         Arc::clone(&self.app_port)
     }
 
-    #[allow(dead_code)]
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
     }

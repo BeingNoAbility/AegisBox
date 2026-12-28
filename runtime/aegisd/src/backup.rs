@@ -407,7 +407,7 @@ pub fn export_abox_backup(
         .unwrap_or(0);
     let manifest = BackupManifest {
         format_version: 1,
-        aegisbox_version: "1.0.0".into(),
+        aegisbox_version: env!("CARGO_PKG_VERSION").into(),
         name: name.to_string(),
         distro: distro.to_string(),
         arch: arch.to_string(),

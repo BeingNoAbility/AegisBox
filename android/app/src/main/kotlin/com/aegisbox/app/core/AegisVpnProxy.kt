@@ -53,7 +53,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class AegisVpnProxy(
     private val context: Context,
-    private val tokenManager: KeystoreTokenManager? = null,
+    private val tokenManager: KeystoreTokenManager,
 ) {
     companion object {
         private const val PROXY_USER = "aegis"
@@ -109,19 +109,13 @@ class AegisVpnProxy(
     @Synchronized
     fun start(): Int {
         if (running.get() && boundPort > 0 && serverSocket?.isClosed == false) return boundPort
-        // Derive a stable per-install 128-bit password from Android Keystore when available so
+        // Derive a stable per-install 128-bit password from Android Keystore so
         // surviving isolated_net_ns OCI containers seamlessly keep proxy auth across App restarts!
-        sessionPassword = if (tokenManager != null) {
-            val base = tokenManager.getOrCreateToken()
-            MessageDigest.getInstance("SHA-256")
-                .digest("$base:vpn_proxy".toByteArray(Charsets.UTF_8))
-                .joinToString("") { "%02x".format(it) }
-                .take(32)
-        } else {
-            val rnd = ByteArray(16)
-            SecureRandom().nextBytes(rnd)
-            rnd.joinToString("") { "%02x".format(it) }
-        }
+        val base = tokenManager.getOrCreateToken()
+        sessionPassword = MessageDigest.getInstance("SHA-256")
+            .digest("$base:vpn_proxy".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(32)
 
         // Explicitly bind IPv4 127.0.0.1 (InetAddress.getLoopbackAddress() returns IPv6 ::1 on Android 13+ ART!)
         val ipv4Loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
@@ -158,11 +152,6 @@ class AegisVpnProxy(
     fun httpProxyUrl(): String =
         if (boundPort > 0 && sessionPassword.isNotEmpty()) {
             "http://$PROXY_USER:$sessionPassword@127.0.0.1:$boundPort"
-        } else ""
-
-    fun socks5ProxyUrl(): String =
-        if (boundPort > 0 && sessionPassword.isNotEmpty()) {
-            "socks5h://$PROXY_USER:$sessionPassword@127.0.0.1:$boundPort"
         } else ""
 
     private fun acceptLoop(ss: ServerSocket) {

@@ -42,11 +42,11 @@ pub fn oci_uid_block_for_instance(inst_id: u32) -> (u32, u32) {
     (base, base + OCI_UID_BLOCK_SIZE - 1)
 }
 
-/// Strict dual-range allowlist for caller-supplied OCI UID/GID blocks `[uid_base, uid_max]`:
-/// 1) New Android 15+ `netd`-exempt synthetic high-UserId blocks (`200_008_000..=1_999_908_099`,
-///    exact `appId == 8000..=8099` within a single synthetic UserId `2000..=19999`, `< i32::MAX`).
-/// 2) Legacy M4/M4.5 compatibility blocks (`61_000..=88_999`, excluding `65533..=65534`).
-/// Hard-rejects User 0 (`8000..9999`), all real Android user/app/work/dual-app UIDs, and `> i32::MAX`.
+/// Validate that a caller-supplied OCI UID/GID block `[uid_base, uid_max]` sits strictly inside
+/// AegisBox's synthetic high-UserId `netd`-exempt range (`200_008_000..=1_999_908_099`, exact
+/// `appId == 8000..=8099` within a single synthetic UserId `2000..=19999`, exact width 100, `< i32::MAX`).
+/// Hard-rejects User 0 (`8000..8099`), legacy `61000..88999`, all real Android user/app/work/dual-app
+/// UIDs, `65533..=65534`, misaligned blocks, and `> i32::MAX`.
 pub fn is_valid_oci_uid_block(uid_base: u32, uid_max: u32) -> bool {
     if uid_max < uid_base || (uid_max - uid_base) != OCI_UID_BLOCK_SIZE - 1 {
         return false;
@@ -56,27 +56,10 @@ pub fn is_valid_oci_uid_block(uid_base: u32, uid_max: u32) -> bool {
         + OCI_APPID_OFFSET
         + OCI_UID_BLOCK_SIZE
         - 1;
-    let is_new_block = uid_base >= new_min
+    uid_base >= new_min
         && uid_max <= new_max
         && (uid_base % ANDROID_AID_USER_OFFSET) == OCI_APPID_OFFSET
-        && (uid_base / ANDROID_AID_USER_OFFSET) == (uid_max / ANDROID_AID_USER_OFFSET);
-
-    let is_legacy_block = uid_base >= 61_000
-        && uid_max <= 88_999
-        && !(uid_base <= NOBODY_UID_GID && uid_max >= PROCFS_HIDEPID_GID);
-
-    is_new_block || is_legacy_block
-}
-
-/// Returns true iff a validated OCI UID block satisfies AOSP `netd.h` `is_system_uid(uid)`
-/// (`(uid % 100_000) < 10_000`), making it safe for transparent non-`lo` `aegis0` TUN egress on
-/// Android 15/16+ devices enforcing eBPF `BACKGROUND_MATCH`. Legacy `61000..=88999` blocks return
-/// `false` and automatically keep `HTTP_PROXY` over `127.0.53.2` (`lo`, `ifindex == 1`).
-pub fn is_oci_uid_block_tun_safe(uid_base: u32) -> bool {
-    let uid_max = uid_base.saturating_add(OCI_UID_BLOCK_SIZE - 1);
-    is_valid_oci_uid_block(uid_base, uid_max)
-        && (uid_base % ANDROID_AID_USER_OFFSET) < ANDROID_AID_APP_START
-        && (uid_max % ANDROID_AID_USER_OFFSET) < ANDROID_AID_APP_START
+        && (uid_base / ANDROID_AID_USER_OFFSET) == (uid_max / ANDROID_AID_USER_OFFSET)
 }
 
 /// Check whether a single UID is permitted inside `LaneBOciService` (`0`, `65534`, or `[uid_base..=uid_max]`).
@@ -227,7 +210,7 @@ pub struct OciRunSpec {
     #[serde(default)]
     pub volumes: Vec<OciVolumeMount>,
     /// Base of this container's dedicated 100-ID Android-safe & `netd`-exempt UID/GID block
-    /// (`200_008_000..=1_999_908_000`, or legacy `61000..=88900` skipping `65533..=65534`).
+    /// (`200_008_000..=1_999_908_000`).
     pub oci_uid_base: u32,
     /// M4.5 (v1.1.x): automatic restart policy enforced inside `aegisd` with backoff + circuit breaker.
     #[serde(default)]
@@ -325,7 +308,6 @@ pub struct ProbeReport {
     pub has_pid_ns: bool,
     pub has_ipc_ns: bool,
     pub has_net_ns: bool,
-    #[serde(default)]
     pub has_netns_tun: bool,
     pub has_user_ns: bool,
     pub has_sysvipc: bool,
@@ -335,9 +317,7 @@ pub struct ProbeReport {
     pub has_mali: bool,
     pub has_dma_heap_system: bool,
     pub has_dma_heap_qcom: bool,
-    #[serde(default)]
     pub gpu_egl_hardware: String,
-    #[serde(default)]
     pub recommended_gpu_mode: GpuMode,
     pub data_total_bytes: u64,
     pub data_avail_bytes: u64,
@@ -361,45 +341,25 @@ pub struct InstanceSummary {
     pub leader_pid: Option<i32>,
     pub task_count: usize,
     pub memory_bytes: u64,
-    #[serde(default)]
     pub overlay_active: bool,
-    #[serde(default)]
     pub presenter_pid: Option<i32>,
-    #[serde(default)]
     pub xlorie_pid: Option<i32>,
-    #[serde(default)]
     pub gpu_mode_active: GpuMode,
-    #[serde(default)]
     pub virgl_pid: Option<i32>,
-    #[serde(default)]
     pub power_profile: PowerProfile,
-    #[serde(default)]
     pub pid_ns_active: bool,
-    #[serde(default)]
     pub is_oci: bool,
-    #[serde(default)]
     pub oci_network_mode: Option<OciNetworkMode>,
-    #[serde(default)]
     pub oci_ports: Vec<OciPortMapping>,
-    #[serde(default)]
     pub oci_uid_base: Option<u32>,
-    #[serde(default)]
     pub oci_exit_code: Option<i32>,
-    #[serde(default)]
     pub oci_restart_count: u32,
-    #[serde(default)]
     pub oci_crash_loop: bool,
-    #[serde(default)]
     pub oci_pod_id: Option<String>,
-    #[serde(default)]
     pub oci_service_name: Option<String>,
-    #[serde(default)]
     pub oci_tun_active: bool,
-    #[serde(default)]
     pub oci_health_status: Option<OciHealthStatus>,
-    #[serde(default)]
     pub oci_health_failing_streak: u32,
-    #[serde(default)]
     pub oci_ctl_enabled: bool,
 }
 
@@ -426,24 +386,22 @@ pub struct StartInstanceParams {
     /// Single empty instance socket directory created by App under /data/user/0/<pkg>/cache/run/ct_<id>/
     pub host_socket_dir: String,
     /// Optional memory cap in MiB (defaults to 65% of RAM if None)
-    pub memory_limit_mb: Option<u64>,
-    /// Enable optional GPU nodes (/dev/kgsl-3d0 + dma_heap) when present
-    pub enable_gpu_passthrough: bool,
-    /// Requested GPU acceleration track (Auto / Track1AdrenoTurnip / Track2VirglVenus / Track3Software)
     #[serde(default)]
+    pub memory_limit_mb: Option<u64>,
+    /// Requested GPU acceleration track (Auto / Track1AdrenoTurnip / Track2VirglVenus / Track3Software)
     pub gpu_mode: GpuMode,
     /// Optional read-only external GPU driver overlay dir (vault/drivers/<profile>/ -> /run/aegis/drivers/)
     #[serde(default)]
     pub driver_overlay_dir: Option<String>,
     /// Optional App-side DNS backend port (127.0.0.1:<port>)
+    #[serde(default)]
     pub app_dns_port: Option<u16>,
-    /// Optional read-only path containing aegis-init, aegis-sudo, libaegis-sysvshm binaries (nativeLibraryDir)
+    /// Read-only path containing libaegis_init.so, libaegis_sudo.so, libaegis_oci.so, libaegis_sysvshm.so (nativeLibraryDir)
     pub helper_bin_dir: String,
     /// Optional session token for container -> App AAudio bridge (/run/aegis/host/pulse.sock)
     #[serde(default)]
     pub audio_token: Option<String>,
     /// Elevation policy for `/run/aegis/sudo.sock`
-    #[serde(default)]
     pub sudo_policy: SudoPolicy,
     /// Optional authorization token required when `sudo_policy == SudoPolicy::RequireToken`
     #[serde(default)]
@@ -452,24 +410,20 @@ pub struct StartInstanceParams {
     #[serde(default)]
     pub proxy_url: Option<String>,
     /// Power / CPU scheduling profile (Balanced / Performance / Server)
-    #[serde(default)]
     pub power_profile: PowerProfile,
-    /// Tier 2 opt-in: when host kernel supports `CONFIG_PID_NS=y`, boot native `/sbin/init` (`systemd`) as PID 1
-    #[serde(default)]
-    pub enable_systemd: bool,
-    /// M4 (v1.1): optional Hardened Native OCI container specification (`LaneBOciService` + `CLONE_NEWNET` + Named Volumes)
+    /// Optional Hardened Native OCI container specification (`LaneBOciService` + `CLONE_NEWNET` + Named Volumes)
     #[serde(default)]
     pub oci: Option<OciRunSpec>,
-    /// M5a (v1.2a): optional App-owned `0700` reverse-connect `AF_UNIX` net relay socket path for `smoltcp` `tun0` outbound.
+    /// Optional App-owned `0700` reverse-connect `AF_UNIX` net relay socket path for `smoltcp` `aegis0` TUN outbound.
     #[serde(default)]
     pub net_relay_sock_path: Option<String>,
-    /// M5a (v1.2a): 256-bit Keystore-derived mutual auth token for `net_relay_sock_path` (volatile-zeroized in daemon).
+    /// 256-bit Keystore-derived mutual auth token for `net_relay_sock_path` (volatile-zeroized in daemon).
     #[serde(default)]
     pub net_relay_token: Option<String>,
-    /// M5a (v1.2a): strictly opt-in (default OFF) controlled `/run/aegis/host/oci-ctl.sock` CLI for desktop Linux instances.
+    /// Strictly opt-in (default OFF) controlled `/run/aegis/host/oci-ctl.sock` CLI for desktop Linux instances.
     #[serde(default)]
     pub enable_oci_ctl: bool,
-    /// M5a (v1.2a): per-instance auth token for `oci-ctl.sock` (`AEGIS_OCI_CTL_TOKEN`, volatile-zeroized on stop).
+    /// Per-instance auth token for `oci-ctl.sock` (`AEGIS_OCI_CTL_TOKEN`, volatile-zeroized on stop).
     #[serde(default)]
     pub oci_ctl_token: Option<String>,
 }
@@ -589,8 +543,9 @@ pub enum ControlRequest {
         backup_sock_path: String,
         token: String,
     },
-    /// M4 (v1.1): Apply verified OCI image layers in-process (pure Rust, inside `pivot_root`'d Mount NS)
-    /// with OCI whiteouts, SUID/SGID/device stripping, and Android-safe UID/GID rewrite (`1..=59999 -> 61xxx`).
+    /// Apply verified OCI image layers in-process (pure Rust, inside `pivot_root`'d Mount NS)
+    /// with OCI whiteouts, SUID/SGID/device stripping, and Android-safe & `netd`-exempt UID/GID
+    /// rewrite (`1..=59999 -> 200_008_000+`).
     ApplyOciLayers {
         image_path: String,
         layers: Vec<OciLayerSpec>,
@@ -729,12 +684,12 @@ mod tests {
             assert!(max < i32::MAX as u32);
             assert_eq!(base % ANDROID_AID_USER_OFFSET, OCI_APPID_OFFSET);
             assert_eq!(base / ANDROID_AID_USER_OFFSET, max / ANDROID_AID_USER_OFFSET);
-            assert!(is_oci_uid_block_tun_safe(base));
             assert!(!is_allowed_oci_uid(1000, base, max));
             assert!(!is_allowed_oci_uid(8000, base, max));
             assert!(!is_allowed_oci_uid(10001, base, max));
             assert!(!is_allowed_oci_uid(3003, base, max));
             assert!(!is_allowed_oci_uid(PROCFS_HIDEPID_GID, base, max));
+            assert!(!is_allowed_oci_uid(61_000, base, max));
             assert!(!is_allowed_oci_uid(90001, base, max));
             assert!(!is_allowed_oci_uid(99_910_000, base, max));
             assert!(is_allowed_oci_uid(0, base, max));
@@ -748,17 +703,12 @@ mod tests {
         let (last_base, last_max) = oci_uid_block_for_instance(100 + OCI_SYNTH_USER_SLOTS - 1);
         assert_eq!((last_base, last_max), (1_999_908_000, 1_999_908_099));
         assert!(is_valid_oci_uid_block(last_base, last_max));
-        assert!(is_oci_uid_block_tun_safe(last_base));
 
-        // Legacy M4/M4.5 compatibility blocks remain valid for existing containers, but NOT tun-safe!
-        assert!(is_valid_oci_uid_block(61_000, 61_099));
-        assert!(!is_oci_uid_block_tun_safe(61_000));
-        assert!(is_valid_oci_uid_block(66_000, 66_099));
-        assert!(!is_oci_uid_block_tun_safe(66_000));
-
-        // Strict rejections: User 0 8000..8099, real Android users (1, 10, 150, 999), hidepid, misaligned, overflow
+        // Strict rejections: User 0 8000..8099, pre-release 61000..88999, real Android users (1, 10, 150, 999), hidepid, misaligned, overflow
         assert!(!is_valid_oci_uid_block(1000, 1099));
         assert!(!is_valid_oci_uid_block(8000, 8099));
+        assert!(!is_valid_oci_uid_block(61_000, 61_099));
+        assert!(!is_valid_oci_uid_block(66_000, 66_099));
         assert!(!is_valid_oci_uid_block(65500, 65599));
         assert!(!is_valid_oci_uid_block(90000, 90099));
         assert!(!is_valid_oci_uid_block(110_000, 110_099));
@@ -794,15 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn oci_m45_port_and_restart_policy_serde_backwards_compatible() {
-        // v1.1.0 legacy JSON omitting protocol, bind_lan, and restart_policy MUST deserialize cleanly!
-        let legacy = r#"{"host_port":18080,"container_port":80}"#;
-        let pm: OciPortMapping = serde_json::from_str(legacy).unwrap();
-        assert_eq!(pm.host_port, 18080);
-        assert_eq!(pm.container_port, 80);
-        assert_eq!(pm.protocol, OciPortProtocol::Tcp);
-        assert!(!pm.bind_lan);
-
+    fn oci_port_mapping_serde_roundtrip() {
         let full = OciPortMapping {
             host_port: 15353,
             container_port: 53,
@@ -813,7 +755,7 @@ mod tests {
         let dec: OciPortMapping = serde_json::from_str(&enc).unwrap();
         assert_eq!(dec, full);
 
-        let spec_json = r#"{"oci_uid_base":61000}"#;
+        let spec_json = r#"{"oci_uid_base":200008000}"#;
         let spec: OciRunSpec = serde_json::from_str(spec_json).unwrap();
         assert_eq!(spec.restart_policy, OciRestartPolicy::No);
         assert!(spec.pod_id.is_none());

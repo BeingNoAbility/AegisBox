@@ -86,13 +86,6 @@ class KeystoreTokenManager(private val context: Context) {
 
     private fun loadExistingToken(): String {
         val bytes = tokenFile.readBytes()
-        val asText = bytes.toString(Charsets.UTF_8)
-        // One-time upgrade path if an older dev build ever left a legacy PLAIN: file
-        if (asText.startsWith("PLAIN:") && asText.length >= 38) {
-            val legacy = asText.removePrefix("PLAIN:")
-            runCatching { saveTokenEncrypted(legacy) }
-            return legacy
-        }
         if (bytes.size < 20) {
             throw IOException("Corrupt ctrl_token.enc (${bytes.size} bytes) — refusing to overwrite")
         }
