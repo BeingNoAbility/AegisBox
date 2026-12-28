@@ -18,13 +18,17 @@ import com.aegisbox.app.core.InstanceConfig
 import com.aegisbox.app.core.KeystoreTokenManager
 import com.aegisbox.app.core.TokenDeriver
 import com.aegisbox.app.core.VaultStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.InterruptedIOException
 import java.util.Locale
 
 /**
@@ -46,33 +50,91 @@ class InstancesController(
     private val refreshConfigs: () -> Unit,
     private val refreshDaemonState: () -> Unit,
 ) {
+    companion object {
+        private val PCT_REGEX = Regex("""(\d{1,3})%""")
+    }
+
+    @Volatile
+    private var activeDeployJob: Job? = null
+
+    fun cancelDeploy() {
+        activeDeployJob?.cancel(CancellationException("Deployment cancelled by user"))
+    }
+
     fun deployDistro(distroId: String, name: String, sizeGb: Int = 8) {
         if (!daemon.isConnected) {
-            stateFlow.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            stateFlow.update { it.withBanner("Connect to background service first.", busy = false) }
             return
         }
-        scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Preparing $distroId deployment...") }
+        if (activeDeployJob?.isActive == true) {
+            stateFlow.update { it.withBanner("A deployment is already in progress.") }
+            return
+        }
+        activeDeployJob = scope.launch(Dispatchers.IO) {
+            stateFlow.update {
+                it.copy(
+                    busy = true,
+                    busyProgress = 0.02f,
+                    busyLabel = "Preparing $distroId deployment...",
+                    canCancelBusy = true,
+                    statusBanner = "Preparing $distroId deployment...",
+                )
+            }
             var createdId: Int? = null
             try {
-                val (spec, tar) = vault.downloadAndVerifyDistro(distroId) { progress ->
-                    stateFlow.update { it.copy(statusBanner = progress) }
+                val (spec, tar) = runInterruptible(Dispatchers.IO) {
+                    vault.downloadAndVerifyDistro(distroId) { progress ->
+                        val pctMatch = PCT_REGEX.find(progress)?.groupValues?.get(1)?.toIntOrNull()
+                        val fraction = when {
+                            progress.contains("Using SHA-256 verified cached", ignoreCase = true) -> 0.78f
+                            progress.contains("Verified SHA-256", ignoreCase = true) -> 0.80f
+                            pctMatch != null -> 0.05f + (pctMatch.coerceIn(0, 100) / 100f) * 0.73f
+                            else -> stateFlow.value.busyProgress ?: 0.04f
+                        }
+                        stateFlow.update {
+                            it.copy(
+                                busyProgress = fraction,
+                                busyLabel = progress,
+                                statusBanner = progress,
+                            )
+                        }
+                    }
                 }
                 val instName = name.trim().ifBlank { spec.defaultInstanceName }
                 val safeSizeGb = sizeGb.coerceIn(2, 64)
-                stateFlow.update { it.copy(statusBanner = "Allocating ${safeSizeGb}GB sparse ext4 image for '$instName'...") }
+                stateFlow.update {
+                    it.copy(
+                        busyProgress = 0.84f,
+                        busyLabel = "Allocating ${safeSizeGb}GB virtual disk for '$instName'...",
+                        canCancelBusy = false,
+                    )
+                }
                 val cfg = vault.allocateSparseInstance(instName, spec.displayName, safeSizeGb)
                 createdId = cfg.id
-                stateFlow.update { it.copy(statusBanner = "Formatting ext4 -b 4096 (cross-4KB/16KB portable)...") }
+                stateFlow.update {
+                    it.copy(busyProgress = 0.90f, busyLabel = "Formatting ext4 disk for '${cfg.name}'...")
+                }
                 daemon.formatExt4(cfg.imagePath, cfg.name)
-                stateFlow.update { it.copy(statusBanner = "Extracting ${spec.displayName} (pure-Rust hardened extractor)...") }
+                stateFlow.update {
+                    it.copy(busyProgress = 0.95f, busyLabel = "Extracting ${spec.displayName} rootfs...")
+                }
                 daemon.extractRootfs(cfg.imagePath, tar.absolutePath, cfg.id, "aegis")
-                stateFlow.update { it.copy(statusBanner = "Instance '${cfg.name}' (${spec.displayName}) ready! Tap Start.") }
+                stateFlow.update {
+                    it.withBanner("Instance '${cfg.name}' (${spec.displayName}) ready! Tap Start.", busy = false)
+                }
                 refreshDaemonState()
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e is Error && e !is AssertionError) throw e
                 createdId?.let { runCatching { vault.deleteInstanceFiles(it) } }
                 refreshConfigs()
-                stateFlow.update { it.copy(busy = false, statusBanner = "Deploy failed: ${e.message}") }
+                val msg = if (e is CancellationException || e is InterruptedIOException) {
+                    "Deployment cancelled"
+                } else {
+                    "Deploy failed: ${e.message}"
+                }
+                stateFlow.update { it.withBanner(msg, busy = false) }
+            } finally {
+                activeDeployJob = null
             }
         }
     }
@@ -518,7 +580,7 @@ class InstancesController(
         stateFlow.update { it.copy(busy = true, statusBanner = "Stopping daemon & cleaning up tracelessly...") }
         scope.launch(Dispatchers.IO) {
             runCatching { daemon.shutdownDaemon() }
-            runCatching { terminalController.closePty() }
+            runCatching { terminalController.closeAllPtys() }
             runCatching { desktopController.detachDesktopSurfaceSync() }
             withContext(Dispatchers.Main) { desktopController.stopWatchingExternalDisplays() }
             desktopController.stopAllAudioBridges()
@@ -539,7 +601,7 @@ class InstancesController(
     }
 
     private fun detachResourcesForInstance(id: Int) {
-        if (stateFlow.value.activePtyInstanceId == id) terminalController.closePty()
+        if (terminalController.hasOpenSession(id)) terminalController.closePty(id)
         if (desktopController.desktopState.value.desktopInstanceId == id) desktopController.detachDesktopSurfaceSync()
         desktopController.stopAudioBridgeForInstance(id)
     }

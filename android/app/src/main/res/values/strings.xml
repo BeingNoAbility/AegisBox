@@ -166,6 +166,9 @@
     <string name="workspace_clear">Clear</string>
     <string name="workspace_cmd_placeholder">Enter command…</string>
     <string name="workspace_send">Send</string>
+    <string name="workspace_close_session">Close Session</string>
+    <string name="workspace_font_smaller">Decrease font size</string>
+    <string name="workspace_font_larger">Increase font size</string>
     <string name="workspace_desktop_empty">Start a Linux host on the Linux tab and tap Desktop to begin.</string>
     <string name="workspace_touch_mode">Touch</string>
     <string name="workspace_trackpad_mode">Trackpad</string>
@@ -173,6 +176,15 @@
     <string name="workspace_keyboard">Keyboard</string>
     <string name="workspace_start_desktop">Start Desktop</string>
     <string name="workspace_ime_placeholder">Type text to send to desktop…</string>
+    <string name="workspace_fullscreen_enter">Fullscreen</string>
+    <string name="workspace_fullscreen_exit">Exit Fullscreen</string>
+    <string name="workspace_fps_show">Show FPS</string>
+    <string name="workspace_fps_hide">Hide FPS</string>
+    <string name="workspace_resolution">Resolution</string>
+    <string name="workspace_floating_controls">Desktop controls</string>
+    <string name="workspace_external_display">External Monitor</string>
+    <string name="workspace_external_disconnect">Disconnect Monitor</string>
+    <string name="workspace_trackpad_hint">1-finger drag: cursor · 1-finger tap: left click · 2-finger tap: right click · 2-finger drag: scroll</string>
 
     <!-- Settings & Sub-screens -->
     <string name="settings_network_title">Network &amp; Proxy</string>

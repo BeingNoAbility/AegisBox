@@ -20,6 +20,9 @@ data class DesktopUiState(
     val desktopWidth: Int = 1280,
     val desktopHeight: Int = 720,
     val desktopConnected: Boolean = false,
+    val desktopFullscreen: Boolean = false,
+    val showFpsOverlay: Boolean = true,
+    val resolutionPreset: String = "auto", // "auto", "720p", "900p", "1080p"
     val gpuTrackLabel: String = "Standby",
     val gpuName: String = "Not attached",
     val desktopFps: Int = 0,
@@ -42,6 +45,9 @@ data class AegisUiState(
     val statusBanner: String = "Background service offline",
     val statusEventId: Long = 0L,
     val busy: Boolean = false,
+    val busyProgress: Float? = null, // null = indeterminate, 0f..1f = determinate
+    val busyLabel: String = "",
+    val canCancelBusy: Boolean = false,
     val dnsPort: Int = 0,
     val vpnProxyMode: String = "auto", // "auto", "on", "off"
     val vpnActive: Boolean = false,
@@ -66,12 +72,23 @@ data class AegisUiState(
     val ociRegistryCreds: List<RegistryCredSummary> = emptyList(),
     val ociLogContainerId: Int? = null,
     val ociLogText: String = "",
-    // Terminal state
+    // Multi-session PTY terminal state
     val activePtyInstanceId: Int? = null,
-    val terminalLog: String = "Select a running Linux host or container to open a terminal.\n",
     // Diagnostics state
     val selfTestLog: String = "",
 ) {
-    fun withBanner(msg: String, busy: Boolean = this.busy): AegisUiState =
-        copy(busy = busy, statusBanner = msg, statusEventId = statusEventId + 1)
+    fun withBanner(
+        msg: String,
+        busy: Boolean = this.busy,
+        busyProgress: Float? = if (busy) this.busyProgress else null,
+        busyLabel: String = if (busy) this.busyLabel else "",
+        canCancelBusy: Boolean = if (busy) this.canCancelBusy else false,
+    ): AegisUiState = copy(
+        busy = busy,
+        busyProgress = busyProgress,
+        busyLabel = busyLabel,
+        canCancelBusy = canCancelBusy,
+        statusBanner = msg,
+        statusEventId = statusEventId + 1,
+    )
 }

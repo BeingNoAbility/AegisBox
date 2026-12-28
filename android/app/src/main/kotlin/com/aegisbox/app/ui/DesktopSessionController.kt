@@ -15,8 +15,12 @@ import com.aegisbox.app.core.NativeAudioBridge
 import com.aegisbox.app.core.NativeDisplayBridge
 import com.aegisbox.app.core.TokenDeriver
 import com.aegisbox.app.core.VaultStore
+import com.aegisbox.app.ui.workspace.DesktopResolutionPolicy
+import com.aegisbox.app.ui.workspace.DesktopResolutionPreset
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -62,6 +66,18 @@ class DesktopSessionController(
     private var lastSurfaceViewH: Int = 720
 
     @Volatile
+    private var attachedViewW: Int = 0
+
+    @Volatile
+    private var attachedViewH: Int = 0
+
+    @Volatile
+    private var autoFullscreenAppliedForSession: Boolean = false
+
+    @Volatile
+    private var reconfigureJob: Job? = null
+
+    @Volatile
     private var desktopTestPattern: Boolean = false
 
     @Volatile
@@ -93,12 +109,71 @@ class DesktopSessionController(
         return hz
     }
 
+    fun setDesktopFullscreen(enabled: Boolean) {
+        updateDesktop { it.copy(desktopFullscreen = enabled) }
+    }
+
+    fun toggleFpsOverlay() {
+        updateDesktop { it.copy(showFpsOverlay = !it.showFpsOverlay) }
+    }
+
+    fun setDesktopResolutionPreset(presetId: String) {
+        val preset = DesktopResolutionPreset.fromId(presetId)
+        updateDesktop { it.copy(resolutionPreset = preset.id) }
+        val st = _desktopState.value
+        val instId = st.desktopInstanceId ?: return
+        val surf = activeSurface ?: return
+        if (!surf.isValid || st.activeExternalDisplayId != null) return
+        val target = DesktopResolutionPolicy.computeAdaptiveSize(lastSurfaceViewW, lastSurfaceViewH, preset)
+        if (target.width != st.desktopWidth || target.height != st.desktopHeight) {
+            reconfigureJob?.cancel()
+            attachDesktopSurface(
+                instId = instId,
+                surface = surf,
+                width = target.width,
+                height = target.height,
+                viewWidth = lastSurfaceViewW,
+                viewHeight = lastSurfaceViewH,
+                testPattern = desktopTestPattern,
+                allowCpuFallback = false,
+                displayId = Display.DEFAULT_DISPLAY,
+            )
+        }
+    }
+
+    fun attachDesktopSurfaceAdaptive(
+        instId: Int,
+        surface: Surface,
+        viewWidth: Int,
+        viewHeight: Int,
+        displayId: Int = Display.DEFAULT_DISPLAY,
+    ) {
+        val preset = DesktopResolutionPreset.fromId(_desktopState.value.resolutionPreset)
+        val size = DesktopResolutionPolicy.computeAdaptiveSize(viewWidth, viewHeight, preset)
+        attachedViewW = viewWidth.coerceAtLeast(1)
+        attachedViewH = viewHeight.coerceAtLeast(1)
+        attachDesktopSurface(
+            instId = instId,
+            surface = surface,
+            width = size.width,
+            height = size.height,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+            testPattern = false,
+            allowCpuFallback = false,
+            displayId = displayId,
+        )
+    }
+
     fun openDesktopTab(instId: Int) {
         onOpenWorkspaceDesktop()
         val live = liveStatusesProvider()[instId]
         val cur = _desktopState.value
         val alreadyRunning = live?.xloriePid != null ||
             (cur.desktopInstanceId == instId && (cur.desktopConnected || cur.x11Booting))
+        if (cur.desktopInstanceId != instId) {
+            autoFullscreenAppliedForSession = false
+        }
         updateDesktop {
             it.copy(
                 desktopInstanceId = instId,
@@ -194,9 +269,14 @@ class DesktopSessionController(
                         return
                     }
                 }
+                val shouldAutoFs = !autoFullscreenAppliedForSession &&
+                    displayId == Display.DEFAULT_DISPLAY &&
+                    _desktopState.value.activeExternalDisplayId == null
+                if (shouldAutoFs) autoFullscreenAppliedForSession = true
                 updateDesktop {
                     it.copy(
                         desktopConnected = true,
+                        desktopFullscreen = if (shouldAutoFs) true else it.desktopFullscreen,
                         gpuTrackLabel = label,
                         gpuName = gpuName,
                         desktopStatus = "$label · $gpuName (${targetW}x${targetH})",
@@ -285,6 +365,45 @@ class DesktopSessionController(
         lastSurfaceViewH = viewHeight
         val h = displayHandle
         if (h != 0L) NativeDisplayBridge.nativeUpdateSurfaceSize(h, viewWidth, viewHeight)
+
+        val st = _desktopState.value
+        if (st.activeExternalDisplayId != null) return
+        val preset = DesktopResolutionPreset.fromId(st.resolutionPreset)
+        if (!DesktopResolutionPolicy.shouldReconfigureForViewportChange(
+                prevViewW = attachedViewW,
+                prevViewH = attachedViewH,
+                newViewW = viewWidth,
+                newViewH = viewHeight,
+                preset = preset,
+            )
+        ) {
+            return
+        }
+        val instId = st.desktopInstanceId ?: return
+        reconfigureJob?.cancel()
+        reconfigureJob = scope.launch(Dispatchers.IO) {
+            delay(DesktopResolutionPolicy.RECONFIGURE_DEBOUNCE_MS)
+            val surf = activeSurface ?: return@launch
+            if (!surf.isValid || _desktopState.value.activeExternalDisplayId != null) return@launch
+            val curPreset = DesktopResolutionPreset.fromId(_desktopState.value.resolutionPreset)
+            val newSize = DesktopResolutionPolicy.computeAdaptiveSize(lastSurfaceViewW, lastSurfaceViewH, curPreset)
+            if (newSize.width == _desktopState.value.desktopWidth && newSize.height == _desktopState.value.desktopHeight) {
+                return@launch
+            }
+            attachedViewW = lastSurfaceViewW
+            attachedViewH = lastSurfaceViewH
+            synchronized(displayOpLock) {
+                attachDesktopSurfaceLocked(
+                    instId = instId,
+                    surface = surf,
+                    width = newSize.width,
+                    height = newSize.height,
+                    testPattern = desktopTestPattern,
+                    allowCpuFallback = false,
+                    displayId = Display.DEFAULT_DISPLAY,
+                )
+            }
+        }
     }
 
     fun reconnectDesktopPresenter() {
@@ -309,14 +428,24 @@ class DesktopSessionController(
     }
 
     fun detachDesktopSurface() {
+        reconfigureJob?.cancel()
+        reconfigureJob = null
         activeSurface = null
+        attachedViewW = 0
+        attachedViewH = 0
+        autoFullscreenAppliedForSession = false
         scope.launch(Dispatchers.IO) {
             synchronized(displayOpLock) { detachDesktopSurfaceLocked() }
         }
     }
 
     fun detachDesktopSurfaceSync() {
+        reconfigureJob?.cancel()
+        reconfigureJob = null
         activeSurface = null
+        attachedViewW = 0
+        attachedViewH = 0
+        autoFullscreenAppliedForSession = false
         synchronized(displayOpLock) { detachDesktopSurfaceLocked() }
     }
 
@@ -327,7 +456,7 @@ class DesktopSessionController(
         displayInstId = null
         if (id != null) runCatching { daemon.stopPresenter(id) }
         if (h != 0L) NativeDisplayBridge.nativeDestroySession(h)
-        updateDesktop { it.copy(desktopConnected = false, desktopFps = 0) }
+        updateDesktop { it.copy(desktopConnected = false, desktopFps = 0, desktopFullscreen = false) }
     }
 
     fun toggleTouchpadMode() = updateDesktop { it.copy(touchpadMode = !it.touchpadMode) }
@@ -492,6 +621,7 @@ class DesktopSessionController(
                 updateDesktop {
                     it.copy(
                         activeExternalDisplayId = displayId,
+                        desktopFullscreen = false,
                         touchpadMode = true,
                         desktopStatus = "Projecting to External DP Monitor #$displayId (phone screen = trackpad)",
                     )

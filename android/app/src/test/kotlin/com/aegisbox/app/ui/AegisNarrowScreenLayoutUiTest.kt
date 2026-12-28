@@ -16,6 +16,7 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.then
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.DpSize
@@ -293,5 +294,43 @@ class AegisNarrowScreenLayoutUiTest {
         }
         rule.onNodeWithText("Network & Proxy").assertIsDisplayed()
         rule.onNodeWithText("Power & Boot").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w800dp-h480dp-xxhdpi")
+    fun landscape800x480UsesNavigationRailAndShowsDeterminateCancelableProgress() {
+        var cancelClicks = 0
+        rule.setContent {
+            DeviceConfigurationOverride(
+                DeviceConfigurationOverride.ForcedSize(DpSize(800.dp, 480.dp)),
+            ) {
+                AegisBoxTheme {
+                    val snackbar = remember { SnackbarHostState() }
+                    AegisMainScaffold(
+                        selectedTab = 2,
+                        daemonConnected = true,
+                        busy = true,
+                        busyProgress = 0.42f,
+                        busyLabel = "Downloading Ubuntu 24.04: 42%",
+                        canCancelBusy = true,
+                        snackbarHostState = snackbar,
+                        onSelectTab = {},
+                        onConnect = {},
+                        onOpenHostOverview = {},
+                        onCancelBusy = { cancelClicks++ },
+                    ) {}
+                }
+            }
+        }
+
+        rule.onNodeWithTag("aegis_nav_rail").assertIsDisplayed()
+        rule.onNodeWithTag("aegis_bottom_nav").assertDoesNotExist()
+        listOf("nav_tab_0", "nav_tab_1", "nav_tab_2", "nav_tab_3").forEach { tag ->
+            rule.onNodeWithTag(tag).assertIsDisplayed()
+        }
+        rule.onNodeWithTag("busy_progress_strip").assertIsDisplayed()
+        rule.onNodeWithText("42%").assertIsDisplayed()
+        rule.onNodeWithTag("busy_cancel_btn").assertIsDisplayed().performClick()
+        assertEquals(1, cancelClicks)
     }
 }

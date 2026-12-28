@@ -6,107 +6,235 @@ import com.aegisbox.app.core.PtyHandle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Owns interactive PTY session lifecycle and emits the unmodified raw byte stream via
- * [terminalBytes] (NO destructive ANSI stripping on the raw stream — ready for Phase 3 `termlib`).
- * Also maintains a temporary plain-text line buffer mirror for legacy `AegisScreens.kt`.
+ * Tagged unmodified raw byte chunk emitted by a live PTY session for VT100/xterm emulators.
+ */
+data class PtyChunk(
+    val instanceId: Int,
+    val bytes: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PtyChunk) return false
+        return instanceId == other.instanceId && bytes.contentEquals(other.bytes)
+    }
+
+    override fun hashCode(): Int = 31 * instanceId + bytes.contentHashCode()
+}
+
+/**
+ * Owns multi-session interactive PTY lifecycles across Linux hosts and OCI containers.
+ * Streams 100% unmodified raw VT100/xterm bytes via [terminalChunks] and preserves a bounded
+ * 32 KiB per-session raw byte replay buffer so re-entering Workspace -> Terminal restores the
+ * shell prompt and recent output immediately without losing active sessions.
  */
 class TerminalSessionController(
     private val scope: CoroutineScope,
     private val daemon: DaemonGateway,
     private val liveStatusesProvider: () -> Map<Int, LiveInstanceStatus>,
     private val onOpenWorkspaceTerminal: () -> Unit,
-    private val onStateChanged: (activePtyId: Int?, logUpdate: (String) -> String) -> Unit,
+    private val onActiveSessionChanged: (activePtyId: Int?) -> Unit,
 ) {
+    companion object {
+        private const val REPLAY_CAPACITY_BYTES = 32 * 1024
+        private const val REPLAY_TRIM_TO_BYTES = 24 * 1024
+    }
+
+    private class SessionEntry(
+        val id: Int,
+        @Volatile var handle: PtyHandle? = null,
+        @Volatile var cols: Int = 80,
+        @Volatile var rows: Int = 24,
+    ) {
+        private val lock = Any()
+        private val replay = ByteArrayOutputStream(4096)
+
+        fun appendReplay(data: ByteArray) {
+            if (data.isEmpty()) return
+            synchronized(lock) {
+                replay.write(data)
+                if (replay.size() > REPLAY_CAPACITY_BYTES) {
+                    val all = replay.toByteArray()
+                    val keep = all.copyOfRange(all.size - REPLAY_TRIM_TO_BYTES, all.size)
+                    replay.reset()
+                    replay.write(keep)
+                }
+            }
+        }
+
+        fun snapshotReplay(): ByteArray = synchronized(lock) { replay.toByteArray() }
+
+        fun clearReplay() = synchronized(lock) { replay.reset() }
+    }
+
+    private val entries = ConcurrentHashMap<Int, SessionEntry>()
+
+    private val _sessions = MutableStateFlow<List<Int>>(emptyList())
+    val sessions: StateFlow<List<Int>> = _sessions.asStateFlow()
+
+    private val _terminalChunks = MutableSharedFlow<PtyChunk>(extraBufferCapacity = 512)
+    val terminalChunks: SharedFlow<PtyChunk> = _terminalChunks.asSharedFlow()
+
     private val _terminalBytes = MutableSharedFlow<ByteArray>(extraBufferCapacity = 256)
     val terminalBytes: SharedFlow<ByteArray> = _terminalBytes.asSharedFlow()
-
-    @Volatile
-    private var activePty: PtyHandle? = null
 
     @Volatile
     var activePtyInstanceId: Int? = null
         private set
 
-    // Temporary ANSI strip ONLY for legacy plain-Text TerminalTab in Phase 1 (raw bytes flow unmodified!)
-    private val legacyAnsiRegex = Regex("\u001B\\[[;?0-9]*[a-zA-Z]")
+    fun replayBytesFor(instanceId: Int): ByteArray =
+        entries[instanceId]?.snapshotReplay() ?: ByteArray(0)
 
-    fun attachTerminal(id: Int, cols: Int = 80, rows: Int = 24) {
-        scope.launch(Dispatchers.IO) {
-            closePty()
-            val uidLabel = liveStatusesProvider()[id]?.laneAUid ?: (60000 + id)
-            activePtyInstanceId = id
+    fun hasOpenSession(instanceId: Int): Boolean =
+        entries[instanceId]?.handle != null
+
+    fun attachTerminal(id: Int, cols: Int = 80, rows: Int = 24, forceReconnect: Boolean = false) {
+        val existing = entries[id]
+        if (!forceReconnect && existing?.handle != null) {
+            setActiveSession(id)
             onOpenWorkspaceTerminal()
-            onStateChanged(id) {
-                "[AegisBox] Attaching terminal session (#$id, UID $uidLabel)...\n"
+            return
+        }
+
+        scope.launch(Dispatchers.IO) {
+            if (forceReconnect) {
+                entries.remove(id)?.handle?.close()
             }
+            val uidLabel = liveStatusesProvider()[id]?.laneAUid ?: (60000 + id)
+            val entry = SessionEntry(id = id, cols = cols.coerceIn(20, 400), rows = rows.coerceIn(8, 200))
+            entries[id] = entry
+            publishSessionList()
+            setActiveSession(id)
+            onOpenWorkspaceTerminal()
+
+            val banner = "\u001B[36m[AegisBox] Connecting PTY session #$id (UID $uidLabel)...\u001B[0m\r\n"
+                .toByteArray(Charsets.UTF_8)
+            emitOutput(entry, banner)
+
             try {
-                val session = daemon.openPty(
+                val handle = daemon.openPty(
                     id = id,
-                    cols = cols,
-                    rows = rows,
-                    onOutputBytes = { rawBytes ->
-                        // Emit unmodified raw bytes directly for VT100 terminal emulators!
-                        _terminalBytes.tryEmit(rawBytes)
-                        val chunk = String(rawBytes, Charsets.UTF_8)
-                        val cleaned = legacyAnsiRegex.replace(chunk, "").replace("\r", "")
-                        onStateChanged(activePtyInstanceId) { prev ->
-                            val combined = prev + cleaned
-                            if (combined.length > 24000) combined.takeLast(20000) else combined
-                        }
-                    },
+                    cols = entry.cols,
+                    rows = entry.rows,
+                    onOutputBytes = { rawBytes -> emitOutput(entry, rawBytes) },
                     onExit = { code ->
-                        activePtyInstanceId = null
-                        onStateChanged(null) { prev ->
-                            prev + "\n[PTY exited with code $code]\n"
+                        val exitMsg = "\r\n\u001B[33m[Session #$id exited (code $code)]\u001B[0m\r\n"
+                            .toByteArray(Charsets.UTF_8)
+                        emitOutput(entry, exitMsg)
+                        if (entries[id] === entry) {
+                            entry.handle = null
+                            publishSessionList()
                         }
                     },
                 )
-                activePty = session
+                if (entries[id] === entry) {
+                    entry.handle = handle
+                    publishSessionList()
+                } else {
+                    runCatching { handle.close() }
+                }
             } catch (e: Exception) {
-                activePtyInstanceId = null
-                onStateChanged(null) { prev ->
-                    prev + "[PTY attach error: ${e.message}]\n"
+                val errMsg = "\u001B[31m[PTY attach error: ${e.message}]\u001B[0m\r\n"
+                    .toByteArray(Charsets.UTF_8)
+                emitOutput(entry, errMsg)
+                if (entries[id] === entry) {
+                    entry.handle = null
+                    publishSessionList()
                 }
             }
         }
     }
 
-    fun sendTerminalBytes(text: String) {
-        sendRawTerminalBytes(text.toByteArray(Charsets.UTF_8))
+    fun sendTerminalBytes(text: String, instanceId: Int? = activePtyInstanceId) {
+        sendRawTerminalBytes(text.toByteArray(Charsets.UTF_8), instanceId)
     }
 
-    fun sendRawTerminalBytes(bytes: ByteArray) {
+    fun sendRawTerminalBytes(bytes: ByteArray, instanceId: Int? = activePtyInstanceId) {
+        if (bytes.isEmpty()) return
+        val targetId = instanceId ?: return
+        val handle = entries[targetId]?.handle ?: return
         scope.launch(Dispatchers.IO) {
-            activePty?.sendInput(bytes)
+            runCatching { handle.sendInput(bytes) }
+        }
+    }
+
+    fun resizeTerminal(id: Int, cols: Int, rows: Int) {
+        val safeCols = cols.coerceIn(20, 400)
+        val safeRows = rows.coerceIn(8, 200)
+        val entry = entries[id] ?: return
+        if (entry.cols == safeCols && entry.rows == safeRows) return
+        entry.cols = safeCols
+        entry.rows = safeRows
+        val handle = entry.handle ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching { handle.resize(safeCols, safeRows) }
         }
     }
 
     fun resizeTerminal(cols: Int, rows: Int) {
-        scope.launch(Dispatchers.IO) {
-            activePty?.resize(cols, rows)
+        val targetId = activePtyInstanceId ?: return
+        resizeTerminal(targetId, cols, rows)
+    }
+
+    fun clearTerminal(id: Int? = activePtyInstanceId) {
+        val targetId = id ?: return
+        entries[targetId]?.clearReplay()
+    }
+
+    fun closePty(id: Int) {
+        val removed = entries.remove(id)
+        runCatching { removed?.handle?.close() }
+        publishSessionList()
+        if (activePtyInstanceId == id) {
+            val fallback = entries.keys.sorted().firstOrNull()
+            setActiveSession(fallback)
         }
     }
 
-    fun clearTerminal() {
-        onStateChanged(activePtyInstanceId) { "" }
+    fun closeAllPtys() {
+        val snapshot = entries.values.toList()
+        entries.clear()
+        snapshot.forEach { runCatching { it.handle?.close() } }
+        publishSessionList()
+        setActiveSession(null)
     }
 
     fun closePty() {
-        activePty?.close()
-        activePty = null
-        activePtyInstanceId = null
-        onStateChanged(null) { it }
+        val target = activePtyInstanceId
+        if (target != null) closePty(target) else closeAllPtys()
     }
 
-    fun detachHandleForCleanup(): PtyHandle? {
-        val pty = activePty
-        activePty = null
+    fun detachAllHandlesForCleanup(): List<PtyHandle> {
+        val handles = entries.values.mapNotNull { it.handle }
+        entries.clear()
+        _sessions.value = emptyList()
         activePtyInstanceId = null
-        return pty
+        return handles
+    }
+
+    private fun emitOutput(entry: SessionEntry, bytes: ByteArray) {
+        entry.appendReplay(bytes)
+        _terminalChunks.tryEmit(PtyChunk(entry.id, bytes))
+        if (activePtyInstanceId == entry.id) {
+            _terminalBytes.tryEmit(bytes)
+        }
+    }
+
+    private fun setActiveSession(id: Int?) {
+        activePtyInstanceId = id
+        onActiveSessionChanged(id)
+    }
+
+    private fun publishSessionList() {
+        _sessions.value = entries.keys.sorted()
     }
 }

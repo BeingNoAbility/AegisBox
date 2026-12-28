@@ -166,6 +166,9 @@
     <string name="workspace_clear">清屏</string>
     <string name="workspace_cmd_placeholder">输入命令…</string>
     <string name="workspace_send">发送</string>
+    <string name="workspace_close_session">关闭会话</string>
+    <string name="workspace_font_smaller">缩小字号</string>
+    <string name="workspace_font_larger">放大字号</string>
     <string name="workspace_desktop_empty">请先在 Linux 页启动主机，并点击“桌面”进入图形环境。</string>
     <string name="workspace_touch_mode">触控</string>
     <string name="workspace_trackpad_mode">触控板</string>
@@ -173,6 +176,15 @@
     <string name="workspace_keyboard">键盘</string>
     <string name="workspace_start_desktop">启动桌面</string>
     <string name="workspace_ime_placeholder">输入文本发送到桌面…</string>
+    <string name="workspace_fullscreen_enter">全屏沉浸</string>
+    <string name="workspace_fullscreen_exit">退出全屏</string>
+    <string name="workspace_fps_show">显示帧率</string>
+    <string name="workspace_fps_hide">隐藏帧率</string>
+    <string name="workspace_resolution">分辨率</string>
+    <string name="workspace_floating_controls">桌面悬浮控制</string>
+    <string name="workspace_external_display">外接显示器</string>
+    <string name="workspace_external_disconnect">断开外接屏</string>
+    <string name="workspace_trackpad_hint">单指滑动移动光标 · 单指轻点左键 · 双指轻点右键 · 双指上下滑动滚轮</string>
 
     <!-- Settings & Sub-screens -->
     <string name="settings_network_title">网络与代理</string>

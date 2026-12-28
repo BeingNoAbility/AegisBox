@@ -115,6 +115,9 @@ class DistroDownloader(private val paths: VaultPaths) {
             conn.inputStream.use { inp ->
                 tmpFile.outputStream().use { out ->
                     while (true) {
+                        if (Thread.currentThread().isInterrupted) {
+                            throw java.io.InterruptedIOException("Download cancelled")
+                        }
                         val n = inp.read(buf)
                         if (n <= 0) break
                         out.write(buf, 0, n)

@@ -6,7 +6,11 @@ plugins {
 
 android {
   namespace = "com.aegisbox.app"
-  compileSdk = 36
+  compileSdk {
+    version = release(37) {
+      minorApiLevel = 1
+    }
+  }
   ndkVersion = "28.2.13676358"
 
   defaultConfig {
@@ -89,6 +93,7 @@ dependencies {
   implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.material.icons.extended)
+  implementation(libs.connectbot.termlib)
   implementation(libs.snakeyaml.engine)
   implementation(libs.kotlinx.serialization.json)
 

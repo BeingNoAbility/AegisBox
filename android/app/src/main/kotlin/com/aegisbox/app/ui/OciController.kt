@@ -19,9 +19,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InterruptedIOException
 
 /**
  * Owns all OCI runner actions: image pull/SAF import/delete, Named Volume create/delete,
@@ -44,8 +46,38 @@ class OciController(
     private val refreshConfigs: () -> Unit,
     private val refreshDaemonState: () -> Unit,
 ) {
+    companion object {
+        private val LAYER_REGEX = Regex("""layer\s+(\d+)/(\d+)""")
+        private val PCT_REGEX = Regex("""(\d{1,3})%""")
+
+        internal fun parseOciPullProgress(msg: String, current: Float?): Float? {
+            val layerMatch = LAYER_REGEX.find(msg)
+            val pct = PCT_REGEX.find(msg)?.groupValues?.get(1)?.toIntOrNull()
+            return when {
+                msg.startsWith("Pulled ", ignoreCase = true) -> 1.0f
+                layerMatch != null -> {
+                    val idx = layerMatch.groupValues[1].toIntOrNull() ?: return current
+                    val total = (layerMatch.groupValues[2].toIntOrNull() ?: 1).coerceAtLeast(1)
+                    val layerFrac = when {
+                        msg.startsWith("Cache hit", ignoreCase = true) -> 1.0f
+                        pct != null -> pct.coerceIn(0, 100) / 100f
+                        else -> 0.05f
+                    }
+                    (0.15f + 0.82f * ((idx - 1 + layerFrac) / total)).coerceIn(0.15f, 0.99f)
+                }
+                msg.contains("config", ignoreCase = true) -> 0.12f
+                msg.startsWith("Selected linux/", ignoreCase = true) -> 0.08f
+                msg.startsWith("Resolving ", ignoreCase = true) -> 0.04f
+                else -> current
+            }
+        }
+    }
+
     @Volatile
     private var composeDeployJob: Job? = null
+
+    @Volatile
+    private var pullImageJob: Job? = null
 
     private val composeCoordinator = ComposeDeployCoordinator(
         daemon = daemon,
@@ -102,33 +134,44 @@ class OciController(
         }
     }
 
+    fun cancelOciPull() {
+        pullImageJob?.cancel(CancellationException("Image pull cancelled by user"))
+    }
+
     fun cancelComposeDeploy() {
         composeDeployJob?.cancel(CancellationException("Compose deployment cancelled by user"))
     }
 
     fun deployComposeStack(yamlText: String) {
         if (!daemon.isConnected) {
-            stateFlow.update { it.copy(statusBanner = "Connect to aegisd first.") }
+            stateFlow.update { it.withBanner("Connect to background service first.", busy = false) }
             return
         }
         if (composeDeployJob?.isActive == true) {
-            stateFlow.update { it.copy(statusBanner = "A Compose deployment is already in progress.") }
+            stateFlow.update { it.withBanner("A Compose deployment is already in progress.") }
             return
         }
         composeDeployJob = scope.launch(Dispatchers.IO) {
             stateFlow.update {
-                it.copy(busy = true, composeDeployInProgress = true, statusBanner = "Validating compose.yaml...")
+                it.copy(
+                    busy = true,
+                    busyProgress = null,
+                    busyLabel = "Validating compose.yaml...",
+                    canCancelBusy = true,
+                    composeDeployInProgress = true,
+                    statusBanner = "Validating compose.yaml...",
+                )
             }
             try {
                 val outcome = composeCoordinator.deploy(yamlText) { msg ->
-                    stateFlow.update { it.copy(statusBanner = msg) }
+                    stateFlow.update { it.copy(busyLabel = msg, statusBanner = msg) }
                 }
                 val warnSuffix = if (outcome.warningCount > 0) " (${outcome.warningCount} LAN warning)" else ""
                 stateFlow.update {
-                    it.copy(
-                        composeDeployInProgress = false,
-                        statusBanner = "Compose stack '${outcome.stackName}' online (${outcome.serviceCount} services in Pod '${outcome.podId}')$warnSuffix",
-                    )
+                    it.withBanner(
+                        "Compose stack '${outcome.stackName}' online (${outcome.serviceCount} services in Pod '${outcome.podId}')$warnSuffix",
+                        busy = false,
+                    ).copy(composeDeployInProgress = false)
                 }
                 refreshDaemonState()
             } catch (e: Throwable) {
@@ -139,7 +182,9 @@ class OciController(
                 } else {
                     "Compose deploy failed: ${e.message}"
                 }
-                stateFlow.update { it.copy(busy = false, composeDeployInProgress = false, statusBanner = msg) }
+                stateFlow.update {
+                    it.withBanner(msg, busy = false).copy(composeDeployInProgress = false)
+                }
             } finally {
                 stateFlow.update { it.copy(composeDeployInProgress = false) }
             }
@@ -275,21 +320,49 @@ class OciController(
     }
 
     fun pullOciImage(rawRef: String) {
-        scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.copy(busy = true, statusBanner = "Pulling OCI image '$rawRef'...") }
+        if (pullImageJob?.isActive == true) {
+            stateFlow.update { it.withBanner("An image pull is already in progress.") }
+            return
+        }
+        pullImageJob = scope.launch(Dispatchers.IO) {
+            stateFlow.update {
+                it.copy(
+                    busy = true,
+                    busyProgress = 0.02f,
+                    busyLabel = "Pulling '$rawRef'...",
+                    canCancelBusy = true,
+                    statusBanner = "Pulling OCI image '$rawRef'...",
+                )
+            }
             try {
-                val record = registryClientFactory().pullImage(rawRef) { progress ->
-                    stateFlow.update { it.copy(statusBanner = progress) }
+                val record = runInterruptible(Dispatchers.IO) {
+                    registryClientFactory().pullImage(rawRef) { progress ->
+                        stateFlow.update { cur ->
+                            cur.copy(
+                                busyProgress = parseOciPullProgress(progress, cur.busyProgress),
+                                busyLabel = progress,
+                                statusBanner = progress,
+                            )
+                        }
+                    }
                 }
                 refreshConfigs()
                 stateFlow.update {
-                    it.copy(
+                    it.withBanner(
+                        "Pulled '${record.reference}' (${record.layerDigests.size} layers, ${record.arch})",
                         busy = false,
-                        statusBanner = "Pulled '${record.reference}' (${record.layerDigests.size} layers, ${record.arch})",
                     )
                 }
-            } catch (e: Exception) {
-                stateFlow.update { it.copy(busy = false, statusBanner = "OCI pull failed: ${e.message}") }
+            } catch (e: Throwable) {
+                if (e is Error && e !is AssertionError) throw e
+                val msg = if (e is CancellationException || e is InterruptedIOException) {
+                    "Image pull cancelled"
+                } else {
+                    "OCI pull failed: ${e.message}"
+                }
+                stateFlow.update { it.withBanner(msg, busy = false) }
+            } finally {
+                pullImageJob = null
             }
         }
     }

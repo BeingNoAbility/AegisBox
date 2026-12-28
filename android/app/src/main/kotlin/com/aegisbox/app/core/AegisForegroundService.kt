@@ -14,6 +14,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.aegisbox.app.MainActivity
+import com.aegisbox.app.R
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -35,11 +36,20 @@ class AegisForegroundService : Service() {
         const val ACTION_STOP_ALL = "com.aegisbox.app.ACTION_STOP_ALL"
         const val ACTION_BOOT_AUTOSTART = "com.aegisbox.app.ACTION_BOOT_AUTOSTART"
         const val EXTRA_STATUS_TEXT = "status_text"
+        const val EXTRA_HAS_FROZEN = "has_frozen"
+        const val EXTRA_HAS_RUNNING = "has_running"
 
-        fun start(context: Context, statusText: String = "AegisBox runtime active") {
+        fun start(
+            context: Context,
+            statusText: String = "AegisBox runtime active",
+            hasFrozen: Boolean = false,
+            hasRunning: Boolean = true,
+        ) {
             val intent = Intent(context, AegisForegroundService::class.java).apply {
                 action = ACTION_UPDATE_STATUS
                 putExtra(EXTRA_STATUS_TEXT, statusText)
+                putExtra(EXTRA_HAS_FROZEN, hasFrozen)
+                putExtra(EXTRA_HAS_RUNNING, hasRunning)
             }
             context.startForegroundService(intent)
         }
@@ -67,7 +77,13 @@ class AegisForegroundService : Service() {
     private var pendingScreenOffTask: ScheduledFuture<*>? = null
 
     @Volatile
-    private var lastStatusText: String = "AegisBox daemon & DNS bridge ready"
+    private var lastStatusText: String = "Background service ready"
+
+    @Volatile
+    private var hasFrozenInstances: Boolean = false
+
+    @Volatile
+    private var hasRunningInstances: Boolean = false
 
     private val shutdownReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -134,6 +150,12 @@ class AegisForegroundService : Service() {
         }
 
         val text = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: lastStatusText
+        if (intent?.hasExtra(EXTRA_HAS_FROZEN) == true) {
+            hasFrozenInstances = intent.getBooleanExtra(EXTRA_HAS_FROZEN, false)
+        }
+        if (intent?.hasExtra(EXTRA_HAS_RUNNING) == true) {
+            hasRunningInstances = intent.getBooleanExtra(EXTRA_HAS_RUNNING, false)
+        }
         lastStatusText = text
         startForeground(NOTIF_ID, buildNotification(text), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
 
@@ -185,7 +207,8 @@ class AegisForegroundService : Service() {
                     }
                 }
                 if (frozenCount > 0 && isScreenOff.get()) {
-                    updateNotification("Power Save: auto-froze $frozenCount Balanced container(s)")
+                    hasFrozenInstances = true
+                    updateNotification("Power Save: paused $frozenCount host(s)")
                     AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
                 }
             }
@@ -209,7 +232,9 @@ class AegisForegroundService : Service() {
                 }
             }
             if (thawed > 0) {
-                updateNotification("Woke $thawed Balanced container(s) on screen-on")
+                hasFrozenInstances = false
+                hasRunningInstances = true
+                updateNotification("Resumed $thawed host(s)")
                 AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
             }
         }
@@ -227,7 +252,9 @@ class AegisForegroundService : Service() {
                     }
                 }
             }
-            updateNotification("Froze $count running container(s)")
+            hasFrozenInstances = count > 0 || hasFrozenInstances
+            hasRunningInstances = false
+            updateNotification("Paused $count running host(s)")
             AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
         }
     }
@@ -245,7 +272,9 @@ class AegisForegroundService : Service() {
                     }
                 }
             }
-            updateNotification("Thawed $count frozen container(s)")
+            hasFrozenInstances = false
+            if (count > 0) hasRunningInstances = true
+            updateNotification("Resumed $count paused host(s)")
             AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
         }
     }
@@ -270,7 +299,9 @@ class AegisForegroundService : Service() {
             for (pod in AegisRuntimeHolder.daemon.listPods()) {
                 runCatching { AegisRuntimeHolder.daemon.stopPod(pod.podId) }
             }
-            updateNotification("Stopped $count container(s) cleanly (0 tasks)")
+            hasFrozenInstances = false
+            hasRunningInstances = false
+            updateNotification("Stopped $count active instance(s)")
             AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
         }
     }
@@ -377,7 +408,9 @@ class AegisForegroundService : Service() {
             }
         }
         val totalTargets = targets.size + ociTargets.size
-        updateNotification("Boot auto-start: $started/$totalTargets container(s) online")
+        hasRunningInstances = started > 0
+        hasFrozenInstances = false
+        updateNotification("Boot auto-start: $started/$totalTargets online")
         AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
         // ONLY confirm boot health after 15s if at least one healthy (non-crash-looping, 0 restarts) target remains alive!
         if (started > 0) {
@@ -432,15 +465,21 @@ class AegisForegroundService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_manage)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_aegis)
             .setContentTitle("AegisBox")
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(pi)
-            .addAction(0, "Freeze", serviceActionPi(ACTION_FREEZE_ALL, 11))
-            .addAction(0, "Thaw", serviceActionPi(ACTION_THAW_ALL, 12))
-            .addAction(0, "Stop All", serviceActionPi(ACTION_STOP_ALL, 13))
-            .build()
+        if (hasFrozenInstances) {
+            builder.addAction(0, "Resume", serviceActionPi(ACTION_THAW_ALL, 12))
+            if (hasRunningInstances) {
+                builder.addAction(0, "Freeze", serviceActionPi(ACTION_FREEZE_ALL, 11))
+            }
+        } else {
+            builder.addAction(0, "Freeze", serviceActionPi(ACTION_FREEZE_ALL, 11))
+        }
+        builder.addAction(0, "Stop All", serviceActionPi(ACTION_STOP_ALL, 13))
+        return builder.build()
     }
 }

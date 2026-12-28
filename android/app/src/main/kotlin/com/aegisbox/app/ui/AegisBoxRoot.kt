@@ -2,56 +2,19 @@ package com.aegisbox.app.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.width
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.ViewInAr
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.aegisbox.app.R
 import com.aegisbox.app.ui.components.HostOverviewSheet
-import com.aegisbox.app.ui.components.SingleLineTitle
-import com.aegisbox.app.ui.components.StatusPill
 import com.aegisbox.app.ui.linux.InstanceDetailScreen
 import com.aegisbox.app.ui.linux.LinuxTab
 import com.aegisbox.app.ui.oci.ComposeEditorScreen
@@ -84,11 +47,19 @@ fun AegisBoxRoot(
     autoConnect: Boolean = true,
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val desktopState by vm.desktopState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     var route by remember { mutableStateOf<AegisRoute>(AegisRoute.Main) }
     var showHostOverview by remember { mutableStateOf(false) }
     var composeDraft by remember { mutableStateOf("") }
+
+    val isDesktopFullscreen = route is AegisRoute.Main &&
+        state.selectedTab == 2 &&
+        state.workspaceMode == 1 &&
+        desktopState.desktopFullscreen
+
+    ImmersiveSystemBarsEffect(immersive = isDesktopFullscreen)
 
     fun connectWithPermission() {
         onRequestNotificationPermission()
@@ -107,9 +78,13 @@ fun AegisBoxRoot(
         }
     }
 
-    BackHandler(enabled = route !is AegisRoute.Main) {
-        if (route is AegisRoute.OciLogs) vm.closeOciLogs()
-        route = AegisRoute.Main
+    BackHandler(enabled = route !is AegisRoute.Main || isDesktopFullscreen) {
+        if (isDesktopFullscreen) {
+            vm.setDesktopFullscreen(false)
+        } else {
+            if (route is AegisRoute.OciLogs) vm.closeOciLogs()
+            route = AegisRoute.Main
+        }
     }
 
     AegisBoxTheme {
@@ -309,198 +284,96 @@ fun AegisBoxRoot(
             }
 
             is AegisRoute.Main -> {
-                AegisMainScaffold(
-                    selectedTab = state.selectedTab,
-                    daemonConnected = state.daemonConnected,
-                    busy = state.busy,
-                    snackbarHostState = snackbarHostState,
-                    onSelectTab = { vm.selectTab(it) },
-                    onConnect = { connectWithPermission() },
-                    onOpenHostOverview = { showHostOverview = true },
-                ) {
-                    when (state.selectedTab) {
-                        0 -> LinuxTab(
-                            state = state,
-                            onConnect = { connectWithPermission() },
-                            onRefresh = { vm.refreshDaemonState() },
-                            onDeployDistro = { d, n, gb -> vm.deployDistro(d, n, gb) },
-                            onImportTarball = { uri, n, gb -> vm.importSafTarball(uri, n, gb) },
-                            onImportBackup = { uri -> vm.importBackupViaSaf(uri) },
-                            onStart = { vm.startInstance(it) },
-                            onStop = { vm.stopInstance(it) },
-                            onDesktop = { vm.openDesktopTab(it) },
-                            onTerminal = { vm.attachTerminal(it) },
-                            onOpenDetails = { route = AegisRoute.InstanceDetail(it) },
-                            onSendSafFile = { id, uri -> vm.sendSafFileToExchange(id, uri) },
-                            onToggleFreeze = { id, frozen -> vm.toggleFreeze(id, frozen) },
-                            onDelete = { vm.deleteInstance(it) },
-                        )
-                        1 -> ContainersTab(
-                            state = state,
-                            onOpenCompose = { route = AegisRoute.ComposeEditor },
-                            onOpenRegistries = { route = AegisRoute.RegistrySettings },
-                            onCancelComposeDeploy = { vm.cancelComposeDeploy() },
-                            onPullImage = { vm.pullOciImage(it) },
-                            onImportArchive = { vm.importOciArchiveViaSaf(it) },
-                            onCreateVolume = { n, gb -> vm.createNamedVolume(n, gb) },
-                            onStartPod = { vm.startPod(it) },
-                            onStopPod = { vm.stopPod(it) },
-                            onDeletePod = { vm.deletePod(it) },
-                            onRunImage = { img -> route = AegisRoute.OciContainerForm(imageId = img.id) },
-                            onDeleteImage = { vm.deleteOciImage(it) },
-                            onDeleteVolume = { vm.deleteNamedVolume(it) },
-                            onStartContainer = { vm.startOciContainer(it) },
-                            onRestartContainer = { vm.restartOciContainer(it) },
-                            onStopContainer = { vm.stopOciContainer(it) },
-                            onOpenContainerDetail = { route = AegisRoute.OciContainerDetail(it) },
-                            onEditContainer = { ct -> route = AegisRoute.OciContainerForm(editingId = ct.id) },
-                            onTrimContainer = { vm.trimOciContainer(it) },
-                            onViewLogs = { id ->
-                                vm.openOciLogs(id)
-                                route = AegisRoute.OciLogs(id)
-                            },
-                            onShell = { vm.attachTerminal(it) },
-                            onDeleteContainer = { vm.deleteOciContainer(it) },
-                        )
-                        2 -> WorkspaceTab(
+                if (isDesktopFullscreen) {
+                    Box(modifier = Modifier.fillMaxSize().background(AegisColors.TerminalBg)) {
+                        WorkspaceTab(
                             vm = vm,
                             state = state,
                             onSelectMode = { vm.selectWorkspaceMode(it) },
-                            onAttachTerminal = { vm.attachTerminal(it) },
-                            onSendTerminal = { vm.sendTerminalBytes(it) },
-                            onClearTerminal = { vm.clearTerminal() },
-                        )
-                        else -> SettingsTab(
-                            state = state,
-                            onSetVpnProxyMode = { vm.setVpnProxyMode(it) },
-                            onSetScreenOffFreezeDelay = { vm.setScreenOffFreezeDelay(it) },
-                            onToggleBootAutoStart = { vm.toggleBootAutoStartGlobal() },
-                            onResetBootBreaker = { vm.resetBootCircuitBreaker() },
-                            onImportDriver = { vm.importDriverOverlayViaSaf(it) },
-                            onDeleteDriver = { vm.deleteDriverProfile(it) },
-                            onOpenRegistries = { route = AegisRoute.RegistrySettings },
-                            onOpenDiagnostics = { route = AegisRoute.SystemDiagnostics },
-                            onTracelessUninstall = {
-                                vm.prepareTracelessUninstall { delIntent ->
-                                    context.startActivity(delIntent)
-                                }
-                            },
                         )
                     }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun AegisMainScaffold(
-    selectedTab: Int,
-    daemonConnected: Boolean,
-    busy: Boolean,
-    snackbarHostState: SnackbarHostState,
-    onSelectTab: (Int) -> Unit,
-    onConnect: () -> Unit,
-    onOpenHostOverview: () -> Unit,
-    content: @Composable () -> Unit,
-) {
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        containerColor = AegisColors.Bg,
-        contentWindowInsets = WindowInsets.safeDrawing,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        topBar = {
-            TopAppBar(
-                title = { SingleLineTitle(text = stringResource(R.string.app_name), fontSize = 20.sp) },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = AegisColors.Surface),
-                actions = {
-                    StatusPill(
-                        modifier = Modifier.testTag("daemon_status_pill"),
-                        text = if (daemonConnected) stringResource(R.string.status_online)
-                        else stringResource(R.string.status_offline),
-                        color = if (daemonConnected) AegisColors.Emerald else AegisColors.Amber,
-                        onClick = { if (daemonConnected) onOpenHostOverview() else onConnect() },
-                    )
-                    Spacer(Modifier.width(12.dp))
-                },
-            )
-        },
-        bottomBar = {
-            NavigationBar(
-                modifier = Modifier.testTag("aegis_bottom_nav"),
-                containerColor = AegisColors.Surface,
-            ) {
-                val navItems = listOf(
-                    Triple(0, Icons.Rounded.Computer, stringResource(R.string.nav_linux)),
-                    Triple(1, Icons.Rounded.ViewInAr, stringResource(R.string.nav_containers)),
-                    Triple(2, Icons.Rounded.Terminal, stringResource(R.string.nav_workspace)),
-                    Triple(3, Icons.Rounded.Settings, stringResource(R.string.nav_settings)),
-                )
-                navItems.forEach { (idx, icon, label) ->
-                    NavigationBarItem(
-                        modifier = Modifier.testTag("nav_tab_$idx"),
-                        selected = selectedTab == idx,
-                        onClick = { onSelectTab(idx) },
-                        icon = { Icon(imageVector = icon, contentDescription = label) },
-                        label = {
-                            Text(
-                                text = label,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                    )
-                }
-            }
-        },
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            if (busy) {
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = AegisColors.Emerald,
-                    trackColor = AegisColors.Surface,
-                )
-            }
-            if (!daemonConnected) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(AegisColors.Amber.copy(alpha = 0.14f))
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(R.string.daemon_offline_banner),
-                        modifier = Modifier.weight(1f),
-                        color = AegisColors.Amber,
-                        fontSize = 12.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Button(
-                        onClick = onConnect,
-                        enabled = !busy,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = AegisColors.Emerald,
-                            contentColor = AegisColors.Bg,
-                        ),
+                } else {
+                    AegisMainScaffold(
+                        selectedTab = state.selectedTab,
+                        daemonConnected = state.daemonConnected,
+                        busy = state.busy,
+                        busyProgress = state.busyProgress,
+                        busyLabel = state.busyLabel,
+                        canCancelBusy = state.canCancelBusy,
+                        snackbarHostState = snackbarHostState,
+                        onSelectTab = { vm.selectTab(it) },
+                        onConnect = { connectWithPermission() },
+                        onOpenHostOverview = { showHostOverview = true },
+                        onCancelBusy = { vm.cancelBusyOperation() },
                     ) {
-                        Text(stringResource(R.string.action_connect), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        when (state.selectedTab) {
+                            0 -> LinuxTab(
+                                state = state,
+                                onConnect = { connectWithPermission() },
+                                onRefresh = { vm.refreshDaemonState() },
+                                onDeployDistro = { d, n, gb -> vm.deployDistro(d, n, gb) },
+                                onImportTarball = { uri, n, gb -> vm.importSafTarball(uri, n, gb) },
+                                onImportBackup = { uri -> vm.importBackupViaSaf(uri) },
+                                onStart = { vm.startInstance(it) },
+                                onStop = { vm.stopInstance(it) },
+                                onDesktop = { vm.openDesktopTab(it) },
+                                onTerminal = { vm.attachTerminal(it) },
+                                onOpenDetails = { route = AegisRoute.InstanceDetail(it) },
+                                onSendSafFile = { id, uri -> vm.sendSafFileToExchange(id, uri) },
+                                onToggleFreeze = { id, frozen -> vm.toggleFreeze(id, frozen) },
+                                onDelete = { vm.deleteInstance(it) },
+                            )
+                            1 -> ContainersTab(
+                                state = state,
+                                onOpenCompose = { route = AegisRoute.ComposeEditor },
+                                onOpenRegistries = { route = AegisRoute.RegistrySettings },
+                                onCancelComposeDeploy = { vm.cancelComposeDeploy() },
+                                onPullImage = { vm.pullOciImage(it) },
+                                onImportArchive = { vm.importOciArchiveViaSaf(it) },
+                                onCreateVolume = { n, gb -> vm.createNamedVolume(n, gb) },
+                                onStartPod = { vm.startPod(it) },
+                                onStopPod = { vm.stopPod(it) },
+                                onDeletePod = { vm.deletePod(it) },
+                                onRunImage = { img -> route = AegisRoute.OciContainerForm(imageId = img.id) },
+                                onDeleteImage = { vm.deleteOciImage(it) },
+                                onDeleteVolume = { vm.deleteNamedVolume(it) },
+                                onStartContainer = { vm.startOciContainer(it) },
+                                onRestartContainer = { vm.restartOciContainer(it) },
+                                onStopContainer = { vm.stopOciContainer(it) },
+                                onOpenContainerDetail = { route = AegisRoute.OciContainerDetail(it) },
+                                onEditContainer = { ct -> route = AegisRoute.OciContainerForm(editingId = ct.id) },
+                                onTrimContainer = { vm.trimOciContainer(it) },
+                                onViewLogs = { id ->
+                                    vm.openOciLogs(id)
+                                    route = AegisRoute.OciLogs(id)
+                                },
+                                onShell = { vm.attachTerminal(it) },
+                                onDeleteContainer = { vm.deleteOciContainer(it) },
+                            )
+                            2 -> WorkspaceTab(
+                                vm = vm,
+                                state = state,
+                                onSelectMode = { vm.selectWorkspaceMode(it) },
+                            )
+                            else -> SettingsTab(
+                                state = state,
+                                onSetVpnProxyMode = { vm.setVpnProxyMode(it) },
+                                onSetScreenOffFreezeDelay = { vm.setScreenOffFreezeDelay(it) },
+                                onToggleBootAutoStart = { vm.toggleBootAutoStartGlobal() },
+                                onResetBootBreaker = { vm.resetBootCircuitBreaker() },
+                                onImportDriver = { vm.importDriverOverlayViaSaf(it) },
+                                onDeleteDriver = { vm.deleteDriverProfile(it) },
+                                onOpenRegistries = { route = AegisRoute.RegistrySettings },
+                                onOpenDiagnostics = { route = AegisRoute.SystemDiagnostics },
+                                onTracelessUninstall = {
+                                    vm.prepareTracelessUninstall { delIntent ->
+                                        context.startActivity(delIntent)
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
-            }
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                content()
             }
         }
     }

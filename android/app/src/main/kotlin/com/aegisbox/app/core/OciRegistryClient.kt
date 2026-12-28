@@ -290,6 +290,9 @@ class OciRegistryClient(
             conn.inputStream.use { inp ->
                 tmpFile.outputStream().use { out ->
                     while (true) {
+                        if (Thread.currentThread().isInterrupted) {
+                            throw java.io.InterruptedIOException("OCI pull cancelled")
+                        }
                         val n = inp.read(buf)
                         if (n <= 0) break
                         got += n

@@ -64,8 +64,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         daemon = container.daemonGateway,
         liveStatusesProvider = { _state.value.liveStatuses },
         onOpenWorkspaceTerminal = { _state.update { it.copy(selectedTab = 2, workspaceMode = 0) } },
-        onStateChanged = { activeId, logTransform ->
-            _state.update { st -> st.copy(activePtyInstanceId = activeId, terminalLog = logTransform(st.terminalLog)) }
+        onActiveSessionChanged = { activeId ->
+            _state.update { st -> st.copy(activePtyInstanceId = activeId) }
         },
     )
 
@@ -81,7 +81,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         effectiveProxyUrlProvider = { effectiveProxyUrl() },
         ociEgressProxyUrlProvider = { ensureOciEgressProxyUrl() },
         netRelayProvider = { ensureNetRelayPair() },
-        closePtyIfAttached = { id -> if (_state.value.activePtyInstanceId == id) terminalController.closePty() },
+        closePtyIfAttached = { id -> if (terminalController.hasOpenSession(id)) terminalController.closePty(id) },
         refreshConfigs = { refreshConfigs() },
         refreshDaemonState = { refreshDaemonState() },
     )
@@ -102,6 +102,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     val desktopState: StateFlow<DesktopUiState> get() = desktopController.desktopState
+    val terminalSessions: StateFlow<List<Int>> get() = terminalController.sessions
+    val terminalChunks: SharedFlow<PtyChunk> get() = terminalController.terminalChunks
     val terminalBytes: SharedFlow<ByteArray> get() = terminalController.terminalBytes
 
     @Volatile
@@ -111,7 +113,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     private val runtimeEventListener: (Boolean) -> Unit = { stoppedAll ->
         if (stoppedAll) {
             cleanupExecutor.execute {
-                runCatching { terminalController.closePty() }
+                runCatching { terminalController.closeAllPtys() }
                 runCatching { desktopController.detachDesktopSurfaceSync() }
                 desktopController.stopAllAudioBridges()
             }
@@ -308,10 +310,23 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     runCatching { container.daemonGateway.updateProxyUrl(runningId, targetProxy) }
                 }
                 val runningCount = live.values.count { it.state == "Running" }
+                val frozenCount = live.values.count { it.state == "Frozen" }
+                val notifSummary = when {
+                    runningCount > 0 && frozenCount > 0 ->
+                        "$runningCount running, $frozenCount paused · Local DNS active"
+                    runningCount > 0 ->
+                        "$runningCount active · Local DNS active"
+                    frozenCount > 0 ->
+                        "$frozenCount paused · Local DNS active"
+                    else ->
+                        "Service online · Idle"
+                }
                 runCatching {
                     AegisForegroundService.start(
-                        getApplication(),
-                        "Tier ${probe.optString("security_tier")} · $runningCount running · DNS :${container.dnsServer.boundPort}",
+                        context = getApplication(),
+                        statusText = notifSummary,
+                        hasFrozen = frozenCount > 0,
+                        hasRunning = runningCount > 0,
                     )
                 }
                 val hz = desktopController.refreshDeviceHz()
@@ -334,6 +349,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                         vpnProxyPort = container.vpnProxy.boundPort,
                         displayRefreshHz = hz,
                         busy = false,
+                        busyProgress = null,
+                        busyLabel = "",
+                        canCancelBusy = false,
                     )
                 }
             }.onFailure { err ->
@@ -384,8 +402,24 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun runIsolationSelfCheck(instId: Int) = instancesController.runIsolationSelfCheck(instId)
     fun prepareTracelessUninstall(onReady: (Intent) -> Unit) = instancesController.prepareTracelessUninstall(onReady)
 
+    fun cancelBusyOperation() {
+        instancesController.cancelDeploy()
+        ociController.cancelOciPull()
+        ociController.cancelComposeDeploy()
+    }
+
     // Desktop & Audio delegates
     fun openDesktopTab(instId: Int) = desktopController.openDesktopTab(instId)
+    fun setDesktopFullscreen(enabled: Boolean) = desktopController.setDesktopFullscreen(enabled)
+    fun toggleFpsOverlay() = desktopController.toggleFpsOverlay()
+    fun setDesktopResolutionPreset(presetId: String) = desktopController.setDesktopResolutionPreset(presetId)
+    fun attachDesktopSurfaceAdaptive(
+        instId: Int,
+        surface: Surface,
+        viewWidth: Int,
+        viewHeight: Int,
+        displayId: Int = Display.DEFAULT_DISPLAY,
+    ) = desktopController.attachDesktopSurfaceAdaptive(instId, surface, viewWidth, viewHeight, displayId)
     fun attachDesktopSurface(
         instId: Int,
         surface: Surface,
@@ -415,11 +449,18 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun testContainerAudio(instId: Int) = desktopController.testContainerAudio(instId)
 
     // Terminal delegates
-    fun attachTerminal(id: Int) = terminalController.attachTerminal(id)
+    fun attachTerminal(id: Int, cols: Int = 80, rows: Int = 24, forceReconnect: Boolean = false) =
+        terminalController.attachTerminal(id, cols, rows, forceReconnect)
+    fun replayTerminalBytesFor(id: Int): ByteArray = terminalController.replayBytesFor(id)
     fun sendTerminalBytes(text: String) = terminalController.sendTerminalBytes(text)
+    fun sendRawTerminalBytes(bytes: ByteArray, instanceId: Int? = null) =
+        terminalController.sendRawTerminalBytes(bytes, instanceId ?: terminalController.activePtyInstanceId)
+    fun resizeTerminal(id: Int, cols: Int, rows: Int) = terminalController.resizeTerminal(id, cols, rows)
     fun resizeTerminal(cols: Int, rows: Int) = terminalController.resizeTerminal(cols, rows)
     fun clearTerminal() = terminalController.clearTerminal()
+    fun closePty(id: Int) = terminalController.closePty(id)
     fun closePty() = terminalController.closePty()
+    fun closeAllPtys() = terminalController.closeAllPtys()
 
     // OCI & Pod delegates
     fun readComposeYamlViaSaf(uri: Uri, onLoaded: (String) -> Unit) = ociController.readComposeYamlViaSaf(uri, onLoaded)
@@ -483,9 +524,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         unregisterVpnNetworkCallback()
         desktopController.stopWatchingExternalDisplays()
         desktopController.clearActiveSurfaceRef()
-        val ptyToClose = terminalController.detachHandleForCleanup()
+        val ptysToClose = terminalController.detachAllHandlesForCleanup()
         cleanupExecutor.execute {
-            runCatching { ptyToClose?.close() }
+            ptysToClose.forEach { runCatching { it.close() } }
             runCatching { desktopController.detachDesktopSurfaceSync() }
             desktopController.stopAllAudioBridges()
         }
