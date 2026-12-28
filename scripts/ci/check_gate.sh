@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Linux/macOS port of AegisBox's Three Non-Negotiable Red-Line, Design-System, and Per-File LOC Gate.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+WITH_MERGED=0
+if [[ "${1:-}" == "--with-merged-manifests" ]]; then
+  WITH_MERGED=1
+fi
+
+PYTHON_BIN="python3"
+if ! "$PYTHON_BIN" -c "import sys" >/dev/null 2>&1; then
+  PYTHON_BIN="python"
+fi
+
+"$PYTHON_BIN" - "$ROOT" "$WITH_MERGED" <<'PYEOF'
+import os, re, sys
+import xml.etree.ElementTree as ET
+
+root = sys.argv[1]
+with_merged = sys.argv[2] == "1"
+failures = []
+
+# 1. Manifest Red-Line Checks (zero forbidden storage perms + allowBackup="false")
+android_ns = "{http://schemas.android.com/apk/res/android}"
+manifests = [os.path.join(root, "android", "app", "src", "main", "AndroidManifest.xml")]
+if with_merged:
+    merged_base = os.path.join(root, "android", "app", "build", "intermediates", "merged_manifests")
+    if os.path.isdir(merged_base):
+        for dirpath, _, filenames in os.walk(merged_base):
+            for fn in filenames:
+                if fn == "AndroidManifest.xml":
+                    manifests.append(os.path.join(dirpath, fn))
+
+for mpath in manifests:
+    tree = ET.parse(mpath)
+    mroot = tree.getroot()
+    for perm_el in mroot.findall(".//uses-permission"):
+        pname = perm_el.attrib.get(f"{android_ns}name", "")
+        if re.search(r"MANAGE_EXTERNAL_STORAGE|READ_MEDIA_|READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE", pname):
+            failures.append(f"Red Line #2 violation: {mpath} declares forbidden permission {pname}")
+    app_el = mroot.find("application")
+    if app_el is None or app_el.attrib.get(f"{android_ns}allowBackup") != "false":
+        failures.append(f'Red Line #3 violation: {mpath} missing android:allowBackup="false"')
+
+# 2. Static Red-Line, Dead Self-Compat & Design-System Checks
+def walk_sources(base_dirs, exts, exclude_parts=()):
+    out = []
+    for base in base_dirs:
+        if not os.path.isdir(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if d not in ("target", "build", ".gradle", ".cxx")]
+            if any(ex in dirpath.replace("\\", "/").split("/") for ex in exclude_parts):
+                continue
+            for fn in filenames:
+                if os.path.splitext(fn)[1] in exts:
+                    out.append(os.path.join(dirpath, fn))
+    return sorted(out)
+
+prod_files = walk_sources(
+    [os.path.join(root, "runtime"), os.path.join(root, "android", "app", "src", "main")],
+    {".rs", ".kt", ".c", ".cpp", ".h"},
+    exclude_parts=("aegis-redteam",),
+)
+
+banned_patterns = [
+    (re.compile(r"/data/adb/modules"), "Red Line #1 (/data/adb/modules)"),
+    (re.compile(r"sepolicy\.rule"), "Red Line #1 (sepolicy.rule)"),
+    (re.compile(r"post-fs-data\.sh|boot-completed\.d"), "Red Line #1 (KernelSU boot script)"),
+    (
+        re.compile(r"\b(is_oci_uid_block_tun_safe|enable_gpu_passthrough|enable_systemd|updateInstanceSystemd|XvfbMmapSource|ensureAlpineMiniRootfs|socks5ProxyUrl)\b"),
+        "Removed pre-release self-compat symbol",
+    ),
+]
+
+comment_re = re.compile(r"^\s*(//|/\*|\*)")
+for fpath in prod_files:
+    rel = os.path.relpath(fpath, root).replace("\\", "/")
+    with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+        for lineno, line in enumerate(fh, 1):
+            if comment_re.match(line):
+                continue
+            for pat, label in banned_patterns:
+                if pat.search(line):
+                    failures.append(f"{label} hit in {rel}:{lineno}: {line.strip()}")
+
+kt_main = walk_sources([os.path.join(root, "android", "app", "src", "main", "kotlin")], {".kt"})
+legacy_color_re = re.compile(r"\bAegisColors\.")
+raw_color_re = re.compile(r"\bColor\(0x")
+for fpath in kt_main:
+    rel = os.path.relpath(fpath, root).replace("\\", "/")
+    is_theme = "/ui/theme/" in rel or os.path.basename(fpath) == "TermlibTerminalPane.kt"
+    with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+        for lineno, line in enumerate(fh, 1):
+            if comment_re.match(line):
+                continue
+            if legacy_color_re.search(line):
+                failures.append(f"Design-system violation (legacy AegisColors.) in {rel}:{lineno}: {line.strip()}")
+            if not is_theme and raw_color_re.search(line):
+                failures.append(f"Design-system violation (raw Color(0x...) outside ui/theme) in {rel}:{lineno}: {line.strip()}")
+
+# 3. Per-File LOC Hard Limits (matching scripts/check_gate.ps1)
+all_src = walk_sources(
+    [os.path.join(root, "runtime"), os.path.join(root, "android", "app", "src")],
+    {".rs", ".kt", ".c", ".cpp", ".h"},
+)
+soft_warns = 0
+hard_fails = 0
+for fpath in all_src:
+    rel = os.path.relpath(fpath, root).replace("\\", "/")
+    ext = os.path.splitext(fpath)[1]
+    name = os.path.basename(fpath)
+    with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+        lines = sum(1 for _ in fh)
+    if rel.startswith("runtime/aegis-redteam/") or rel.startswith("android/app/src/test/"):
+        cat, soft, hard = "Test", 500, 800
+    elif ext == ".rs":
+        cat, soft, hard = "Rust", 600, 900
+    elif ext in (".c", ".cpp", ".h"):
+        cat, soft, hard = "C/C++", 600, 1000
+    elif "/ui/" in rel and not re.search(r"ViewModel|Controller|State|Coordinator", name):
+        cat, soft, hard = "ComposeUI", 400, 600
+    else:
+        cat, soft, hard = "KotlinCore", 500, 800
+
+    if lines > hard:
+        hard_fails += 1
+        failures.append(f"LOC HARD FAIL [{cat} {lines} > {hard}]: {rel}")
+    elif lines > soft:
+        soft_warns += 1
+
+print(f"Checked {len(manifests)} manifest(s) & {len(all_src)} source files: {hard_fails} hard LOC fail(s), {soft_warns} soft warning(s), {len(failures)} total failure(s).")
+if failures:
+    for msg in failures:
+        print(f"  - {msg}", file=sys.stderr)
+    raise SystemExit(1)
+print("=== AEGISBOX STATIC & RED-LINE GATE PASSED (0 failures) ===")
+PYEOF

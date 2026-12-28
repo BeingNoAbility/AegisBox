@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a bug, crash, or device compatibility issue in AegisBox
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! For device/kernel issues, running the read-only probe `scripts/probe_device.sh` helps diagnose kernel capabilities quickly without modifying your phone.
+  - type: input
+    id: version
+    attributes:
+      label: AegisBox Version & Variant
+      placeholder: e.g. v1.0.0 (github-arm64-v8a)
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device, Android Version & Kernel
+      description: Include model, Android version, `uname -r`, `getconf PAGESIZE`, and Root manager (KernelSU / KernelSU-Next / SukiSU / Magisk)
+      placeholder: e.g. RedMagic 8S Pro / Android 15 / 5.15.167-android13-8 / 4096B / KernelSU
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Connect daemon
+        2. Start Ubuntu 24.04 host
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Logs / `probe_device.sh` Output (optional)
+      description: "Attach Diagnostics export, relevant logcat lines, or dmesg AVC denials ('avc: denied')"
+      render: text

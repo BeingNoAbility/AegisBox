@@ -4,6 +4,28 @@ plugins {
   alias(libs.plugins.kotlin.serialization)
 }
 
+val aegisVersionCode = providers.gradleProperty("aegisVersionCode")
+  .map(String::toInt)
+  .orElse(10000)
+  .get()
+val aegisVersionName = providers.gradleProperty("aegisVersionName")
+  .orElse("1.0.0")
+  .get()
+val aegisSplitApks = providers.gradleProperty("aegisSplitApks")
+  .map(String::toBoolean)
+  .orElse(false)
+  .get()
+
+val releaseKeystorePath = System.getenv("AEGIS_KEYSTORE_PATH")
+val releaseKeystorePassword = System.getenv("AEGIS_KEYSTORE_PASSWORD")
+val releaseKeyAlias = System.getenv("AEGIS_KEY_ALIAS")
+val releaseKeyPassword = System.getenv("AEGIS_KEY_PASSWORD")
+val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
+  file(releaseKeystorePath).isFile &&
+  !releaseKeystorePassword.isNullOrBlank() &&
+  !releaseKeyAlias.isNullOrBlank() &&
+  !releaseKeyPassword.isNullOrBlank()
+
 android {
   namespace = "io.github.beingnoability.aegisbox"
   compileSdk {
@@ -17,12 +39,14 @@ android {
     applicationId = "io.github.beingnoability.aegisbox"
     minSdk = 33
     targetSdk = 35
-    versionCode = 120
-    versionName = "1.2.0"
+    versionCode = aegisVersionCode
+    versionName = aegisVersionName
     manifestPlaceholders["appLabel"] = "AegisBox"
 
-    ndk {
-      abiFilters += listOf("arm64-v8a", "x86_64")
+    if (!aegisSplitApks) {
+      ndk {
+        abiFilters += listOf("arm64-v8a", "x86_64")
+      }
     }
     externalNativeBuild {
       cmake {
@@ -31,10 +55,35 @@ android {
     }
   }
 
+  if (aegisSplitApks) {
+    splits {
+      abi {
+        isEnable = true
+        reset()
+        include("arm64-v8a", "x86_64")
+        isUniversalApk = true
+      }
+    }
+  }
+
   externalNativeBuild {
     cmake {
       path = file("src/main/cpp/CMakeLists.txt")
       version = "3.31.6"
+    }
+  }
+
+  signingConfigs {
+    if (hasReleaseSigning) {
+      create("release") {
+        storeFile = file(releaseKeystorePath!!)
+        storePassword = releaseKeystorePassword
+        keyAlias = releaseKeyAlias
+        keyPassword = releaseKeyPassword
+        enableV1Signing = false
+        enableV2Signing = true
+        enableV3Signing = true
+      }
     }
   }
 
@@ -57,8 +106,12 @@ android {
       manifestPlaceholders["appLabel"] = "AegisBox Debug"
     }
     release {
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+      if (hasReleaseSigning) {
+        signingConfig = signingConfigs.getByName("release")
+      }
     }
   }
 
@@ -82,7 +135,8 @@ android {
 
   packaging {
     jniLibs {
-      // Required so libaegisd.so, libaegis_init.so, libaegis_sudo.so extract to read-only
+      // Required so libaegisd.so, libaegis_init.so, libaegis_sudo.so, libaegis_oci.so,
+      // libaegis_presenter.so, libaegis_virgl.so, and libaegis_xlorie.so extract to read-only
       // nativeLibraryDir and vanish 100% tracelessly on APK uninstall.
       useLegacyPackaging = true
     }

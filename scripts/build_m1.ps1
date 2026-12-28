@@ -15,12 +15,16 @@ $env:Path = "C:\Users\Agent\.cargo\bin;$env:Path"
 if (-not $env:ANDROID_NDK_HOME) {
     $env:ANDROID_NDK_HOME = "C:\Workspace\android-sdk\ndk\28.2.13676358"
 }
-# Portable NDK CC/AR overrides for C crates (e.g. zstd-sys) across developer workstations
+# Portable NDK CC/AR/Cargo linker overrides across developer workstations
 $ndkToolBin = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin"
 $env:CC_aarch64_linux_android = "$ndkToolBin\aarch64-linux-android33-clang.cmd"
 $env:AR_aarch64_linux_android = "$ndkToolBin\llvm-ar.exe"
 $env:CC_x86_64_linux_android  = "$ndkToolBin\x86_64-linux-android33-clang.cmd"
 $env:AR_x86_64_linux_android  = "$ndkToolBin\llvm-ar.exe"
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$ndkToolBin\aarch64-linux-android33-clang.cmd"
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_AR     = "$ndkToolBin\llvm-ar.exe"
+$env:CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER  = "$ndkToolBin\x86_64-linux-android33-clang.cmd"
+$env:CARGO_TARGET_X86_64_LINUX_ANDROID_AR      = "$ndkToolBin\llvm-ar.exe"
 
 Write-Host ">>> Building 16KB-aligned Rust binaries (arm64-v8a + x86_64)..." -ForegroundColor Cyan
 Set-Location (Join-Path $root 'runtime')

@@ -1,0 +1,267 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (SemVer, e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+      dry_run:
+        description: "Dry run (build & verify split APKs without publishing a GitHub Release)"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  NDK_VERSION: "28.2.13676358"
+  CMAKE_VERSION: "3.31.6"
+  COMPILE_SDK: "android-37.1"
+  BUILD_TOOLS: "37.0.0"
+
+jobs:
+  build-and-release:
+    name: Build, Verify & Publish AegisBox Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve & validate SemVer release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+            DRY_RUN="$INPUT_DRY_RUN"
+          else
+            TAG="$REF_NAME"
+            DRY_RUN="false"
+          fi
+          if [[ ! "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-([0-9A-Za-z.]+))?$ ]]; then
+            echo "ERROR: Tag '$TAG' does not match SemVer pattern vMAJOR.MINOR.PATCH[-prerelease]" >&2
+            exit 1
+          fi
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+          PATCH="${BASH_REMATCH[3]}"
+          PRERELEASE="${BASH_REMATCH[5]:-}"
+          VERSION_NAME="${TAG#v}"
+          VERSION_CODE=$(( 10#${MAJOR} * 10000 + 10#${MINOR} * 100 + 10#${PATCH} ))
+          IS_PRERELEASE="false"
+          if [[ -n "$PRERELEASE" ]]; then
+            IS_PRERELEASE="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${DRY_RUN}" >> "$GITHUB_OUTPUT"
+          echo ">>> Resolved release: tag=${TAG} versionName=${VERSION_NAME} versionCode=${VERSION_CODE} prerelease=${IS_PRERELEASE} dry_run=${DRY_RUN}"
+
+      - name: Install native build dependencies (meson, ninja, patch, pkg-config)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends meson ninja-build patch pkg-config python3
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components (API 37.1, NDK r28c, CMake 3.31.6)
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install \
+            "platforms;${COMPILE_SDK}" \
+            "build-tools;${BUILD_TOOLS}" \
+            "cmake;${CMAKE_VERSION}" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "CMAKE_BIN=${ANDROID_HOME}/cmake/${CMAKE_VERSION}/bin/cmake" >> "$GITHUB_ENV"
+          echo "NINJA_BIN=${ANDROID_HOME}/cmake/${CMAKE_VERSION}/bin/ninja" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain (arm64 + x86_64 Android targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runtime -> target
+
+      - name: Pre-release Rust & Static Red-Line / LOC Gate
+        run: |
+          (cd runtime && cargo test -p aegis-proto --locked)
+          bash scripts/ci/check_gate.sh
+
+      - name: Cache pinned upstream virglrenderer (libaegis_virgl.so)
+        uses: actions/cache@v4
+        with:
+          path: |
+            android/app/src/main/jniLibs/arm64-v8a/libaegis_virgl.so
+            android/app/src/main/jniLibs/x86_64/libaegis_virgl.so
+          key: virgl-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/ci/build_virgl.sh', 'scripts/cross_pkg_config.py') }}
+
+      - name: Cache pinned headless Xlorie (libaegis_xlorie.so)
+        uses: actions/cache@v4
+        with:
+          path: |
+            android/app/src/main/jniLibs/arm64-v8a/libaegis_xlorie.so
+            android/app/src/main/jniLibs/x86_64/libaegis_xlorie.so
+          key: xlorie-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/ci/build_xlorie.sh', 'android/app/src/main/cpp/aegis_xlorie_main.c') }}
+
+      - name: Build 16KB-aligned native runtime (arm64-v8a + x86_64)
+        run: bash scripts/ci/build_runtime.sh
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Android unit tests & Lint before packaging release
+        working-directory: android
+        run: ./gradlew :app:testGithubDebugUnitTest :app:lintGithubDebug --stacktrace
+
+      - name: Prepare release signing keystore
+        id: sign
+        env:
+          KEYSTORE_B64: ${{ secrets.AEGIS_KEYSTORE_BASE64 }}
+          KEYSTORE_PW: ${{ secrets.AEGIS_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.AEGIS_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.AEGIS_KEY_PASSWORD }}
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+        run: |
+          if [[ -n "$KEYSTORE_B64" && -n "$KEYSTORE_PW" && -n "$KEY_ALIAS" && -n "$KEY_PW" ]]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/aegisbox-release.jks"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
+            chmod 600 "$KEYSTORE_FILE"
+            echo "AEGIS_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo ">>> Release signing keystore decoded cleanly into RUNNER_TEMP."
+          else
+            if [[ "$DRY_RUN" != "true" ]]; then
+              echo "ERROR: Missing release signing secrets (AEGIS_KEYSTORE_BASE64 / AEGIS_KEYSTORE_PASSWORD / AEGIS_KEY_ALIAS / AEGIS_KEY_PASSWORD). Refusing to publish unsigned release!" >&2
+              exit 1
+            fi
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo ">>> Dry-run mode without signing secrets: building unsigned verification APKs."
+          fi
+
+      - name: Build GitHub flavor split Release APKs (arm64-v8a, x86_64, universal)
+        working-directory: android
+        env:
+          AEGIS_KEYSTORE_PASSWORD: ${{ secrets.AEGIS_KEYSTORE_PASSWORD }}
+          AEGIS_KEY_ALIAS: ${{ secrets.AEGIS_KEY_ALIAS }}
+          AEGIS_KEY_PASSWORD: ${{ secrets.AEGIS_KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:assembleGithubRelease \
+            -PaegisSplitApks=true \
+            -PaegisVersionName="${{ steps.meta.outputs.version_name }}" \
+            -PaegisVersionCode="${{ steps.meta.outputs.version_code }}" \
+            --stacktrace
+
+      - name: Stage, audit (16KB ELF, aapt2, Red Lines, apksigner) & checksum release APKs
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          SIGNED: ${{ steps.sign.outputs.signed }}
+        run: |
+          DIST_DIR="${RUNNER_TEMP}/aegis-dist"
+          rm -rf "$DIST_DIR"
+          mkdir -p "$DIST_DIR"
+          APK_DIR="android/app/build/outputs/apk/github/release"
+          AAPT2="${ANDROID_HOME}/build-tools/${BUILD_TOOLS}/aapt2"
+          APKSIGNER="${ANDROID_HOME}/build-tools/${BUILD_TOOLS}/apksigner"
+
+          for abi in arm64-v8a x86_64 universal; do
+            if [[ "$SIGNED" == "true" ]]; then
+              SRC="${APK_DIR}/app-github-${abi}-release.apk"
+              DST="${DIST_DIR}/AegisBox-${TAG}-github-${abi}.apk"
+            else
+              SRC="${APK_DIR}/app-github-${abi}-release-unsigned.apk"
+              DST="${DIST_DIR}/AegisBox-${TAG}-github-${abi}-unsigned.apk"
+            fi
+            [[ -f "$SRC" ]] || { echo "ERROR: Missing expected APK $SRC" >&2; ls -la "$APK_DIR"; exit 1; }
+            cp "$SRC" "$DST"
+
+            bash scripts/ci/verify_16kb_elf.sh "$DST"
+
+            BADGING="$("$AAPT2" dump badging "$DST")"
+            echo "$BADGING" | grep -q "name='io.github.beingnoability.aegisbox.github'" \
+              || { echo "ERROR: Wrong applicationId in $DST" >&2; exit 1; }
+            echo "$BADGING" | grep -q "versionName='${VERSION_NAME}'" \
+              || { echo "ERROR: Wrong versionName in $DST" >&2; exit 1; }
+
+            if [[ "$SIGNED" == "true" ]]; then
+              "$APKSIGNER" verify --verbose --print-certs "$DST"
+            fi
+          done
+
+          bash scripts/ci/check_gate.sh --with-merged-manifests
+
+          (
+            cd "$DIST_DIR"
+            sha256sum AegisBox-*.apk > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Wipe temporary signing keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/aegisbox-release.jks"
+
+      - name: Upload staged release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AegisBox-${{ steps.meta.outputs.tag }}-artifacts
+          path: ${{ runner.temp }}/aegis-dist/*
+          retention-days: 14
+
+      - name: Attest build provenance (SLSA)
+        if: steps.meta.outputs.dry_run != 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ runner.temp }}/aegis-dist/AegisBox-*.apk
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.dry_run != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "AegisBox ${{ steps.meta.outputs.tag }}"
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            ## AegisBox ${{ steps.meta.outputs.tag }}
+
+            **Package ID**: `io.github.beingnoability.aegisbox.github` (`versionName: ${{ steps.meta.outputs.version_name }}`, `versionCode: ${{ steps.meta.outputs.version_code }}`)
+
+            ### Which APK should I download?
+            - **`AegisBox-${{ steps.meta.outputs.tag }}-github-arm64-v8a.apk`** — Recommended for modern ARM64 Android phones and tablets.
+            - **`AegisBox-${{ steps.meta.outputs.tag }}-github-x86_64.apk`** — For x86_64 Android emulators and x86 devices.
+            - **`AegisBox-${{ steps.meta.outputs.tag }}-github-universal.apk`** — Universal APK bundling both ABIs.
+
+            ### Verification
+            - All native executables and shared libraries are verified **16 KB ELF page-size aligned** for Android 15/16+.
+            - Verify download integrity with `sha256sum -c SHA256SUMS.txt`.
+            - Grant root permission to `io.github.beingnoability.aegisbox.github` in KernelSU Manager (zero kernel modules or boot scripts required).
+          files: |
+            ${{ runner.temp }}/aegis-dist/AegisBox-*.apk
+            ${{ runner.temp }}/aegis-dist/SHA256SUMS.txt

@@ -1,20 +1,11 @@
-# AegisBox Cross-Compilation Configuration (Android NDK r28c + Static musl)
-# All targets enforce 16KB ELF page-size alignment for Android 15/16+ compatibility.
-
-[env]
-CC_aarch64_linux_android = "C:/Workspace/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android33-clang.cmd"
-AR_aarch64_linux_android = "C:/Workspace/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
-CC_x86_64_linux_android = "C:/Workspace/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/x86_64-linux-android33-clang.cmd"
-AR_x86_64_linux_android = "C:/Workspace/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
+# AegisBox Cross-Compilation Configuration (Android NDK r28c+, 16KB Page Size)
+# Platform-specific linkers (CC_*, AR_*, CARGO_TARGET_*_LINKER) are injected dynamically
+# from ANDROID_NDK_HOME by scripts/build_m1.ps1 (Windows) and scripts/ci/build_runtime.sh (Linux/macOS).
 
 [target.aarch64-linux-android]
-linker = "C:/Workspace/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android33-clang.cmd"
-ar = "C:/Workspace/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
 rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
 
 [target.x86_64-linux-android]
-linker = "C:/Workspace/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/x86_64-linux-android33-clang.cmd"
-ar = "C:/Workspace/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
 rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
 
 [target.aarch64-unknown-linux-musl]

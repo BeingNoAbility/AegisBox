@@ -24,3 +24,4 @@ Thumbs.db
 *.zst
 *.mp4
 *.png
+!docs/assets/**/*.png

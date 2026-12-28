@@ -364,7 +364,7 @@ class DaemonProtocolContractTest {
               },
               "backup_manifest": {
                 "format_version": 1,
-                "aegisbox_version": "1.2.0",
+                "aegisbox_version": "1.0.0",
                 "name": "ubuntu",
                 "distro": "Ubuntu 24.04.5 LTS",
                 "arch": "aarch64",
