@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -79,18 +79,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends meson ninja-build patch pkg-config python3
 
       - name: Setup JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android SDK components (API 37.1, NDK r28c, CMake 3.31.6)
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install \
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install \
             "platforms;${COMPILE_SDK}" \
             "build-tools;${BUILD_TOOLS}" \
             "cmake;${CMAKE_VERSION}" \
@@ -115,7 +113,7 @@ jobs:
           bash scripts/ci/check_gate.sh
 
       - name: Cache pinned upstream virglrenderer (libaegis_virgl.so)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             android/app/src/main/jniLibs/arm64-v8a/libaegis_virgl.so
@@ -123,7 +121,7 @@ jobs:
           key: virgl-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/ci/build_virgl.sh', 'scripts/cross_pkg_config.py') }}
 
       - name: Cache pinned headless Xlorie (libaegis_xlorie.so)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             android/app/src/main/jniLibs/arm64-v8a/libaegis_xlorie.so
@@ -134,7 +132,7 @@ jobs:
         run: bash scripts/ci/build_runtime.sh
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Run Android unit tests & Lint before packaging release
         working-directory: android
@@ -228,7 +226,7 @@ jobs:
         run: rm -f "${RUNNER_TEMP}/aegisbox-release.jks"
 
       - name: Upload staged release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: AegisBox-${{ steps.meta.outputs.tag }}-artifacts
           path: ${{ runner.temp }}/aegis-dist/*
@@ -236,13 +234,13 @@ jobs:
 
       - name: Attest build provenance (SLSA)
         if: steps.meta.outputs.dry_run != 'true'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: ${{ runner.temp }}/aegis-dist/AegisBox-*.apk
 
       - name: Publish GitHub Release
         if: steps.meta.outputs.dry_run != 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: "AegisBox ${{ steps.meta.outputs.tag }}"
