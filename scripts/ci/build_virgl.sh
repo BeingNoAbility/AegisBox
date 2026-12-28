@@ -127,7 +127,18 @@ if "dummy_surface" not in txt:
     )
     txt = re.sub(
         r"eglMakeCurrent\(egl->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,\r?\n\s*egl->egl_ctx\);",
-        'egl->dummy_surface = EGL_NO_SURFACE;\n   if (!eglMakeCurrent(egl->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl->egl_ctx)) {\n      static const EGLint pbuf_att[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };\n      egl->dummy_surface = eglCreatePbufferSurface(egl->egl_display, egl->egl_conf, pbuf_att);\n      if (egl->dummy_surface == EGL_NO_SURFACE ||\n          !eglMakeCurrent(egl->egl_display, egl->dummy_surface, egl->dummy_surface, egl->egl_ctx)) {\n         virgl_error("Failed to make Android EGL context current (surfaceless & 1x1 pbuffer)\\n");\n         goto fail;\n      }\n   }',
+        lambda _m: (
+            'egl->dummy_surface = EGL_NO_SURFACE;\n'
+            '   if (!eglMakeCurrent(egl->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl->egl_ctx)) {\n'
+            '      static const EGLint pbuf_att[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };\n'
+            '      egl->dummy_surface = eglCreatePbufferSurface(egl->egl_display, egl->egl_conf, pbuf_att);\n'
+            '      if (egl->dummy_surface == EGL_NO_SURFACE ||\n'
+            '          !eglMakeCurrent(egl->egl_display, egl->dummy_surface, egl->dummy_surface, egl->egl_ctx)) {\n'
+            '         virgl_error("Failed to make Android EGL context current (surfaceless & 1x1 pbuffer)\\n");\n'
+            '         goto fail;\n'
+            '      }\n'
+            '   }'
+        ),
         txt,
     )
     txt = txt.replace(
