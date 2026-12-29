@@ -70,12 +70,12 @@ CPP_DIR="$ROOT/android/app/src/main/cpp"
 
 "$NDK_BIN/aarch64-linux-android33-clang++" -O2 -std=c++20 -fPIE -pie \
   -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -static-libstdc++ \
-  "-I$CPP_DIR" "$CPP_DIR/aegis_presenter_main.cpp" "$CPP_DIR/presenter_x11.cpp" "$CPP_DIR/presenter_vulkan.cpp" \
+  "-I$CPP_DIR" "$CPP_DIR/aegis_presenter_main.cpp" "$CPP_DIR/presenter_x11.cpp" "$CPP_DIR/presenter_vulkan.cpp" "$CPP_DIR/presenter_clipboard.cpp" \
   -landroid -lvulkan -llog -o "$ARM_DIR/libaegis_presenter.so"
 
 "$NDK_BIN/x86_64-linux-android33-clang++" -O2 -std=c++20 -fPIE -pie \
   -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -static-libstdc++ \
-  "-I$CPP_DIR" "$CPP_DIR/aegis_presenter_main.cpp" "$CPP_DIR/presenter_x11.cpp" "$CPP_DIR/presenter_vulkan.cpp" \
+  "-I$CPP_DIR" "$CPP_DIR/aegis_presenter_main.cpp" "$CPP_DIR/presenter_x11.cpp" "$CPP_DIR/presenter_vulkan.cpp" "$CPP_DIR/presenter_clipboard.cpp" \
   -landroid -lvulkan -llog -o "$X64_DIR/libaegis_presenter.so"
 
 echo ">>> 4/5 Ensuring upstream virglrenderer (libaegis_virgl.so)..."
