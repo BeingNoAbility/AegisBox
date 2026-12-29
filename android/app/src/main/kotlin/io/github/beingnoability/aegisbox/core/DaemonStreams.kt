@@ -24,6 +24,7 @@ class DaemonStreams(
     private val ptySeq = AtomicInteger(1)
     private val execStreamSeq = AtomicInteger(1)
     private val backupSeq = AtomicInteger(1)
+    private val exchangeSeq = AtomicInteger(1)
 
     /**
      * Stream a stopped instance's sparse ext4 `rootfs.img` directly from `aegisd` into an Android SAF
@@ -143,6 +144,74 @@ class DaemonStreams(
             }
             pumpFuture.get(30, TimeUnit.SECONDS)
             return resp.backupManifest ?: throw IOException("import_backup missing backup_manifest")
+        } finally {
+            runCatching { activeClientRef.getAndSet(null)?.close() }
+            runCatching { srv.close() }
+            runCatching { File(sockPath).delete() }
+        }
+    }
+
+    /**
+     * Stream a single file from a running instance's `/home/aegis/Exchange/` directly into an
+     * Android SAF [OutputStream] over an App-owned `0600` `AF_UNIX` reverse-connect socket with
+     * mutual 64-byte token authentication and ZERO intermediate `/data` temp files.
+     */
+    fun exportExchangeFileToStream(
+        id: Int,
+        guestFilename: String,
+        output: OutputStream,
+        onProgress: (Long) -> Unit = {},
+    ): ExchangeExportResult {
+        val sockPath = vault.newExchangeExportSocketPath(exchangeSeq.getAndIncrement())
+        val token = vault.newSessionToken64()
+        val tokenBytes = token.toByteArray(Charsets.UTF_8)
+        val srv = UnixServerSocket(sockPath, 0b110_000_000 /* 0600 */)
+        val activeClientRef = AtomicReference<UnixClientSocket?>(null)
+        val pumpFuture = executor.submit<Long> {
+            val client = srv.accept(expectedPeerUid = 0)
+            activeClientRef.set(client)
+            try {
+                client.use { c ->
+                    val peerTok = ByteArray(64)
+                    c.readExact(peerTok)
+                    if (!TokenDeriver.constantTimeEquals(peerTok, tokenBytes)) {
+                        throw IOException("exchange export mutual token mismatch")
+                    }
+                    c.outputStream.write(tokenBytes)
+                    val buf = ByteArray(65536)
+                    var total = 0L
+                    var lastReport = 0L
+                    while (true) {
+                        val n = c.inputStream.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        total += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastReport >= 250L) {
+                            lastReport = now
+                            onProgress(total)
+                        }
+                    }
+                    output.flush()
+                    onProgress(total)
+                    total
+                }
+            } finally {
+                activeClientRef.set(null)
+            }
+        }
+        try {
+            val resp = transport.sendRpc(
+                DaemonWireBuilder.exportExchangeFile(id, guestFilename, sockPath, token)
+            )
+            if (resp.status != "ok") {
+                pumpFuture.cancel(true)
+                runCatching { activeClientRef.getAndSet(null)?.close() }
+                throw IOException(resp.message.ifBlank { "export_exchange_file failed" })
+            }
+            val streamed = pumpFuture.get(30, TimeUnit.SECONDS)
+            return resp.exchangeExport
+                ?: ExchangeExportResult(guestFilename = guestFilename, bytesExported = streamed)
         } finally {
             runCatching { activeClientRef.getAndSet(null)?.close() }
             runCatching { srv.close() }

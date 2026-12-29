@@ -1,0 +1,319 @@
+package io.github.beingnoability.aegisbox.ui
+
+import android.app.Application
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DaemonGateway
+import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
+import io.github.beingnoability.aegisbox.core.InstanceConfig
+import io.github.beingnoability.aegisbox.core.VaultStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Owns OverlayFS checkpoints, bidirectional `~/Exchange` SAF file transfer (including
+ * zero-temp-file reverse-streamed exports), `.abox` SAF backup/restore, and external GPU
+ * driver overlay import/removal for [InstancesController].
+ */
+internal class InstanceExchangeController(
+    private val app: Application,
+    private val scope: CoroutineScope,
+    private val stateFlow: MutableStateFlow<AegisUiState>,
+    private val daemon: DaemonGateway,
+    private val vault: VaultStore,
+    private val detachResourcesForInstance: (Int) -> Unit,
+    private val resolveHostName: (Int) -> String,
+    private val refreshConfigs: () -> Unit,
+    private val refreshDaemonState: () -> Unit,
+) {
+    fun createCheckpoint(cfg: InstanceConfig) {
+        scope.launch(Dispatchers.IO) {
+            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_checkpoint_creating, cfg.name)) }
+            try {
+                if (stateFlow.value.liveStatuses.containsKey(cfg.id)) {
+                    detachResourcesForInstance(cfg.id)
+                    daemon.stopInstance(cfg.id)
+                }
+                val deltaGb = DiskStorageStats.recommendedDeltaSizeGb(
+                    cfg.sizeGb,
+                    stateFlow.value.hostStorage.safeMaxLinuxGb,
+                )
+                val deltaFile = vault.allocateCheckpointDelta(cfg.id, deltaGb)
+                daemon.createCheckpoint(deltaFile.absolutePath, "ov_${cfg.id}")
+                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_checkpoint_created, cfg.name), busy = false) }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_checkpoint_failed, e.message.orEmpty()), busy = false) }
+            }
+        }
+    }
+
+    fun rollbackCheckpoint(cfg: InstanceConfig) {
+        scope.launch(Dispatchers.IO) {
+            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_checkpoint_rolling_back, cfg.name)) }
+            try {
+                if (stateFlow.value.liveStatuses.containsKey(cfg.id)) {
+                    detachResourcesForInstance(cfg.id)
+                    daemon.stopInstance(cfg.id)
+                }
+                vault.deleteCheckpointDelta(cfg.id)
+                stateFlow.update {
+                    it.withBanner(UiText.Res(R.string.msg_checkpoint_rolled_back, cfg.name), busy = false)
+                        .copy(commitNeedsBaseExpandIds = it.commitNeedsBaseExpandIds - cfg.id)
+                }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_checkpoint_rollback_failed, e.message.orEmpty()), busy = false) }
+            }
+        }
+    }
+
+    fun commitCheckpoint(cfg: InstanceConfig) {
+        scope.launch(Dispatchers.IO) {
+            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_checkpoint_committing)) }
+            try {
+                detachResourcesForInstance(cfg.id)
+                daemon.commitCheckpoint(cfg.id, cfg.imagePath, cfg.deltaImagePath)
+                vault.deleteCheckpointDelta(cfg.id)
+                stateFlow.update {
+                    it.withBanner(UiText.Res(R.string.msg_checkpoint_committed), busy = false)
+                        .copy(commitNeedsBaseExpandIds = it.commitNeedsBaseExpandIds - cfg.id)
+                }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                val raw = e.message.orEmpty()
+                val needsBaseExpand = raw.contains("insufficient free space", ignoreCase = true)
+                stateFlow.update {
+                    it.withBanner(UiText.Res(R.string.msg_checkpoint_commit_failed, raw), busy = false)
+                        .copy(
+                            commitNeedsBaseExpandIds = if (needsBaseExpand) {
+                                it.commitNeedsBaseExpandIds + cfg.id
+                            } else {
+                                it.commitNeedsBaseExpandIds
+                            }
+                        )
+                }
+            }
+        }
+    }
+
+    fun sendSafFileToExchange(instId: Int, uri: Uri) {
+        scope.launch(Dispatchers.IO) {
+            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_exchange_copying)) }
+            try {
+                val cr = app.contentResolver
+                val displayName = resolveSafDisplayName(uri, "shared_${System.currentTimeMillis()}.bin")
+                val inp = cr.openInputStream(uri) ?: throw IllegalStateException("Cannot open SAF URI")
+                val staged = vault.copySafTarballToCache(inp, "xchg_$displayName")
+                try {
+                    val msg = daemon.copyExchangeFile(instId, staged.absolutePath, displayName)
+                    stateFlow.update { it.withBanner(UiText.Res(R.string.msg_exchange_copied, msg), busy = false) }
+                } finally {
+                    staged.delete()
+                }
+            } catch (e: Exception) {
+                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_exchange_failed, e.message.orEmpty()), busy = false) }
+            }
+        }
+    }
+
+    fun listExchangeFiles(
+        id: Int,
+        onResult: ((Result<List<ExchangeFileEntry>>) -> Unit)? = null,
+    ) {
+        if (!daemon.isConnected) {
+            val err = IllegalStateException("Daemon not connected")
+            stateFlow.update {
+                it.copy(
+                    exchangeFilesLoadingInstanceId = if (it.exchangeFilesLoadingInstanceId == id) null else it.exchangeFilesLoadingInstanceId,
+                    exchangeFilesErrorByInstance = it.exchangeFilesErrorByInstance + (id to UiText.Res(R.string.msg_connect_first)),
+                )
+            }
+            onResult?.invoke(Result.failure(err))
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            stateFlow.update {
+                it.copy(
+                    exchangeFilesLoadingInstanceId = id,
+                    exchangeFilesErrorByInstance = it.exchangeFilesErrorByInstance - id,
+                )
+            }
+            val result = runCatching { daemon.listExchangeFiles(id) }
+            result.onSuccess { files ->
+                stateFlow.update { cur ->
+                    cur.copy(
+                        exchangeFilesLoadingInstanceId = if (cur.exchangeFilesLoadingInstanceId == id) null else cur.exchangeFilesLoadingInstanceId,
+                        exchangeFilesByInstance = cur.exchangeFilesByInstance + (id to files),
+                        exchangeFilesErrorByInstance = cur.exchangeFilesErrorByInstance - id,
+                    )
+                }
+            }.onFailure { e ->
+                val msg = UiText.Res(R.string.detail_export_exchange_list_failed, e.message.orEmpty())
+                stateFlow.update { cur ->
+                    cur.copy(
+                        exchangeFilesLoadingInstanceId = if (cur.exchangeFilesLoadingInstanceId == id) null else cur.exchangeFilesLoadingInstanceId,
+                        exchangeFilesErrorByInstance = cur.exchangeFilesErrorByInstance + (id to msg),
+                    )
+                }
+            }
+            if (onResult != null) {
+                withContext(Dispatchers.Main) { onResult(result) }
+            }
+        }
+    }
+
+    fun exportExchangeFileToUri(id: Int, guestFilename: String, uri: Uri) {
+        if (!daemon.isConnected) {
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
+            return
+        }
+        val hostName = resolveHostName(id)
+        scope.launch(Dispatchers.IO) {
+            stateFlow.update {
+                it.withBusy(UiText.Res(R.string.detail_export_exchange_exporting, guestFilename, DiskStorageStats.formatFileSize(0L)))
+            }
+            val cr = app.contentResolver
+            try {
+                val os = cr.openOutputStream(uri, "w")
+                    ?: throw IllegalStateException("Cannot open SAF output stream")
+                val res = os.use { out ->
+                    daemon.exportExchangeFileToStream(id, guestFilename, out) { bytes ->
+                        stateFlow.update {
+                            it.withBusy(
+                                UiText.Res(
+                                    R.string.detail_export_exchange_exporting,
+                                    guestFilename,
+                                    DiskStorageStats.formatFileSize(bytes),
+                                )
+                            )
+                        }
+                    }
+                }
+                val exportedName = res.guestFilename.ifBlank { guestFilename }
+                stateFlow.update {
+                    it.withBanner(
+                        UiText.Res(
+                            R.string.detail_export_exchange_success,
+                            exportedName,
+                            hostName,
+                            DiskStorageStats.formatFileSize(res.bytesExported),
+                        ),
+                        busy = false,
+                    )
+                }
+            } catch (e: Exception) {
+                runCatching { DocumentsContract.deleteDocument(cr, uri) }
+                stateFlow.update {
+                    it.withBanner(UiText.Res(R.string.detail_export_exchange_failed, e.message.orEmpty()), busy = false)
+                }
+            }
+        }
+    }
+
+    fun exportBackupViaSaf(cfg: InstanceConfig, safUri: Uri) {
+        if (!daemon.isConnected) {
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
+            return
+        }
+        if (cfg.hasCheckpoint) {
+            runCatching { DocumentsContract.deleteDocument(app.contentResolver, safUri) }
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_backup_need_commit, cfg.name), busy = false) }
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_backup_preparing, cfg.name)) }
+            val cr = app.contentResolver
+            try {
+                if (stateFlow.value.liveStatuses.containsKey(cfg.id)) {
+                    detachResourcesForInstance(cfg.id)
+                    daemon.stopInstance(cfg.id)
+                }
+                val os = cr.openOutputStream(safUri, "w") ?: throw IllegalStateException("Cannot open SAF output stream")
+                val manifest = os.use { out ->
+                    daemon.exportBackupToStream(cfg, out) { bytes ->
+                        val mb = bytes / (1024.0 * 1024.0)
+                        stateFlow.update { it.withBusy(UiText.Res(R.string.msg_backup_exporting, cfg.name, mb)) }
+                    }
+                }
+                val sha = manifest.rootfsSha256.take(12)
+                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_backup_exported, cfg.name, sha), busy = false) }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                runCatching { DocumentsContract.deleteDocument(cr, safUri) }
+                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_backup_export_failed, e.message.orEmpty()), busy = false) }
+            }
+        }
+    }
+
+    fun importBackupViaSaf(safUri: Uri) {
+        if (!daemon.isConnected) {
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_backup_opening)) }
+            val (slotId, imgFile) = vault.prepareRestoreSlot()
+            try {
+                val inp = app.contentResolver.openInputStream(safUri)
+                    ?: throw IllegalStateException("Cannot open selected .abox SAF URI")
+                val manifest = inp.use { stream ->
+                    daemon.importBackupFromStream(imgFile.absolutePath, stream) { bytes ->
+                        val mb = bytes / (1024.0 * 1024.0)
+                        stateFlow.update { it.withBusy(UiText.Res(R.string.msg_backup_restoring, mb)) }
+                    }
+                }
+                val cfg = vault.commitRestoredSlot(slotId, manifest)
+                stateFlow.update {
+                    it.withBanner(UiText.Res(R.string.msg_backup_restored, cfg.name, cfg.distro), busy = false)
+                }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                vault.discardRestoreSlot(slotId)
+                refreshConfigs()
+                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_backup_restore_failed, e.message.orEmpty()), busy = false) }
+            }
+        }
+    }
+
+    fun importDriverOverlayViaSaf(uri: Uri) {
+        scope.launch(Dispatchers.IO) {
+            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_driver_importing)) }
+            try {
+                val displayName = resolveSafDisplayName(uri, "turnip_driver_${System.currentTimeMillis()}.so")
+                val inp = app.contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Cannot open driver SAF URI")
+                val profile = vault.importDriverProfile(displayName, inp)
+                refreshConfigs()
+                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_driver_imported, profile), busy = false) }
+            } catch (e: Exception) {
+                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_driver_import_failed, e.message.orEmpty()), busy = false) }
+            }
+        }
+    }
+
+    fun deleteDriverProfile(profile: String) {
+        vault.deleteDriverProfile(profile)
+        refreshConfigs()
+        stateFlow.update { it.withBanner(UiText.Res(R.string.msg_driver_removed, profile)) }
+    }
+
+    private fun resolveSafDisplayName(uri: Uri, fallback: String): String {
+        var displayName = fallback
+        app.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && c.moveToFirst()) {
+                val n = c.getString(idx)
+                if (!n.isNullOrBlank()) displayName = n
+            }
+        }
+        return displayName
+    }
+}

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -35,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -97,6 +99,7 @@ internal fun CreateLinuxHostSheet(
                         selected = mode == idx,
                         onClick = { mode = idx },
                         shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
+                        icon = {},
                     ) {
                         Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -157,6 +160,7 @@ internal fun CreateLinuxHostSheet(
                         onValueChange = { customName = it },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                         shape = RoundedCornerShape(AegisRadius.control),
                         label = { Text(stringResource(R.string.linux_instance_name)) },
                         colors = aegisTextFieldColors(),
@@ -199,6 +203,7 @@ internal fun CreateLinuxHostSheet(
                         onValueChange = { tarName = it },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                         shape = RoundedCornerShape(AegisRadius.control),
                         label = { Text(stringResource(R.string.linux_instance_name)) },
                         colors = aegisTextFieldColors(),

@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.BuildConfig
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.AppLanguageMode
 import io.github.beingnoability.aegisbox.ui.AegisUiState
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
 import io.github.beingnoability.aegisbox.ui.components.GroupedSettingsCard
@@ -65,6 +66,7 @@ import io.github.beingnoability.aegisbox.ui.theme.tabular
 fun SettingsTab(
     state: AegisUiState,
     onSetThemeMode: (AegisThemeMode) -> Unit = {},
+    onSetAppLanguage: (AppLanguageMode) -> Unit = {},
     onSetVpnProxyMode: (String) -> Unit,
     onSetScreenOffFreezeDelay: (Int) -> Unit,
     onToggleBootAutoStart: () -> Unit,
@@ -127,7 +129,7 @@ fun SettingsTab(
             .padding(horizontal = AegisSpacing.lg, vertical = AegisSpacing.md),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // 1. Appearance (Follow System / Light / Dark)
+        // 1. Appearance (Theme + Language)
         GroupedSettingsCard(title = stringResource(R.string.settings_appearance_title)) {
             val themes = listOf(
                 Triple(AegisThemeMode.SYSTEM, stringResource(R.string.settings_theme_system), "settings_theme_system"),
@@ -150,6 +152,35 @@ fun SettingsTab(
                         icon = {},
                     ) {
                         Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+            SettingsHairlineDivider()
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(stringResource(R.string.settings_language_label), style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
+                val langs = listOf(
+                    Triple(AppLanguageMode.SYSTEM, stringResource(R.string.settings_language_system), "settings_lang_system"),
+                    Triple(AppLanguageMode.ENGLISH, stringResource(R.string.settings_language_en), "settings_lang_en"),
+                    Triple(AppLanguageMode.SIMPLIFIED_CHINESE, stringResource(R.string.settings_language_zh), "settings_lang_zh"),
+                )
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    langs.forEachIndexed { idx, (mode, label, tag) ->
+                        SegmentedButton(
+                            modifier = Modifier.testTag(tag),
+                            selected = state.appLanguageMode == mode,
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSetAppLanguage(mode)
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(idx, langs.size),
+                            colors = segColors,
+                            icon = {},
+                        ) {
+                            Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }
@@ -309,7 +340,7 @@ fun SettingsTab(
             SettingsHairlineDivider()
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {

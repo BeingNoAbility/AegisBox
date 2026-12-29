@@ -164,6 +164,16 @@ fun DiskCapacitySelector(
                 shape = RoundedCornerShape(AegisRadius.control),
                 label = { Text(stringResource(R.string.disk_custom_range_hint, minGb, effectiveMax), fontSize = 12.sp) },
                 suffix = { Text("GB", style = MaterialTheme.typography.labelMedium.tabular()) },
+                supportingText = if (!customValid) {
+                    {
+                        Text(
+                            text = stringResource(R.string.disk_capacity_range_error, minGb, effectiveMax),
+                            modifier = Modifier.testTag("${testTagPrefix}_custom_error"),
+                            color = cs.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                } else null,
                 colors = aegisTextFieldColors(),
             )
         }
@@ -338,6 +348,16 @@ fun ResizeDiskDialog(
                             shape = RoundedCornerShape(AegisRadius.control),
                             label = { Text(stringResource(R.string.disk_custom_range_hint, minNewGb, safeMaxGb), fontSize = 12.sp) },
                             suffix = { Text("GB", style = MaterialTheme.typography.labelMedium.tabular()) },
+                            supportingText = if (!valid) {
+                                {
+                                    Text(
+                                        text = stringResource(R.string.disk_capacity_range_error, minNewGb, safeMaxGb),
+                                        modifier = Modifier.testTag("${testTagPrefix}_custom_error"),
+                                        color = cs.error,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                            } else null,
                             colors = aegisTextFieldColors(),
                         )
                     }

@@ -44,8 +44,20 @@ struct FstrimRange {
     minlen: u64,
 }
 
-/// Format an ALREADY App-created sparse file as `ext4 -b 4096 -i 32768` without replacing its inode
-/// (preserves App UID/GID & `app_data_file` MCS SELinux context).
+/// Compute capacity-adaptive bytes-per-inode (`mke2fs -i`) so small sparse ext4 images (e.g. 3 GiB)
+/// get 4x inode headroom for `apt`/`npm`/`cargo` while keeping unused inode tables sparse holes!
+pub(crate) fn inode_ratio_for_size_mb(size_mb: u64) -> u32 {
+    if size_mb <= 8192 {
+        8192
+    } else if size_mb <= 65536 {
+        16384
+    } else {
+        32768
+    }
+}
+
+/// Format an ALREADY App-created sparse file as `ext4 -b 4096` with capacity-adaptive `-i` without
+/// replacing its inode (preserves App UID/GID & `app_data_file` MCS SELinux context).
 /// Prefers `-E assume_storage_prezeroed=1` (`e2fsprogs` 1.47+, zero sparse inflation & zero
 /// `ext4lazyinit` wakeup) and automatically falls back to `-E lazy_itable_init=1,lazy_journal_init=1`
 /// on older Android 13 `e2fsprogs` (paired with `noinit_itable` at mount time).
@@ -54,12 +66,15 @@ pub fn format_ext4_image_with_opts(
     label: &str,
     reserved_blocks_pct: u8,
 ) -> Result<(), String> {
-    if !Path::new(image_path).exists() {
-        return Err(format!(
-            "image does not exist (must be created by App first): {image_path}"
-        ));
-    }
+    let meta = fs::metadata(image_path).map_err(|e| {
+        format!(
+            "image does not exist (must be created by App first): {image_path} ({e})"
+        )
+    })?;
     check_host_data_reserve()?;
+
+    let size_mb = meta.len().div_ceil(1024 * 1024);
+    let inode_ratio_arg = inode_ratio_for_size_mb(size_mb).to_string();
 
     let mke2fs = if Path::new("/system/bin/mke2fs").exists() {
         "/system/bin/mke2fs"
@@ -87,7 +102,7 @@ pub fn format_ext4_image_with_opts(
                 "-b",
                 "4096",
                 "-i",
-                "32768",
+                &inode_ratio_arg,
                 "-m",
                 &reserved_arg,
                 "-F",
@@ -129,7 +144,7 @@ pub fn format_ext4_image_with_opts(
     ))
 }
 
-/// Format an App-created Linux rootfs sparse file (`-m 1`, `-i 32768`, `-b 4096`).
+/// Format an App-created Linux rootfs sparse file (`-m 1`, adaptive `-i`, `-b 4096`).
 pub fn format_ext4_image(image_path: &str, label: &str) -> Result<(), String> {
     format_ext4_image_with_opts(image_path, label, 1)
 }

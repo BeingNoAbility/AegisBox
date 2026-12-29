@@ -25,6 +25,7 @@ interface VaultStore {
     fun newPtySocketPath(seq: Int): String
     fun newExecStreamSocketPath(seq: Int): String
     fun newBackupSocketPath(seq: Int): String
+    fun newExchangeExportSocketPath(seq: Int): String
     fun displaySocketPath(id: Int): String
     fun audioSocketPath(id: Int): String
     fun deltaImageFile(id: Int): File

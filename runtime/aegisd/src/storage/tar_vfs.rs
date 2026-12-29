@@ -10,6 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::RawFd;
 use std::path::{Component, Path, PathBuf};
 
+use super::ca_certs::{collect_host_ca_bundle, seed_guest_ca_bundle};
 use super::loop_ext4::{attach_loop_autoclear, mount_ext4_loop, SelinuxRestoreGuard};
 use super::overlay::{apply_owner_mode, apply_timestamps, path_to_cstring, remove_existing_target};
 use super::{check_host_data_reserve, check_host_data_reserve_fd};
@@ -532,6 +533,7 @@ fn extract_child_in_private_ns(
     }
 
     let host_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    let host_ca_bundle = collect_host_ca_bundle();
 
     // HARD KERNEL BOUNDARY: pivot_root into ext4 image & detach host root BEFORE unpacking a single byte!
     let put_old = format!("{mnt}/.put_old");
@@ -579,7 +581,7 @@ fn extract_child_in_private_ns(
     }
     unpack_res?;
 
-    provision_extracted_rootfs(uid, user, host_page_size)?;
+    provision_extracted_rootfs(uid, user, host_page_size, &host_ca_bundle)?;
 
     unsafe {
         libc::sync();
@@ -594,7 +596,12 @@ fn extract_child_in_private_ns(
     Ok(())
 }
 
-fn provision_extracted_rootfs(uid: u32, user: &str, host_page_size: u64) -> Result<(), String> {
+fn provision_extracted_rootfs(
+    uid: u32,
+    user: &str,
+    host_page_size: u64,
+    host_ca_bundle: &[u8],
+) -> Result<(), String> {
     for rel in [
         "/dev",
         "/proc",
@@ -682,7 +689,7 @@ fn provision_extracted_rootfs(uid: u32, user: &str, host_page_size: u64) -> Resu
     {
         let _ = write_file_no_symlink(
             Path::new("/etc/apt/apt.conf.d/99aegisbox"),
-            b"APT::Sandbox::User \"root\";\n",
+            b"APT::Sandbox::User \"root\";\nAcquire::http::Pipeline-Depth \"0\";\nAcquire::Retries \"3\";\n",
         );
         // Prevent dpkg postinst scripts from attempting to start systemd/init services in container
         let policy_rc = Path::new("/usr/sbin/policy-rc.d");
@@ -826,6 +833,7 @@ fn provision_extracted_rootfs(uid: u32, user: &str, host_page_size: u64) -> Resu
     let profile_16k = format!(
         "# AegisBox host environment profile (page_size={host_page_size})\n\
          export AEGIS_PAGE_SIZE={host_page_size}\n\
+         export PATH=\"$PATH:/run/aegis/bin\"\n\
          # For OpenCL GPU compute on Adreno Turnip, install distro `mesa-opencl-icd` and run with:\n\
          #   export RUSTICL_ENABLE=zink\n\
          # (Gallium freedreno does not support Android KGSL; Zink routes OpenCL cleanly over Turnip Vulkan.)\n"
@@ -834,6 +842,8 @@ fn provision_extracted_rootfs(uid: u32, user: &str, host_page_size: u64) -> Resu
         Path::new("/etc/profile.d/aegis-host.sh"),
         profile_16k.as_bytes(),
     );
+
+    seed_guest_ca_bundle(host_ca_bundle);
 
     let sudo_link = Path::new("/usr/local/bin/sudo");
     let _ = fs::remove_file(sudo_link);

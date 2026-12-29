@@ -129,6 +129,26 @@ fn send_sudo_resp(stream: &mut UnixStream, resp: &SudoProxyResponse) {
     if let Ok(mut s) = serde_json::to_string(resp) {
         s.push('\n');
         let _ = stream.write_all(s.as_bytes());
+        let _ = stream.flush();
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+}
+
+fn drain_unread_client_bytes(stream: &UnixStream) {
+    let fd = stream.as_raw_fd();
+    let mut junk = [0u8; 2048];
+    for _ in 0..32 {
+        let n = unsafe {
+            libc::recv(
+                fd,
+                junk.as_mut_ptr() as *mut libc::c_void,
+                junk.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n <= 0 {
+            break;
+        }
     }
 }
 
@@ -181,6 +201,14 @@ fn handle_sudo_client(
     }
 
     if sudo_policy == SudoPolicy::Disabled {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        if let Ok(fds) = recv_3_fds(stream.as_raw_fd()) {
+            for fd in fds {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
         send_sudo_resp(
             &mut stream,
             &SudoProxyResponse {
@@ -189,6 +217,7 @@ fn handle_sudo_client(
                 error: Some("sudo elevation disabled by instance policy".into()),
             },
         );
+        drain_unread_client_bytes(&stream);
         return;
     }
 
@@ -302,7 +331,8 @@ fn handle_sudo_client(
                     ok: false,
                     exit_code: 1,
                     error: Some(
-                        "sudo elevation denied: invalid or missing authorization token".into(),
+                        "sudo elevation denied: invalid or missing authorization token (usage: AEGIS_SUDO_TOKEN=<token> sudo <cmd>)"
+                            .into(),
                     ),
                 },
             );

@@ -1,6 +1,15 @@
 use aegis_proto::{GpuMode, OciRunSpec, PowerProfile, StartInstanceParams, SudoPolicy};
+use std::ffi::CString;
 use std::fs;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixStream;
 
+use super::exchange::{
+    list_exchange_dir_fd, stream_exchange_file_from_dir_fd, validate_confined_export_sock_path,
+    validate_exchange_guest_filename,
+};
 use super::exec::prepare_exec;
 use super::teardown::StartRollbackGuard;
 use super::{sanitize_oci_env, zeroize_start_params};
@@ -153,6 +162,8 @@ fn zeroize_start_params_clears_all_secret_fields() {
         net_relay_token: Some("relay_secret".into()),
         enable_oci_ctl: false,
         oci_ctl_token: Some("ctl_secret".into()),
+        timezone: Some("Asia/Shanghai".into()),
+        tz_posix: Some("UTC-8".into()),
     };
     zeroize_start_params(&mut params);
     assert!(params.audio_token.as_deref().unwrap().is_empty());
@@ -161,4 +172,119 @@ fn zeroize_start_params_clears_all_secret_fields() {
     assert!(params.net_relay_token.as_deref().unwrap().is_empty());
     assert!(params.oci_ctl_token.as_deref().unwrap().is_empty());
     assert!(params.oci.unwrap().env.is_empty());
+}
+
+#[test]
+fn exchange_filename_and_sock_path_validation_rejects_traversal() {
+    assert!(validate_exchange_guest_filename("report.pdf").is_ok());
+    assert!(validate_exchange_guest_filename("中文 笔记_2026.txt").is_ok());
+    assert!(validate_exchange_guest_filename(&"a".repeat(255)).is_ok());
+
+    for bad in [
+        "",
+        ".",
+        "..",
+        "a/b.txt",
+        "/etc/passwd",
+        "../secret",
+        "bad\0name",
+        &"x".repeat(256),
+    ] {
+        assert!(
+            validate_exchange_guest_filename(bad).is_err(),
+            "guest_filename '{bad}' must be rejected"
+        );
+    }
+
+    let base = std::env::temp_dir().join(format!("aegis_ex_sock_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let run_dir = base.join("cache/run");
+    let outside = base.join("outside");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, run_dir.join("escape_link")).unwrap();
+
+    let app_dir = base.to_string_lossy().to_string();
+    let ok_sock = format!("{app_dir}/cache/run/export_1.sock");
+    assert!(validate_confined_export_sock_path(&app_dir, &ok_sock).is_ok());
+
+    for bad_sock in [
+        format!("{app_dir}/cache/run/../export_1.sock"),
+        format!("{app_dir}/cache/run/escape_link/export_1.sock"),
+        format!("{app_dir}/files/export_1.sock"),
+        "/tmp/export_1.sock".to_string(),
+        format!("{app_dir}/cache/run/bad\0.sock"),
+    ] {
+        assert!(
+            validate_confined_export_sock_path(&app_dir, &bad_sock).is_err(),
+            "export_sock_path '{bad_sock}' must be rejected"
+        );
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn exchange_list_and_stream_reject_symlinks_dirs_hidden_and_enforce_cap() {
+    let dir = std::env::temp_dir().join(format!("aegis_ex_list_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("subdir")).unwrap();
+
+    // Hidden dotfile, symlink to regular file, broken symlink, and subdir must ALL be excluded!
+    fs::write(dir.join(".hidden"), b"secret").unwrap();
+    fs::write(dir.join("alpha.txt"), b"hello-alpha").unwrap();
+    let payload: Vec<u8> = (0..(140 * 1024)).map(|i| (i % 251) as u8).collect();
+    fs::write(dir.join("big.bin"), &payload).unwrap();
+    std::os::unix::fs::symlink(dir.join("alpha.txt"), dir.join("sym_ok.txt")).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", dir.join("sym_etc")).unwrap();
+
+    let dir_c = CString::new(dir.as_os_str().as_bytes()).unwrap();
+    let dir_fd = unsafe {
+        libc::open(
+            dir_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    assert!(dir_fd >= 0);
+
+    let listed = list_exchange_dir_fd(dir_fd).unwrap();
+    let names: Vec<&str> = listed.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"alpha.txt"));
+    assert!(names.contains(&"big.bin"));
+    assert!(!names.contains(&".hidden"));
+    assert!(!names.contains(&"subdir"));
+    assert!(!names.contains(&"sym_ok.txt"));
+    assert!(!names.contains(&"sym_etc"));
+
+    // Export streaming MUST reject symlinks (O_NOFOLLOW) and directories (S_ISREG)
+    let (mut rx, tx) = UnixStream::pair().unwrap();
+    let sym_c = CString::new("sym_etc").unwrap();
+    assert!(stream_exchange_file_from_dir_fd(dir_fd, &sym_c, tx.as_raw_fd()).is_err());
+    let sub_c = CString::new("subdir").unwrap();
+    assert!(stream_exchange_file_from_dir_fd(dir_fd, &sub_c, tx.as_raw_fd()).is_err());
+
+    // Multi-chunk (>64 KiB) regular file streams byte-identically
+    let big_c = CString::new("big.bin").unwrap();
+    let reader_t = std::thread::spawn(move || {
+        let mut got = Vec::new();
+        rx.read_to_end(&mut got).unwrap();
+        got
+    });
+    let sent = stream_exchange_file_from_dir_fd(dir_fd, &big_c, tx.as_raw_fd()).unwrap();
+    drop(tx);
+    let received = reader_t.join().unwrap();
+    assert_eq!(sent, payload.len() as u64);
+    assert_eq!(received, payload);
+
+    // Cap enforcement (>256 files -> returns exact 256)
+    for i in 0..270u32 {
+        fs::write(dir.join(format!("f_{i:03}.txt")), b"x").unwrap();
+    }
+    let capped = list_exchange_dir_fd(dir_fd).unwrap();
+    assert_eq!(capped.len(), 256);
+
+    unsafe {
+        libc::close(dir_fd);
+    }
+    let _ = fs::remove_dir_all(&dir);
 }

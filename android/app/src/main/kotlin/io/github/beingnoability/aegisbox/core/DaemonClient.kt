@@ -167,7 +167,10 @@ class DaemonClient(
         resolvedEnv: List<String>,
         netRelaySockPath: String?,
         netRelayToken: String?,
+        timezone: String?,
+        tzPosix: String?,
     ) {
+        val (defaultTz, defaultPosix) = HostTimezoneHelper.currentTimezonePair()
         val payload = DaemonWireBuilder.startOciContainer(
             cfg = cfg,
             dnsPort = dnsPort,
@@ -177,6 +180,8 @@ class DaemonClient(
             proxyUrl = proxyUrl,
             netRelaySockPath = netRelaySockPath,
             netRelayToken = netRelayToken,
+            timezone = timezone ?: defaultTz,
+            tzPosix = tzPosix ?: defaultPosix,
         )
         requireOk(transport.sendRpc(payload), "start_instance (OCI) failed")
     }
@@ -189,7 +194,10 @@ class DaemonClient(
         sudoToken: String?,
         proxyUrl: String?,
         ociCtlToken: String?,
+        timezone: String?,
+        tzPosix: String?,
     ) {
+        val (defaultTz, defaultPosix) = HostTimezoneHelper.currentTimezonePair()
         val payload = DaemonWireBuilder.startInstance(
             cfg = cfg,
             dnsPort = dnsPort,
@@ -199,6 +207,8 @@ class DaemonClient(
             sudoToken = sudoToken,
             proxyUrl = proxyUrl,
             ociCtlToken = ociCtlToken,
+            timezone = timezone ?: defaultTz,
+            tzPosix = tzPosix ?: defaultPosix,
         )
         requireOk(transport.sendRpc(payload), "start_instance failed")
     }
@@ -250,6 +260,21 @@ class DaemonClient(
         )
         return resp.message.ifBlank { "copied" }
     }
+
+    override fun listExchangeFiles(id: Int): List<ExchangeFileEntry> {
+        val resp = requireOk(
+            transport.sendRpc(DaemonWireBuilder.listExchangeFiles(id)),
+            "list_exchange_files failed",
+        )
+        return resp.exchangeFiles.orEmpty()
+    }
+
+    override fun exportExchangeFileToStream(
+        id: Int,
+        guestFilename: String,
+        out: OutputStream,
+        onProgress: (Long) -> Unit,
+    ): ExchangeExportResult = streams.exportExchangeFileToStream(id, guestFilename, out, onProgress)
 
     override fun launchPresenter(
         id: Int,

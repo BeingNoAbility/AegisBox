@@ -9,6 +9,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import io.github.beingnoability.aegisbox.core.InstanceConfig
+import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciImageRecord
 import io.github.beingnoability.aegisbox.core.OciPodRecord
@@ -418,5 +419,39 @@ class AegisSafetyConfirmationsUiTest {
         rule.onNodeWithTag("create_volume_name_input").performTextReplacement("pg_data-1.vol")
         rule.onNodeWithTag("create_volume_confirm_btn").assertIsEnabled().performClick()
         assertEquals("pg_data-1.vol", createdName)
+    }
+
+    @Test
+    fun frozenLinuxInstanceDisablesExchangeExportAndHidesCardMenuExchangeItems() {
+        val frozenLive = LiveInstanceStatus(
+            id = 1,
+            name = "ubuntu-dev",
+            state = "Frozen",
+            laneAUid = 60001,
+            securityTier = "L3LandlockV6",
+            leaderPid = 1001,
+            taskCount = 2,
+            memoryBytes = 32L * 1024 * 1024,
+        )
+        rule.setContent {
+            AegisBoxTheme {
+                LinuxInstanceCard(
+                    cfg = sampleLinux(),
+                    live = frozenLive,
+                    daemonConnected = true,
+                    busy = false,
+                    onStart = {},
+                    onStop = {},
+                    onDesktop = {},
+                    onTerminal = {},
+                    onOpenDetails = {},
+                    onSendFile = {},
+                    onToggleFreeze = {},
+                    onDelete = {},
+                )
+            }
+        }
+        rule.onNodeWithTag("linux_card_more_1").performClick()
+        rule.onNodeWithTag("linux_card_export_file_1").assertDoesNotExist()
     }
 }

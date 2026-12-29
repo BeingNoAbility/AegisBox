@@ -9,10 +9,14 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.rememberScrollState
@@ -36,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -44,7 +49,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -54,6 +58,8 @@ import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciImageRecord
 import io.github.beingnoability.aegisbox.core.OciVolumeConfig
+import io.github.beingnoability.aegisbox.ui.UiText
+import io.github.beingnoability.aegisbox.ui.asString
 import io.github.beingnoability.aegisbox.ui.components.AegisCard
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
 import io.github.beingnoability.aegisbox.ui.components.DiskCapacitySelector
@@ -134,7 +140,23 @@ fun OciContainerFormScreen(
     var cmdEdited by remember { mutableStateOf(false) }
     var keepCustomCmdOnRecreate by remember { mutableStateOf(false) }
     var pendingRecreateImage by remember { mutableStateOf<OciImageRecord?>(null) }
-    var validationError by remember { mutableStateOf<String?>(null) }
+    var validationError by remember { mutableStateOf<UiText?>(null) }
+
+    LaunchedEffect(
+        name,
+        networkMode,
+        portRows,
+        volMounts,
+        envRows,
+        newEnvKey,
+        newEnvVal,
+        workingDir,
+        userStr,
+        entrypointStr,
+        cmdStr,
+    ) {
+        validationError = null
+    }
 
     val hasLanPort = networkMode == "isolated_net_ns" && portRows.any { it.bindLan }
     val lanGateSatisfied = !hasLanPort || lanRiskAcknowledged
@@ -145,32 +167,40 @@ fun OciContainerFormScreen(
     )
 
     fun buildValidated(): OciContainerFormResult? =
-        validateOciContainerForm(
-            existing = existing,
-            secretsLoadError = secretsLoadError,
-            initialName = initialName,
-            name = name,
-            networkMode = networkMode,
-            portRows = portRows,
-            volMounts = volMounts,
-            envRows = envRows,
-            newEnvKey = newEnvKey,
-            newEnvVal = newEnvVal,
-            newEnvSecret = newEnvSecret,
-            workingDir = workingDir,
-            userStr = userStr,
-            entrypointStr = entrypointStr,
-            entrypointEdited = entrypointEdited,
-            cmdStr = cmdStr,
-            cmdEdited = cmdEdited,
-            memoryLimitMb = memoryLimitMb,
-            powerProfile = powerProfile,
-            restartPolicy = restartPolicy,
-            sizeGb = sizeGb,
-        ).fold(
-            onSuccess = { validationError = null; it },
-            onFailure = { validationError = it.message; null },
-        )
+        when (
+            val res = validateOciContainerForm(
+                existing = existing,
+                secretsLoadError = secretsLoadError,
+                initialName = initialName,
+                name = name,
+                networkMode = networkMode,
+                portRows = portRows,
+                volMounts = volMounts,
+                envRows = envRows,
+                newEnvKey = newEnvKey,
+                newEnvVal = newEnvVal,
+                newEnvSecret = newEnvSecret,
+                workingDir = workingDir,
+                userStr = userStr,
+                entrypointStr = entrypointStr,
+                entrypointEdited = entrypointEdited,
+                cmdStr = cmdStr,
+                cmdEdited = cmdEdited,
+                memoryLimitMb = memoryLimitMb,
+                powerProfile = powerProfile,
+                restartPolicy = restartPolicy,
+                sizeGb = sizeGb,
+            )
+        ) {
+            is OciFormValidationResult.Valid -> {
+                validationError = null
+                res.value
+            }
+            is OciFormValidationResult.Invalid -> {
+                validationError = res.error
+                null
+            }
+        }
 
     pendingRecreateImage?.let { targetImg ->
         if (existing != null) {
@@ -188,7 +218,7 @@ fun OciContainerFormScreen(
 
     Scaffold(
         containerColor = cs.background,
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime),
         topBar = {
             TopAppBar(
                 title = {
@@ -206,34 +236,54 @@ fun OciContainerFormScreen(
             )
         },
         bottomBar = {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(cs.surfaceContainerLow)
-                    .padding(horizontal = AegisSpacing.lg, vertical = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    .navigationBarsPadding(),
             ) {
-                if (existing == null) {
-                    Button(
-                        modifier = Modifier.fillMaxWidth().testTag("oci_form_submit_primary"),
-                        enabled = daemonConnected && secretsLoadError == null && lanGateSatisfied && diskSizeValid,
-                        shape = btnShape,
-                        onClick = { buildValidated()?.let(onCreateAndRun) },
-                    ) { Text(stringResource(R.string.oci_form_create_run), fontWeight = FontWeight.SemiBold) }
-                } else {
-                    FilledTonalButton(
-                        modifier = Modifier.weight(1f).testTag("oci_form_submit_save"),
-                        enabled = secretsLoadError == null && lanGateSatisfied,
-                        shape = btnShape,
-                        colors = tonalColors,
-                        onClick = { buildValidated()?.let { f -> onSaveEdit(applyFormToConfig(existing, f), f.secretEnv, false) } },
-                    ) { Text(stringResource(R.string.action_save)) }
-                    Button(
-                        modifier = Modifier.weight(1f).testTag("oci_form_submit_primary"),
-                        enabled = daemonConnected && secretsLoadError == null && lanGateSatisfied,
-                        shape = btnShape,
-                        onClick = { buildValidated()?.let { f -> onSaveEdit(applyFormToConfig(existing, f), f.secretEnv, true) } },
-                    ) { Text(stringResource(R.string.oci_form_save_restart), fontWeight = FontWeight.SemiBold) }
+                validationError?.let { err ->
+                    Text(
+                        text = err.asString(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = AegisSpacing.lg, end = AegisSpacing.lg, top = 10.dp)
+                            .background(cs.errorContainer, RoundedCornerShape(AegisRadius.control))
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("oci_form_validation_error"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onErrorContainer,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = AegisSpacing.lg, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (existing == null) {
+                        Button(
+                            modifier = Modifier.fillMaxWidth().testTag("oci_form_submit_primary"),
+                            enabled = daemonConnected && secretsLoadError == null && lanGateSatisfied && diskSizeValid,
+                            shape = btnShape,
+                            onClick = { buildValidated()?.let(onCreateAndRun) },
+                        ) { Text(stringResource(R.string.oci_form_create_run), fontWeight = FontWeight.SemiBold) }
+                    } else {
+                        FilledTonalButton(
+                            modifier = Modifier.weight(1f).testTag("oci_form_submit_save"),
+                            enabled = secretsLoadError == null && lanGateSatisfied,
+                            shape = btnShape,
+                            colors = tonalColors,
+                            onClick = { buildValidated()?.let { f -> onSaveEdit(applyFormToConfig(existing, f), f.secretEnv, false) } },
+                        ) { Text(stringResource(R.string.action_save)) }
+                        Button(
+                            modifier = Modifier.weight(1f).testTag("oci_form_submit_primary"),
+                            enabled = daemonConnected && secretsLoadError == null && lanGateSatisfied,
+                            shape = btnShape,
+                            onClick = { buildValidated()?.let { f -> onSaveEdit(applyFormToConfig(existing, f), f.secretEnv, true) } },
+                        ) { Text(stringResource(R.string.oci_form_save_restart), fontWeight = FontWeight.SemiBold) }
+                    }
                 }
             }
         },
@@ -242,6 +292,7 @@ fun OciContainerFormScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
                 .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = AegisSpacing.lg, vertical = AegisSpacing.md),
@@ -421,9 +472,6 @@ fun OciContainerFormScreen(
                 }
             }
 
-            validationError?.let { err ->
-                Text(err, color = cs.error, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-            }
             Spacer(Modifier.height(12.dp))
         }
     }

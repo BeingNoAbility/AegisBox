@@ -1,7 +1,11 @@
 package io.github.beingnoability.aegisbox.ui.workspace
 
+import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -36,6 +40,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -43,8 +48,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -80,9 +89,33 @@ internal fun DesktopWorkspaceView(
         ?: state.liveStatuses.values.firstOrNull { !it.isOci && it.state == "Running" }?.id
     var showImeInput by remember { mutableStateOf(false) }
     var imeText by remember { mutableStateOf("") }
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val imeFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    var wasFullscreen by remember { mutableStateOf(desktop.desktopFullscreen) }
+
+    fun readAndroidClipboardText(): String {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
+        return cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+    }
+
+    LaunchedEffect(showImeInput) {
+        if (showImeInput) {
+            try { imeFocusRequester.requestFocus() } catch (_: Exception) {}
+            keyboardController?.show()
+        }
+    }
+
+    LaunchedEffect(desktop.desktopFullscreen) {
+        if (wasFullscreen && !desktop.desktopFullscreen) {
+            context.findHostActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        wasFullscreen = desktop.desktopFullscreen
+    }
 
     DisposableEffect(Unit) {
         onDispose {
+            context.findHostActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             if (vm.desktopState.value.activeExternalDisplayId == null) {
                 vm.detachDesktopSurface()
             }
@@ -219,16 +252,20 @@ internal fun DesktopWorkspaceView(
                 containerWidthPx = containerW,
                 containerHeightPx = containerH,
                 showImeBar = showImeInput,
+                landscapeLocked = isLandscape,
                 onToggleFullscreen = { vm.setDesktopFullscreen(!desktop.desktopFullscreen) },
+                onToggleRotate = {
+                    context.findHostActivity()?.requestedOrientation = if (isLandscape) {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    }
+                },
                 onToggleTouchpad = { vm.toggleTouchpadMode() },
                 onSelectPreset = { vm.setDesktopResolutionPreset(it) },
                 onToggleFps = { vm.toggleFpsOverlay() },
                 onToggleIme = { showImeInput = !showImeInput },
-                onPasteClipboard = {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                    if (!clip.isNullOrEmpty()) vm.sendDesktopText(clip)
-                },
+                onPasteClipboard = { vm.pasteClipboardToDesktop(readAndroidClipboardText()) },
                 onToggleExternalMonitor = { displayId -> vm.toggleExternalMonitor(context, displayId) },
                 onReconnect = { vm.reconnectDesktopPresenter() },
             )
@@ -249,7 +286,7 @@ internal fun DesktopWorkspaceView(
                 OutlinedTextField(
                     value = imeText,
                     onValueChange = { imeText = it },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).focusRequester(imeFocusRequester).testTag("desktop_ime_input"),
                     singleLine = true,
                     placeholder = { Text(stringResource(R.string.workspace_ime_placeholder), fontSize = 12.sp) },
                     colors = aegisTextFieldColors(),
@@ -269,6 +306,15 @@ internal fun DesktopWorkspaceView(
             }
         }
     }
+}
+
+private fun Context.findHostActivity(): Activity? {
+    var cur: Context? = this
+    while (cur is ContextWrapper) {
+        if (cur is Activity) return cur
+        cur = cur.baseContext
+    }
+    return cur as? Activity
 }
 
 private fun createDesktopSurfaceView(

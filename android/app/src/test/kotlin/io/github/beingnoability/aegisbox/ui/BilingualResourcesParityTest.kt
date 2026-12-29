@@ -9,7 +9,8 @@ import javax.xml.parsers.DocumentBuilderFactory
 
 /**
  * Automated Bilingual Parity Gate (L0 JVM):
- * - Verifies `values/strings.xml` and `values-zh-rCN/strings.xml` have 100% identical `<string name>` sets.
+ * - Verifies `values/strings.xml` and `values-b+zh+Hans/strings.xml` have 100% identical `<string name>` sets.
+ * - Verifies legacy `values-zh-rCN` directory has been migrated cleanly to BCP-47 `values-b+zh+Hans`.
  * - Verifies zero duplicate keys and zero empty values in either locale file.
  * - Verifies 100% identical format-specifier signatures (`%1$s`, `%2$d`, `%3$.1f`, etc.) per key
  *   so runtime `getString(id, *args)` can never throw `IllegalFormatException` in either locale.
@@ -65,21 +66,23 @@ class BilingualResourcesParityTest {
     fun englishAndSimplifiedChineseStringResourcesHaveIdenticalKeysAndFormatSignatures() {
         val resDir = locateResDir()
         val enFile = File(resDir, "values/strings.xml")
-        val zhFile = File(resDir, "values-zh-rCN/strings.xml")
+        val zhFile = File(resDir, "values-b+zh+Hans/strings.xml")
+        val legacyZhDir = File(resDir, "values-zh-rCN")
         assertTrue("Missing ${enFile.absolutePath}", enFile.isFile)
         assertTrue("Missing ${zhFile.absolutePath}", zhFile.isFile)
+        assertTrue("Legacy values-zh-rCN directory must not exist", !legacyZhDir.exists())
 
         val (enStrings, enDups) = parseStringsXml(enFile)
         val (zhStrings, zhDups) = parseStringsXml(zhFile)
 
         assertTrue("Duplicate keys in values/strings.xml: $enDups", enDups.isEmpty())
-        assertTrue("Duplicate keys in values-zh-rCN/strings.xml: $zhDups", zhDups.isEmpty())
+        assertTrue("Duplicate keys in values-b+zh+Hans/strings.xml: $zhDups", zhDups.isEmpty())
         assertTrue("Expected >= 250 localized string keys (got ${enStrings.size})", enStrings.size >= 250)
 
         val missingInZh = (enStrings.keys - zhStrings.keys).sorted()
         val extraInZh = (zhStrings.keys - enStrings.keys).sorted()
         assertTrue(
-            "String key mismatch! Missing in values-zh-rCN/strings.xml: $missingInZh; Extra in values-zh-rCN/strings.xml: $extraInZh",
+            "String key mismatch! Missing in values-b+zh+Hans/strings.xml: $missingInZh; Extra in values-b+zh+Hans/strings.xml: $extraInZh",
             missingInZh.isEmpty() && extraInZh.isEmpty(),
         )
 

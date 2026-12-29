@@ -13,10 +13,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -45,12 +47,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -204,7 +208,7 @@ internal fun TermlibTerminalPane(
             if (sessionTargets.isEmpty()) {
                 Text(
                     modifier = Modifier.weight(1f),
-                    text = stringResource(R.string.workspace_no_sessions),
+                    text = stringResource(R.string.terminal_no_session_short),
                     color = cs.onSurfaceVariant,
                     fontSize = 12.sp,
                     maxLines = 1,
@@ -270,6 +274,7 @@ internal fun TermlibTerminalPane(
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
                 contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp),
             ) { Text("A+", fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
+            Spacer(Modifier.width(6.dp))
             IconButton(
                 onClick = {
                     showSoftKeyboard = !showSoftKeyboard
@@ -299,22 +304,33 @@ internal fun TermlibTerminalPane(
         }
 
         // Real VT100/xterm Canvas (or graceful JVM fallback during host Robolectric tests)
+        val terminalShape = RoundedCornerShape(12.dp)
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .background(semantic.terminalCanvas, RoundedCornerShape(12.dp))
-                .border(0.75.dp, semantic.terminalBorder, RoundedCornerShape(12.dp))
-                .padding(4.dp),
+                .clip(terminalShape)
+                .background(semantic.terminalCanvas, terminalShape)
+                .border(0.75.dp, semantic.terminalBorder, terminalShape)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
         ) {
             when {
                 activeId == null -> {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 16.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val emptyHintRes = if (sessionTargets.isNotEmpty()) {
+                            R.string.terminal_select_running_host_hint
+                        } else {
+                            R.string.workspace_no_sessions
+                        }
                         Text(
-                            text = stringResource(R.string.workspace_no_sessions),
-                            color = semantic.terminalInk.copy(alpha = 0.60f),
+                            text = stringResource(emptyHintRes),
+                            color = semantic.terminalInk.copy(alpha = 0.68f),
                             fontFamily = FontFamily.Monospace,
                             fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
                         )
                     }
                 }
@@ -407,6 +423,8 @@ private fun ExtraKeyChip(
         colors = ButtonDefaults.outlinedButtonColors(
             containerColor = if (active) cs.primary else cs.surfaceContainerLow,
             contentColor = if (active) cs.onPrimary else cs.onSurface,
+            disabledContainerColor = cs.surfaceContainerLow.copy(alpha = 0.78f),
+            disabledContentColor = cs.onSurface.copy(alpha = 0.58f),
         ),
     ) {
         Text(

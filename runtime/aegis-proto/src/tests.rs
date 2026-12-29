@@ -22,6 +22,8 @@ fn sample_start_params() -> StartInstanceParams {
         net_relay_token: None,
         enable_oci_ctl: true,
         oci_ctl_token: Some("c".repeat(64)),
+        timezone: Some("Asia/Shanghai".into()),
+        tz_posix: Some("UTC-8".into()),
     }
 }
 
@@ -271,6 +273,13 @@ fn control_rpc_backup_presenter_checkpoint_and_oci_variants_roundtrip() {
             host_src_path: "/data/user/0/pkg/cache/a.txt".into(),
             guest_filename: "a.txt".into(),
         },
+        ControlRequest::ListExchangeFiles { id: 1 },
+        ControlRequest::ExportExchangeFile {
+            id: 1,
+            guest_filename: "report.pdf".into(),
+            export_sock_path: "/data/user/0/pkg/cache/run/exchange_export_1.sock".into(),
+            token: "f".repeat(64),
+        },
         ControlRequest::LaunchPresenter {
             id: 1,
             display_sock_path: "/display.sock".into(),
@@ -352,6 +361,8 @@ fn start_instance_params_full_roundtrip() {
             assert_eq!(p.power_profile, PowerProfile::Performance);
             assert!(p.enable_oci_ctl);
             assert_eq!(p.memory_limit_mb, Some(2048));
+            assert_eq!(p.timezone.as_deref(), Some("Asia/Shanghai"));
+            assert_eq!(p.tz_posix.as_deref(), Some("UTC-8"));
         }
         _ => panic!("expected StartInstance"),
     }
@@ -407,17 +418,36 @@ fn control_response_ok_and_err_serde() {
             allocated_bytes: 512 * 1024 * 1024,
             reclaimed_bytes: 128 * 1024 * 1024,
         }),
+        exchange_files: Some(vec![ExchangeFileEntry {
+            name: "notes.txt".into(),
+            size_bytes: 512,
+            modified_epoch_secs: 1_735_466_859,
+        }]),
+        exchange_export: Some(ExchangeExportResult {
+            guest_filename: "notes.txt".into(),
+            bytes_exported: 512,
+        }),
     };
     let raw = serde_json::to_string(&ok).unwrap();
     assert!(raw.contains("\"status\":\"ok\""));
+    assert!(raw.contains("\"exchange_files\""));
+    assert!(raw.contains("\"exchange_export\""));
     assert!(!raw.contains("\"probe\""));
     assert!(!raw.contains("\"instances\""));
     assert!(!raw.contains("\"pods\""));
     let dec: ControlResponse = serde_json::from_str(&raw).unwrap();
     match dec {
-        ControlResponse::Ok { message, exec, .. } => {
+        ControlResponse::Ok {
+            message,
+            exec,
+            exchange_files,
+            exchange_export,
+            ..
+        } => {
             assert_eq!(message, "pong");
             assert_eq!(exec.unwrap().stdout, "uid=60001\n");
+            assert_eq!(exchange_files.unwrap()[0].name, "notes.txt");
+            assert_eq!(exchange_export.unwrap().bytes_exported, 512);
         }
         _ => panic!("expected Ok"),
     }

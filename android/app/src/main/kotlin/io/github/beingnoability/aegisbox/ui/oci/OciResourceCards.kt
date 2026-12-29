@@ -81,8 +81,12 @@ fun OciImageCard(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 SingleLineTitle(text = image.reference, fontSize = 14.sp)
                 val mb = String.format(Locale.US, "%.1f MB", image.totalBytes / (1024.0 * 1024.0))
+                val layersLabel = stringResource(
+                    if (image.layerDigests.size == 1) R.string.oci_image_layers_one else R.string.oci_image_layers_other,
+                    image.layerDigests.size,
+                )
                 Text(
-                    text = stringResource(R.string.oci_image_meta, image.arch, image.layerDigests.size, mb),
+                    text = "linux/${image.arch} · $layersLabel · $mb",
                     style = MaterialTheme.typography.labelSmall.tabular(),
                     color = cs.onSurfaceVariant,
                     maxLines = 1,

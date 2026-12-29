@@ -8,6 +8,8 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
+import android.system.Os
+import android.system.OsConstants
 import android.view.Display
 import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
@@ -16,18 +18,17 @@ import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.AegisAppContainer
 import io.github.beingnoability.aegisbox.core.AegisForegroundService
 import io.github.beingnoability.aegisbox.core.AegisRuntimeHolder
+import io.github.beingnoability.aegisbox.core.AppLanguageMode
+import io.github.beingnoability.aegisbox.core.AppLocaleHelper
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
-import io.github.beingnoability.aegisbox.core.DiskStorageStats
-import io.github.beingnoability.aegisbox.core.DiskUsageInfo
+import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.InstanceConfig
-import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciImageRecord
 import io.github.beingnoability.aegisbox.core.OciPortConfig
 import io.github.beingnoability.aegisbox.core.OciVolumeConfig
 import io.github.beingnoability.aegisbox.core.OciVolumeMountConfig
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
-import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -35,15 +36,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import org.json.JSONObject
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Thin AndroidViewModel facade wiring [AegisAppContainer] and domain controllers
- * ([DesktopSessionController], [TerminalSessionController], [OciController], [InstancesController]).
- * Keeps exact public API compatibility for `AegisScreens.kt` while exposing isolated
- * [desktopState] and unmodified raw [terminalBytes] streams for Phases 2 & 3.
+ * ([DesktopSessionController], [TerminalSessionController], [OciController], [InstancesController],
+ * [AegisTelemetryController]). Preserves full API compatibility for Compose UI screens.
  */
 class AegisViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
@@ -54,9 +52,15 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     private val container: AegisAppContainer = AegisRuntimeHolder.init(application)
 
-    private val _state = MutableStateFlow(AegisUiState())
+    private val _state = MutableStateFlow(
+        AegisUiState(appLanguageMode = AppLocaleHelper.getCurrentLanguageMode(application))
+    )
     val state: StateFlow<AegisUiState> = _state.asStateFlow()
     val uiState: StateFlow<AegisUiState> get() = state
+
+    private fun hostPageSizeBytes(): Long =
+        _state.value.probeJson?.optLong("page_size", 0L)?.takeIf { it > 0L }
+            ?: runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(4096L)
 
     private val desktopController: DesktopSessionController = DesktopSessionController(
         app = application,
@@ -71,6 +75,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         onConfigsMutated = { refreshConfigs() },
         onRefreshTelemetry = { refreshLiveTelemetry() },
         onStatusBanner = { msg -> _state.update { it.withBanner(msg) } },
+        pageSizeProvider = ::hostPageSizeBytes,
     )
 
     private val terminalController: TerminalSessionController = TerminalSessionController(
@@ -81,6 +86,19 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         onActiveSessionChanged = { activeId ->
             _state.update { st -> st.copy(activePtyInstanceId = activeId) }
         },
+        pageSizeProvider = ::hostPageSizeBytes,
+        stringResolver = { resId -> getApplication<Application>().getString(resId) },
+    )
+
+    private val telemetryController: AegisTelemetryController = AegisTelemetryController(
+        app = application,
+        scope = viewModelScope,
+        stateFlow = _state,
+        container = container,
+        desktopController = desktopController,
+        effectiveProxyUrlProvider = { effectiveProxyUrl() },
+        ociEgressProxyUrlProvider = { ensureOciEgressProxyUrl() },
+        netRelayProvider = { ensureNetRelayPair() },
     )
 
     private val ociController: OciController = OciController(
@@ -123,9 +141,6 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var daemonStatusCallback: ((Boolean, String) -> Unit)? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private val liveTelemetryInFlight = AtomicBoolean(false)
-    @Volatile
-    private var lastNotifStateKey: String = ""
 
     private val runtimeEventListener: (Boolean) -> Unit = { stoppedAll ->
         if (stoppedAll) {
@@ -217,6 +232,28 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     private fun ensureNetRelayPair(): Pair<String, String>? =
         runCatching { container.netRelay.start() }.getOrNull()
 
+    fun consumeStatusBanner(eventId: Long) {
+        _state.update { cur -> cur.consumeStatusBanner(eventId) }
+    }
+
+    fun setAppLanguage(mode: AppLanguageMode) {
+        val app = getApplication<Application>()
+        AppLocaleHelper.setApplicationLanguage(app, mode)
+        _state.update { it.copy(appLanguageMode = mode) }
+        telemetryController.resetNotificationCache()
+        AegisForegroundService.refreshLocale(app)
+    }
+
+    fun syncAppLanguageFromSystem() {
+        val app = getApplication<Application>()
+        val current = AppLocaleHelper.getCurrentLanguageMode(app)
+        if (_state.value.appLanguageMode != current) {
+            _state.update { it.copy(appLanguageMode = current) }
+            telemetryController.resetNotificationCache()
+            AegisForegroundService.refreshLocale(app)
+        }
+    }
+
     fun setVpnProxyMode(mode: String) {
         if (mode !in setOf("auto", "on", "off")) return
         _state.update { it.copy(vpnProxyMode = mode) }
@@ -277,94 +314,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         desktopController.openDesktopTab(targetId)
     }
 
-    private fun computeDualTrackStorageMaps(
-        configs: List<InstanceConfig>,
-        ociContainers: List<OciContainerConfig>,
-        ociVolumes: List<OciVolumeConfig>,
-        live: Map<Int, LiveInstanceStatus>,
-    ): Pair<Map<Int, DiskUsageInfo>, Map<String, Long>> {
-        val instMap = HashMap<Int, DiskUsageInfo>(configs.size + ociContainers.size)
-        for (cfg in configs) {
-            val st = live[cfg.id]
-            if (st != null && st.state != "Stopped") {
-                // Running: strictly read daemon-reported bytes (zero cross-domain SELinux stat!)
-                instMap[cfg.id] = DiskUsageInfo(
-                    allocatedBytes = st.diskUsedBytes,
-                    logicalBytes = st.diskLogicalBytes.takeIf { it > 0L } ?: (cfg.sizeGb.toLong() * DiskStorageStats.GIB),
-                    deltaAllocatedBytes = st.deltaUsedBytes,
-                )
-            } else {
-                // Stopped/Offline: App-owned native app_data_file MCS -> direct Os.lstat st_blocks*512
-                val (alloc, logical) = DiskStorageStats.readOfflineImageBytes(File(cfg.imagePath))
-                val deltaAlloc = if (cfg.hasCheckpoint) {
-                    DiskStorageStats.readOfflineImageBytes(File(cfg.deltaImagePath)).first
-                } else 0L
-                instMap[cfg.id] = DiskUsageInfo(
-                    allocatedBytes = alloc,
-                    logicalBytes = logical.takeIf { it > 0L } ?: (cfg.sizeGb.toLong() * DiskStorageStats.GIB),
-                    deltaAllocatedBytes = deltaAlloc,
-                )
-            }
-        }
-        for (ct in ociContainers) {
-            val st = live[ct.id]
-            if (st != null && st.state != "Stopped") {
-                instMap[ct.id] = DiskUsageInfo(
-                    allocatedBytes = st.diskUsedBytes,
-                    logicalBytes = st.diskLogicalBytes.takeIf { it > 0L } ?: (ct.sizeGb.toLong() * DiskStorageStats.GIB),
-                )
-            } else {
-                val (alloc, logical) = DiskStorageStats.readOfflineImageBytes(File(ct.imagePath))
-                instMap[ct.id] = DiskUsageInfo(
-                    allocatedBytes = alloc,
-                    logicalBytes = logical.takeIf { it > 0L } ?: (ct.sizeGb.toLong() * DiskStorageStats.GIB),
-                )
-            }
-        }
-        val runningMountedVols = ociContainers
-            .filter { ct -> live[ct.id]?.state?.let { it != "Stopped" } == true }
-            .flatMap { ct -> ct.volumes.map { it.volumeName } }
-            .toSet()
-        val volMap = HashMap<String, Long>(ociVolumes.size)
-        for (vol in ociVolumes) {
-            if (vol.name !in runningMountedVols) {
-                volMap[vol.name] = DiskStorageStats.readOfflineImageBytes(File(vol.imagePath)).first
-            } else {
-                // Preserve last known allocated size while mounted to avoid cross-domain stat
-                _state.value.volumeAllocatedBytes[vol.name]?.let { volMap[vol.name] = it }
-            }
-        }
-        return instMap to volMap
-    }
-
-    fun refreshConfigs() {
-        val vault = container.vaultStore
-        val configs = vault.listConfigs()
-        val ociContainers = vault.listOciContainers()
-        val ociVolumes = vault.listOciVolumes()
-        val live = _state.value.liveStatuses
-        val (instDisk, volAlloc) = computeDualTrackStorageMaps(configs, ociContainers, ociVolumes, live)
-        val hostStorage = DiskStorageStats.fromProbeOrFallback(_state.value.probeJson, vault.vaultRoot)
-        _state.update {
-            it.copy(
-                hostStorage = hostStorage,
-                instanceDiskUsage = instDisk,
-                volumeAllocatedBytes = volAlloc,
-                configs = configs,
-                driverProfiles = vault.listDriverProfiles(),
-                ociImages = vault.listOciImages(),
-                ociVolumes = ociVolumes,
-                ociContainers = ociContainers,
-                ociPods = vault.listOciPods(),
-                ociMirrors = vault.listOciMirrors(),
-                ociRegistryCreds = container.secretVault.listRegistryCredentials(),
-                themeMode = AegisThemeMode.fromWire(vault.getThemeMode()),
-                screenOffFreezeDelaySec = vault.getScreenOffFreezeDelaySec(),
-                bootAutoStartEnabled = vault.isBootAutoStartGlobalEnabled(),
-                bootCircuitTripped = vault.isBootCircuitBreakerTripped(),
-            )
-        }
-    }
+    fun refreshConfigs() = telemetryController.refreshConfigs()
+    fun refreshDaemonState() = telemetryController.refreshDaemonState(userInitiated = false)
+    fun refreshHostOverview() = telemetryController.refreshDaemonState(userInitiated = true)
+    fun refreshLiveTelemetry() = telemetryController.refreshLiveTelemetry()
 
     fun connectDaemon() {
         val ctx = getApplication<Application>()
@@ -392,153 +345,6 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             }
             daemonStatusCallback = statusCb
             container.daemonGateway.startServerAndConnect(port, statusCb)
-        }
-    }
-
-    fun refreshDaemonState() {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val probe = JSONObject(container.daemonGateway.probeRawJson())
-                val live = container.daemonGateway.listInstances().associateBy { it.id }
-                val livePods = runCatching { container.daemonGateway.listPods().associateBy { it.podId } }
-                    .getOrDefault(emptyMap())
-                val relayPair = ensureNetRelayPair()
-                if (relayPair != null) {
-                    runCatching { container.daemonGateway.updateNetRelay(relayPair.first, relayPair.second) }
-                }
-                val vault = container.vaultStore
-                val freshProxyUrl = effectiveProxyUrl()
-                val ociAlwaysProxyUrl = ensureOciEgressProxyUrl()
-                for ((runningId, st) in live) {
-                    if (st.state == "Stopped") continue
-                    if (!st.isOci) desktopController.ensureAudioBridgeForInstance(runningId)
-                    val targetProxy = if (st.isOci && st.ociNetworkMode == "isolated_net_ns") ociAlwaysProxyUrl else freshProxyUrl
-                    runCatching { container.daemonGateway.updateProxyUrl(runningId, targetProxy) }
-                }
-                val ctx = getApplication<Application>()
-                val runningCount = live.values.count { it.state == "Running" }
-                val frozenCount = live.values.count { it.state == "Frozen" }
-                val storageGuardPaused = live.values.any { it.storageGuardFrozen }
-                val notifSummary = when {
-                    storageGuardPaused ->
-                        ctx.getString(R.string.notif_summary_storage_guard)
-                    runningCount > 0 && frozenCount > 0 ->
-                        ctx.getString(R.string.notif_summary_running_paused, runningCount, frozenCount)
-                    runningCount > 0 ->
-                        ctx.getString(R.string.notif_summary_running, runningCount)
-                    frozenCount > 0 ->
-                        ctx.getString(R.string.notif_summary_paused, frozenCount)
-                    else ->
-                        ctx.getString(R.string.notif_summary_idle)
-                }
-                val notifKey = "$storageGuardPaused:$runningCount:$frozenCount"
-                lastNotifStateKey = notifKey
-                runCatching {
-                    AegisForegroundService.start(
-                        context = ctx,
-                        statusText = notifSummary,
-                        hasFrozen = frozenCount > 0,
-                        hasRunning = runningCount > 0,
-                    )
-                }
-                val hz = desktopController.refreshDeviceHz()
-                val configs = vault.listConfigs()
-                val ociContainers = vault.listOciContainers()
-                val ociVolumes = vault.listOciVolumes()
-                val (instDisk, volAlloc) = computeDualTrackStorageMaps(configs, ociContainers, ociVolumes, live)
-                val hostStorage = DiskStorageStats.fromProbeOrFallback(probe, vault.vaultRoot)
-                _state.update {
-                    it.copy(
-                        daemonConnected = true,
-                        probeJson = probe,
-                        hostStorage = hostStorage,
-                        instanceDiskUsage = instDisk,
-                        volumeAllocatedBytes = volAlloc,
-                        configs = configs,
-                        driverProfiles = vault.listDriverProfiles(),
-                        ociImages = vault.listOciImages(),
-                        ociVolumes = ociVolumes,
-                        ociContainers = ociContainers,
-                        ociPods = vault.listOciPods(),
-                        livePods = livePods,
-                        netRelayActive = relayPair != null,
-                        ociMirrors = vault.listOciMirrors(),
-                        ociRegistryCreds = container.secretVault.listRegistryCredentials(),
-                        themeMode = AegisThemeMode.fromWire(vault.getThemeMode()),
-                        liveStatuses = live,
-                        vpnActive = container.vpnProxy.isAndroidVpnActive(),
-                        vpnProxyPort = container.vpnProxy.boundPort,
-                        displayRefreshHz = hz,
-                        busy = false,
-                        busyProgress = null,
-                        busyLabel = null,
-                        canCancelBusy = false,
-                    )
-                }
-            }.onFailure { err ->
-                _state.update { it.withBanner(UiText.Res(R.string.msg_refresh_failed, err.message.orEmpty()), busy = false) }
-            }
-        }
-    }
-
-    /**
-     * Lightweight, single-flight live telemetry refresh for foreground visibility
-     * (tab switches, Activity resume, and 5s ticks while a host/container is active).
-     * Never mutates proxy/relay state and only updates the foreground notification on transition.
-     */
-    fun refreshLiveTelemetry() {
-        if (!container.daemonGateway.isConnected || _state.value.busy) return
-        if (!liveTelemetryInFlight.compareAndSet(false, true)) return
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val probe = JSONObject(container.daemonGateway.probeRawJson())
-                val live = container.daemonGateway.listInstances().associateBy { it.id }
-                val cur = _state.value
-                val (instDisk, volAlloc) = computeDualTrackStorageMaps(
-                    cur.configs,
-                    cur.ociContainers,
-                    cur.ociVolumes,
-                    live,
-                )
-                val hostStorage = DiskStorageStats.fromProbeOrFallback(probe, container.vaultStore.vaultRoot)
-                val runningCount = live.values.count { it.state == "Running" }
-                val frozenCount = live.values.count { it.state == "Frozen" }
-                val storageGuardPaused = live.values.any { it.storageGuardFrozen }
-                val notifKey = "$storageGuardPaused:$runningCount:$frozenCount"
-                if (notifKey != lastNotifStateKey) {
-                    lastNotifStateKey = notifKey
-                    val ctx = getApplication<Application>()
-                    val notifSummary = when {
-                        storageGuardPaused -> ctx.getString(R.string.notif_summary_storage_guard)
-                        runningCount > 0 && frozenCount > 0 ->
-                            ctx.getString(R.string.notif_summary_running_paused, runningCount, frozenCount)
-                        runningCount > 0 -> ctx.getString(R.string.notif_summary_running, runningCount)
-                        frozenCount > 0 -> ctx.getString(R.string.notif_summary_paused, frozenCount)
-                        else -> ctx.getString(R.string.notif_summary_idle)
-                    }
-                    runCatching {
-                        AegisForegroundService.start(
-                            context = ctx,
-                            statusText = notifSummary,
-                            hasFrozen = frozenCount > 0,
-                            hasRunning = runningCount > 0,
-                        )
-                    }
-                }
-                _state.update {
-                    it.copy(
-                        probeJson = probe,
-                        hostStorage = hostStorage,
-                        instanceDiskUsage = instDisk,
-                        volumeAllocatedBytes = volAlloc,
-                        liveStatuses = live,
-                    )
-                }
-            } catch (_: Throwable) {
-                // Silent best-effort telemetry poll; explicit user actions surface errors via refreshDaemonState().
-            } finally {
-                liveTelemetryInFlight.set(false)
-            }
         }
     }
 
@@ -578,6 +384,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun rollbackCheckpoint(cfg: InstanceConfig) = instancesController.rollbackCheckpoint(cfg)
     fun commitCheckpoint(cfg: InstanceConfig) = instancesController.commitCheckpoint(cfg)
     fun sendSafFileToExchange(instId: Int, uri: Uri) = instancesController.sendSafFileToExchange(instId, uri)
+    fun listExchangeFiles(id: Int, onResult: ((Result<List<ExchangeFileEntry>>) -> Unit)? = null) =
+        instancesController.listExchangeFiles(id, onResult)
+    fun exportExchangeFileToUri(id: Int, guestFilename: String, uri: Uri) =
+        instancesController.exportExchangeFileToUri(id, guestFilename, uri)
     fun exportBackupViaSaf(cfg: InstanceConfig, safUri: Uri) = instancesController.exportBackupViaSaf(cfg, safUri)
     fun importBackupViaSaf(safUri: Uri) = instancesController.importBackupViaSaf(safUri)
     fun getSudoTokenExportCommand(instId: Int): String = instancesController.getSudoTokenExportCommand(instId)
@@ -628,6 +438,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun tapX11KeySym(keysym: Int) = desktopController.tapX11KeySym(keysym)
     fun tapX11Chord(modifierKeySym: Int, keySym: Int) = desktopController.tapX11Chord(modifierKeySym, keySym)
     fun sendDesktopText(text: String) = desktopController.sendDesktopText(text)
+    fun syncDesktopClipboard(text: String): Boolean = desktopController.syncDesktopClipboard(text)
+    fun pasteClipboardToDesktop(text: String) = desktopController.pasteClipboardToDesktop(text)
     fun launchRealX11Desktop(instId: Int) = desktopController.launchRealX11Desktop(instId)
     fun probeDesktopEnvironments(instId: Int) = desktopController.probeDesktopEnvironments(instId)
     fun setDefaultDesktopProfileOnly(cfg: InstanceConfig, profileId: String) =

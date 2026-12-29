@@ -29,6 +29,19 @@ data class StorageOpResultDto(
     val reclaimedBytes: Long = 0L,
 )
 
+@Serializable
+data class ExchangeFileEntry(
+    val name: String,
+    @SerialName("size_bytes") val sizeBytes: Long = 0L,
+    @SerialName("modified_epoch_secs") val modifiedEpochSecs: Long = 0L,
+)
+
+@Serializable
+data class ExchangeExportResult(
+    @SerialName("guest_filename") val guestFilename: String = "",
+    @SerialName("bytes_exported") val bytesExported: Long = 0L,
+)
+
 data class LiveInstanceStatus(
     val id: Int,
     val name: String,
@@ -156,6 +169,8 @@ interface DaemonGateway {
         resolvedEnv: List<String> = cfg.env,
         netRelaySockPath: String? = null,
         netRelayToken: String? = null,
+        timezone: String? = null,
+        tzPosix: String? = null,
     )
     fun startInstance(
         cfg: InstanceConfig,
@@ -165,6 +180,8 @@ interface DaemonGateway {
         sudoToken: String? = null,
         proxyUrl: String? = null,
         ociCtlToken: String? = null,
+        timezone: String? = null,
+        tzPosix: String? = null,
     )
     fun updateProxyUrl(id: Int, proxyUrl: String?)
     fun setPowerProfile(id: Int, profile: String)
@@ -173,6 +190,13 @@ interface DaemonGateway {
     fun createCheckpoint(deltaPath: String, label: String)
     fun commitCheckpoint(id: Int, imagePath: String, deltaPath: String)
     fun copyExchangeFile(id: Int, hostSrcPath: String, guestFilename: String): String
+    fun listExchangeFiles(id: Int): List<ExchangeFileEntry>
+    fun exportExchangeFileToStream(
+        id: Int,
+        guestFilename: String,
+        out: OutputStream,
+        onProgress: (Long) -> Unit = {},
+    ): ExchangeExportResult
     fun launchPresenter(
         id: Int,
         displaySockPath: String,
@@ -332,4 +356,6 @@ data class RpcResponseWire(
     @SerialName("backup_manifest") val backupManifest: BackupManifestDto? = null,
     val pods: List<PodSummaryWire>? = null,
     @SerialName("storage_result") val storageResult: StorageOpResultWire? = null,
+    @SerialName("exchange_files") val exchangeFiles: List<ExchangeFileEntry>? = null,
+    @SerialName("exchange_export") val exchangeExport: ExchangeExportResult? = null,
 )

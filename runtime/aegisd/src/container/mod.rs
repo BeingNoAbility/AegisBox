@@ -7,6 +7,7 @@
 
 mod bootstrap;
 mod display_gpu;
+mod exchange;
 mod exec;
 mod exec_child;
 mod exec_stream;
@@ -184,6 +185,7 @@ pub struct RunningInstance {
     pub sudo_policy: SudoPolicy,
     pub sudo_token: Option<String>,
     pub proxy_url: Option<String>,
+    pub guest_tz: Option<String>,
     pub power_profile: PowerProfile,
     pub pid_ns_active: bool,
     pub sudo_inflight: Arc<AtomicUsize>,

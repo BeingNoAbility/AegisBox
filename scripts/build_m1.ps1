@@ -78,16 +78,16 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     "$cppDir\aegis_sysvshm.c" -o "$x64Dir\libaegis_sysvshm.so"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# Independent privileged Vulkan AHB + X11 XTEST presenter executable (packaged as jniLibs/<abi>/libaegis_presenter.so)
+# Independent privileged Vulkan AHB + X11 XTEST/Clipboard presenter executable (packaged as jniLibs/<abi>/libaegis_presenter.so)
 & "$ndkBin\aarch64-linux-android33-clang++.cmd" -O2 -std=c++20 -fPIE -pie `
     "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384" -static-libstdc++ `
-    "-I$cppDir" "$cppDir\aegis_presenter_main.cpp" "$cppDir\presenter_x11.cpp" "$cppDir\presenter_vulkan.cpp" `
+    "-I$cppDir" "$cppDir\aegis_presenter_main.cpp" "$cppDir\presenter_x11.cpp" "$cppDir\presenter_clipboard.cpp" "$cppDir\presenter_vulkan.cpp" `
     -landroid -lvulkan -llog -o "$armDir\libaegis_presenter.so"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 & "$ndkBin\x86_64-linux-android33-clang++.cmd" -O2 -std=c++20 -fPIE -pie `
     "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384" -static-libstdc++ `
-    "-I$cppDir" "$cppDir\aegis_presenter_main.cpp" "$cppDir\presenter_x11.cpp" "$cppDir\presenter_vulkan.cpp" `
+    "-I$cppDir" "$cppDir\aegis_presenter_main.cpp" "$cppDir\presenter_x11.cpp" "$cppDir\presenter_clipboard.cpp" "$cppDir\presenter_vulkan.cpp" `
     -landroid -lvulkan -llog -o "$x64Dir\libaegis_presenter.so"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -33,6 +33,7 @@
 #include <thread>
 #include <vector>
 
+#include "presenter_clipboard.h"
 #include "presenter_common.h"
 #include "presenter_vulkan.h"
 #include "presenter_x11.h"
@@ -221,10 +222,13 @@ int main(int argc, char **argv) {
     std::mutex sock_write_mtx;
     send_packet(sock, sock_write_mtx, AEGIS_DMSG_GPU_STATUS, &gpu_status, sizeof(gpu_status));
 
-    /* 5. Wire up X11 XTEST input client (headless Xlorie :0) */
+    /* 5. Wire up X11 XTEST input client & separate X11 clipboard owner (headless Xlorie :0) */
     X11TestClient x11;
+    X11ClipboardClient x11_clip;
     if (!host_dir.empty()) {
-        x11.set_socket_path(host_dir + "/X11-unix/X0");
+        std::string x0_sock = host_dir + "/X11-unix/X0";
+        x11.set_socket_path(x0_sock);
+        x11_clip.start(x0_sock);
     }
 
     std::atomic<uint32_t> inflight_mask{0};
@@ -275,6 +279,10 @@ int main(int argc, char **argv) {
                 AegisKeyEvent kev{};
                 if (!read_exact(sock, &kev, sizeof(kev))) break;
                 x11.inject_key(kev.code, kev.pressed != 0, kev.is_keysym != 0);
+            } else if (hdr.type == AEGIS_DMSG_SET_CLIPBOARD && hdr.payload_len <= AEGIS_CLIPBOARD_MAX_BYTES) {
+                std::string clip_utf8(hdr.payload_len, '\0');
+                if (hdr.payload_len > 0 && !read_exact(sock, clip_utf8.data(), hdr.payload_len)) break;
+                x11_clip.set_clipboard(std::move(clip_utf8));
             } else {
                 uint8_t discard[256];
                 uint32_t rem = hdr.payload_len;
@@ -578,6 +586,7 @@ int main(int argc, char **argv) {
 
     shutdown(sock, SHUT_RDWR);
     if (input_thread.joinable()) input_thread.join();
+    x11_clip.stop();
     if (dmabuf_thread.joinable()) dmabuf_thread.join();
     close(sock);
     LOGI("aegis-presenter exited cleanly (frames presented=%u)", seq.load() - 1);

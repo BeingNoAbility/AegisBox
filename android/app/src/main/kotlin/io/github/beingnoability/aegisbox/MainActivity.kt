@@ -29,6 +29,7 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
         window.isNavigationBarContrastEnforced = false
+        viewModel.syncAppLanguageFromSystem()
 
         setContent {
             AegisBoxRoot(

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -34,6 +35,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -331,6 +335,7 @@ fun HostOverviewSheet(
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
+    var showRefreshedNotice by remember { mutableStateOf(false) }
     val runningLinux = state.liveStatuses.values.count { !it.isOci && it.state != "Stopped" }
     val runningOci = state.liveStatuses.values.count { it.isOci && it.state == "Running" }
     val proxyLabel = when (state.vpnProxyMode) {
@@ -367,21 +372,48 @@ fun HostOverviewSheet(
                 stringResource(R.string.host_overview_network_mode),
                 if (state.vpnProxyPort > 0 && state.vpnProxyMode != "off") "$proxyLabel (:${state.vpnProxyPort})" else proxyLabel,
             )
+            if (showRefreshedNotice) {
+                Row(
+                    modifier = Modifier.testTag("host_overview_refreshed_notice"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StatusDot(color = semantic.statusRunning, size = 6.dp)
+                    Text(
+                        text = stringResource(R.string.host_overview_refreshed),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = semantic.statusRunning,
+                    )
+                }
+            }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(
-                    onClick = { onRefresh(); onDismiss() },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(0.88f).testTag("host_overview_refresh_btn"),
+                    onClick = {
+                        onRefresh()
+                        showRefreshedNotice = true
+                    },
                     shape = RoundedCornerShape(AegisRadius.control),
                     border = BorderStroke(1.dp, cs.outline),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                 ) {
-                    Text(stringResource(R.string.action_refresh), color = cs.onSurface)
+                    Text(stringResource(R.string.action_refresh), color = cs.onSurface, fontSize = 13.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
                 Button(
+                    modifier = Modifier.weight(1.12f).testTag("host_overview_diag_btn"),
                     onClick = { onDismiss(); onOpenDiagnostics() },
-                    modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(AegisRadius.control),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                 ) {
-                    Text(stringResource(R.string.host_overview_open_diag), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        text = stringResource(R.string.host_overview_open_diag_short),
+                        modifier = Modifier.testTag("host_overview_diag_label"),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
             Spacer(Modifier.height(AegisSpacing.lg))

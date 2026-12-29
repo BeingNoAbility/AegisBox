@@ -1,10 +1,14 @@
 package io.github.beingnoability.aegisbox.ui
 
+import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DaemonGateway
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.PtyHandle
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -40,16 +44,20 @@ data class PtyChunk(
 
 /**
  * Owns multi-session interactive PTY lifecycles across Linux hosts and OCI containers.
- * Streams 100% unmodified raw VT100/xterm bytes via [terminalChunks] and preserves a bounded
- * 32 KiB per-session raw byte replay buffer so re-entering Workspace -> Terminal restores the
- * shell prompt and recent output immediately without losing active sessions.
+ * Streams 100% unmodified raw VT100/xterm bytes via [terminalChunks], preserves a bounded
+ * 32 KiB per-session raw byte replay buffer, and routes ALL input/resize calls through a
+ * single-threaded strict FIFO dispatcher so rapid typing can never arrive out of order.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class TerminalSessionController(
     private val scope: CoroutineScope,
     private val daemon: DaemonGateway,
     private val liveStatusesProvider: () -> Map<Int, LiveInstanceStatus>,
     private val onOpenWorkspaceTerminal: () -> Unit,
     private val onActiveSessionChanged: (activePtyId: Int?) -> Unit,
+    private val ptyInputDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
+    private val pageSizeProvider: () -> Long = { 4096L },
+    private val stringResolver: (Int) -> String = { "" },
 ) {
     companion object {
         private const val REPLAY_CAPACITY_BYTES = 32 * 1024
@@ -94,6 +102,7 @@ class TerminalSessionController(
 
     private val entries = ConcurrentHashMap<Int, SessionEntry>()
     private val chunkSeq = AtomicLong(0L)
+    private val ptyInputQueue = Channel<() -> Unit>(Channel.UNLIMITED)
 
     private val _sessions = MutableStateFlow<List<Int>>(emptyList())
     val sessions: StateFlow<List<Int>> = _sessions.asStateFlow()
@@ -107,6 +116,14 @@ class TerminalSessionController(
     @Volatile
     var activePtyInstanceId: Int? = null
         private set
+
+    init {
+        scope.launch(ptyInputDispatcher) {
+            for (op in ptyInputQueue) {
+                runCatching { op() }
+            }
+        }
+    }
 
     fun replaySnapshotWithSeq(instanceId: Int): Pair<Long, ByteArray> =
         entries[instanceId]?.snapshotReplayWithSeq() ?: (0L to ByteArray(0))
@@ -129,14 +146,16 @@ class TerminalSessionController(
             if (forceReconnect) {
                 entries.remove(id)?.handle?.close()
             }
-            val uidLabel = liveStatusesProvider()[id]?.laneAUid ?: (60000 + id)
+            val live = liveStatusesProvider()[id]
+            val uidLabel = live?.laneAUid ?: (60000 + id)
+            val hostLabel = live?.name?.takeIf { it.isNotBlank() } ?: "linux-$id"
             val entry = SessionEntry(id = id, cols = cols.coerceIn(20, 400), rows = rows.coerceIn(8, 200))
             entries[id] = entry
             publishSessionList()
             setActiveSession(id)
             onOpenWorkspaceTerminal()
 
-            val banner = "\u001B[36m[AegisBox] Connecting PTY session #$id (UID $uidLabel)...\u001B[0m\r\n"
+            val banner = "\u001B[36m[AegisBox] Connecting PTY session '$hostLabel' (UID $uidLabel)...\u001B[0m\r\n"
                 .toByteArray(Charsets.UTF_8)
             emitOutput(entry, banner)
 
@@ -147,9 +166,22 @@ class TerminalSessionController(
                     rows = entry.rows,
                     onOutputBytes = { rawBytes -> emitOutput(entry, rawBytes) },
                     onExit = { code ->
-                        val exitMsg = "\r\n\u001B[33m[Session #$id exited (code $code)]\u001B[0m\r\n"
-                            .toByteArray(Charsets.UTF_8)
-                        emitOutput(entry, exitMsg)
+                        val exitLine = "\r\n\u001B[33m[Session '$hostLabel' exited (code $code)]\u001B[0m\r\n"
+                        val hintLine = if (code == 139) {
+                            val hintResId = if (pageSizeProvider() >= 16384L) {
+                                R.string.desktop_error_exit_139_16kb
+                            } else {
+                                R.string.desktop_error_exit_139_sigsegv
+                            }
+                            stringResolver(hintResId)
+                                .trim()
+                                .takeIf { it.isNotEmpty() }
+                                ?.let { "\u001B[31m$it\u001B[0m\r\n" }
+                                .orEmpty()
+                        } else {
+                            ""
+                        }
+                        emitOutput(entry, (exitLine + hintLine).toByteArray(Charsets.UTF_8))
                         if (entries[id] === entry) {
                             entry.handle = null
                             publishSessionList()
@@ -182,9 +214,8 @@ class TerminalSessionController(
         if (bytes.isEmpty()) return
         val targetId = instanceId ?: return
         val handle = entries[targetId]?.handle ?: return
-        scope.launch(Dispatchers.IO) {
-            runCatching { handle.sendInput(bytes) }
-        }
+        val payload = bytes.copyOf()
+        ptyInputQueue.trySend { handle.sendInput(payload) }
     }
 
     fun resizeTerminal(id: Int, cols: Int, rows: Int) {
@@ -195,9 +226,7 @@ class TerminalSessionController(
         entry.cols = safeCols
         entry.rows = safeRows
         val handle = entry.handle ?: return
-        scope.launch(Dispatchers.IO) {
-            runCatching { handle.resize(safeCols, safeRows) }
-        }
+        ptyInputQueue.trySend { handle.resize(safeCols, safeRows) }
     }
 
     fun resizeTerminal(cols: Int, rows: Int) {

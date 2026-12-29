@@ -74,6 +74,8 @@ fn ok_msg(message: impl Into<String>) -> ControlResponse {
         backup_manifest: None,
         pods: None,
         storage_result: None,
+        exchange_files: None,
+        exchange_export: None,
     }
 }
 
@@ -171,6 +173,8 @@ pub fn handle_request(
             backup_manifest: None,
             pods: None,
             storage_result: None,
+            exchange_files: None,
+            exchange_export: None,
         },
         ControlRequest::ListInstances => ControlResponse::Ok {
             message: "ok".into(),
@@ -180,6 +184,8 @@ pub fn handle_request(
             backup_manifest: None,
             pods: None,
             storage_result: None,
+            exchange_files: None,
+            exchange_export: None,
         },
         ControlRequest::UpdateDnsPort { port } => {
             if let Some(d) = dns {
@@ -230,6 +236,8 @@ pub fn handle_request(
                 backup_manifest: None,
                 pods: None,
                 storage_result: Some(res),
+                exchange_files: None,
+                exchange_export: None,
             },
             Err(e) => ControlResponse::Err {
                 code: "RESIZE_ERR".into(),
@@ -245,6 +253,8 @@ pub fn handle_request(
                 backup_manifest: None,
                 pods: None,
                 storage_result: Some(res),
+                exchange_files: None,
+                exchange_export: None,
             },
             Err(e) => ControlResponse::Err {
                 code: "TRIM_ERR".into(),
@@ -310,6 +320,8 @@ pub fn handle_request(
                     backup_manifest: None,
                     pods: None,
                     storage_result: None,
+                    exchange_files: None,
+                    exchange_export: None,
                 },
                 Err(e) => ControlResponse::Err {
                     code: "START_ERR".into(),
@@ -351,6 +363,8 @@ pub fn handle_request(
                 backup_manifest: None,
                 pods: None,
                 storage_result: Some(res),
+                exchange_files: None,
+                exchange_export: None,
             },
             Err(e) => ControlResponse::Err {
                 code: "TRIM_ERR".into(),
@@ -371,6 +385,8 @@ pub fn handle_request(
                 backup_manifest: None,
                 pods: None,
                 storage_result: None,
+                exchange_files: None,
+                exchange_export: None,
             },
             Err(e) => ControlResponse::Err {
                 code: "EXEC_ERR".into(),
@@ -503,6 +519,53 @@ pub fn handle_request(
                 message: e,
             },
         },
+        ControlRequest::ListExchangeFiles { id } => match runtime.list_exchange_files(id) {
+            Ok(files) => ControlResponse::Ok {
+                message: format!("listed {} exchange files", files.len()),
+                probe: None,
+                instances: None,
+                exec: None,
+                backup_manifest: None,
+                pods: None,
+                storage_result: None,
+                exchange_files: Some(files),
+                exchange_export: None,
+            },
+            Err(e) => ControlResponse::Err {
+                code: if e.starts_with("INSTANCE_FROZEN") {
+                    "INSTANCE_FROZEN".into()
+                } else {
+                    "EXCHANGE_ERR".into()
+                },
+                message: e,
+            },
+        },
+        ControlRequest::ExportExchangeFile {
+            id,
+            guest_filename,
+            export_sock_path,
+            token,
+        } => match runtime.export_exchange_file(id, &guest_filename, &export_sock_path, token) {
+            Ok(res) => ControlResponse::Ok {
+                message: format!("exported {} ({} bytes)", res.guest_filename, res.bytes_exported),
+                probe: None,
+                instances: None,
+                exec: None,
+                backup_manifest: None,
+                pods: None,
+                storage_result: None,
+                exchange_files: None,
+                exchange_export: Some(res),
+            },
+            Err(e) => ControlResponse::Err {
+                code: if e.starts_with("INSTANCE_FROZEN") {
+                    "INSTANCE_FROZEN".into()
+                } else {
+                    "EXCHANGE_ERR".into()
+                },
+                message: e,
+            },
+        },
         ControlRequest::LaunchPresenter {
             id,
             display_sock_path,
@@ -606,6 +669,8 @@ pub fn handle_request(
                     backup_manifest: Some(manifest),
                     pods: None,
                     storage_result: None,
+                    exchange_files: None,
+                    exchange_export: None,
                 },
                 Err(e) => ControlResponse::Err {
                     code: "BACKUP_ERR".into(),
@@ -640,6 +705,8 @@ pub fn handle_request(
                     backup_manifest: Some(manifest),
                     pods: None,
                     storage_result: None,
+                    exchange_files: None,
+                    exchange_export: None,
                 },
                 Err(e) => ControlResponse::Err {
                     code: "BACKUP_ERR".into(),
@@ -747,6 +814,8 @@ pub fn handle_request(
                     backup_manifest: None,
                     pods: Some(vec![pod]),
                     storage_result: None,
+                    exchange_files: None,
+                    exchange_export: None,
                 },
                 Err(e) => ControlResponse::Err {
                     code: "POD_ERR".into(),
@@ -769,6 +838,8 @@ pub fn handle_request(
             backup_manifest: None,
             pods: Some(runtime.list_pods()),
             storage_result: None,
+            exchange_files: None,
+            exchange_export: None,
         },
         ControlRequest::UpdateNetRelay {
             sock_path,

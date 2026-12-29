@@ -39,6 +39,7 @@ class VaultManager(
     override fun newPtySocketPath(seq: Int): String = paths.newPtySocketPath(seq)
     override fun newExecStreamSocketPath(seq: Int): String = paths.newExecStreamSocketPath(seq)
     override fun newBackupSocketPath(seq: Int): String = paths.newBackupSocketPath(seq)
+    override fun newExchangeExportSocketPath(seq: Int): String = paths.newExchangeExportSocketPath(seq)
     override fun displaySocketPath(id: Int): String = paths.displaySocketPath(id)
     override fun audioSocketPath(id: Int): String = paths.audioSocketPath(id)
     override fun deltaImageFile(id: Int): File = paths.deltaImageFile(id)

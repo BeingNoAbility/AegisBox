@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
@@ -44,6 +45,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -70,10 +72,12 @@ import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
 import io.github.beingnoability.aegisbox.ui.components.EmptyStateCard
 import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
 import io.github.beingnoability.aegisbox.ui.components.StatusDot
+import io.github.beingnoability.aegisbox.ui.components.StatusPill
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
 import io.github.beingnoability.aegisbox.ui.theme.AegisSpacing
 import io.github.beingnoability.aegisbox.ui.theme.AegisTheme
 import io.github.beingnoability.aegisbox.ui.theme.tabular
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -92,6 +96,8 @@ fun LinuxTab(
     onSendSafFile: (Int, Uri) -> Unit,
     onToggleFreeze: (Int, Boolean) -> Unit,
     onDelete: (Int) -> Unit,
+    onListExchangeFiles: (Int) -> Unit = {},
+    onExportExchangeFile: (Int, String, Uri) -> Unit = { _, _, _ -> },
 ) {
     val cs = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
@@ -100,6 +106,17 @@ fun LinuxTab(
     var pendingTarSizeGb by remember { mutableIntStateOf(8) }
     var pendingTarDesktopProfile by remember { mutableStateOf(DesktopProfiles.DEFAULT_ID) }
     var exchangeTargetId by remember { mutableStateOf<Int?>(null) }
+    var exportExchangeHostId by remember { mutableStateOf<Int?>(null) }
+    var pendingExportHostId by remember { mutableStateOf<Int?>(null) }
+    var pendingExportFilename by remember { mutableStateOf<String?>(null) }
+    var userRefreshing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(userRefreshing, state.busy, state.statusEventId) {
+        if (userRefreshing && !state.busy) {
+            delay(350L)
+            userRefreshing = false
+        }
+    }
 
     val safTarPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onImportTarball(uri, pendingTarName, pendingTarSizeGb, pendingTarDesktopProfile)
@@ -110,6 +127,31 @@ fun LinuxTab(
     val safExchangePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val id = exchangeTargetId
         if (uri != null && id != null) onSendSafFile(id, uri)
+    }
+    val safExchangeExportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val id = pendingExportHostId
+        val filename = pendingExportFilename
+        pendingExportHostId = null
+        pendingExportFilename = null
+        if (uri != null && id != null && !filename.isNullOrBlank()) {
+            onExportExchangeFile(id, filename, uri)
+        }
+    }
+
+    exportExchangeHostId?.let { hostId ->
+        ExchangeExportPickerDialog(
+            files = state.exchangeFilesByInstance[hostId].orEmpty(),
+            loading = state.exchangeFilesLoadingInstanceId == hostId,
+            error = state.exchangeFilesErrorByInstance[hostId],
+            onRefresh = { onListExchangeFiles(hostId) },
+            onSelectFile = { entry ->
+                pendingExportHostId = hostId
+                pendingExportFilename = entry.name
+                exportExchangeHostId = null
+                safExchangeExportPicker.launch(entry.name)
+            },
+            onDismiss = { exportExchangeHostId = null },
+        )
     }
 
     if (showCreateSheet) {
@@ -138,8 +180,11 @@ fun LinuxTab(
 
     Box(modifier = Modifier.fillMaxSize()) {
         PullToRefreshBox(
-            isRefreshing = state.busy && state.daemonConnected,
-            onRefresh = { if (state.daemonConnected) onRefresh() else onConnect() },
+            isRefreshing = userRefreshing,
+            onRefresh = {
+                userRefreshing = true
+                if (state.daemonConnected) onRefresh() else onConnect()
+            },
             modifier = Modifier.fillMaxSize(),
         ) {
             LazyColumn(
@@ -194,6 +239,10 @@ fun LinuxTab(
                                 exchangeTargetId = cfg.id
                                 safExchangePicker.launch(arrayOf("*/*"))
                             },
+                            onExportFile = {
+                                exportExchangeHostId = cfg.id
+                                onListExchangeFiles(cfg.id)
+                            },
                             onToggleFreeze = { frozen -> onToggleFreeze(cfg.id, frozen) },
                             onDelete = { onDelete(cfg.id) },
                         )
@@ -202,19 +251,21 @@ fun LinuxTab(
             }
         }
 
-        FloatingActionButton(
-            onClick = {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                showCreateSheet = true
-            },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(AegisSpacing.lg)
-                .testTag("linux_fab_add"),
-            containerColor = cs.primary,
-            contentColor = cs.onPrimary,
-        ) {
-            Icon(Icons.Rounded.Add, contentDescription = stringResource(R.string.linux_fab_desc))
+        if (state.configs.isNotEmpty()) {
+            FloatingActionButton(
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    showCreateSheet = true
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(AegisSpacing.lg)
+                    .testTag("linux_fab_add"),
+                containerColor = cs.primary,
+                contentColor = cs.onPrimary,
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = stringResource(R.string.linux_fab_desc))
+            }
         }
     }
 }
@@ -235,12 +286,14 @@ fun LinuxInstanceCard(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
     diskUsage: DiskUsageInfo? = null,
+    onExportFile: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
     val haptics = LocalHapticFeedback.current
-    val running = live != null && live.state != "Stopped"
-    val frozen = live?.state == "Frozen"
+    val running = live != null && !live.state.equals("Stopped", ignoreCase = true)
+    val frozen = live?.state.equals("frozen", ignoreCase = true)
+    val activeRunning = running && !frozen
     var menuExpanded by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
@@ -284,14 +337,22 @@ fun LinuxInstanceCard(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 SingleLineTitle(text = cfg.name, modifier = Modifier.testTag("linux_card_title_${cfg.id}"))
                 Text(
-                    text = "${cfg.distro} · $diskSegment$checkpointSuffix",
+                    text = "${localizedDistroLabel(cfg.distro)} · $diskSegment$checkpointSuffix",
                     style = MaterialTheme.typography.bodySmall.tabular(),
                     color = cs.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            StatusDot(color = dotColor, hollow = !running && !frozen, size = 7.dp)
+            if (frozen) {
+                StatusPill(
+                    text = stringResource(R.string.linux_card_paused_badge),
+                    color = semantic.statusPaused,
+                    modifier = Modifier.testTag("linux_card_paused_badge_${cfg.id}"),
+                )
+            } else {
+                StatusDot(color = dotColor, hollow = !running, size = 7.dp)
+            }
             Box {
                 IconButton(
                     onClick = { menuExpanded = true },
@@ -309,12 +370,20 @@ fun LinuxInstanceCard(
                         leadingIcon = { Icon(Icons.Rounded.Settings, null, tint = cs.onSurfaceVariant) },
                         onClick = { menuExpanded = false; onOpenDetails() },
                     )
-                    if (running) {
+                    if (activeRunning) {
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.linux_menu_send_file), color = cs.onSurface) },
                             leadingIcon = { Icon(Icons.Rounded.FileUpload, null, tint = cs.onSurfaceVariant) },
                             onClick = { menuExpanded = false; onSendFile() },
                         )
+                        DropdownMenuItem(
+                            modifier = Modifier.testTag("linux_card_export_file_${cfg.id}"),
+                            text = { Text(stringResource(R.string.detail_export_exchange_btn), color = cs.onSurface) },
+                            leadingIcon = { Icon(Icons.Rounded.FileDownload, null, tint = cs.onSurfaceVariant) },
+                            onClick = { menuExpanded = false; onExportFile() },
+                        )
+                    }
+                    if (running) {
                         DropdownMenuItem(
                             text = {
                                 Text(
@@ -347,15 +416,19 @@ fun LinuxInstanceCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-        } else if (live != null && live.state != "Stopped") {
+        } else if (live != null && running) {
             val memMb = live.memoryBytes / (1024 * 1024)
             val gpuText = when (live.gpuModeActive) {
                 "track1_adreno_turnip" -> stringResource(R.string.detail_gpu_turnip)
                 "track2_virgl_venus" -> stringResource(R.string.detail_gpu_virgl)
                 else -> stringResource(R.string.detail_gpu_software)
             }
+            val tasksText = stringResource(
+                if (live.taskCount == 1) R.string.host_tasks_one else R.string.host_tasks_other,
+                live.taskCount,
+            )
             Text(
-                text = stringResource(R.string.linux_card_metrics, memMb, gpuText),
+                text = "$memMb MiB · $tasksText · $gpuText",
                 style = MaterialTheme.typography.bodySmall.tabular(),
                 color = cs.onSurfaceVariant,
                 maxLines = 1,
@@ -387,6 +460,35 @@ fun LinuxInstanceCard(
                     Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text(stringResource(R.string.linux_action_start), fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+            } else if (frozen) {
+                Button(
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onToggleFreeze(true)
+                    },
+                    enabled = daemonConnected && !busy,
+                    shape = btnShape,
+                    modifier = Modifier.testTag("linux_card_resume_${cfg.id}"),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.action_resume), fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+                FilledTonalButton(
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onStop()
+                    },
+                    shape = btnShape,
+                    colors = tonalColors,
+                    modifier = Modifier.testTag("linux_card_stop_${cfg.id}"),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Icon(Icons.Rounded.Stop, null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.linux_action_stop), fontWeight = FontWeight.Medium, maxLines = 1)
                 }
             } else {
                 Button(

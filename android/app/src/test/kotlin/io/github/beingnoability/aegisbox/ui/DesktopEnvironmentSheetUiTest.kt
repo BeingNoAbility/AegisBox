@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -14,19 +15,24 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import io.github.beingnoability.aegisbox.core.DesktopInstallStage
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
+import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.InstanceConfig
+import io.github.beingnoability.aegisbox.ui.components.DiskCapacitySelector
 import io.github.beingnoability.aegisbox.ui.linux.DesktopEnvironmentSheet
 import io.github.beingnoability.aegisbox.ui.linux.DesktopProfileSegmentedPicker
 import io.github.beingnoability.aegisbox.ui.theme.AegisBoxTheme
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopFloatingControlBall
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopPreWarmOverlay
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -255,5 +261,75 @@ class DesktopEnvironmentSheetUiTest {
         rule.onNodeWithTag("desktop_boot_retry_btn").performClick()
         assertTrue(fellBack)
         assertTrue(retried)
+    }
+
+    @Test
+    fun floatingControlBallHidesOuterBallWhenMenuExpandedAndRestoresOnClose() {
+        var rotateClicks = 0
+        rule.setContent {
+            val density = LocalDensity.current
+            val widthPx = with(density) { 360.dp.toPx() }
+            val heightPx = with(density) { 640.dp.toPx() }
+            AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
+                Box(Modifier.size(360.dp, 640.dp)) {
+                    DesktopFloatingControlBall(
+                        desktop = DesktopUiState(desktopConnected = true),
+                        containerWidthPx = widthPx,
+                        containerHeightPx = heightPx,
+                        showImeBar = false,
+                        onToggleFullscreen = {},
+                        onToggleTouchpad = {},
+                        onSelectPreset = {},
+                        onToggleFps = {},
+                        onToggleIme = {},
+                        onPasteClipboard = {},
+                        onToggleExternalMonitor = {},
+                        onReconnect = {},
+                        onToggleRotate = { rotateClicks++ },
+                    )
+                }
+            }
+        }
+
+        rule.onNodeWithTag("desktop_floating_ball").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("desktop_hud_menu").assertIsDisplayed()
+        rule.onNodeWithTag("desktop_floating_ball").assertDoesNotExist()
+        rule.onNodeWithText("Rotate Screen", substring = true).assertIsDisplayed()
+
+        // Closing panel restores floating ball cleanly (only one Close icon exists!)
+        rule.onNodeWithContentDescription("Close").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("desktop_floating_ball").assertIsDisplayed()
+
+        // Re-open and tap Rotate Screen
+        rule.onNodeWithTag("desktop_floating_ball").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Rotate Screen", substring = true).performClick()
+        assertEquals(1, rotateClicks)
+    }
+
+    @Test
+    fun diskCapacitySelectorOutOfRangeDisplaysRangeErrorSupportingText() {
+        rule.setContent {
+            AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
+                var sizeGb by remember { mutableIntStateOf(32) }
+                DiskCapacitySelector(
+                    sizeGb = sizeGb,
+                    minGb = 2,
+                    safeMaxGb = 120,
+                    hostAvailBytes = 140L * DiskStorageStats.GIB,
+                    presets = listOf(16, 32, 64),
+                    onSelectGb = { sizeGb = it },
+                    testTagPrefix = "cap_err",
+                )
+            }
+        }
+
+        rule.onNodeWithTag("cap_err_custom_chip").performClick()
+        rule.onNodeWithTag("cap_err_custom_input").performTextReplacement("500")
+        rule.waitForIdle()
+        rule.onNodeWithTag("cap_err_custom_error", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Enter an integer between 2 and 120 GB", useUnmergedTree = true).assertIsDisplayed()
     }
 }

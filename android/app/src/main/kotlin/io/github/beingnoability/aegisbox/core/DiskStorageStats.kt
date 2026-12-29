@@ -152,4 +152,14 @@ object DiskStorageStats {
             else -> "0 MB"
         }
     }
+
+    /** Human-readable size for individual files (`0..1023 -> "22 B"`, `< 1 MiB -> "1.5 KB"`, `>= 1 MiB -> formatBytes`). */
+    fun formatFileSize(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        return when {
+            safe < 1024L -> "$safe B"
+            safe < MIB -> String.format(Locale.US, "%.1f KB", safe.toDouble() / 1024.0)
+            else -> formatBytes(safe)
+        }
+    }
 }

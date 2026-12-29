@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -32,6 +33,7 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -98,6 +100,7 @@ fun ContainersTab(
     var segment by remember { mutableIntStateOf(initialSegment) }
     var showPullDialog by remember { mutableStateOf(false) }
     var showCreateVolDialog by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
 
     val safArchivePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onImportArchive(uri)
@@ -134,6 +137,17 @@ fun ContainersTab(
         val podSet = allPodIds.toSet()
         state.ociContainers.filter { it.podId.isNullOrBlank() || it.podId !in podSet }
     }
+    var wasDeployingCompose by remember { mutableStateOf(state.composeDeployInProgress) }
+    var prevPodCount by remember { mutableIntStateOf(allPodIds.size) }
+    LaunchedEffect(state.composeDeployInProgress, allPodIds.size) {
+        val deployFinished = wasDeployingCompose && !state.composeDeployInProgress
+        val newPodAdded = allPodIds.size > prevPodCount
+        if ((deployFinished || newPodAdded) && segment == 0 && allPodIds.isNotEmpty()) {
+            listState.animateScrollToItem(0)
+        }
+        wasDeployingCompose = state.composeDeployInProgress
+        prevPodCount = allPodIds.size
+    }
     val btnShape = RoundedCornerShape(AegisRadius.control)
     val tonalColors = ButtonDefaults.filledTonalButtonColors(
         containerColor = cs.secondaryContainer,
@@ -163,6 +177,7 @@ fun ContainersTab(
                         segment = idx
                     },
                     shape = SegmentedButtonDefaults.itemShape(idx, labels.size),
+                    icon = {},
                     colors = SegmentedButtonDefaults.colors(
                         activeContainerColor = cs.secondaryContainer,
                         activeContentColor = cs.onSecondaryContainer,
@@ -223,6 +238,7 @@ fun ContainersTab(
         }
 
         LazyColumn(
+            state = listState,
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -291,24 +307,6 @@ fun ContainersTab(
                     }
                 }
                 1 -> {
-                    item(key = "img_actions") {
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Button(
-                                onClick = { showPullDialog = true },
-                                enabled = !state.busy,
-                                shape = btnShape,
-                            ) { Text(stringResource(R.string.oci_action_pull), fontWeight = FontWeight.SemiBold) }
-                            FilledTonalButton(
-                                onClick = { safArchivePicker.launch(arrayOf("*/*")) },
-                                enabled = !state.busy,
-                                shape = btnShape,
-                                colors = tonalColors,
-                            ) { Text(stringResource(R.string.oci_action_import_archive)) }
-                        }
-                    }
                     if (state.ociImages.isEmpty()) {
                         item(key = "oci_empty_img") {
                             EmptyStateCard(
@@ -320,7 +318,34 @@ fun ContainersTab(
                                 ctaEnabled = !state.busy,
                             )
                         }
+                        item(key = "img_empty_import") {
+                            FilledTonalButton(
+                                onClick = { safArchivePicker.launch(arrayOf("*/*")) },
+                                enabled = !state.busy,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = btnShape,
+                                colors = tonalColors,
+                            ) { Text(stringResource(R.string.oci_action_import_archive)) }
+                        }
                     } else {
+                        item(key = "img_actions") {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Button(
+                                    onClick = { showPullDialog = true },
+                                    enabled = !state.busy,
+                                    shape = btnShape,
+                                ) { Text(stringResource(R.string.oci_action_pull), fontWeight = FontWeight.SemiBold) }
+                                FilledTonalButton(
+                                    onClick = { safArchivePicker.launch(arrayOf("*/*")) },
+                                    enabled = !state.busy,
+                                    shape = btnShape,
+                                    colors = tonalColors,
+                                ) { Text(stringResource(R.string.oci_action_import_archive)) }
+                            }
+                        }
                         items(state.ociImages, key = { "img_${it.id}" }) { img ->
                             OciImageCard(
                                 image = img,
@@ -334,13 +359,6 @@ fun ContainersTab(
                     }
                 }
                 else -> {
-                    item(key = "vol_actions") {
-                        Button(
-                            onClick = { showCreateVolDialog = true },
-                            enabled = state.daemonConnected && !state.busy,
-                            shape = btnShape,
-                        ) { Text(stringResource(R.string.oci_action_create_volume), fontWeight = FontWeight.SemiBold) }
-                    }
                     if (state.ociVolumes.isEmpty()) {
                         item(key = "oci_empty_vol") {
                             EmptyStateCard(
@@ -353,6 +371,13 @@ fun ContainersTab(
                             )
                         }
                     } else {
+                        item(key = "vol_actions") {
+                            Button(
+                                onClick = { showCreateVolDialog = true },
+                                enabled = state.daemonConnected && !state.busy,
+                                shape = btnShape,
+                            ) { Text(stringResource(R.string.oci_action_create_volume), fontWeight = FontWeight.SemiBold) }
+                        }
                         items(state.ociVolumes, key = { "vol_${it.name}" }) { vol ->
                             val refs = state.ociContainers.filter { ct -> ct.volumes.any { it.volumeName == vol.name } }
                             val mountedRunning = refs.any { ct ->

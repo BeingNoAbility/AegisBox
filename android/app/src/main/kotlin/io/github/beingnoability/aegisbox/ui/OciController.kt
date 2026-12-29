@@ -2,11 +2,9 @@ package io.github.beingnoability.aegisbox.ui
 
 import android.app.Application
 import android.net.Uri
-import android.provider.OpenableColumns
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DaemonGateway
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
-import io.github.beingnoability.aegisbox.core.OciComposeParser
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciImageRecord
 import io.github.beingnoability.aegisbox.core.OciPortConfig
@@ -15,23 +13,18 @@ import io.github.beingnoability.aegisbox.core.OciVolumeConfig
 import io.github.beingnoability.aegisbox.core.OciVolumeMountConfig
 import io.github.beingnoability.aegisbox.core.SecretVault
 import io.github.beingnoability.aegisbox.core.VaultStore
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.InterruptedIOException
 
 /**
- * Owns all OCI runner actions: image pull/SAF import/delete, Named Volume create/delete,
- * container CRUD/recreate/start/stop/delete/logs, Opt-In Pod lifecycle, Compose stack
- * deployment via [ComposeDeployCoordinator], registry mirrors, and Keystore logins.
+ * Owns OCI container CRUD/recreate/start/stop/delete/logs and Named Volume lifecycle.
+ * Opt-In Pods, Compose stacks, images, mirrors, and registry logins are delegated to
+ * [OciPodRegistryController].
  */
 class OciController(
     private val app: Application,
@@ -49,322 +42,46 @@ class OciController(
     private val refreshConfigs: () -> Unit,
     private val refreshDaemonState: () -> Unit,
 ) {
-    @Volatile
-    private var composeDeployJob: Job? = null
-
-    @Volatile
-    private var pullImageJob: Job? = null
-
-    private val composeCoordinator = ComposeDeployCoordinator(
+    private val podRegistry = OciPodRegistryController(
+        app = app,
+        scope = scope,
+        stateFlow = stateFlow,
         daemon = daemon,
         vault = vault,
         secrets = secrets,
-        imagePuller = { ref, progress ->
-            runInterruptible(Dispatchers.IO) { registryClientFactory().pullImage(ref, progress) }
-        },
+        registryClientFactory = registryClientFactory,
         dnsPortProvider = dnsPortProvider,
-        proxyUrlProvider = ociEgressProxyUrlProvider,
+        ociEgressProxyUrlProvider = ociEgressProxyUrlProvider,
         netRelayProvider = netRelayProvider,
+        closePtyIfAttached = closePtyIfAttached,
+        refreshConfigs = refreshConfigs,
+        refreshDaemonState = refreshDaemonState,
     )
 
-    private fun ensurePodRunning(podId: String, podName: String? = null) {
-        val live = runCatching { daemon.listPods() }.getOrDefault(emptyList())
-        if (live.any { it.podId == podId }) return
-        val resolvedName = podName?.takeIf { it.isNotBlank() }
-            ?: vault.listOciPods().firstOrNull { it.podId == podId }?.name
-            ?: podId
-        val relay = netRelayProvider()
-        daemon.createPod(
-            podId = podId,
-            name = resolvedName,
-            dnsPort = dnsPortProvider(),
-            proxyUrl = ociEgressProxyUrlProvider(),
-            netRelaySockPath = relay?.first,
-            netRelayToken = relay?.second,
-        )
-    }
+    private fun resolveContainerName(id: Int): String =
+        stateFlow.value.ociContainers.firstOrNull { it.id == id }?.name?.takeIf { it.isNotBlank() }
+            ?: stateFlow.value.liveStatuses[id]?.name?.takeIf { it.isNotBlank() }
+            ?: vault.listOciContainers().firstOrNull { it.id == id }?.name?.takeIf { it.isNotBlank() }
+            ?: "container-$id"
 
-    fun readComposeYamlViaSaf(uri: Uri, onLoaded: (String) -> Unit) {
-        scope.launch(Dispatchers.IO) {
-            try {
-                val inp = app.contentResolver.openInputStream(uri)
-                    ?: throw IllegalStateException("Cannot open selected YAML file")
-                val bytes = inp.use { stream ->
-                    val baos = ByteArrayOutputStream()
-                    val buf = ByteArray(8192)
-                    val limit = OciComposeParser.MAX_YAML_BYTES
-                    var total = 0
-                    while (true) {
-                        val n = stream.read(buf)
-                        if (n <= 0) break
-                        total += n
-                        if (total > limit) {
-                            throw IllegalArgumentException("Selected file exceeds 256 KiB Compose YAML safety limit")
-                        }
-                        baos.write(buf, 0, n)
-                    }
-                    baos.toByteArray()
-                }
-                withContext(Dispatchers.Main) { onLoaded(String(bytes, Charsets.UTF_8)) }
-            } catch (e: Exception) {
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_yaml_failed, e.message.orEmpty()), busy = false) }
-            }
-        }
-    }
-
-    fun cancelOciPull() {
-        pullImageJob?.cancel(CancellationException("Image pull cancelled by user"))
-    }
-
-    fun cancelComposeDeploy() {
-        composeDeployJob?.cancel(CancellationException("Compose deployment cancelled by user"))
-    }
-
-    fun deployComposeStack(yamlText: String) {
-        if (!daemon.isConnected) {
-            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
-            return
-        }
-        if (composeDeployJob?.isActive == true) {
-            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_compose_in_progress)) }
-            return
-        }
-        composeDeployJob = scope.launch(Dispatchers.IO) {
-            stateFlow.update {
-                it.withBusy(UiText.Res(R.string.prog_compose_validating), progress = 0.04f, canCancel = true)
-                    .copy(composeDeployInProgress = true)
-            }
-            try {
-                val outcome = composeCoordinator.deploy(yamlText) { event ->
-                    stateFlow.update { cur ->
-                        val (label, frac) = UiMessageMapper.mapProgress(event, cur.busyProgress)
-                        cur.withBusy(label = label, progress = frac, canCancel = true)
-                    }
-                }
-                stateFlow.update {
-                    it.withBanner(
-                        UiText.Res(R.string.msg_oci_compose_online, outcome.stackName, outcome.serviceCount),
-                        busy = false,
-                    ).copy(composeDeployInProgress = false)
-                }
-                refreshDaemonState()
-            } catch (e: Throwable) {
-                if (e is Error && e !is AssertionError) throw e
-                refreshDaemonState()
-                val msg = if (e is CancellationException || e is InterruptedIOException) {
-                    UiText.Res(R.string.msg_oci_compose_cancelled)
-                } else {
-                    UiText.Res(R.string.msg_oci_compose_failed, e.message.orEmpty())
-                }
-                stateFlow.update { it.withBanner(msg, busy = false).copy(composeDeployInProgress = false) }
-            } finally {
-                stateFlow.update { it.copy(composeDeployInProgress = false) }
-            }
-        }
-    }
-
-    fun startPod(podId: String) {
-        if (!daemon.isConnected) {
-            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
-            return
-        }
-        scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_oci_pod_starting, podId)) }
-            try {
-                val podRec = vault.listOciPods().firstOrNull { it.podId == podId }
-                val allMembers = vault.listOciContainers().filter { it.podId == podId }
-                if (allMembers.isEmpty()) throw IllegalStateException("Pod '$podId' has no member containers")
-                val orderedMembers = buildList {
-                    val byId = allMembers.associateBy { it.id }
-                    podRec?.memberIds?.forEach { mid -> byId[mid]?.let { add(it) } }
-                    allMembers.forEach { m -> if (none { it.id == m.id }) add(m) }
-                }
-                ensurePodRunning(podId, podRec?.name)
-                val relay = netRelayProvider()
-                val proxyUrl = ociEgressProxyUrlProvider()
-                var startedCount = 0
-                for (cfg in orderedMembers) {
-                    val live = daemon.listInstances().firstOrNull { it.id == cfg.id }
-                    if (live != null && live.state != "Stopped") {
-                        startedCount++
-                        continue
-                    }
-                    daemon.startOciContainer(
-                        cfg = cfg,
-                        dnsPort = dnsPortProvider(),
-                        proxyUrl = proxyUrl,
-                        vaultMgr = vault,
-                        resolvedEnv = secrets.resolveContainerEnv(cfg),
-                        netRelaySockPath = relay?.first,
-                        netRelayToken = relay?.second,
-                    )
-                    vault.setOciContainerManuallyStopped(cfg.id, false)
-                    startedCount++
-                }
-                val name = podRec?.name ?: podId
-                stateFlow.update {
-                    it.withBanner(UiText.Res(R.string.msg_oci_pod_online, name, startedCount, orderedMembers.size), busy = false)
-                }
-                refreshDaemonState()
-            } catch (e: Exception) {
-                refreshDaemonState()
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_pod_start_failed, e.message.orEmpty()), busy = false) }
-            }
-        }
-    }
-
-    fun stopPod(podId: String) {
-        scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_oci_pod_stopping, podId)) }
-            try {
-                val members = vault.listOciContainers().filter { it.podId == podId }
-                for (m in members) {
-                    closePtyIfAttached(m.id)
-                    vault.setOciContainerManuallyStopped(m.id, true)
-                }
-                daemon.stopPod(podId)
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_pod_stopped, podId), busy = false) }
-                refreshDaemonState()
-            } catch (e: Exception) {
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_pod_stop_failed, e.message.orEmpty()), busy = false) }
-            }
-        }
-    }
-
-    fun deletePod(podId: String) {
-        scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_oci_pod_deleting, podId)) }
-            runCatching { daemon.stopPod(podId) }
-            val members = vault.listOciContainers().filter { it.podId == podId }
-            for (m in members) {
-                closePtyIfAttached(m.id)
-                runCatching { daemon.stopInstance(m.id) }
-                secrets.deleteContainerSecrets(m.id)
-                vault.deleteOciContainerFiles(m.id)
-            }
-            vault.deleteOciPod(podId)
-            refreshDaemonState()
-            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_pod_deleted, podId), busy = false) }
-        }
-    }
+    // Delegated Pod, Compose, Image & Registry operations
+    fun readComposeYamlViaSaf(uri: Uri, onLoaded: (String) -> Unit) = podRegistry.readComposeYamlViaSaf(uri, onLoaded)
+    fun cancelOciPull() = podRegistry.cancelOciPull()
+    fun cancelComposeDeploy() = podRegistry.cancelComposeDeploy()
+    fun deployComposeStack(yamlText: String) = podRegistry.deployComposeStack(yamlText)
+    fun startPod(podId: String) = podRegistry.startPod(podId)
+    fun stopPod(podId: String) = podRegistry.stopPod(podId)
+    fun deletePod(podId: String) = podRegistry.deletePod(podId)
+    fun saveOciMirrors(mirrors: List<String>) = podRegistry.saveOciMirrors(mirrors)
+    fun saveRegistryCred(rawHost: String, username: String, password: String) =
+        podRegistry.saveRegistryCred(rawHost, username, password)
+    fun deleteRegistryCred(hostPort: String) = podRegistry.deleteRegistryCred(hostPort)
+    fun pullOciImage(rawRef: String) = podRegistry.pullOciImage(rawRef)
+    fun importOciArchiveViaSaf(uri: Uri) = podRegistry.importOciArchiveViaSaf(uri)
+    fun deleteOciImage(id: String) = podRegistry.deleteOciImage(id)
 
     suspend fun loadOciContainerSecretsResult(containerId: Int): Result<Map<String, String>> =
         withContext(Dispatchers.IO) { runCatching { secrets.getContainerSecrets(containerId) } }
-
-    fun saveOciMirrors(mirrors: List<String>) {
-        scope.launch(Dispatchers.IO) {
-            vault.saveOciMirrors(mirrors)
-            refreshConfigs()
-            val active = vault.listOciMirrors()
-            val msg = if (active.isEmpty()) {
-                UiText.Res(R.string.msg_oci_mirrors_cleared)
-            } else {
-                UiText.Res(R.string.msg_oci_mirrors_saved, active.size)
-            }
-            stateFlow.update { it.withBanner(msg, busy = false) }
-        }
-    }
-
-    fun saveRegistryCred(rawHost: String, username: String, password: String) {
-        scope.launch(Dispatchers.IO) {
-            try {
-                val key = secrets.saveRegistryCredential(rawHost, username, password)
-                refreshConfigs()
-                stateFlow.update {
-                    it.withBanner(UiText.Res(R.string.msg_oci_cred_saved, key, username.trim()), busy = false)
-                }
-            } catch (e: Exception) {
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_cred_save_failed, e.message.orEmpty()), busy = false) }
-            }
-        }
-    }
-
-    fun deleteRegistryCred(hostPort: String) {
-        scope.launch(Dispatchers.IO) {
-            runCatching { secrets.deleteRegistryCredential(hostPort) }
-            refreshConfigs()
-            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_cred_removed, hostPort), busy = false) }
-        }
-    }
-
-    fun pullOciImage(rawRef: String) {
-        if (pullImageJob?.isActive == true) {
-            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_pull_in_progress)) }
-            return
-        }
-        pullImageJob = scope.launch(Dispatchers.IO) {
-            stateFlow.update {
-                it.withBusy(UiText.Res(R.string.msg_oci_pull_starting, rawRef), progress = 0.02f, canCancel = true)
-            }
-            try {
-                val record = runInterruptible(Dispatchers.IO) {
-                    registryClientFactory().pullImage(rawRef) { event ->
-                        stateFlow.update { cur ->
-                            val (label, frac) = UiMessageMapper.mapProgress(event, cur.busyProgress)
-                            cur.withBusy(label = label, progress = frac, canCancel = true)
-                        }
-                    }
-                }
-                refreshConfigs()
-                stateFlow.update {
-                    it.withBanner(
-                        UiText.Res(R.string.msg_oci_pull_done, record.reference, record.layerDigests.size, record.arch),
-                        busy = false,
-                    )
-                }
-            } catch (e: Throwable) {
-                if (e is Error && e !is AssertionError) throw e
-                val msg = if (e is CancellationException || e is InterruptedIOException) {
-                    UiText.Res(R.string.msg_oci_pull_cancelled)
-                } else {
-                    UiText.Res(R.string.msg_oci_pull_failed, e.message.orEmpty())
-                }
-                stateFlow.update { it.withBanner(msg, busy = false) }
-            } finally {
-                pullImageJob = null
-            }
-        }
-    }
-
-    fun importOciArchiveViaSaf(uri: Uri) {
-        scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_oci_archive_importing)) }
-            try {
-                val cr = app.contentResolver
-                var displayName = "oci_import.tar"
-                cr.query(uri, null, null, null, null)?.use { c ->
-                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0 && c.moveToFirst()) {
-                        val n = c.getString(idx)
-                        if (!n.isNullOrBlank()) displayName = n
-                    }
-                }
-                val inp = cr.openInputStream(uri) ?: throw IllegalStateException("Cannot open SAF URI")
-                val record = inp.use { stream ->
-                    registryClientFactory().importArchiveTar(stream, displayName) { event ->
-                        stateFlow.update { cur ->
-                            val (label, frac) = UiMessageMapper.mapProgress(event, cur.busyProgress)
-                            cur.withBusy(label = label, progress = frac)
-                        }
-                    }
-                }
-                refreshConfigs()
-                stateFlow.update {
-                    it.withBanner(UiText.Res(R.string.msg_oci_archive_imported, record.reference, record.layerDigests.size), busy = false)
-                }
-            } catch (e: Exception) {
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_archive_failed, e.message.orEmpty()), busy = false) }
-            }
-        }
-    }
-
-    fun deleteOciImage(id: String) {
-        scope.launch(Dispatchers.IO) {
-            vault.deleteOciImage(id)
-            refreshConfigs()
-            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_image_deleted), busy = false) }
-        }
-    }
 
     fun createNamedVolume(name: String, sizeGb: Int = 8) {
         if (!daemon.isConnected) {
@@ -562,7 +279,7 @@ class OciController(
                     } else {
                         runCatching { daemon.stopInstance(cleanCfg.id) }
                     }
-                    if (!cleanCfg.podId.isNullOrBlank()) ensurePodRunning(cleanCfg.podId)
+                    if (!cleanCfg.podId.isNullOrBlank()) podRegistry.ensurePodRunning(cleanCfg.podId)
                     val proxyUrl = if (cleanCfg.networkMode == "isolated_net_ns") ociEgressProxyUrlProvider() else effectiveProxyUrlProvider()
                     val relay = netRelayProvider()
                     daemon.startOciContainer(
@@ -634,7 +351,7 @@ class OciController(
                 vault.updateOciContainerConfig(updated)
 
                 if (restartAfter) {
-                    if (!updated.podId.isNullOrBlank()) ensurePodRunning(updated.podId)
+                    if (!updated.podId.isNullOrBlank()) podRegistry.ensurePodRunning(updated.podId)
                     val proxyUrl = if (updated.networkMode == "isolated_net_ns") ociEgressProxyUrlProvider() else effectiveProxyUrlProvider()
                     val relay = netRelayProvider()
                     daemon.startOciContainer(
@@ -678,7 +395,7 @@ class OciController(
             try {
                 val prev = stateFlow.value.liveStatuses[cfg.id]
                 if (prev != null && prev.state != "Stopped") daemon.stopInstance(cfg.id)
-                if (!cfg.podId.isNullOrBlank()) ensurePodRunning(cfg.podId)
+                if (!cfg.podId.isNullOrBlank()) podRegistry.ensurePodRunning(cfg.podId)
                 val proxyUrl = if (cfg.networkMode == "isolated_net_ns") ociEgressProxyUrlProvider() else effectiveProxyUrlProvider()
                 val relay = netRelayProvider()
                 daemon.startOciContainer(
@@ -709,7 +426,7 @@ class OciController(
             closePtyIfAttached(cfg.id)
             try {
                 runCatching { daemon.stopInstance(cfg.id) }
-                if (!cfg.podId.isNullOrBlank()) ensurePodRunning(cfg.podId)
+                if (!cfg.podId.isNullOrBlank()) podRegistry.ensurePodRunning(cfg.podId)
                 val proxyUrl = if (cfg.networkMode == "isolated_net_ns") ociEgressProxyUrlProvider() else effectiveProxyUrlProvider()
                 val relay = netRelayProvider()
                 daemon.startOciContainer(
@@ -731,13 +448,14 @@ class OciController(
     }
 
     fun stopOciContainer(id: Int) {
+        val ctName = resolveContainerName(id)
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_oci_ct_stopping, id)) }
+            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_oci_ct_stopping, ctName)) }
             closePtyIfAttached(id)
             try {
                 vault.setOciContainerManuallyStopped(id, true)
                 daemon.stopInstance(id)
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_ct_stopped, id), busy = false) }
+                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_ct_stopped, ctName), busy = false) }
                 refreshDaemonState()
             } catch (e: Exception) {
                 stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_ct_stop_failed, e.message.orEmpty()), busy = false) }
@@ -746,6 +464,7 @@ class OciController(
     }
 
     fun deleteOciContainer(id: Int) {
+        val ctName = resolveContainerName(id)
         scope.launch(Dispatchers.IO) {
             closePtyIfAttached(id)
             runCatching { daemon.stopInstance(id) }
@@ -753,11 +472,12 @@ class OciController(
             vault.deleteOciContainerFiles(id)
             vault.removeMemberFromOciPods(id)
             refreshDaemonState()
-            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_ct_deleted, id)) }
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_ct_deleted, ctName)) }
         }
     }
 
     fun exportOciLogsViaSaf(id: Int, uri: Uri) {
+        val ctName = resolveContainerName(id)
         scope.launch(Dispatchers.IO) {
             try {
                 val f = vault.ociLogFile(id)
@@ -765,7 +485,7 @@ class OciController(
                 val os = app.contentResolver.openOutputStream(uri, "w")
                     ?: throw IllegalStateException("Cannot open SAF output stream")
                 os.use { it.write(text.toByteArray(Charsets.UTF_8)) }
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_logs_exported, id, text.length)) }
+                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_logs_exported, ctName, text.length)) }
             } catch (e: Exception) {
                 stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_logs_export_failed, e.message.orEmpty())) }
             }

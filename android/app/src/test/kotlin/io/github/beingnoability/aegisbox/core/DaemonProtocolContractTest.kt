@@ -502,14 +502,25 @@ class DaemonProtocolContractTest {
                 )
             )
         )
+        assertEquals(reqs["refresh_xlorie_xkb"]!!.jsonObject, parse(DaemonWireBuilder.refreshXlorieXkb(1)))
+        assertEquals(reqs["list_exchange_files"]!!.jsonObject, parse(DaemonWireBuilder.listExchangeFiles(1)))
         assertEquals(
-            reqs["refresh_xlorie_xkb"]!!.jsonObject,
-            parse(DaemonWireBuilder.refreshXlorieXkb(1))
+            reqs["export_exchange_file"]!!.jsonObject,
+            parse(
+                DaemonWireBuilder.exportExchangeFile(
+                    id = 1,
+                    guestFilename = "report.pdf",
+                    exportSockPath = "/data/user/0/io.github.beingnoability.aegisbox/cache/run/exchange_export_1.sock",
+                    token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                )
+            )
         )
 
         val resps = root["responses"]!!.jsonObject
         val okResp = DaemonWireBuilder.decodeResponse(resps["ok_full"]!!.toString())
         assertEquals("ok", okResp.status)
+        assertEquals("report.pdf", okResp.exchangeFiles!!.single().name)
+        assertEquals(4096L, okResp.exchangeExport!!.bytesExported)
         val goldenInst = okResp.instances!!.single().toDomain()
         assertEquals("web-cache", goldenInst.name)
         assertEquals(134217728L, goldenInst.diskUsedBytes)
@@ -527,5 +538,61 @@ class DaemonProtocolContractTest {
         val errResp = DaemonWireBuilder.decodeResponse(resps["err_sample"]!!.toString())
         assertEquals("err", errResp.status)
         assertEquals("EINVAL", errResp.code)
+    }
+
+    @Test
+    fun serializesExchangeListExportAndTimezoneFieldsMatchingAegisProto() {
+        val listReq = parse(DaemonWireBuilder.listExchangeFiles(3))
+        assertEquals("list_exchange_files", listReq["op"]?.jsonPrimitive?.content)
+        assertEquals(3, listReq["id"]?.jsonPrimitive?.int)
+
+        val expReq = parse(
+            DaemonWireBuilder.exportExchangeFile(
+                id = 3,
+                guestFilename = "report.pdf",
+                exportSockPath = "/cache/run/xchg_export_1.sock",
+                token = "a".repeat(64),
+            )
+        )
+        assertEquals("export_exchange_file", expReq["op"]?.jsonPrimitive?.content)
+        assertEquals(3, expReq["id"]?.jsonPrimitive?.int)
+        assertEquals("report.pdf", expReq["guest_filename"]?.jsonPrimitive?.content)
+        assertEquals("/cache/run/xchg_export_1.sock", expReq["export_sock_path"]?.jsonPrimitive?.content)
+        assertEquals("a".repeat(64), expReq["token"]?.jsonPrimitive?.content)
+
+        val listResp = DaemonWireBuilder.decodeResponse(
+            """{"status":"ok","exchange_files":[{"name":"notes.txt","size_bytes":128,"modified_epoch_secs":1735466859}]}"""
+        )
+        val files = listResp.exchangeFiles!!
+        assertEquals(1, files.size)
+        assertEquals("notes.txt", files[0].name)
+        assertEquals(128L, files[0].sizeBytes)
+        assertEquals(1735466859L, files[0].modifiedEpochSecs)
+
+        val expResp = DaemonWireBuilder.decodeResponse(
+            """{"status":"ok","exchange_export":{"guest_filename":"report.pdf","bytes_exported":4096}}"""
+        )
+        assertEquals("report.pdf", expResp.exchangeExport?.guestFilename)
+        assertEquals(4096L, expResp.exchangeExport?.bytesExported)
+
+        // StartInstance timezone + POSIX.1-2008 bracketed inverted-sign TZ verification
+        assertEquals("<+08>-8", HostTimezoneHelper.formatPosixTzOffsetMs(8 * 3600 * 1000))
+        assertEquals("<-05>5", HostTimezoneHelper.formatPosixTzOffsetMs(-5 * 3600 * 1000))
+        assertEquals("<+0530>-5:30", HostTimezoneHelper.formatPosixTzOffsetMs((5 * 3600 + 30 * 60) * 1000))
+        assertEquals("<-0330>3:30", HostTimezoneHelper.formatPosixTzOffsetMs(-(3 * 3600 + 30 * 60) * 1000))
+        assertEquals("UTC0", HostTimezoneHelper.formatPosixTzOffsetMs(0))
+
+        val cfg = InstanceConfig(id = 1, name = "alpine", distro = "Alpine", sizeGb = 8, imagePath = "/v/r.img", hostSocketDir = "/c/ct_1")
+        val startReq = parse(
+            DaemonWireBuilder.startInstance(
+                cfg = cfg,
+                dnsPort = 53000,
+                helperBinDir = "/lib/arm64",
+                timezone = "Asia/Shanghai",
+                tzPosix = "<+08>-8",
+            )
+        )
+        assertEquals("Asia/Shanghai", startReq["timezone"]?.jsonPrimitive?.content)
+        assertEquals("<+08>-8", startReq["tz_posix"]?.jsonPrimitive?.content)
     }
 }

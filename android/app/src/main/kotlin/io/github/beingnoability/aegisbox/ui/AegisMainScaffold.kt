@@ -12,10 +12,13 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
@@ -69,21 +72,29 @@ import io.github.beingnoability.aegisbox.ui.theme.AegisTheme
 import io.github.beingnoability.aegisbox.ui.theme.tabular
 
 @Composable
-internal fun ImmersiveSystemBarsEffect(immersive: Boolean) {
+internal fun ImmersiveSystemBarsEffect(immersive: Boolean, darkTheme: Boolean) {
     val context = LocalContext.current
-    DisposableEffect(immersive) {
+    DisposableEffect(immersive, darkTheme) {
         val window = context.findActivity()?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         if (controller != null) {
             if (immersive) {
                 controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.isAppearanceLightStatusBars = false
+                controller.isAppearanceLightNavigationBars = false
                 controller.hide(WindowInsetsCompat.Type.systemBars())
             } else {
                 controller.show(WindowInsetsCompat.Type.systemBars())
+                controller.isAppearanceLightStatusBars = !darkTheme
+                controller.isAppearanceLightNavigationBars = !darkTheme
             }
         }
         onDispose {
-            if (immersive) controller?.show(WindowInsetsCompat.Type.systemBars())
+            if (immersive && controller != null) {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+                controller.isAppearanceLightStatusBars = !darkTheme
+                controller.isAppearanceLightNavigationBars = !darkTheme
+            }
         }
     }
 }
@@ -129,7 +140,7 @@ fun AegisMainScaffold(
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = if (hideChrome) semantic.terminalCanvas else cs.background,
-            contentWindowInsets = if (hideChrome) WindowInsets(0, 0, 0, 0) else WindowInsets.safeDrawing,
+            contentWindowInsets = if (hideChrome) WindowInsets(0, 0, 0, 0) else WindowInsets.safeDrawing.exclude(WindowInsets.ime),
             snackbarHost = { if (snackbarHostState != null) SnackbarHost(hostState = snackbarHostState) },
             topBar = {
                 if (!hideChrome) {
@@ -180,7 +191,13 @@ fun AegisMainScaffold(
                 }
             },
         ) { innerPadding ->
-            Row(modifier = Modifier.fillMaxSize().padding(if (hideChrome) PaddingValues(0.dp) else innerPadding)) {
+            val appliedPadding = if (hideChrome) PaddingValues(0.dp) else innerPadding
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(appliedPadding)
+                    .consumeWindowInsets(appliedPadding),
+            ) {
                 if (!hideChrome && isWideScreen) {
                     NavigationRail(
                         modifier = Modifier.fillMaxHeight().testTag("aegis_nav_rail"),
@@ -286,10 +303,10 @@ private fun BusyProgressStrip(
             ) {
                 Text(
                     text = resolvedLabel.ifBlank { stringResource(R.string.status_working) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).testTag("busy_progress_label"),
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.onSurface,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (progress != null) {

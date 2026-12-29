@@ -101,7 +101,9 @@ fun OciPodGroupCard(
     val semantic = AegisTheme.semantic
     var expanded by remember(podId) { mutableStateOf(true) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    val displayName = podRecord?.name ?: livePod?.name ?: podId
+    val displayName = podRecord?.name?.takeIf { it.isNotBlank() }
+        ?: livePod?.name?.takeIf { it.isNotBlank() }
+        ?: podId.removePrefix("pod_")
     val btnShape = RoundedCornerShape(AegisRadius.control)
     val tonalColors = ButtonDefaults.filledTonalButtonColors(
         containerColor = cs.secondaryContainer,
@@ -138,9 +140,12 @@ fun OciPodGroupCard(
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         SingleLineTitle(text = displayName)
                         val hosts = livePod?.serviceHosts?.takeIf { it.isNotEmpty() }?.joinToString(", ")
+                        val svcCountText = stringResource(
+                            if (members.size == 1) R.string.oci_service_count_one else R.string.oci_service_count_other,
+                            members.size,
+                        )
                         Text(
-                            text = stringResource(R.string.oci_pod_services_count, members.size) +
-                                if (hosts != null) " · $hosts" else "",
+                            text = svcCountText + if (hosts != null) " · $hosts" else "",
                             style = MaterialTheme.typography.bodySmall.tabular(),
                             color = cs.onSurfaceVariant,
                             maxLines = 1,
@@ -402,7 +407,7 @@ private fun OciContainerContent(
                         text = label,
                         color = if (port.bindLan) semantic.statusPaused else cs.onSurfaceVariant,
                         showDot = port.bindLan,
-                        onClick = if (isTcp) { { onOpenPort(port) } } else null,
+                        onClick = if (running && isTcp) { { onOpenPort(port) } } else null,
                         modifier = Modifier.testTag("oci_port_${ct.id}_${port.hostPort}"),
                     )
                 }
@@ -412,8 +417,12 @@ private fun OciContainerContent(
         if (live != null && live.state == "Running") {
             val memMb = live.memoryBytes / (1024 * 1024)
             val lim = if (ct.memoryLimitMb > 0) "${ct.memoryLimitMb} MiB" else stringResource(R.string.oci_mem_auto)
+            val tasksText = stringResource(
+                if (live.taskCount == 1) R.string.host_tasks_one else R.string.host_tasks_other,
+                live.taskCount,
+            )
             Text(
-                text = stringResource(R.string.oci_ct_metrics, memMb, lim, live.taskCount),
+                text = "${stringResource(R.string.metric_ram)} $memMb / $lim · $tasksText",
                 style = MaterialTheme.typography.bodySmall.tabular(),
                 color = cs.onSurfaceVariant,
                 maxLines = 1,

@@ -2,10 +2,16 @@ package io.github.beingnoability.aegisbox.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
@@ -19,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -39,6 +46,8 @@ import io.github.beingnoability.aegisbox.ui.settings.RegistrySettingsScreen
 import io.github.beingnoability.aegisbox.ui.settings.SettingsTab
 import io.github.beingnoability.aegisbox.ui.settings.SystemDiagnosticsScreen
 import io.github.beingnoability.aegisbox.ui.theme.AegisBoxTheme
+import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
+import io.github.beingnoability.aegisbox.ui.theme.isAegisDarkTheme
 import io.github.beingnoability.aegisbox.ui.workspace.WorkspaceTab
 
 sealed interface AegisRoute {
@@ -70,8 +79,6 @@ fun AegisBoxRoot(
         state.selectedTab == 2 &&
         state.workspaceMode == 1 &&
         desktopState.desktopFullscreen
-
-    ImmersiveSystemBarsEffect(immersive = isDesktopFullscreen)
 
     fun connectWithPermission() {
         onRequestNotificationPermission()
@@ -118,9 +125,14 @@ fun AegisBoxRoot(
     }
 
     LaunchedEffect(state.statusEventId) {
-        val bannerText = state.statusBanner?.resolve(context).orEmpty()
-        if (state.statusEventId > 0L && bannerText.isNotBlank()) {
-            snackbarHostState.showSnackbar(bannerText)
+        val eventId = state.statusEventId
+        val banner = state.statusBanner
+        if (eventId > 0L && banner != null) {
+            val bannerText = banner.resolve(context)
+            vm.consumeStatusBanner(eventId)
+            if (bannerText.isNotBlank()) {
+                snackbarHostState.showSnackbar(bannerText)
+            }
         }
     }
 
@@ -133,13 +145,15 @@ fun AegisBoxRoot(
         }
     }
 
-    AegisBoxTheme(themeMode = state.themeMode) {
+    AegisBoxTheme(themeMode = state.themeMode, immersive = isDesktopFullscreen) {
+        val darkTheme = isAegisDarkTheme(state.themeMode)
+        ImmersiveSystemBarsEffect(immersive = isDesktopFullscreen, darkTheme = darkTheme)
         Box(modifier = Modifier.fillMaxSize()) {
         if (showHostOverview) {
             HostOverviewSheet(
                 state = state,
                 onDismiss = { showHostOverview = false },
-                onRefresh = { vm.refreshDaemonState() },
+                onRefresh = { vm.refreshHostOverview() },
                 onOpenDiagnostics = { route = AegisRoute.SystemDiagnostics },
             )
         }
@@ -187,6 +201,11 @@ fun AegisBoxRoot(
                             }
                         },
                         onCancelDesktopInstall = { vm.cancelDesktopInstall(cfg.id) },
+                        exchangeFiles = state.exchangeFilesByInstance[cfg.id].orEmpty(),
+                        exchangeFilesLoading = state.exchangeFilesLoadingInstanceId == cfg.id,
+                        exchangeFilesError = state.exchangeFilesErrorByInstance[cfg.id],
+                        onListExchangeFiles = { vm.listExchangeFiles(cfg.id) },
+                        onExportExchangeFile = { name, uri -> vm.exportExchangeFileToUri(cfg.id, name, uri) },
                     )
                 }
             }
@@ -375,6 +394,8 @@ fun AegisBoxRoot(
                             onTerminal = { vm.attachTerminal(it) },
                             onOpenDetails = { route = AegisRoute.InstanceDetail(it) },
                             onSendSafFile = { id, uri -> vm.sendSafFileToExchange(id, uri) },
+                            onListExchangeFiles = { id -> vm.listExchangeFiles(id) },
+                            onExportExchangeFile = { id, name, uri -> vm.exportExchangeFileToUri(id, name, uri) },
                             onToggleFreeze = { id, frozen -> vm.toggleFreeze(id, frozen) },
                             onDelete = { vm.deleteInstance(it) },
                         )
@@ -415,6 +436,7 @@ fun AegisBoxRoot(
                         else -> SettingsTab(
                             state = state,
                             onSetThemeMode = { vm.setThemeMode(it) },
+                            onSetAppLanguage = { vm.setAppLanguage(it) },
                             onSetVpnProxyMode = { vm.setVpnProxyMode(it) },
                             onSetScreenOffFreezeDelay = { vm.setScreenOffFreezeDelay(it) },
                             onToggleBootAutoStart = { vm.toggleBootAutoStartGlobal() },
@@ -434,20 +456,27 @@ fun AegisBoxRoot(
             }
         }
 
+        val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        val hasBottomNav = route is AegisRoute.Main && !isDesktopFullscreen && LocalConfiguration.current.screenWidthDp < 600
+        val hasLinuxFab = route is AegisRoute.Main && !isDesktopFullscreen && state.selectedTab == 0 && state.configs.isNotEmpty()
         val snackbarBottomClearance =
-            if (route is AegisRoute.Main && !isDesktopFullscreen && LocalConfiguration.current.screenWidthDp < 600) {
-                84.dp
-            } else {
-                0.dp
-            }
+            (if (hasBottomNav && !imeVisible) 84.dp else 0.dp) +
+            (if (hasLinuxFab && !imeVisible) 76.dp else 0.dp)
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .imePadding()
+                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
                 .padding(bottom = snackbarBottomClearance),
-        )
+        ) { data ->
+            Snackbar(
+                snackbarData = data,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                actionColor = MaterialTheme.colorScheme.primary,
+                shape = RoundedCornerShape(AegisRadius.control),
+            )
+        }
         }
     }
 }

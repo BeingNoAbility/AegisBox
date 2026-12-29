@@ -3,6 +3,7 @@
 //! - Uses `LOOP_CTL_GET_FREE` + `LO_FLAGS_AUTOCLEAR` (NEVER `LO_FLAGS_DIRECT_IO` on sparse `fscrypt` images!).
 //! - Preserves App-owned inode UID/GID and `app_data_file` MCS SELinux label on `vault/*.img`.
 
+mod ca_certs;
 mod guard;
 mod loop_ext4;
 mod overlay;

@@ -1,0 +1,333 @@
+package io.github.beingnoability.aegisbox.ui.linux
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
+import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
+import io.github.beingnoability.aegisbox.core.InstanceConfig
+import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
+import io.github.beingnoability.aegisbox.ui.DesktopUiState
+import io.github.beingnoability.aegisbox.ui.UiText
+import io.github.beingnoability.aegisbox.ui.asString
+import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
+import io.github.beingnoability.aegisbox.ui.components.ResizeDiskDialog
+import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
+import io.github.beingnoability.aegisbox.ui.theme.AegisSpacing
+import io.github.beingnoability.aegisbox.ui.theme.AegisTheme
+import io.github.beingnoability.aegisbox.ui.theme.tabular
+
+@Composable
+internal fun localizedDistroLabel(distro: String): String =
+    if (distro == "SAF Custom Rootfs") stringResource(R.string.distro_saf_custom_label) else distro
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ChoiceChipSection(
+    label: String,
+    options: List<Pair<String, String>>,
+    selectedKey: String,
+    enabled: Boolean,
+    onSelect: (String) -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(label, style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(0.dp),
+        ) {
+            options.forEach { (key, title) ->
+                FilterChip(
+                    selected = selectedKey == key,
+                    onClick = { onSelect(key) },
+                    enabled = enabled,
+                    label = { Text(title, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = AegisSpacing.lg, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = cs.onSurface, fontWeight = FontWeight.Medium)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
+    }
+}
+
+@Composable
+internal fun ExchangeExportPickerDialog(
+    files: List<ExchangeFileEntry>,
+    loading: Boolean,
+    error: UiText?,
+    onRefresh: () -> Unit,
+    onSelectFile: (ExchangeFileEntry) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    AlertDialog(
+        modifier = Modifier.testTag("exchange_export_picker_dialog"),
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(AegisRadius.dialog),
+        containerColor = cs.surfaceContainerLow,
+        title = {
+            Text(
+                text = stringResource(R.string.detail_export_exchange_title),
+                style = MaterialTheme.typography.titleMedium,
+                color = cs.onSurface,
+            )
+        },
+        text = {
+            when {
+                loading -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text(
+                            text = stringResource(R.string.detail_export_exchange_loading),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = cs.onSurfaceVariant,
+                        )
+                    }
+                }
+                error != null -> {
+                    Text(
+                        text = error.asString(),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = cs.error,
+                    )
+                }
+                files.isEmpty() -> {
+                    Text(
+                        text = stringResource(R.string.detail_export_exchange_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+                else -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        files.forEachIndexed { idx, entry ->
+                            if (idx > 0) {
+                                HorizontalDivider(thickness = 0.75.dp, color = cs.outlineVariant)
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .testTag("exchange_export_item_${entry.name}")
+                                    .clickable { onSelectFile(entry) }
+                                    .padding(horizontal = 4.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                                    contentDescription = null,
+                                    tint = cs.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = entry.name,
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                                    color = cs.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = DiskStorageStats.formatFileSize(entry.sizeBytes),
+                                    style = MaterialTheme.typography.labelSmall.tabular(),
+                                    color = cs.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onRefresh, enabled = !loading) {
+                Text(stringResource(R.string.action_refresh))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_close), color = cs.onSurfaceVariant)
+            }
+        },
+    )
+}
+
+@Composable
+internal fun InstanceDetailDialogs(
+    cfg: InstanceConfig,
+    live: LiveInstanceStatus?,
+    daemonConnected: Boolean,
+    busy: Boolean,
+    hostStorage: HostStorageSnapshot,
+    desktopState: DesktopUiState,
+    showOciCtlConfirm: Boolean,
+    showCreateCheckpointConfirm: Boolean,
+    showRollbackConfirm: Boolean,
+    showCommitConfirm: Boolean,
+    showDeleteConfirm: Boolean,
+    showResizeDialog: Boolean,
+    showDesktopEnvSheet: Boolean,
+    onDismissOciCtl: () -> Unit,
+    onConfirmOciCtl: () -> Unit,
+    onDismissCreateCheckpoint: () -> Unit,
+    onConfirmCreateCheckpoint: () -> Unit,
+    onDismissRollback: () -> Unit,
+    onConfirmRollback: () -> Unit,
+    onDismissCommit: () -> Unit,
+    onConfirmCommit: () -> Unit,
+    onDismissDelete: () -> Unit,
+    onConfirmDelete: () -> Unit,
+    onDismissResize: () -> Unit,
+    onConfirmResize: (Int) -> Unit,
+    onDismissDesktopEnv: () -> Unit,
+    onProbeDesktops: () -> Unit,
+    onSaveDefaultDesktop: (String) -> Unit,
+    onInstallOrSwitchDesktop: (String, Boolean) -> Unit,
+    onCancelDesktopInstall: () -> Unit,
+) {
+    val semantic = AegisTheme.semantic
+    if (showOciCtlConfirm) {
+        DangerConfirmDialog(
+            title = stringResource(R.string.detail_oci_cli_confirm_title),
+            message = stringResource(R.string.detail_oci_cli_confirm_body, cfg.name),
+            confirmLabel = stringResource(R.string.detail_oci_cli_confirm_btn),
+            accentColor = semantic.statusPaused,
+            onConfirm = onConfirmOciCtl,
+            onDismiss = onDismissOciCtl,
+            testTagPrefix = "confirm_oci_ctl",
+        )
+    }
+    if (showCreateCheckpointConfirm) {
+        DangerConfirmDialog(
+            title = stringResource(R.string.checkpoint_create_confirm_title),
+            message = stringResource(R.string.checkpoint_create_confirm_body, cfg.name),
+            confirmLabel = stringResource(R.string.detail_snapshot_create),
+            accentColor = semantic.statusPaused,
+            onConfirm = onConfirmCreateCheckpoint,
+            onDismiss = onDismissCreateCheckpoint,
+            testTagPrefix = "confirm_create_checkpoint",
+        )
+    }
+    if (showRollbackConfirm) {
+        DangerConfirmDialog(
+            title = stringResource(R.string.confirm_rollback_title),
+            message = stringResource(R.string.confirm_rollback_body, cfg.name),
+            confirmLabel = stringResource(R.string.detail_snapshot_rollback),
+            onConfirm = onConfirmRollback,
+            onDismiss = onDismissRollback,
+            testTagPrefix = "confirm_rollback",
+        )
+    }
+    if (showCommitConfirm) {
+        DangerConfirmDialog(
+            title = stringResource(R.string.confirm_commit_title),
+            message = stringResource(R.string.confirm_commit_body, cfg.name),
+            confirmLabel = stringResource(R.string.detail_snapshot_commit),
+            accentColor = semantic.statusPaused,
+            onConfirm = onConfirmCommit,
+            onDismiss = onDismissCommit,
+            testTagPrefix = "confirm_commit",
+        )
+    }
+    if (showDeleteConfirm) {
+        DangerConfirmDialog(
+            title = stringResource(R.string.confirm_delete_linux_title),
+            message = stringResource(R.string.confirm_delete_linux_body, cfg.name),
+            confirmLabel = stringResource(R.string.action_delete),
+            onConfirm = onConfirmDelete,
+            onDismiss = onDismissDelete,
+            testTagPrefix = "confirm_delete_instance",
+        )
+    }
+    if (showResizeDialog) {
+        ResizeDiskDialog(
+            targetName = cfg.name,
+            currentGb = cfg.sizeGb,
+            safeMaxGb = hostStorage.safeMaxLinuxGb,
+            hostAvailBytes = hostStorage.availBytes,
+            onDismiss = onDismissResize,
+            onConfirm = onConfirmResize,
+            testTagPrefix = "detail_resize",
+        )
+    }
+    if (showDesktopEnvSheet) {
+        DesktopEnvironmentSheet(
+            cfg = cfg,
+            running = live?.state == "Running",
+            isFrozen = live?.state.equals("frozen", ignoreCase = true),
+            daemonConnected = daemonConnected,
+            busy = busy,
+            desktop = desktopState,
+            onProbe = onProbeDesktops,
+            onSaveDefaultOnly = onSaveDefaultDesktop,
+            onInstallOrSwitch = onInstallOrSwitchDesktop,
+            onCancelInstall = onCancelDesktopInstall,
+            onDismiss = onDismissDesktopEnv,
+        )
+    }
+}

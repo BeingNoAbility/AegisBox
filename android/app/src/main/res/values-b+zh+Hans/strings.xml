@@ -242,9 +242,14 @@
     <string name="oci_compose_deploy">部署编排栈</string>
     <string name="oci_compose_sample_nginx">Nginx + 健康检查</string>
     <string name="oci_compose_sample_web_redis">Web + Redis 编排</string>
-    <string name="oci_compose_ready_summary">就绪：“%1$s”· %2$d 个服务：%3$s</string>
-    <string name="oci_compose_ready_volumes"> · 数据卷：%1$s</string>
-    <string name="oci_compose_ready_secrets"> · 加密密钥：%1$d 项</string>
+    <string name="oci_compose_ready_summary">就绪：“%1$s” · %2$d 个服务：%3$s</string>
+    <string name="oci_compose_ready_prefix">就绪：“%1$s”</string>
+    <string name="oci_service_count_one">%1$d 个服务</string>
+    <string name="oci_service_count_other">%1$d 个服务</string>
+    <string name="oci_compose_ready_volumes">数据卷：%1$s</string>
+    <string name="oci_compose_ready_secrets">加密密钥：%1$d 项</string>
+    <string name="oci_compose_preview_healthcheck">健康检查</string>
+    <string name="oci_compose_preview_secrets">密钥：%1$s</string>
     <string name="oci_compose_validation_err">校验失败：%1$s</string>
     <string name="oci_logs_title">容器日志</string>
     <string name="oci_logs_auto_scroll">自动滚底</string>
@@ -389,17 +394,17 @@
     <!-- Structured Progress Events -->
     <string name="prog_querying_distro_index">正在查询官方发行版索引…</string>
     <string name="prog_using_cached_distro">使用已校验的本地缓存 %1$s</string>
-    <string name="prog_downloading_distro_pct">正在下载 %1$s：%2$d%%（%3$.1f / %4$.1f MB）</string>
+    <string name="prog_downloading_distro_pct">正在下载 %1$s（%2$.1f / %3$.1f MB）</string>
     <string name="prog_downloading_distro_mb">正在下载 %1$s：%2$.1f MB</string>
     <string name="prog_downloading_distro_start">正在下载 %1$s…</string>
     <string name="prog_verifying_distro">已完成 %1$s 的 SHA-256 校验</string>
     <string name="prog_resolving_image">正在通过 %3$s 解析 %1$s（%2$s）…</string>
     <string name="prog_endpoint_fallback">%1$s 不可用（%2$s），正在切换下一个源…</string>
     <string name="prog_selected_manifest">已选定 linux/%1$s 架构清单（%2$s）…</string>
-    <string name="prog_downloading_config_pct">正在拉取镜像配置：%1$d%%（%2$.1f MB）</string>
+    <string name="prog_downloading_config_pct">正在拉取镜像配置（%1$.1f MB）</string>
     <string name="prog_downloading_config_mb">正在拉取镜像配置：%1$.1f MB</string>
     <string name="prog_config_cache_hit">镜像配置命中本地缓存（%1$s）</string>
-    <string name="prog_downloading_layer_pct">正在拉取镜像层 %1$d/%2$d：%3$d%%（%4$.1f MB）</string>
+    <string name="prog_downloading_layer_pct">正在拉取镜像层 %1$d/%2$d（%3$.1f MB）</string>
     <string name="prog_downloading_layer_mb">正在拉取镜像层 %1$d/%2$d：%3$.1f MB</string>
     <string name="prog_layer_cache_hit">镜像层 %1$d/%2$d 命中缓存</string>
     <string name="prog_verifying_layer">正在校验镜像层 %1$d/%2$d…</string>
@@ -440,12 +445,12 @@
     <string name="msg_instance_starting">正在启动“%1$s”…</string>
     <string name="msg_instance_running">主机“%1$s”已启动</string>
     <string name="msg_instance_start_failed">启动失败：%1$s</string>
-    <string name="msg_instance_stopping">正在停止主机 #%1$d…</string>
-    <string name="msg_instance_stopped">主机 #%1$d 已安全停止</string>
+    <string name="msg_instance_stopping">正在停止“%1$s”…</string>
+    <string name="msg_instance_stopped">主机“%1$s”已安全停止</string>
     <string name="msg_instance_stop_failed">停止失败：%1$s</string>
-    <string name="msg_instance_deleted">已删除主机 #%1$d</string>
-    <string name="msg_instance_resumed">已恢复运行主机 #%1$d</string>
-    <string name="msg_instance_paused">已暂停主机 #%1$d</string>
+    <string name="msg_instance_deleted">已删除主机“%1$s”</string>
+    <string name="msg_instance_resumed">已恢复运行主机“%1$s”</string>
+    <string name="msg_instance_paused">已暂停主机“%1$s”</string>
     <string name="msg_instance_freeze_failed">暂停/恢复失败：%1$s</string>
     <string name="msg_trim_done">已回收磁盘空间（#%1$d）：%2$s</string>
     <string name="msg_trim_failed">空间回收失败：%1$s</string>
@@ -484,7 +489,7 @@
     <string name="msg_backup_restoring">正在还原备份：%1$.1f MB…</string>
     <string name="msg_backup_restored">已还原“%1$s”（%2$s，已通过 SHA-256 校验）</string>
     <string name="msg_backup_restore_failed">备份还原失败：%1$s</string>
-    <string name="msg_sudo_token_copied">已复制主机 #%1$d 的提权令牌</string>
+    <string name="msg_sudo_token_copied">已复制“%1$s”的提权口令命令</string>
     <string name="msg_driver_importing">正在导入外置 GPU 驱动…</string>
     <string name="msg_driver_imported">已导入外置 GPU 驱动“%1$s”</string>
     <string name="msg_driver_import_failed">驱动导入失败：%1$s</string>
@@ -539,11 +544,11 @@
     <string name="msg_oci_ct_restarting">正在重启“%1$s”…</string>
     <string name="msg_oci_ct_restarted">已重启“%1$s”</string>
     <string name="msg_oci_ct_restart_failed">重启失败：%1$s</string>
-    <string name="msg_oci_ct_stopping">正在停止容器 #%1$d…</string>
-    <string name="msg_oci_ct_stopped">容器 #%1$d 已停止</string>
+    <string name="msg_oci_ct_stopping">正在停止容器“%1$s”…</string>
+    <string name="msg_oci_ct_stopped">容器“%1$s”已停止</string>
     <string name="msg_oci_ct_stop_failed">停止容器失败：%1$s</string>
-    <string name="msg_oci_ct_deleted">已删除容器 #%1$d</string>
-    <string name="msg_oci_logs_exported">已导出容器 #%1$d 日志（%2$d 字节）</string>
+    <string name="msg_oci_ct_deleted">已删除容器“%1$s”</string>
+    <string name="msg_oci_logs_exported">已导出容器“%1$s”日志（%2$d 字节）</string>
     <string name="msg_oci_logs_export_failed">导出日志失败：%1$s</string>
 
     <!-- Desktop Session Status -->
@@ -611,7 +616,7 @@
     <string name="disk_card_usage_fmt">已占 %1$s / %2$d GB</string>
     <string name="disk_detail_auto_reclaim_hint">按需占用 · 停机时自动回收空闲空间</string>
     <string name="disk_detail_delta_used_fmt">含还原点增量 %1$s</string>
-    <string name="disk_detail_stop_to_expand">停机后可无损扩容磁盘容量。</string>
+    <string name="disk_detail_stop_to_expand">停机后可无损扩容磁盘容量或导出 .abox 备份。</string>
     <string name="disk_detail_checkpoint_expand_hint">请先保存或回滚还原点后再扩容磁盘。</string>
     <string name="disk_detail_expand_base_recovery">扩展基础盘以保存还原点</string>
     <string name="disk_detail_resize_btn">扩容磁盘</string>
@@ -683,4 +688,75 @@
     <string name="de_msg_switched">已将“%1$s”桌面切换为 %2$s</string>
     <string name="de_probing">正在检测已安装桌面…</string>
     <string name="detail_desktop_row_title">图形桌面</string>
+
+    <!-- Wave 1 UX Polish, Language Switcher, Exchange Export & Diagnostics -->
+    <string name="settings_language_label">显示语言</string>
+    <string name="settings_language_system">跟随系统</string>
+    <string name="settings_language_en">English</string>
+    <string name="settings_language_zh">简体中文</string>
+    <string name="detail_export_exchange_btn">从 ~/Exchange 导出文件</string>
+    <string name="detail_export_exchange_title">从 ~/Exchange 导出</string>
+    <string name="detail_export_exchange_empty">/home/aegis/Exchange 中暂无文件。</string>
+    <string name="detail_export_exchange_loading">正在读取 ~/Exchange 文件列表…</string>
+    <string name="detail_export_exchange_success">已从“%2$s”导出“%1$s”（%3$s）</string>
+    <string name="detail_export_exchange_exporting">正在导出“%1$s”（%2$s）…</string>
+    <string name="detail_export_exchange_failed">导出失败：%1$s</string>
+    <string name="detail_export_exchange_list_failed">无法读取 ~/Exchange 列表：%1$s</string>
+    <string name="desktop_clipboard_empty">剪贴板为空</string>
+    <string name="desktop_clipboard_pasted">已同步到桌面剪贴板并粘贴</string>
+    <string name="desktop_clipboard_failed">剪贴板同步失败（桌面未连接或文本超过 256 KB）</string>
+    <string name="desktop_ctrl_rotate">旋转屏幕</string>
+    <string name="status_paused">已暂停</string>
+    <string name="action_resume">恢复</string>
+    <string name="linux_card_paused_badge">已暂停</string>
+    <string name="disk_capacity_range_error">请输入 %1$d–%2$d 之间的整数 (GB)</string>
+    <string name="checkpoint_create_confirm_title">停止主机并创建还原点？</string>
+    <string name="checkpoint_create_confirm_body">创建安全还原点前需要暂时停止“%1$s”，当前运行中的终端或桌面程序将会关闭。</string>
+    <string name="host_overview_refreshed">已刷新宿主服务状态</string>
+    <string name="host_overview_open_diag_short">系统诊断</string>
+    <string name="sudo_token_usage_hint">用法：AEGIS_SUDO_TOKEN=&lt;口令&gt; sudo &lt;命令&gt;</string>
+    <string name="sudo_copy_export_cmd">复制导出命令</string>
+    <string name="distro_saf_custom_label">自定义导入系统</string>
+    <string name="terminal_no_session_short">暂无终端会话</string>
+    <string name="terminal_select_running_host_hint">点击上方运行中的主机即可打开终端。</string>
+    <string name="diag_dev_smoke_prereq_hint">3D GPU 冒烟测试需先启动一台 Linux 主机并打开过桌面环境。</string>
+    <string name="diag_audio_note">音频在 Linux 主机运行时通过私有 AAudio 通道低延迟传输。</string>
+    <string name="oci_image_layers_one">%1$d 层</string>
+    <string name="oci_image_layers_other">%1$d 层</string>
+    <string name="host_tasks_one">%1$d 进程</string>
+    <string name="host_tasks_other">%1$d 进程</string>
+    <string name="desktop_error_insufficient_inodes">Linux 内部可用文件节点 (inode) 不足（当前剩余 %1$d，至少需要 %2$d）。请先停止主机并扩容虚拟磁盘。</string>
+    <string name="desktop_error_exit_139_16kb">进程在当前 16KB 内存页内核上发生段错误（退出码 139）。请改用原生兼容 16KB 页的发行版（如 Ubuntu 24.04、Debian 13 或 Arch Linux）。</string>
+    <string name="desktop_error_exit_139_sigsegv">桌面安装进程发生段错误（退出码 139）。请检查可用内存与磁盘空间，或尝试改用轻量桌面。</string>
+    <string name="desktop_status_x11_install_failed_no_tail">桌面组件安装失败（退出码 %1$d）</string>
+    <string name="desktop_status_gpu_demo_install_failed_no_tail">3D GPU 组件准备失败（退出码 %1$d）</string>
+    <string name="desktop_status_x11_output_empty">图形桌面启动失败（退出码 %1$d）</string>
+
+    <!-- Wave 2 Localized Form & Compose Validation -->
+    <string name="oci_form_err_secrets_decrypt">拒绝保存：无法解密 Keystore 密钥（%1$s）。</string>
+    <string name="oci_form_err_invalid_port">端口无效“%1$s:%2$s”（宿主端口须为 1024–65535，容器端口须为 1–65535）。</string>
+    <string name="oci_form_err_dup_host_port">宿主端口重复：%1$d/%2$s。</string>
+    <string name="oci_form_err_invalid_vol_target">挂载路径无效“%1$s”（必须为绝对路径，例如 /data）。</string>
+    <string name="oci_form_err_dup_vol_name">命名数据卷重复：“%1$s”。</string>
+    <string name="oci_form_err_dup_vol_target">挂载路径重复：“%1$s”。</string>
+    <string name="oci_form_err_invalid_env_key">环境变量名无效“%1$s”（须以字母或 _ 开头，仅含字母、数字和 _）。</string>
+    <string name="oci_form_err_unclosed_quote">Entrypoint 或 Command 中存在未闭合引号或悬空转义符。</string>
+    <string name="compose_err_empty">Compose YAML 内容为空。</string>
+    <string name="compose_err_too_large">Compose YAML 超过 256 KiB 大小上限。</string>
+    <string name="compose_err_missing_services">Compose YAML 必须包含顶层“services:”配置且至少定义一个服务。</string>
+    <string name="compose_err_forbidden_directive">服务“%2$s”中的指令“%1$s”被 AegisBox 安全策略禁止。</string>
+    <string name="compose_err_forbidden_network_mode">服务“%2$s”中的“network_mode: %1$s”被 AegisBox 安全策略禁止（Compose 编排栈运行在隔离的 Pod 网络中）。</string>
+    <string name="compose_err_forbidden_top_level">顶层“%1$s:”被 AegisBox 安全策略禁止。请将密钥写入服务的“environment:”，由 AegisBox 自动通过硬件 Keystore 加密存储。</string>
+    <string name="compose_err_forbidden_bind_mount">服务“%2$s”中的宿主路径挂载“%1$s”被 AegisBox 安全策略禁止，请改用 AegisBox 命名数据卷。</string>
+    <string name="compose_err_protected_vol_target">服务“%2$s”中的挂载路径“%1$s”属于受保护系统目录，已被 AegisBox 安全策略禁止。</string>
+    <string name="compose_err_privileged_host_port">服务“%2$s”中的宿主端口 %1$s 被 AegisBox 安全策略禁止（须为 1024–65535）。</string>
+    <string name="compose_err_dup_host_port">Compose 编排栈中宿主端口 %1$s 重复（服务“%2$s”）。</string>
+    <string name="compose_err_container_port_collision">共享 Pod 网络内，服务“%2$s”与“%3$s”的容器端口 %1$s 冲突。</string>
+    <string name="compose_err_dup_volume_share">命名数据卷“%1$s”不能同时挂载到“%2$s”和“%3$s”（单写者数据卷独占锁）。</string>
+    <string name="compose_err_dup_vol_target">服务“%2$s”中存在重复的数据卷挂载路径“%1$s”。</string>
+    <string name="compose_err_cycle">服务“%1$s”存在循环依赖（depends_on 环路）。</string>
+    <string name="compose_err_unknown_dep">服务“%1$s”的 depends_on 引用了不存在的服务“%2$s”。</string>
+    <string name="compose_err_missing_image">服务“%1$s”缺少必填的“image:”镜像配置。</string>
+    <string name="compose_err_yaml_syntax_line">YAML 语法错误（第 %1$d 行第 %2$d 列附近）：%3$s</string>
+    <string name="compose_err_yaml_syntax">YAML 语法无效：%1$s</string>
 </resources>

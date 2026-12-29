@@ -7,13 +7,13 @@
 mod unix_impl {
     use aegis_proto::{SudoProxyRequest, SudoProxyResponse};
     use std::env;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{self, BufRead, BufReader, ErrorKind, Write};
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::UnixStream;
 
     const SUDO_SOCK_PATH: &str = "/run/aegis/sudo.sock";
 
-    fn send_fds(sock_fd: i32, fds: &[i32; 3], payload: &[u8]) -> Result<(), String> {
+    fn send_fds(sock_fd: i32, fds: &[i32; 3], payload: &[u8]) -> io::Result<()> {
         let mut iov = libc::iovec {
             iov_base: payload.as_ptr() as *mut libc::c_void,
             iov_len: payload.len(),
@@ -31,7 +31,10 @@ mod unix_impl {
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             if cmsg.is_null() {
-                return Err("CMSG_FIRSTHDR returned null".into());
+                return Err(io::Error::new(
+                    ErrorKind::Other,
+                    "CMSG_FIRSTHDR returned null",
+                ));
             }
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
@@ -42,12 +45,50 @@ mod unix_impl {
                 std::mem::size_of::<[i32; 3]>(),
             );
 
-            let sent = libc::sendmsg(sock_fd, &msg, 0);
+            let sent = libc::sendmsg(sock_fd, &msg, libc::MSG_NOSIGNAL);
             if sent < 0 {
-                return Err(format!("sendmsg failed: {}", std::io::Error::last_os_error()));
+                return Err(io::Error::last_os_error());
             }
         }
         Ok(())
+    }
+
+    fn try_read_sudo_response(stream: &UnixStream) -> Result<SudoProxyResponse, String> {
+        let mut reader = BufReader::new(stream);
+        let mut resp_line = String::new();
+        reader
+            .read_line(&mut resp_line)
+            .map_err(|e| format!("read response failed: {e}"))?;
+        let trimmed = resp_line.trim();
+        if trimmed.is_empty() {
+            return Err("empty response from daemon".into());
+        }
+        serde_json::from_str::<SudoProxyResponse>(trimmed)
+            .map_err(|e| format!("invalid response: {e}"))
+    }
+
+    pub(crate) fn perform_sudo_exchange(
+        stream: &mut UnixStream,
+        fds: &[i32; 3],
+        req_line: &[u8],
+    ) -> Result<SudoProxyResponse, String> {
+        if let Err(e) = send_fds(stream.as_raw_fd(), fds, b"S") {
+            if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
+                if let Ok(resp) = try_read_sudo_response(stream) {
+                    return Ok(resp);
+                }
+            }
+            return Err(format!("fd handoff failed: sendmsg failed: {e}"));
+        }
+        if let Err(e) = stream.write_all(req_line) {
+            if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
+                if let Ok(resp) = try_read_sudo_response(stream) {
+                    return Ok(resp);
+                }
+            }
+            return Err(format!("write request failed: {e}"));
+        }
+        try_read_sudo_response(stream)
     }
 
     pub fn run() -> i32 {
@@ -116,24 +157,10 @@ mod unix_impl {
             }
         };
 
-        // Pass stdin/stdout/stderr over SCM_RIGHTS alongside 1-byte header, then send JSON line
-        if let Err(e) = send_fds(stream.as_raw_fd(), &[0, 1, 2], b"S") {
-            eprintln!("aegis-sudo: fd handoff failed: {e}");
-            return 1;
-        }
-        if let Err(e) = stream.write_all(line.as_bytes()) {
-            eprintln!("aegis-sudo: write request failed: {e}");
-            return 1;
-        }
-
-        let mut reader = BufReader::new(stream);
-        let mut resp_line = String::new();
-        if let Err(e) = reader.read_line(&mut resp_line) {
-            eprintln!("aegis-sudo: read response failed: {e}");
-            return 1;
-        }
-
-        match serde_json::from_str::<SudoProxyResponse>(resp_line.trim()) {
+        // Pass stdin/stdout/stderr over SCM_RIGHTS alongside 1-byte header, then send JSON line.
+        // If daemon rejected early (e.g. SudoPolicy::Disabled) and closed the write half, still read
+        // the structured SudoProxyResponse so the user sees the clean policy message instead of EPIPE.
+        match perform_sudo_exchange(&mut stream, &[0, 1, 2], line.as_bytes()) {
             Ok(resp) => {
                 if let Some(err) = resp.error {
                     eprintln!("aegis-sudo: {err}");
@@ -141,9 +168,38 @@ mod unix_impl {
                 resp.exit_code
             }
             Err(e) => {
-                eprintln!("aegis-sudo: invalid response: {e}");
+                eprintln!("aegis-sudo: {e}");
                 1
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::net::Shutdown;
+
+        #[test]
+        fn graceful_error_response_survives_early_server_close() {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let resp = SudoProxyResponse {
+                ok: false,
+                exit_code: 1,
+                error: Some("sudo elevation disabled by instance policy".into()),
+            };
+            let mut raw = serde_json::to_string(&resp).unwrap();
+            raw.push('\n');
+            server.write_all(raw.as_bytes()).unwrap();
+            let _ = server.shutdown(Shutdown::Both);
+            drop(server);
+
+            let got = perform_sudo_exchange(&mut client, &[0, 1, 2], b"{}\n").unwrap();
+            assert!(!got.ok);
+            assert_eq!(got.exit_code, 1);
+            assert_eq!(
+                got.error.as_deref(),
+                Some("sudo elevation disabled by instance policy")
+            );
         }
     }
 }

@@ -49,6 +49,18 @@ class DiskStorageStatsTest {
     }
 
     @Test
+    fun formatFileSizeFormatsSmallBytesKilobytesAndMegabytesAccurately() {
+        assertEquals("0 B", DiskStorageStats.formatFileSize(0L))
+        assertEquals("22 B", DiskStorageStats.formatFileSize(22L))
+        assertEquals("99 B", DiskStorageStats.formatFileSize(99L))
+        assertEquals("1023 B", DiskStorageStats.formatFileSize(1023L))
+        assertEquals("1.0 KB", DiskStorageStats.formatFileSize(1024L))
+        assertEquals("1.5 KB", DiskStorageStats.formatFileSize(1536L))
+        assertEquals("2 MB", DiskStorageStats.formatFileSize(2L * DiskStorageStats.MIB))
+        assertEquals("1.5 GB", DiskStorageStats.formatFileSize((1.5 * DiskStorageStats.GIB).toLong()))
+    }
+
+    @Test
     fun fromValuesComputesSingleSourceOfTruthSnapshot() {
         val gib = DiskStorageStats.GIB
         val snap = DiskStorageStats.fromValues(

@@ -113,6 +113,13 @@ internal fun DesktopProfileSegmentedPicker(
             }
         }
         Text(
+            text = UiMessageMapper.desktopProfileName(normalized).asString(),
+            style = MaterialTheme.typography.labelMedium,
+            color = cs.onSurface,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.testTag("${testTagPrefix}_selected_full_name"),
+        )
+        Text(
             text = stringResource(UiMessageMapper.desktopProfileDescRes(normalized)) +
                 "\n" + stringResource(R.string.de_create_hint),
             style = MaterialTheme.typography.bodySmall,
@@ -316,6 +323,10 @@ fun DesktopEnvironmentSheet(
                         )
                     }
                     if (showLogs && desktop.desktopInstallLogs.isNotEmpty()) {
+                        val installLogScroll = rememberScrollState()
+                        LaunchedEffect(desktop.desktopInstallLogs.lastOrNull(), installLogScroll.maxValue) {
+                            installLogScroll.scrollTo(installLogScroll.maxValue)
+                        }
                         Text(
                             text = desktop.desktopInstallLogs.takeLast(16).joinToString("\n"),
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
@@ -326,7 +337,7 @@ fun DesktopEnvironmentSheet(
                                 .clip(RoundedCornerShape(AegisRadius.control))
                                 .background(semantic.terminalCanvas)
                                 .border(0.75.dp, semantic.terminalBorder, RoundedCornerShape(AegisRadius.control))
-                                .verticalScroll(rememberScrollState())
+                                .verticalScroll(installLogScroll)
                                 .padding(8.dp),
                         )
                     }
@@ -376,6 +387,10 @@ fun DesktopEnvironmentSheet(
                                 Text(stringResource(if (showLogs) R.string.de_details_hide else R.string.de_details_show))
                             }
                             if (showLogs) {
+                                val errorLogScroll = rememberScrollState()
+                                LaunchedEffect(instanceLogs.lastOrNull(), errorLogScroll.maxValue) {
+                                    errorLogScroll.scrollTo(errorLogScroll.maxValue)
+                                }
                                 Text(
                                     text = instanceLogs.takeLast(16).joinToString("\n"),
                                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
@@ -386,7 +401,7 @@ fun DesktopEnvironmentSheet(
                                         .clip(RoundedCornerShape(AegisRadius.control))
                                         .background(semantic.terminalCanvas)
                                         .border(0.75.dp, semantic.terminalBorder, RoundedCornerShape(AegisRadius.control))
-                                        .verticalScroll(rememberScrollState())
+                                        .verticalScroll(errorLogScroll)
                                         .padding(8.dp),
                                 )
                             }

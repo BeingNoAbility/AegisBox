@@ -34,6 +34,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,8 +90,12 @@ internal fun BoxScope.DesktopPreWarmOverlay(
         visible = visible,
         enter = fadeIn(tween(220)),
         exit = fadeOut(tween(220)),
-        modifier = Modifier.align(Alignment.Center),
+        modifier = Modifier.fillMaxSize(),
     ) {
+        Box(
+            modifier = Modifier.fillMaxSize().background(semantic.terminalCanvas),
+            contentAlignment = Alignment.Center,
+        ) {
         val headline = when (phase) {
             DesktopBootPhase.CONNECTING_DISPLAY -> stringResource(R.string.desktop_boot_connecting_display)
             DesktopBootPhase.CHECKING_ENV -> stringResource(R.string.desktop_boot_checking_env)
@@ -105,7 +110,7 @@ internal fun BoxScope.DesktopPreWarmOverlay(
                 .widthIn(min = 264.dp, max = 344.dp)
                 .testTag("desktop_prewarm_card"),
             shape = RoundedCornerShape(AegisRadius.card),
-            colors = CardDefaults.cardColors(containerColor = semantic.terminalCanvas.copy(alpha = 0.94f)),
+            colors = CardDefaults.cardColors(containerColor = semantic.terminalCanvas),
             border = BorderStroke(0.75.dp, semantic.terminalBorder),
             elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         ) {
@@ -175,6 +180,10 @@ internal fun BoxScope.DesktopPreWarmOverlay(
                     )
                     if (phase == DesktopBootPhase.INSTALLING_DESKTOP) {
                         if (showLogs && activeLogs.isNotEmpty()) {
+                            val installLogScroll = rememberScrollState()
+                            LaunchedEffect(activeLogs.lastOrNull(), installLogScroll.maxValue) {
+                                installLogScroll.scrollTo(installLogScroll.maxValue)
+                            }
                             Text(
                                 text = activeLogs.takeLast(12).joinToString("\n"),
                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
@@ -183,8 +192,9 @@ internal fun BoxScope.DesktopPreWarmOverlay(
                                     .fillMaxWidth()
                                     .heightIn(max = 120.dp)
                                     .clip(RoundedCornerShape(AegisRadius.control))
+                                    .background(semantic.terminalCanvas)
                                     .border(0.75.dp, semantic.terminalBorder, RoundedCornerShape(AegisRadius.control))
-                                    .verticalScroll(rememberScrollState())
+                                    .verticalScroll(installLogScroll)
                                     .padding(8.dp),
                             )
                         }
@@ -242,6 +252,10 @@ internal fun BoxScope.DesktopPreWarmOverlay(
                             )
                         }
                         if (showLogs) {
+                            val failLogScroll = rememberScrollState()
+                            LaunchedEffect(activeLogs.lastOrNull(), failLogScroll.maxValue) {
+                                failLogScroll.scrollTo(failLogScroll.maxValue)
+                            }
                             Text(
                                 text = activeLogs.takeLast(12).joinToString("\n"),
                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
@@ -250,8 +264,9 @@ internal fun BoxScope.DesktopPreWarmOverlay(
                                     .fillMaxWidth()
                                     .heightIn(max = 120.dp)
                                     .clip(RoundedCornerShape(AegisRadius.control))
+                                    .background(semantic.terminalCanvas)
                                     .border(0.75.dp, semantic.terminalBorder, RoundedCornerShape(AegisRadius.control))
-                                    .verticalScroll(rememberScrollState())
+                                    .verticalScroll(failLogScroll)
                                     .padding(8.dp),
                             )
                         }
@@ -288,6 +303,7 @@ internal fun BoxScope.DesktopPreWarmOverlay(
                     }
                 }
             }
+        }
         }
     }
 }

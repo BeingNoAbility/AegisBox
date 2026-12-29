@@ -152,6 +152,8 @@ impl RedTeamCtx {
             net_relay_token: None,
             enable_oci_ctl: false,
             oci_ctl_token: None,
+            timezone: None,
+            tz_posix: None,
             oci: None,
         }
     }
@@ -184,6 +186,8 @@ impl RedTeamCtx {
             net_relay_token: None,
             enable_oci_ctl: false,
             oci_ctl_token: None,
+            timezone: None,
+            tz_posix: None,
             oci: Some(oci),
         }
     }

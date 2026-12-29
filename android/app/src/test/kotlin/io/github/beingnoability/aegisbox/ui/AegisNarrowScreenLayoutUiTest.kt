@@ -15,11 +15,13 @@ import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.FontScale
 import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.then
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.DpSize
@@ -30,16 +32,20 @@ import io.github.beingnoability.aegisbox.core.LivePodStatus
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciPodRecord
 import io.github.beingnoability.aegisbox.core.OciPortConfig
+import io.github.beingnoability.aegisbox.ui.components.HostOverviewSheet
 import io.github.beingnoability.aegisbox.ui.linux.LinuxInstanceCard
 import io.github.beingnoability.aegisbox.ui.linux.LinuxTab
 import io.github.beingnoability.aegisbox.ui.oci.ContainersTab
 import io.github.beingnoability.aegisbox.ui.oci.OciContainerCard
 import io.github.beingnoability.aegisbox.ui.settings.SettingsTab
+import io.github.beingnoability.aegisbox.ui.settings.SystemDiagnosticsScreen
 import io.github.beingnoability.aegisbox.ui.theme.AegisBoxTheme
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopFpsOverlayPill
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopPreWarmOverlay
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -253,6 +259,7 @@ class AegisNarrowScreenLayoutUiTest {
             val b = rule.onNodeWithTag(tag).assertIsDisplayed().getUnclippedBoundsInRoot()
             assertTrue("$tag right ${b.right} exceeds root ${rootBounds.right}", b.right <= rootBounds.right + 1.dp)
         }
+        rule.onNodeWithText("Containers").assertIsDisplayed()
         rule.onNodeWithTag("pod_card_pod_web").assertIsDisplayed()
         rule.onNodeWithTag("oci_card_101").assertIsDisplayed()
     }
@@ -519,5 +526,159 @@ class AegisNarrowScreenLayoutUiTest {
         rule.onNodeWithTag("desktop_prewarm_card").assertDoesNotExist()
         rule.onNodeWithTag("desktop_fps_pill").assertIsDisplayed()
         rule.onNodeWithText("60 fps · 1280×720").assertIsDisplayed()
+    }
+
+    @Test
+    fun systemDiagnosticsLongKernelNeverWrapsLabelOrOverlapsAt360dp130Percent() {
+        val longKernel = "6.6.66-android15-8-gd0c43a640eab-ab13894512-4k"
+        val probe = JSONObject()
+            .put("selinux_enforcing", true)
+            .put("page_size", 16384L)
+            .put("security_tier", "L3")
+            .put("kernel_release", longKernel)
+            .put("has_netns_tun", true)
+            .put("has_uts_ns", true)
+            .put("has_pid_ns", false)
+            .put("has_resize2fs", true)
+            .put("data_total_bytes", 128L * 1024 * 1024 * 1024)
+        setNarrowContent {
+            SystemDiagnosticsScreen(
+                state = AegisUiState(
+                    daemonConnected = true,
+                    netRelayActive = true,
+                    probeJson = probe,
+                ),
+                onBack = {},
+                onRunSelfTest = {},
+                onLaunch3dGpuDemo = {},
+                onTestAudioBridge = {},
+            )
+        }
+
+        val rootBounds = rule.onNodeWithTag("narrow_viewport").getUnclippedBoundsInRoot()
+        assertSingleLineText("diag_cap_kernel_label")
+        val labelBounds = rule.onNodeWithTag("diag_cap_kernel_label").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val valueBounds = rule.onNodeWithTag("diag_cap_kernel_value").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(
+            "Kernel label bottom ${labelBounds.bottom} must sit above value top ${valueBounds.top} (no overlap)",
+            labelBounds.bottom <= valueBounds.top + 1.dp,
+        )
+        assertTrue(
+            "Kernel value right ${valueBounds.right} must stay inside 360dp viewport ${rootBounds.right}",
+            valueBounds.right <= rootBounds.right + 1.dp,
+        )
+        rule.onNodeWithTag("diag_tier_header")
+            .assertIsDisplayed()
+            .assertTextContains("Enforcing", substring = true)
+
+        for ((lblTag, valTag) in listOf(
+            "diag_cap_tunnel_label" to "diag_cap_tunnel_value",
+            "diag_cap_storage_guard_label" to "diag_cap_storage_guard_value",
+        )) {
+            val lbl = rule.onNodeWithTag(lblTag).performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
+            val v = rule.onNodeWithTag(valTag).performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue("$lblTag must sit above $valTag (no overlap)", lbl.bottom <= v.top + 1.dp)
+            assertTrue("$valTag right ${v.right} exceeds 360dp root ${rootBounds.right}", v.right <= rootBounds.right + 1.dp)
+        }
+    }
+
+    @Test
+    fun busyProgressStripWrapsLongDownloadLabelToTwoLinesAt360dp130Percent() {
+        setNarrowContent {
+            AegisMainScaffold(
+                selectedTab = 0,
+                daemonConnected = true,
+                busy = true,
+                busyProgress = 0.64f,
+                busyLabel = UiText.Dynamic("Downloading Ubuntu 24.04 (18.2 / 28.4 MB)"),
+                canCancelBusy = true,
+                onSelectTab = {},
+                onConnect = {},
+                onOpenHostOverview = {},
+                onCancelBusy = {},
+            ) {}
+        }
+
+        val node = rule.onNodeWithTag("busy_progress_label").assertIsDisplayed().fetchSemanticsNode()
+        val layouts = mutableListOf<TextLayoutResult>()
+        val ok = node.config[SemanticsActions.GetTextLayoutResult].action?.invoke(layouts) == true
+        assertTrue("Expected TextLayoutResult for busy_progress_label", ok && layouts.isNotEmpty())
+        val layout = layouts.first()
+        assertTrue("Progress label should wrap cleanly within 2 lines (got ${layout.lineCount})", layout.lineCount in 1..2)
+        assertFalse("Progress label must not ellipsize MB counter on 2 lines", layout.isLineEllipsized(layout.lineCount - 1))
+    }
+
+    @Test
+    fun frozenLinuxCardShowsPausedBadgeAndPrimaryResumeActionAt360dp() {
+        var resumeCalls = 0
+        val cfg = InstanceConfig(id = 1, name = "ubuntu-workstation", distro = "SAF Custom Rootfs", sizeGb = 16)
+        val live = LiveInstanceStatus(
+            id = 1,
+            name = cfg.name,
+            state = "frozen",
+            laneAUid = 60001,
+            securityTier = "L2",
+            leaderPid = 4321,
+            taskCount = 1,
+            memoryBytes = 128L * 1024 * 1024,
+            gpuModeActive = "track2_virgl_venus",
+        )
+        setNarrowContent {
+            LinuxInstanceCard(
+                cfg = cfg,
+                live = live,
+                daemonConnected = true,
+                busy = false,
+                onStart = {},
+                onStop = {},
+                onDesktop = {},
+                onTerminal = {},
+                onOpenDetails = {},
+                onSendFile = {},
+                onToggleFreeze = { wasFrozen -> if (wasFrozen) resumeCalls++ },
+                onDelete = {},
+            )
+        }
+
+        rule.onNodeWithTag("linux_card_paused_badge_1", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Paused", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Custom Imported Linux", substring = true, useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("1 task", substring = true, useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithTag("linux_card_resume_1").assertIsDisplayed().performClick()
+        assertEquals(1, resumeCalls)
+        rule.onNodeWithTag("linux_card_stop_1").assertIsDisplayed()
+    }
+
+    @Test
+    fun hostOverviewSheetDisplaysUnclippedDiagnosticsAndStaysOpenOnRefresh() {
+        var refreshed = 0
+        var dismissed = 0
+        setNarrowContent {
+            HostOverviewSheet(
+                state = AegisUiState(daemonConnected = true, dnsPort = 5353, vpnProxyMode = "auto", vpnProxyPort = 18088),
+                onDismiss = { dismissed++ },
+                onRefresh = { refreshed++ },
+                onOpenDiagnostics = {},
+            )
+        }
+
+        val diagNode = rule.onNodeWithTag("host_overview_diag_label", useUnmergedTree = true).assertIsDisplayed().fetchSemanticsNode()
+        val layouts = mutableListOf<TextLayoutResult>()
+        val ok = diagNode.config[SemanticsActions.GetTextLayoutResult].action?.invoke(layouts) == true
+        assertTrue("Expected TextLayoutResult for Diagnostics button label", ok && layouts.isNotEmpty())
+        val layout = layouts.first()
+        assertEquals(1, layout.lineCount)
+        assertFalse("Diagnostics label must not ellipsize at 360dp / 1.3x", layout.isLineEllipsized(0))
+        assertEquals(
+            "All characters of Diagnostics must be visible without clipping",
+            layout.layoutInput.text.length,
+            layout.getLineEnd(0, visibleEnd = true),
+        )
+
+        rule.onNodeWithTag("host_overview_refresh_btn").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertEquals(1, refreshed)
+        assertEquals("Refresh must keep HostOverviewSheet open", 0, dismissed)
+        rule.onNodeWithTag("host_overview_refreshed_notice").assertIsDisplayed()
     }
 }

@@ -38,12 +38,14 @@ class DesktopProfilesTest {
 
     @Test
     fun installScriptsEnforceNoDisplayManagersNoScreenLockersZeroPgrepAndMultiDistroRepos() {
-        val forbidden = listOf("lightdm", "sddm", "gdm", "xfce4-screensaver", "light-locker", "xscreensaver", "xfce4-power-manager")
+        val forbidden = listOf("lightdm", "sddm", "gdm", "xfce4-screensaver", "light-locker", "xscreensaver", "xfce4-power-manager", "papirus-icon-theme")
         for (spec in DesktopProfiles.ALL) {
             val script = DesktopProfiles.installProfileScript(spec.id)
             for (pkg in forbidden) {
                 assertFalse("Profile ${spec.id} install script must never install $pkg", script.contains(pkg))
             }
+            assertTrue("ca-certificates missing for ${spec.id}", script.contains("ca-certificates"))
+            assertTrue("Failure cleanup trap missing for ${spec.id}", script.contains("trap cleanup_on_fail EXIT") && script.contains("pacman -Scc --noconfirm") && script.contains("apt-get clean"))
             assertFalse("Must use /proc/[0-9]*/comm instead of pgrep (minimal rootfs lacks procps)", script.contains("pgrep"))
             assertTrue("Must scan /proc/[0-9]*/comm for active pkg managers", script.contains("/proc/[0-9]*/comm"))
             assertTrue("Alpine community enablement missing for ${spec.id}", script.contains("/etc/apk/repositories") && script.contains("community"))
@@ -54,6 +56,8 @@ class DesktopProfilesTest {
             assertTrue("Debian/Ubuntu policy-rc.d guard missing for ${spec.id}", script.contains("/usr/sbin/policy-rc.d") && script.contains("exit 101"))
             assertTrue("Ubuntu universe enablement missing for ${spec.id}", script.contains("ubuntu.sources") && script.contains("universe"))
             assertTrue("apt --no-install-recommends missing for ${spec.id}", script.contains("--no-install-recommends"))
+            assertTrue("apt Pipeline-Depth=0 and Retries=3 missing for ${spec.id}", script.contains("-o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3"))
+            assertTrue("apt partial archive cleanup missing for ${spec.id}", script.contains("/var/cache/apt/archives/partial/*"))
             assertTrue("Arch pacman -Syu missing for ${spec.id}", script.contains("pacman -Syu --noconfirm"))
             assertTrue("Success sentinel missing for ${spec.id}", script.contains("AEGIS_DESKTOP_INSTALL_OK:${spec.id}"))
             if (spec.id != DesktopProfiles.ID_OPENBOX) {
@@ -83,10 +87,83 @@ class DesktopProfilesTest {
             }
             if (spec.id == DesktopProfiles.ID_LXQT) {
                 assertTrue("LXQt window_manager=openbox missing", script.contains("window_manager=openbox"))
+                assertTrue("LXQt icon theme lxqt.conf missing", script.contains("lxqt.conf") && script.contains("icon_theme="))
+                assertTrue("LXQt panel.conf quicklaunch pre-population missing", script.contains("panel.conf") && script.contains("quicklaunch"))
+                assertTrue("LXQt panel.conf must use worldclock plugin (not removed clock)", script.contains("statusnotifier, worldclock"))
+                assertFalse("LXQt panel.conf must not reference removed legacy clock plugin", script.contains("statusnotifier, clock"))
+                for (plugin in listOf("mainmenu", "taskbar", "tray", "statusnotifier", "worldclock")) {
+                    assertTrue(
+                        "LXQt panel.conf missing explicit [$plugin] type=$plugin section",
+                        script.contains("[$plugin]\\ntype=$plugin"),
+                    )
+                }
                 assertTrue("Path-based dbus-daemon missing for lxqt", script.contains("dbus-daemon --session --address=\"unix:path="))
                 assertTrue("startlxqt missing", script.contains("exec startlxqt"))
             }
         }
+        val lxqtInstall = DesktopProfiles.installProfileScript(DesktopProfiles.ID_LXQT)
+        assertTrue("LXQt Alpine/Debian tango-icon-theme missing", lxqtInstall.contains("tango-icon-theme"))
+        assertTrue("LXQt Arch breeze-icons missing", lxqtInstall.contains("breeze-icons"))
+        val mainApkLine = lxqtInstall.lines().first { it.trim().startsWith("apk add --no-cache ca-certificates") }
+        assertFalse("lxqt-themes must not be in mandatory Alpine apk add line: $mainApkLine", mainApkLine.contains("lxqt-themes"))
+        assertTrue(
+            "lxqt-themes must remain in best-effort Alpine install line",
+            lxqtInstall.contains("apk add --no-cache lxqt-themes 2>/dev/null || true"),
+        )
+        assertTrue("Probe script must emit FREE_INODES", DesktopProfiles.probeGuestDesktopEnvScript().contains("FREE_INODES="))
+    }
+
+    @Test
+    fun asymptoticProgressLogsAcross250LinesStayStrictlyMonotonicWithNoStall() {
+        fun verifyLog(label: String, lines: List<String>) {
+            var prog = DesktopInstallProgress(DesktopInstallStage.PREPARING, 0.06f, "")
+            var stallRun = 0
+            for ((idx, line) in lines.withIndex()) {
+                val next = DesktopProfiles.parseProgressLine(line, prog)
+                assertTrue("$label line $idx regressed: ${next.progress} < ${prog.progress}", next.progress >= prog.progress)
+                if (next.progress > prog.progress) {
+                    stallRun = 0
+                } else {
+                    stallRun++
+                    assertTrue("$label stalled >15 consecutive lines at idx=$idx ($line, p=${next.progress})", stallRun <= 15)
+                }
+                prog = next
+            }
+            assertTrue("$label final progress ${prog.progress} should reach >= 0.90", prog.progress >= 0.90f)
+        }
+
+        val aptLines = buildList {
+            add("AEGIS_STAGE:PREPARING")
+            add("AEGIS_STAGE:UPDATING_INDEX")
+            repeat(5) { add("Hit:$it http://deb.debian.org/debian trixie InRelease") }
+            add("AEGIS_STAGE:DOWNLOADING")
+            repeat(95) { add("Get:${it + 1} http://deb.debian.org/debian trixie/main pkg-$it") }
+            repeat(80) { add("Unpacking pkg-$it (1.0) ...") }
+            repeat(70) { add("Setting up pkg-$it (1.0) ...") }
+            add("AEGIS_STAGE:CONFIGURING")
+        }
+        verifyLog("apt-250", aptLines)
+
+        val apkLines = buildList {
+            add("AEGIS_STAGE:PREPARING")
+            add("AEGIS_STAGE:UPDATING_INDEX")
+            add("fetch https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz")
+            add("AEGIS_STAGE:INSTALLING")
+            for (i in 1..250) add("($i/250) Installing pkg-$i (1.0-r0)")
+            add("AEGIS_STAGE:CONFIGURING")
+        }
+        verifyLog("apk-250", apkLines)
+
+        val pacmanLines = buildList {
+            add("AEGIS_STAGE:PREPARING")
+            add("AEGIS_STAGE:UPDATING_INDEX")
+            add(":: Synchronizing package databases...")
+            add("AEGIS_STAGE:DOWNLOADING")
+            repeat(100) { add("downloading pkg-$it-1.0-x86_64.pkg.tar.zst...") }
+            for (i in 1..150) add("($i/150) installing pkg-$i")
+            add("AEGIS_STAGE:CONFIGURING")
+        }
+        verifyLog("pacman-250", pacmanLines)
     }
 
     @Test
@@ -95,11 +172,13 @@ class DesktopProfilesTest {
             """
             INSTALLED=openbox,xfce,unknown_de,
             FREE_MB=12450
+            FREE_INODES=262144
             PM=apt
             """.trimIndent()
         )
         assertEquals(setOf("openbox", "xfce"), probe.installedProfiles)
         assertEquals(12450L, probe.freeMb)
+        assertEquals(262144L, probe.freeInodes)
         assertEquals("apt", probe.packageManager)
 
         var prog = DesktopInstallProgress(DesktopInstallStage.PREPARING, 0.05f, "")
@@ -147,6 +226,7 @@ class DesktopProfilesTest {
         var trimmed = false
         var refreshedXkb = false
         var probeFreeMb = 300L // too small for xfce (needs 800 MB)
+        var probeFreeInodes = 200_000L
         var probePm = "apt"
         var hostSnapshot = HostStorageSnapshot(
             totalBytes = 128L * DiskStorageStats.GIB,
@@ -156,7 +236,7 @@ class DesktopProfilesTest {
 
         val fakeDaemon = object : StubDaemonForDe() {
             override fun execCommand(id: Int, laneB: Boolean, argv: List<String>, cwd: String): DaemonExecResult {
-                return DaemonExecResult(0, "INSTALLED=openbox,\nFREE_MB=$probeFreeMb\nPM=$probePm\n", "")
+                return DaemonExecResult(0, "INSTALLED=openbox,\nFREE_MB=$probeFreeMb\nFREE_INODES=$probeFreeInodes\nPM=$probePm\n", "")
             }
 
             override fun openExecStream(
@@ -222,8 +302,15 @@ class DesktopProfilesTest {
         val badPm = controller.installProfileSuspend(cfg.id, "xfce")
         assertTrue(badPm is DesktopInstallOutcome.Failed)
 
-        // 4. Sufficient space + apt -> streams, trims, refreshes XKB, persists profile, clears maintenance flag & error
+        // 3b. Insufficient free inodes (< 45,000 for XFCE/LXQt) -> rejected pre-flight!
         probePm = "apt"
+        probeFreeInodes = 12_000L
+        val lowInodes = controller.installProfileSuspend(cfg.id, "xfce")
+        assertTrue("Expected Failed on low inodes, got $lowInodes", lowInodes is DesktopInstallOutcome.Failed)
+        assertTrue(maintenanceIds.isEmpty())
+
+        // 4. Sufficient space + inodes + apt -> streams, trims, refreshes XKB, persists profile, clears maintenance flag & error
+        probeFreeInodes = 120_000L
         val ok = controller.installProfileSuspend(cfg.id, "xfce")
         assertTrue("Expected Installed outcome, got $ok", ok is DesktopInstallOutcome.Installed && ok.xlorieRestarted)
         assertTrue(trimmed)
@@ -318,8 +405,8 @@ class DesktopProfilesTest {
         override fun extractRootfs(imagePath: String, tarPath: String, instId: Int, username: String) {}
         override fun applyOciLayers(imagePath: String, layers: List<Pair<String, String>>, instId: Int, ociUidBase: Int) {}
         override fun formatVolume(volumeName: String, volumeImagePath: String) {}
-        override fun startOciContainer(cfg: OciContainerConfig, dnsPort: Int, proxyUrl: String?, vaultMgr: VaultStore, resolvedEnv: List<String>, netRelaySockPath: String?, netRelayToken: String?) {}
-        override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?) {}
+        override fun startOciContainer(cfg: OciContainerConfig, dnsPort: Int, proxyUrl: String?, vaultMgr: VaultStore, resolvedEnv: List<String>, netRelaySockPath: String?, netRelayToken: String?, timezone: String?, tzPosix: String?) {}
+        override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?, timezone: String?, tzPosix: String?) {}
         override fun updateProxyUrl(id: Int, proxyUrl: String?) {}
         override fun setPowerProfile(id: Int, profile: String) {}
         override fun exportBackupToStream(cfg: InstanceConfig, output: OutputStream, onBytes: (Long) -> Unit): BackupManifestDto = BackupManifestDto()
@@ -327,6 +414,8 @@ class DesktopProfilesTest {
         override fun createCheckpoint(deltaPath: String, label: String) {}
         override fun commitCheckpoint(id: Int, imagePath: String, deltaPath: String) {}
         override fun copyExchangeFile(id: Int, hostSrcPath: String, guestFilename: String): String = ""
+        override fun listExchangeFiles(id: Int): List<ExchangeFileEntry> = emptyList()
+        override fun exportExchangeFileToStream(id: Int, guestFilename: String, out: OutputStream, onProgress: (Long) -> Unit): ExchangeExportResult = ExchangeExportResult(guestFilename, 0L)
         override fun launchPresenter(id: Int, displaySockPath: String, width: Int, height: Int, token: String, testPattern: Boolean, refreshHz: Int): String = ""
         override fun stopPresenter(id: Int) {}
         override fun stopInstance(id: Int) {}

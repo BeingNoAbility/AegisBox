@@ -24,7 +24,10 @@ extern "C" {
 #define AEGIS_DMSG_POINTER_MOVE    0x10u
 #define AEGIS_DMSG_POINTER_BUTTON  0x11u
 #define AEGIS_DMSG_KEY_EVENT       0x12u
+#define AEGIS_DMSG_SET_CLIPBOARD   0x13u
 #define AEGIS_DMSG_SHUTDOWN        0xFFu
+
+#define AEGIS_CLIPBOARD_MAX_BYTES  (256u * 1024u)
 
 /* Presenter -> App message types (zero FDs!) */
 #define AEGIS_DMSG_GPU_STATUS      0x80u

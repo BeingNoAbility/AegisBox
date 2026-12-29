@@ -259,6 +259,7 @@ impl ContainerRuntime {
             driver_icd,
             driver_has_dri_so,
             proxy_url,
+            guest_tz,
             pid_ns_active,
             is_oci,
             oci_uid_range,
@@ -290,6 +291,7 @@ impl ContainerRuntime {
                 inst.driver_icd_in_container.clone(),
                 inst.driver_has_dri_so,
                 inst.proxy_url.clone(),
+                inst.guest_tz.clone(),
                 inst.pid_ns_active,
                 inst.is_oci,
                 inst.oci_uid_range,
@@ -335,6 +337,15 @@ impl ContainerRuntime {
             }
             oci_env.clear();
             merged_env.push("AEGIS_OCI=1".into());
+        }
+        if let Some(ref tz) = guest_tz {
+            let oci_has_tz = is_oci
+                && merged_env
+                    .iter()
+                    .any(|kv| kv.split_once('=').map(|(k, _)| k == "TZ").unwrap_or(false));
+            if !oci_has_tz {
+                merged_env.push(format!("TZ={tz}"));
+            }
         }
         merged_env.extend(extra_env.iter().cloned());
         if !is_oci {

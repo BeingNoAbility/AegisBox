@@ -15,6 +15,8 @@ interface DisplaySessionCallback {
 }
 
 object NativeDisplayBridge {
+    const val MAX_CLIPBOARD_BYTES: Int = 256 * 1024
+
     init {
         System.loadLibrary("aegis_ipc")
     }
@@ -45,7 +47,21 @@ object NativeDisplayBridge {
     external fun nativeSendKeyEvent(handle: Long, code: Int, pressed: Boolean, isKeysym: Boolean)
 
     @JvmStatic
+    private external fun nativeSetClipboard(handle: Long, utf8Bytes: ByteArray): Boolean
+
+    @JvmStatic
     external fun nativeDestroySession(handle: Long)
+
+    /**
+     * Safely sync UTF-8 text to the X11 desktop clipboard (`CLIPBOARD` + `PRIMARY`) over
+     * the privileged presenter socket. Enforces a 256 KiB cap and returns `false` if detached.
+     */
+    fun setClipboardText(handle: Long, text: String): Boolean {
+        if (handle == 0L) return false
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_CLIPBOARD_BYTES) return false
+        return runCatching { nativeSetClipboard(handle, bytes) }.getOrDefault(false)
+    }
 
     /** Map Android KeyCodes & Unicode chars (including CJK / non-ASCII via 0x01000000 | codepoint) to X11 KeySyms. */
     fun androidKeyToX11KeySym(event: KeyEvent): Int? {

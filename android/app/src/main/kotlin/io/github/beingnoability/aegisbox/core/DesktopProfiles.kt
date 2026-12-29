@@ -3,9 +3,9 @@ package io.github.beingnoability.aegisbox.core
 import java.util.Locale
 
 /**
- * Pure, data-driven Desktop Environment (DE) registry, package-manager progress parser,
- * and hardened X11 (`Xlorie`) + path-based D-Bus session scripts across all 5 official distros
- * (Alpine 3.21, Ubuntu 24.04, Debian 12/13, Arch Linux) plus custom imported tarballs.
+ * Pure, data-driven Desktop Environment (DE) registry, monotonic asymptotic package-manager
+ * progress parser, and hardened X11 (`Xlorie`) + path-based D-Bus session scripts across all
+ * 5 official distros (Alpine 3.21, Ubuntu 24.04, Debian 12/13, Arch Linux) plus custom tarballs.
  *
  * Security & Reliability Invariants:
  * - Zero Display Managers (`lightdm`/`sddm`/`gdm`) and zero screen lockers (`xfce4-screensaver`,
@@ -13,7 +13,7 @@ import java.util.Locale
  * - Disables `xfwm4` compositing on first launch (prevents black screens across Turnip/VirGL/CPU).
  * - Uses RAM `/run/user/$AEGIS_UID/bus` path-based D-Bus inside the desktop's own `setsid()` PGID
  *   (immune to L3/Tier-2 `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` and atomically reaped on switch).
- * - Includes lightweight WenQuanYi CJK fonts (~5–16 MB) on XFCE/LXQt without bloating rootfs.
+ * - Includes `ca-certificates`, lightweight CJK fonts, and low-inode icon themes (NEVER Papirus!).
  */
 data class DesktopProfileSpec(
     val id: String,
@@ -22,26 +22,29 @@ data class DesktopProfileSpec(
     val minHostHeadroomMb: Int,
     val approxRamMb: Int,
     val needsDbus: Boolean,
+    val minGuestFreeInodes: Long = 10_000L,
 )
 
 enum class DesktopInstallStage(val baseProgress: Float) {
     PREPARING(0.08f),
     UPDATING_INDEX(0.20f),
-    DOWNLOADING(0.45f),
-    INSTALLING(0.75f),
-    CONFIGURING(0.92f),
+    DOWNLOADING(0.26f),
+    INSTALLING(0.68f),
+    CONFIGURING(0.86f),
 }
 
 data class DesktopInstallProgress(
     val stage: DesktopInstallStage,
     val progress: Float,
     val detailLine: String,
+    val pkgCount: Int = 0,
 )
 
 data class GuestDesktopProbe(
     val installedProfiles: Set<String>,
     val freeMb: Long,
     val packageManager: String, // "apk" | "apt" | "pacman" | "unknown"
+    val freeInodes: Long = 0L,
 )
 
 object DesktopProfiles {
@@ -58,6 +61,7 @@ object DesktopProfiles {
             minHostHeadroomMb = 256,
             approxRamMb = 50,
             needsDbus = false,
+            minGuestFreeInodes = 10_000L,
         ),
         DesktopProfileSpec(
             id = ID_XFCE,
@@ -66,6 +70,7 @@ object DesktopProfiles {
             minHostHeadroomMb = 1024,
             approxRamMb = 300,
             needsDbus = true,
+            minGuestFreeInodes = 45_000L,
         ),
         DesktopProfileSpec(
             id = ID_LXQT,
@@ -74,6 +79,7 @@ object DesktopProfiles {
             minHostHeadroomMb = 768,
             approxRamMb = 200,
             needsDbus = true,
+            minGuestFreeInodes = 45_000L,
         ),
     )
 
@@ -93,7 +99,7 @@ object DesktopProfiles {
         else -> 96
     }
 
-    /** Fast Lane A probe reporting installed profiles, guest `/` free MiB, and package manager. */
+    /** Fast Lane A probe reporting installed profiles, guest `/` free MiB, free inodes, and package manager. */
     fun probeGuestDesktopEnvScript(): String = """
         export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
         inst=""
@@ -109,6 +115,8 @@ object DesktopProfiles {
           inst="${'$'}{inst}lxqt,"
         fi
         free_mb=${'$'}(df -Pk / 2>/dev/null | awk 'NR==2{print int(${'$'}4/1024)}' || echo 0)
+        free_inodes=${'$'}(df -Pi / 2>/dev/null | awk 'NR==2{print ${'$'}4}' || echo 0)
+        case "${'$'}free_inodes" in ''|*[!0-9]*) free_inodes=${'$'}(df -i / 2>/dev/null | awk 'NR==2{print ${'$'}4}' || echo 0) ;; esac
         pm="unknown"
         if command -v apk >/dev/null 2>&1; then pm="apk"
         elif command -v apt-get >/dev/null 2>&1; then pm="apt"
@@ -116,12 +124,14 @@ object DesktopProfiles {
         fi
         echo "INSTALLED=${'$'}inst"
         echo "FREE_MB=${'$'}{free_mb:-0}"
+        echo "FREE_INODES=${'$'}{free_inodes:-0}"
         echo "PM=${'$'}pm"
     """.trimIndent()
 
     fun parseGuestProbeOutput(stdout: String): GuestDesktopProbe {
         var installed = emptySet<String>()
         var freeMb = 0L
+        var freeInodes = 0L
         var pm = "unknown"
         for (rawLine in stdout.lineSequence()) {
             val line = rawLine.trim()
@@ -136,12 +146,15 @@ object DesktopProfiles {
                 line.startsWith("FREE_MB=") -> {
                     freeMb = line.removePrefix("FREE_MB=").trim().toLongOrNull() ?: 0L
                 }
+                line.startsWith("FREE_INODES=") -> {
+                    freeInodes = line.removePrefix("FREE_INODES=").trim().toLongOrNull() ?: 0L
+                }
                 line.startsWith("PM=") -> {
                     pm = line.removePrefix("PM=").trim().ifBlank { "unknown" }
                 }
             }
         }
-        return GuestDesktopProbe(installed, freeMb, pm)
+        return GuestDesktopProbe(installed, freeMb, pm, freeInodes)
     }
 
     private fun checkExprFor(pid: String): String {
@@ -167,24 +180,25 @@ object DesktopProfiles {
      * Multi-distro idempotent Lane B installation script for [profileId] with:
      * - Repo enablement (Alpine `community`, Ubuntu DEB822 `universe`, Deb/Ubu `policy-rc.d`)
      * - Interrupted package-manager recovery (`dpkg --configure -a`, `apk fix`, stale `pacman` `db.lck`)
+     * - Non-zero exit `trap` cache cleanup so partial downloads never exhaust space or inodes
+     * - `ca-certificates` + lightweight low-inode icon themes (NEVER `papirus-icon-theme`!)
      * - Strictly zero Display Managers (`lightdm`/`sddm`/`gdm`) and zero screen lockers
-     * - Lightweight WenQuanYi CJK fonts on XFCE/LXQt + post-install package cache cleanup
      */
     fun installProfileScript(profileId: String): String {
         val pid = normalizeId(profileId)
         val apkPkgs = when (pid) {
-            ID_XFCE -> "xfce4 xfce4-terminal thunar adwaita-icon-theme dbus xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles"
-            ID_LXQT -> "lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner lxqt-themes pcmanfm-qt qterminal openbox adwaita-icon-theme dbus xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles"
-            else -> "openbox xterm xsetroot font-misc-misc xkeyboard-config mesa-dri-gallium mesa-gl mesa-gles"
+            ID_XFCE -> "ca-certificates xfce4 xfce4-terminal thunar adwaita-icon-theme dbus xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles"
+            ID_LXQT -> "ca-certificates lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner pcmanfm-qt qterminal openbox tango-icon-theme adwaita-icon-theme dbus xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles"
+            else -> "ca-certificates openbox xterm xsetroot font-misc-misc xkeyboard-config mesa-dri-gallium mesa-gl mesa-gles"
         }
         val aptPkgs = when (pid) {
-            ID_XFCE -> "xfwm4 xfce4-session xfce4-panel xfdesktop4 xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus-daemon dbus-x11 x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
-            ID_LXQT -> "lxqt-core openbox qterminal pcmanfm-qt adwaita-icon-theme dbus-daemon dbus-x11 x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
-            else -> "openbox xterm x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core psmisc libgl1-mesa-dri libglx-mesa0"
+            ID_XFCE -> "ca-certificates xfwm4 xfce4-session xfce4-panel xfdesktop4 xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus-daemon dbus-x11 x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
+            ID_LXQT -> "ca-certificates lxqt-core openbox qterminal pcmanfm-qt adwaita-icon-theme dbus-daemon dbus-x11 x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
+            else -> "ca-certificates openbox xterm x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core psmisc libgl1-mesa-dri libglx-mesa0"
         }
         val pacmanPkgs = when (pid) {
             ID_XFCE -> "xfwm4 xfce4-session xfce4-panel xfdesktop xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus xorg-xsetroot xorg-xset xorg-xrdb xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa"
-            ID_LXQT -> "lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner lxqt-themes pcmanfm-qt qterminal openbox adwaita-icon-theme dbus xorg-xsetroot xorg-xset xorg-xrdb xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa"
+            ID_LXQT -> "lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner lxqt-themes pcmanfm-qt qterminal openbox breeze-icons qt6-svg dbus xorg-xsetroot xorg-xset xorg-xrdb xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa"
             else -> "openbox xterm xorg-xsetroot xkeyboard-config ttf-dejavu psmisc mesa"
         }
         val needCjkAlpine = pid != ID_OPENBOX
@@ -192,6 +206,22 @@ object DesktopProfiles {
         return buildString {
             appendLine("set -e")
             appendLine("export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+            appendLine("cleanup_on_fail() {")
+            appendLine("  rc=\$?")
+            appendLine("  if [ \"\$rc\" -ne 0 ]; then")
+            appendLine("    if command -v pacman >/dev/null 2>&1; then")
+            appendLine("      pacman -Scc --noconfirm >/dev/null 2>&1 || true")
+            appendLine("      rm -rf /var/cache/pacman/pkg/* 2>/dev/null || true")
+            appendLine("    elif command -v apt-get >/dev/null 2>&1; then")
+            appendLine("      rm -rf /var/cache/apt/archives/partial/* 2>/dev/null || true")
+            appendLine("      apt-get clean >/dev/null 2>&1 || true")
+            appendLine("    elif command -v apk >/dev/null 2>&1; then")
+            appendLine("      rm -rf /var/cache/apk/* 2>/dev/null || true")
+            appendLine("    fi")
+            appendLine("  fi")
+            appendLine("  exit \"\$rc\"")
+            appendLine("}")
+            appendLine("trap cleanup_on_fail EXIT")
             appendLine("echo 'AEGIS_STAGE:PREPARING'")
             appendLine("if command -v apk >/dev/null 2>&1; then")
             appendLine("  if [ -f /etc/apk/repositories ] && ! grep -qE '^[^#].*/community$' /etc/apk/repositories; then")
@@ -213,6 +243,10 @@ object DesktopProfiles {
             appendLine("  fi")
             appendLine("  apk add --no-cache xrdb 2>/dev/null || true")
             appendLine("  apk add --no-cache font-dejavu 2>/dev/null || apk add --no-cache ttf-dejavu 2>/dev/null || true")
+            if (pid == ID_LXQT) {
+                appendLine("  apk add --no-cache qt6-qtsvg 2>/dev/null || apk add --no-cache qt5-qtsvg 2>/dev/null || true")
+                appendLine("  apk add --no-cache lxqt-themes 2>/dev/null || true")
+            }
             if (needCjkAlpine) {
                 appendLine("  apk add --no-cache font-wqy-zenhei 2>/dev/null || apk add --no-cache font-noto-cjk 2>/dev/null || true")
             }
@@ -224,14 +258,20 @@ object DesktopProfiles {
             appendLine("  if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then")
             appendLine("    sed -i '/^Components:/ { /universe/! s/$/ universe/; }' /etc/apt/sources.list.d/ubuntu.sources")
             appendLine("  fi")
+            appendLine("  rm -rf /var/cache/apt/archives/partial/* 2>/dev/null || true")
             appendLine("  if ! grep -qxE 'dpkg|apt-get' /proc/[0-9]*/comm 2>/dev/null; then")
             appendLine("    dpkg --configure -a || true")
-            appendLine("    apt-get install -f -y || true")
+            appendLine("    apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -f -y || true")
             appendLine("  fi")
             appendLine("  echo 'AEGIS_STAGE:UPDATING_INDEX'")
-            appendLine("  apt-get update")
+            appendLine("  apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update")
             appendLine("  echo 'AEGIS_STAGE:DOWNLOADING'")
-            appendLine("  apt-get install -y --no-install-recommends $aptPkgs")
+            appendLine("  apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends $aptPkgs")
+            if (pid == ID_LXQT) {
+                appendLine("  for opt_pkg in tango-icon-theme adwaita-icon-theme-legacy qt6-svg-plugins libqt6svg6 libqt5svg5; do")
+                appendLine("    apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends \"\$opt_pkg\" 2>/dev/null || true")
+                appendLine("  done")
+            }
             appendLine("  echo 'AEGIS_STAGE:CONFIGURING'")
             appendLine("  apt-get clean && rm -rf /var/lib/apt/lists/*")
             appendLine("elif command -v pacman >/dev/null 2>&1; then")
@@ -269,6 +309,7 @@ object DesktopProfiles {
      * - Starts a path-based D-Bus daemon (`unix:path=$XDG_RUNTIME_DIR/bus`) inside the SAME
      *   `setsid()` session PGID so switching desktops atomically reaps DE + `dbus-daemon`.
      * - Disables X11 screen blanking/DPMS and `xfwm4` compositing to prevent lockouts/black screens.
+     * - Pre-populates clean LXQt `lxqt.conf` (detected icon theme) & `panel.conf` (quicklaunch apps).
      */
     fun startDesktopSessionScript(profileId: String, dpi: Int = 96): String {
         val pid = normalizeId(profileId)
@@ -343,6 +384,25 @@ object DesktopProfiles {
                     appendLine("if [ ! -f \"\$HOME/.config/lxqt/session.conf\" ]; then")
                     appendLine("  printf '[General]\\nwindow_manager=openbox\\n' > \"\$HOME/.config/lxqt/session.conf\"")
                     appendLine("fi")
+                    appendLine("if [ ! -f \"\$HOME/.config/lxqt/lxqt.conf\" ]; then")
+                    appendLine("  icon_theme=\"\"")
+                    appendLine("  for cand in breeze Tango Adwaita; do")
+                    appendLine("    if [ -f \"/usr/share/icons/\$cand/index.theme\" ]; then icon_theme=\"\$cand\"; break; fi")
+                    appendLine("  done")
+                    appendLine("  [ -n \"\$icon_theme\" ] && printf '[General]\\nicon_theme=%s\\n' \"\$icon_theme\" > \"\$HOME/.config/lxqt/lxqt.conf\"")
+                    appendLine("fi")
+                    appendLine("if [ ! -f \"\$HOME/.config/lxqt/panel.conf\" ]; then")
+                    appendLine("  term_dt=\"\"; fm_dt=\"\"")
+                    appendLine("  for d in /usr/share/applications/qterminal.desktop /usr/share/applications/org.lxqt.QTerminal.desktop; do [ -f \"\$d\" ] && term_dt=\"\$d\" && break; done")
+                    appendLine("  for d in /usr/share/applications/pcmanfm-qt.desktop /usr/share/applications/org.lxqt.PCManFM-Qt.desktop; do [ -f \"\$d\" ] && fm_dt=\"\$d\" && break; done")
+                    appendLine("  {")
+                    appendLine("    printf '[General]\\npanels=panel1\\n\\n[panel1]\\nalignment=Left\\nplugins=mainmenu, quicklaunch, taskbar, tray, statusnotifier, worldclock\\nposition=Bottom\\n\\n[mainmenu]\\ntype=mainmenu\\n\\n[taskbar]\\ntype=taskbar\\n\\n[tray]\\ntype=tray\\n\\n[statusnotifier]\\ntype=statusnotifier\\n\\n[worldclock]\\ntype=worldclock\\n\\n[quicklaunch]\\n'")
+                    appendLine("    idx=0")
+                    appendLine("    if [ -n \"\$term_dt\" ]; then idx=\$((idx+1)); printf 'apps\\\\%d\\\\desktop=%s\\n' \"\$idx\" \"\$term_dt\"; fi")
+                    appendLine("    if [ -n \"\$fm_dt\" ]; then idx=\$((idx+1)); printf 'apps\\\\%d\\\\desktop=%s\\n' \"\$idx\" \"\$fm_dt\"; fi")
+                    appendLine("    printf 'apps\\\\size=%d\\ntype=quicklaunch\\n' \"\$idx\"")
+                    appendLine("  } > \"\$HOME/.config/lxqt/panel.conf\"")
+                    appendLine("fi")
                 }
             }
 
@@ -407,45 +467,83 @@ object DesktopProfiles {
     private val APK_PROGRESS_RE = Regex("^\\((\\d+)/(\\d+)\\)\\s+(?:Installing|Upgrading|Purging)\\s+(.+)$")
     private val PACMAN_PROGRESS_RE = Regex("^\\(\\s*(\\d+)/(\\d+)\\)\\s+(?:installing|upgrading|checking)\\s+(.+)$", RegexOption.IGNORE_CASE)
 
-    /** Parse a single package-manager stdout/stderr line into a calm stage + bounded fractional progress. */
+    /** Smooth asymptotic step within `[lo, hi]` that strictly increases without flatlining. */
+    private fun asymptoticStep(current: Float, lo: Float, hi: Float, factor: Float): Float {
+        val base = current.coerceAtLeast(lo).coerceAtMost(hi)
+        if (base >= hi) return hi
+        val delta = (hi - base) * factor
+        return (base + delta).coerceAtMost(hi)
+    }
+
+    /** Parse a single package-manager line into a strictly monotonic stage, asymptotic progress & live counter. */
     fun parseProgressLine(
         rawLine: String,
         previous: DesktopInstallProgress,
     ): DesktopInstallProgress {
         val line = rawLine.trim()
         if (line.isEmpty()) return previous
-        when (line) {
-            "AEGIS_STAGE:PREPARING" -> return DesktopInstallProgress(DesktopInstallStage.PREPARING, 0.08f, "")
-            "AEGIS_STAGE:UPDATING_INDEX" -> return DesktopInstallProgress(DesktopInstallStage.UPDATING_INDEX, 0.20f, "")
-            "AEGIS_STAGE:DOWNLOADING" -> return DesktopInstallProgress(DesktopInstallStage.DOWNLOADING, 0.35f, "")
-            "AEGIS_STAGE:INSTALLING" -> return DesktopInstallProgress(DesktopInstallStage.INSTALLING, 0.58f, "")
-            "AEGIS_STAGE:CONFIGURING" -> return DesktopInstallProgress(DesktopInstallStage.CONFIGURING, maxOf(previous.progress, 0.92f), "")
-        }
-        fun advance(cand: DesktopInstallStage, frac: Float): DesktopInstallProgress {
+
+        fun advance(
+            cand: DesktopInstallStage,
+            frac: Float,
+            detail: String,
+            count: Int = previous.pkgCount,
+        ): DesktopInstallProgress {
             val stage = if (cand.ordinal >= previous.stage.ordinal) cand else previous.stage
-            return DesktopInstallProgress(stage, maxOf(previous.progress, frac), line)
+            return DesktopInstallProgress(
+                stage = stage,
+                progress = maxOf(previous.progress, frac.coerceIn(0f, 0.99f)),
+                detailLine = detail,
+                pkgCount = count,
+            )
         }
+
+        when (line) {
+            "AEGIS_STAGE:PREPARING" -> return advance(DesktopInstallStage.PREPARING, 0.08f, "")
+            "AEGIS_STAGE:UPDATING_INDEX" -> return advance(DesktopInstallStage.UPDATING_INDEX, 0.20f, "")
+            "AEGIS_STAGE:DOWNLOADING" -> return advance(DesktopInstallStage.DOWNLOADING, 0.26f, "")
+            "AEGIS_STAGE:INSTALLING" -> return advance(DesktopInstallStage.INSTALLING, 0.28f, "")
+            "AEGIS_STAGE:CONFIGURING" -> return advance(DesktopInstallStage.CONFIGURING, 0.92f, "")
+        }
+
         APK_PROGRESS_RE.matchEntire(line)?.let { m ->
             val cur = m.groupValues[1].toFloatOrNull() ?: 1f
             val tot = (m.groupValues[2].toFloatOrNull() ?: 1f).coerceAtLeast(1f)
-            val frac = (0.30f + 0.62f * (cur / tot)).coerceIn(0.30f, 0.92f)
-            return advance(DesktopInstallStage.INSTALLING, frac)
+            val frac = (0.28f + 0.64f * (cur / tot)).coerceIn(0.28f, 0.92f)
+            return advance(DesktopInstallStage.INSTALLING, frac, line, cur.toInt())
         }
         PACMAN_PROGRESS_RE.matchEntire(line)?.let { m ->
             val cur = m.groupValues[1].toFloatOrNull() ?: 1f
             val tot = (m.groupValues[2].toFloatOrNull() ?: 1f).coerceAtLeast(1f)
             val frac = (0.45f + 0.47f * (cur / tot)).coerceIn(0.45f, 0.92f)
-            return advance(DesktopInstallStage.INSTALLING, frac)
+            return advance(DesktopInstallStage.INSTALLING, frac, line, cur.toInt())
         }
+
         return when {
-            line.startsWith("Hit:") || line.startsWith("Ign:") || line.startsWith("fetch ") || line.startsWith(":: Synchronizing") ->
-                advance(DesktopInstallStage.UPDATING_INDEX, 0.22f)
-            line.startsWith("Get:") || line.startsWith("downloading ") ->
-                advance(DesktopInstallStage.DOWNLOADING, (previous.progress + 0.008f).coerceIn(0.35f, 0.62f))
-            line.startsWith("Unpacking ") ->
-                advance(DesktopInstallStage.INSTALLING, (previous.progress + 0.006f).coerceIn(0.62f, 0.84f))
-            line.startsWith("Setting up ") || line.startsWith("Processing triggers ") ->
-                advance(DesktopInstallStage.CONFIGURING, (previous.progress + 0.005f).coerceIn(0.84f, 0.95f))
+            line.startsWith("Hit:") || line.startsWith("Ign:") || line.startsWith("fetch ") || line.startsWith(":: Synchronizing") -> {
+                val frac = asymptoticStep(previous.progress, 0.20f, 0.255f, 0.10f)
+                advance(DesktopInstallStage.UPDATING_INDEX, frac, line)
+            }
+            line.startsWith("Get:") -> {
+                val nextCount = previous.pkgCount + 1
+                val frac = asymptoticStep(previous.progress, 0.26f, 0.68f, 0.018f)
+                advance(DesktopInstallStage.DOWNLOADING, frac, "[#$nextCount] $line", nextCount)
+            }
+            line.startsWith("downloading ") -> {
+                val nextCount = previous.pkgCount + 1
+                val frac = asymptoticStep(previous.progress, 0.26f, 0.45f, 0.020f)
+                advance(DesktopInstallStage.DOWNLOADING, frac, "[#$nextCount] $line", nextCount)
+            }
+            line.startsWith("Unpacking ") -> {
+                val nextCount = previous.pkgCount + 1
+                val frac = asymptoticStep(previous.progress, 0.68f, 0.86f, 0.022f)
+                advance(DesktopInstallStage.INSTALLING, frac, "[#$nextCount] $line", nextCount)
+            }
+            line.startsWith("Setting up ") || line.startsWith("Processing triggers ") -> {
+                val nextCount = previous.pkgCount + 1
+                val frac = asymptoticStep(previous.progress, 0.86f, 0.95f, 0.025f)
+                advance(DesktopInstallStage.CONFIGURING, frac, "[#$nextCount] $line", nextCount)
+            }
             else -> previous.copy(detailLine = line)
         }
     }

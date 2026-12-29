@@ -11,10 +11,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.rememberScrollState
@@ -48,10 +52,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.OciComposeParser
+import io.github.beingnoability.aegisbox.ui.UiMessageMapper
+import io.github.beingnoability.aegisbox.ui.asString
 import io.github.beingnoability.aegisbox.ui.components.AegisCard
 import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
@@ -122,7 +129,7 @@ fun ComposeEditorScreen(
 
     Scaffold(
         containerColor = cs.background,
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime),
         topBar = {
             TopAppBar(
                 title = { SingleLineTitle(stringResource(R.string.oci_compose_title)) },
@@ -139,6 +146,7 @@ fun ComposeEditorScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(cs.surfaceContainerLow)
+                    .navigationBarsPadding()
                     .padding(horizontal = AegisSpacing.lg, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -164,6 +172,7 @@ fun ComposeEditorScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
                 .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = AegisSpacing.lg, vertical = AegisSpacing.md),
@@ -214,11 +223,55 @@ fun ComposeEditorScreen(
             AegisCard {
                 previewResult.onSuccess { stack ->
                     val secretCount = stack.services.sumOf { it.secretEnv.size }
+                    val serviceCountLabel = stringResource(
+                        if (stack.services.size == 1) R.string.oci_service_count_one else R.string.oci_service_count_other,
+                        stack.services.size,
+                    )
                     val servicesList = stack.services.joinToString(" → ") { it.serviceName }
-                    val summary = stringResource(R.string.oci_compose_ready_summary, stack.stackName, stack.services.size, servicesList) +
-                        (if (stack.declaredVolumes.isNotEmpty()) stringResource(R.string.oci_compose_ready_volumes, stack.declaredVolumes.joinToString(",")) else "") +
-                        (if (secretCount > 0) stringResource(R.string.oci_compose_ready_secrets, secretCount) else "")
-                    Text(text = summary, color = semantic.statusRunning, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                    val summaryParts = buildList {
+                        add(stringResource(R.string.oci_compose_ready_prefix, stack.stackName))
+                        add("$serviceCountLabel: $servicesList")
+                        if (stack.declaredVolumes.isNotEmpty()) {
+                            add(stringResource(R.string.oci_compose_ready_volumes, stack.declaredVolumes.joinToString(", ")))
+                        }
+                        if (secretCount > 0) {
+                            add(stringResource(R.string.oci_compose_ready_secrets, secretCount))
+                        }
+                    }
+                    Text(
+                        text = summaryParts.joinToString(" · "),
+                        modifier = Modifier.testTag("compose_preview_summary"),
+                        color = semantic.statusRunning,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                    )
+                    stack.services.forEach { svc ->
+                        val metaParts = buildList {
+                            add(svc.image)
+                            if (svc.ports.isNotEmpty()) {
+                                add(svc.ports.joinToString(", ") { p ->
+                                    val prefix = if (p.bindLan) "0.0.0.0:" else ""
+                                    val proto = if (p.protocol.equals("tcp", ignoreCase = true)) "" else "/${p.protocol}"
+                                    "$prefix${p.hostPort}:${p.containerPort}$proto"
+                                })
+                            }
+                            svc.healthcheck?.let { hc ->
+                                val hcLabel = stringResource(R.string.oci_compose_preview_healthcheck)
+                                add(if (hc.tcpPort != null) "$hcLabel :${hc.tcpPort}" else hcLabel)
+                            }
+                            if (svc.secretEnv.isNotEmpty()) {
+                                add(stringResource(R.string.oci_compose_preview_secrets, svc.secretEnv.keys.sorted().joinToString(", ")))
+                            }
+                        }
+                        Text(
+                            text = "• ${svc.serviceName} · ${metaParts.joinToString(" · ")}",
+                            modifier = Modifier.testTag("compose_preview_svc_${svc.serviceName}"),
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = cs.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     stack.warnings.forEach { w ->
                         Text(w, style = MaterialTheme.typography.bodySmall, color = semantic.statusPaused, fontWeight = FontWeight.SemiBold)
                     }
@@ -234,7 +287,8 @@ fun ComposeEditorScreen(
                     }
                 }.onFailure { err ->
                     Text(
-                        stringResource(R.string.oci_compose_validation_err, err.message.orEmpty()),
+                        text = UiMessageMapper.localizeComposeError(err).asString(),
+                        modifier = Modifier.testTag("compose_validation_error"),
                         color = cs.error,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp,

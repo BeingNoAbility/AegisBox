@@ -102,6 +102,8 @@ class VaultPaths(
 
     fun newBackupSocketPath(seq: Int): String = File(runRoot, "backup_$seq.sock").absolutePath
 
+    fun newExchangeExportSocketPath(seq: Int): String = File(runRoot, "xchg_export_$seq.sock").absolutePath
+
     fun displaySocketPath(id: Int): String = File(instanceSocketDir(id), "display.sock").absolutePath
 
     fun audioSocketPath(id: Int): String = File(instanceSocketDir(id), "pulse.sock").absolutePath

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -27,8 +28,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
@@ -40,6 +43,14 @@ import io.github.beingnoability.aegisbox.ui.components.SectionHeader
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
 import io.github.beingnoability.aegisbox.ui.theme.AegisTheme
 import io.github.beingnoability.aegisbox.ui.theme.aegisTextFieldColors
+
+internal fun nextAutoHostPort(portRows: List<PortRowDraft>): Int {
+    val used = portRows.mapNotNull { it.hostPort.trim().toIntOrNull() }.filter { it in 1..65535 }.toSet()
+    if (used.isEmpty()) return 18080
+    val next = (used.max() + 1).coerceAtLeast(18080)
+    if (next <= 65535 && next !in used) return next
+    return (18080..65535).firstOrNull { it !in used } ?: 18080
+}
 
 @Composable
 internal fun OciPortsSection(
@@ -60,7 +71,11 @@ internal fun OciPortsSection(
     AegisCard {
         SectionHeader(stringResource(R.string.oci_section_ports), portRows.size) {
             FilledTonalButton(
-                onClick = { onPortRowsChanged(portRows + PortRowDraft("18080", "80", "tcp", false)) },
+                modifier = Modifier.testTag("oci_form_add_port_btn"),
+                onClick = {
+                    val nextPort = nextAutoHostPort(portRows)
+                    onPortRowsChanged(portRows + PortRowDraft(nextPort.toString(), "80", "tcp", false))
+                },
                 shape = btnShape,
                 colors = tonalColors,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
@@ -74,21 +89,33 @@ internal fun OciPortsSection(
                     .padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val hostPortErr = isInvalidHostPortDraft(pr, portRows, idx)
+                val containerPortErr = isInvalidContainerPortDraft(pr)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = pr.hostPort,
-                        onValueChange = { v -> onPortRowsChanged(portRows.toMutableList().also { it[idx] = pr.copy(hostPort = v) }) },
-                        modifier = Modifier.weight(1f),
+                        onValueChange = { raw ->
+                            val clean = raw.filter(Char::isDigit).take(5)
+                            onPortRowsChanged(portRows.toMutableList().also { it[idx] = pr.copy(hostPort = clean) })
+                        },
+                        modifier = Modifier.weight(1f).testTag("oci_form_host_port_$idx"),
                         singleLine = true,
+                        isError = hostPortErr,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         shape = btnShape,
                         label = { Text(stringResource(R.string.oci_form_host_port), fontSize = 11.sp) },
                         colors = aegisTextFieldColors(),
                     )
                     OutlinedTextField(
                         value = pr.containerPort,
-                        onValueChange = { v -> onPortRowsChanged(portRows.toMutableList().also { it[idx] = pr.copy(containerPort = v) }) },
-                        modifier = Modifier.weight(1f),
+                        onValueChange = { raw ->
+                            val clean = raw.filter(Char::isDigit).take(5)
+                            onPortRowsChanged(portRows.toMutableList().also { it[idx] = pr.copy(containerPort = clean) })
+                        },
+                        modifier = Modifier.weight(1f).testTag("oci_form_container_port_$idx"),
                         singleLine = true,
+                        isError = containerPortErr,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         shape = btnShape,
                         label = { Text(stringResource(R.string.oci_form_container_port), fontSize = 11.sp) },
                         colors = aegisTextFieldColors(),
@@ -248,11 +275,13 @@ internal fun OciEnvSecretsSection(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = if (er.isSecret) "${er.key}=••••••••" else "${er.key}=${er.value.take(28)}",
+                    text = if (er.isSecret) "${er.key}=••••••••" else "${er.key}=${er.value}",
                     modifier = Modifier.weight(1f),
                     color = if (er.isSecret) semantic.statusRunning else cs.onSurface,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 OutlinedButton(
                     onClick = { onEnvRowsChanged(envRows.toMutableList().also { it[idx] = er.copy(isSecret = !er.isSecret) }) },

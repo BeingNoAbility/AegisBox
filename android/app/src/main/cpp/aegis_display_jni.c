@@ -647,6 +647,59 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeSendKeyEve
     release_display_session(slot);
 }
 
+JNIEXPORT jboolean JNICALL
+Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeSetClipboard(
+        JNIEnv *env, jclass clazz, jlong handle, jbyteArray utf8_bytes) {
+    (void)clazz;
+    if (!env || handle == 0 || !utf8_bytes) return JNI_FALSE;
+
+    jsize len = (*env)->GetArrayLength(env, utf8_bytes);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return JNI_FALSE;
+    }
+    if (len < 0 || (uint32_t)len > AEGIS_CLIPBOARD_MAX_BYTES) {
+        return JNI_FALSE;
+    }
+
+    int slot = -1;
+    AegisDisplaySession *s = acquire_display_session((uint64_t)handle, &slot);
+    if (!s) return JNI_FALSE;
+
+    if (len == 0) {
+        int ok = send_display_msg(s, AEGIS_DMSG_SET_CLIPBOARD, NULL, 0);
+        release_display_session(slot);
+        return ok ? JNI_TRUE : JNI_FALSE;
+    }
+
+    jbyte *elems = (*env)->GetByteArrayElements(env, utf8_bytes, NULL);
+    if (!elems || (*env)->ExceptionCheck(env)) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        if (elems) (*env)->ReleaseByteArrayElements(env, utf8_bytes, elems, JNI_ABORT);
+        release_display_session(slot);
+        return JNI_FALSE;
+    }
+
+    uint8_t *copy = (uint8_t *)malloc((size_t)len);
+    if (!copy) {
+        (*env)->ReleaseByteArrayElements(env, utf8_bytes, elems, JNI_ABORT);
+        release_display_session(slot);
+        return JNI_FALSE;
+    }
+    memcpy(copy, elems, (size_t)len);
+    (*env)->ReleaseByteArrayElements(env, utf8_bytes, elems, JNI_ABORT);
+
+    int ok = send_display_msg(s, AEGIS_DMSG_SET_CLIPBOARD, copy, (uint32_t)len);
+    /* Scrub transient clipboard copy before freeing (may contain pasted passwords/tokens). */
+    volatile uint8_t *vp = copy;
+    for (jsize i = 0; i < len; i++) {
+        vp[i] = 0;
+    }
+    free(copy);
+    release_display_session(slot);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL
 Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeDestroySession(
         JNIEnv *env, jclass clazz, jlong handle) {

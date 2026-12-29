@@ -437,6 +437,19 @@ pub struct StorageOpResult {
     pub reclaimed_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExchangeFileEntry {
+    pub name: String,
+    pub size_bytes: u64,
+    pub modified_epoch_secs: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExchangeExportResult {
+    pub guest_filename: String,
+    pub bytes_exported: u64,
+}
+
 fn default_reserved_blocks_pct() -> u8 {
     1
 }
@@ -504,6 +517,12 @@ pub struct StartInstanceParams {
     /// Per-instance auth token for `oci-ctl.sock` (`AEGIS_OCI_CTL_TOKEN`, volatile-zeroized on stop).
     #[serde(default)]
     pub oci_ctl_token: Option<String>,
+    /// Optional Android host IANA timezone (e.g. `Asia/Shanghai`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// Optional POSIX TZ fallback string for `tzdata`-less containers (e.g. `UTC-8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz_posix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -601,6 +620,17 @@ pub enum ControlRequest {
         id: u32,
         host_src_path: String,
         guest_filename: String,
+    },
+    /// List regular non-hidden files inside running container's /home/aegis/Exchange/
+    ListExchangeFiles {
+        id: u32,
+    },
+    /// Stream a single file from running container's /home/aegis/Exchange/ to App over reverse-connect AF_UNIX
+    ExportExchangeFile {
+        id: u32,
+        guest_filename: String,
+        export_sock_path: String,
+        token: String,
     },
     /// Launch crash-isolated `aegis-presenter` (libaegis_presenter.so) + headless `Xlorie` (libaegis_xlorie.so)
     LaunchPresenter {
@@ -711,6 +741,10 @@ pub enum ControlResponse {
         pods: Option<Vec<PodSummary>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         storage_result: Option<StorageOpResult>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exchange_files: Option<Vec<ExchangeFileEntry>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exchange_export: Option<ExchangeExportResult>,
     },
     Err {
         code: String,

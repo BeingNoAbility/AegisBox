@@ -282,6 +282,131 @@ pub fn validate_service_name(name: &str) -> Result<String, String> {
     Ok(clean)
 }
 
+/// Validate an IANA `timezone` string (used for `/usr/share/zoneinfo/` path lookup) against
+/// `^[A-Za-z0-9_+/:-]{1,64}$`, strictly rejecting `<`, `>`, leading `/`, and `..` path traversal.
+pub fn sanitize_timezone_str(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.len() > 64 {
+        return Err("invalid timezone: exceeds 64-byte limit".into());
+    }
+    if s.starts_with('/') || s.contains("..") {
+        return Err("invalid timezone: leading '/' or '..' rejected".into());
+    }
+    let valid_chars = s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'/' | b':' | b'-'));
+    if !valid_chars {
+        return Err("invalid timezone: contains disallowed characters".into());
+    }
+    Ok(Some(s.to_string()))
+}
+
+fn is_valid_posix_tz_offset(raw: &str, require_sign: bool) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    if matches!(bytes[0], b'+' | b'-') {
+        i = 1;
+    } else if require_sign {
+        return false;
+    }
+    let rest = &raw[i..];
+    let mut parts = rest.split(':');
+    let Some(h_str) = parts.next() else {
+        return false;
+    };
+    if !(1..=2).contains(&h_str.len()) || !h_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(hours) = h_str.parse::<u8>() else {
+        return false;
+    };
+    if hours > 24 {
+        return false;
+    }
+    if let Some(m_str) = parts.next() {
+        if m_str.len() != 2 || !m_str.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if m_str.parse::<u8>().map(|m| m > 59).unwrap_or(true) {
+            return false;
+        }
+        if let Some(s_str) = parts.next() {
+            if s_str.len() != 2 || !s_str.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            if s_str.parse::<u8>().map(|s| s > 59).unwrap_or(true) {
+                return false;
+            }
+            if parts.next().is_some() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Strictly validate a `tz_posix` value (passed ONLY in `envp`, never in file paths).
+/// Accepts ONLY:
+/// - `"UTC0"`
+/// - Legacy `"UTC[+-][0-9]{1,2}(:[0-9]{2}(:[0-9]{2})?)?"`
+/// - POSIX.1-2008 `"<[+-][0-9]{2,4}>[+-]?[0-9]{1,2}(:[0-9]{2}(:[0-9]{2})?)?"`
+pub fn sanitize_posix_tz_str(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.len() > 32 {
+        return Err("invalid tz_posix: exceeds 32-byte limit".into());
+    }
+    if s == "UTC0" {
+        return Ok(Some(s.to_string()));
+    }
+    if let Some(rest) = s.strip_prefix("UTC") {
+        if is_valid_posix_tz_offset(rest, true) {
+            return Ok(Some(s.to_string()));
+        }
+        return Err("invalid tz_posix: malformed UTC offset".into());
+    }
+    if let Some(after_open) = s.strip_prefix('<') {
+        if let Some((abbr, offset)) = after_open.split_once('>') {
+            let ab = abbr.as_bytes();
+            let abbr_ok = (3..=5).contains(&ab.len())
+                && matches!(ab[0], b'+' | b'-')
+                && ab[1..].iter().all(|b| b.is_ascii_digit());
+            if abbr_ok && is_valid_posix_tz_offset(offset, false) {
+                return Ok(Some(s.to_string()));
+            }
+        }
+    }
+    Err("invalid tz_posix: disallowed format or characters".into())
+}
+
+/// Resolve the effective guest `TZ` value inside `root`: prefer validated IANA `timezone` if
+/// `<root>/usr/share/zoneinfo/<timezone>` exists as a regular file, else fall back to `tz_posix`.
+pub fn resolve_guest_tz_in_root(
+    root: &Path,
+    iana_tz: Option<&str>,
+    tz_posix: Option<&str>,
+) -> Option<String> {
+    if let Some(iana) = iana_tz {
+        let zi_path = root.join("usr/share/zoneinfo").join(iana);
+        if fs::metadata(&zi_path).map(|m| m.is_file()).unwrap_or(false) {
+            return Some(iana.to_string());
+        }
+    }
+    tz_posix.map(|s| s.to_string())
+}
+
 /// Return true ONLY if `path` is a real Khronos Vulkan ICD JSON manifest (skips AdrenoTools `meta.json`).
 pub fn is_valid_vulkan_icd_json(path: &Path) -> bool {
     let Ok(text) = fs::read_to_string(path) else {
@@ -482,5 +607,114 @@ mod tests {
         assert!(!is_trusted_root_or_system_owner_mode(10459, 10459, 0o755));
         // Non-group-writable with system owner is fine even if gid is non-system
         assert!(is_trusted_root_or_system_owner_mode(1000, 10459, 0o755));
+    }
+
+    #[test]
+    fn sanitize_timezone_and_zoneinfo_fallback_enforces_strict_bounds() {
+        assert_eq!(sanitize_timezone_str(None).unwrap(), None);
+        assert_eq!(sanitize_timezone_str(Some("")).unwrap(), None);
+        assert_eq!(
+            sanitize_timezone_str(Some("Asia/Shanghai")).unwrap(),
+            Some("Asia/Shanghai".into())
+        );
+        assert_eq!(
+            sanitize_timezone_str(Some("America/Argentina/Buenos_Aires")).unwrap(),
+            Some("America/Argentina/Buenos_Aires".into())
+        );
+        assert_eq!(
+            sanitize_timezone_str(Some("UTC-8")).unwrap(),
+            Some("UTC-8".into())
+        );
+        assert_eq!(
+            sanitize_timezone_str(Some("UTC+5:30")).unwrap(),
+            Some("UTC+5:30".into())
+        );
+        for bad in [
+            "/etc/passwd",
+            "../etc/passwd",
+            "Asia/../../etc/shadow",
+            "Asia/Shanghai;id",
+            "UTC 8",
+            "UTC\n8",
+            "UTC\0",
+            &"A".repeat(65),
+        ] {
+            assert!(
+                sanitize_timezone_str(Some(bad)).is_err(),
+                "timezone '{bad}' must be rejected"
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!("aegis_tz_ut_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("usr/share/zoneinfo/Asia")).unwrap();
+        fs::write(dir.join("usr/share/zoneinfo/Asia/Shanghai"), b"TZif2").unwrap();
+
+        // Zoneinfo present -> prefers IANA timezone
+        assert_eq!(
+            resolve_guest_tz_in_root(&dir, Some("Asia/Shanghai"), Some("UTC-8")),
+            Some("Asia/Shanghai".into())
+        );
+        // Zoneinfo missing (e.g. Alpine without tzdata) -> falls back to tz_posix
+        assert_eq!(
+            resolve_guest_tz_in_root(&dir, Some("Europe/Berlin"), Some("<+01>-1")),
+            Some("<+01>-1".into())
+        );
+        // Neither available -> None
+        assert_eq!(resolve_guest_tz_in_root(&dir, Some("Europe/Berlin"), None), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_posix_tz_str_accepts_posix2008_and_legacy_and_rejects_injection() {
+        assert_eq!(sanitize_posix_tz_str(None).unwrap(), None);
+        assert_eq!(sanitize_posix_tz_str(Some("")).unwrap(), None);
+        for ok in [
+            "UTC0",
+            "UTC-8",
+            "UTC+5",
+            "UTC-5:30",
+            "UTC+3:30:15",
+            "<+08>-8",
+            "<-05>5",
+            "<-05>+5",
+            "<+0530>-5:30",
+            "<-0330>3:30",
+            "<+0100>-1:00:30",
+            "<+14>-14",
+        ] {
+            assert_eq!(
+                sanitize_posix_tz_str(Some(ok)).unwrap(),
+                Some(ok.to_string()),
+                "tz_posix '{ok}' should be accepted"
+            );
+        }
+        // IANA sanitize_timezone_str MUST still reject '<' and '>'
+        assert!(sanitize_timezone_str(Some("<+08>-8")).is_err());
+
+        for bad in [
+            "Asia/Shanghai",
+            "UTC",
+            "UTC8",
+            "UTC-25",
+            "UTC-8:60",
+            "<>-8",
+            "<+8>-8",
+            "<+08000>-8",
+            "<CST>-8",
+            "<+08>",
+            "<+08>-8;id",
+            "<+08>-8\n",
+            "<+08>-8 ",
+            "<<+08>>-8",
+            "<+08>-8/../../etc/passwd",
+            "<+08>-8:30:00:00",
+            "UTC-8\0",
+        ] {
+            assert!(
+                sanitize_posix_tz_str(Some(bad)).is_err(),
+                "tz_posix '{bad}' must be rejected"
+            );
+        }
     }
 }

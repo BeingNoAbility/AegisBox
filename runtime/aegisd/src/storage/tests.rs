@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::ca_certs::{collect_ca_bundle_from_dir, extract_pem_cert_blocks};
+use super::loop_ext4::inode_ratio_for_size_mb;
 use super::tar_vfs::{resolve_confined_dest, sanitize_tar_rel_path, unpack_tar_stream};
 
 #[test]
@@ -102,5 +104,66 @@ fn resolve_confined_dest_supports_merged_usr_and_rejects_symlink_loops() {
     std::os::unix::fs::symlink("x", dir.join("y")).unwrap();
     assert!(resolve_confined_dest(&dir, Path::new("x/file")).is_err());
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inode_ratio_for_size_mb_scales_adaptively_at_exact_boundaries() {
+    assert_eq!(inode_ratio_for_size_mb(0), 8192);
+    assert_eq!(inode_ratio_for_size_mb(1024), 8192);
+    assert_eq!(inode_ratio_for_size_mb(3072), 8192); // 3 GiB -> 393,216 inodes
+    assert_eq!(inode_ratio_for_size_mb(8192), 8192); // 8 GiB exact upper bound
+    assert_eq!(inode_ratio_for_size_mb(8193), 16384);
+    assert_eq!(inode_ratio_for_size_mb(32768), 16384);
+    assert_eq!(inode_ratio_for_size_mb(65536), 16384); // 64 GiB exact upper bound
+    assert_eq!(inode_ratio_for_size_mb(65537), 32768);
+    assert_eq!(inode_ratio_for_size_mb(262_144), 32768);
+}
+
+#[test]
+fn ca_cert_pem_extractor_filters_openssl_headers_corrupt_blocks_and_caps_size() {
+    let raw = "\
+Certificate:
+    Data:
+        Version: 3 (0x2)
+-----BEGIN CERTIFICATE-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A
+-----END CERTIFICATE-----
+trailing garbage
+-----BEGIN CERTIFICATE-----
+INVALID!CHAR$HERE
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+unterminated
+-----BEGIN CERTIFICATE-----
+QUJDREVGR0hJSktMTU5PUA==
+-----END CERTIFICATE-----
+";
+    let mut out = Vec::new();
+    extract_pem_cert_blocks(raw, &mut out, 1024 * 1024);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"));
+    assert!(text.contains("QUJDREVGR0hJSktMTU5PUA=="));
+    assert!(!text.contains("Version: 3"));
+    assert!(!text.contains("INVALID!CHAR"));
+    assert!(!text.contains("unterminated"));
+
+    // Enforce tight max_bytes cap cleanly without partial PEM blocks
+    let mut capped = Vec::new();
+    extract_pem_cert_blocks(raw, &mut capped, 100);
+    let cap_str = String::from_utf8(capped).unwrap();
+    assert!(cap_str.contains("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"));
+    assert!(!cap_str.contains("QUJDREVGR0hJSktMTU5PUA=="));
+    assert!(cap_str.ends_with("-----END CERTIFICATE-----\n"));
+
+    // Directory scan reads sorted files and stops at cap
+    let dir = std::env::temp_dir().join(format!("aegis_ca_ut_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("0001.0"), raw).unwrap();
+    let bundled = collect_ca_bundle_from_dir(&dir, 4096);
+    assert!(String::from_utf8(bundled)
+        .unwrap()
+        .contains("QUJDREVGR0hJSktMTU5PUA=="));
     let _ = fs::remove_dir_all(&dir);
 }

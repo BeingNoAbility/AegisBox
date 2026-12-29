@@ -35,15 +35,19 @@ object AegisTheme {
 }
 
 @Composable
+fun isAegisDarkTheme(themeMode: AegisThemeMode): Boolean = when (themeMode) {
+    AegisThemeMode.SYSTEM -> isSystemInDarkTheme()
+    AegisThemeMode.LIGHT -> false
+    AegisThemeMode.DARK -> true
+}
+
+@Composable
 fun AegisBoxTheme(
     themeMode: AegisThemeMode = AegisThemeMode.SYSTEM,
+    immersive: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val darkTheme = when (themeMode) {
-        AegisThemeMode.SYSTEM -> isSystemInDarkTheme()
-        AegisThemeMode.LIGHT -> false
-        AegisThemeMode.DARK -> true
-    }
+    val darkTheme = isAegisDarkTheme(themeMode)
     val colorScheme = if (darkTheme) AegisDarkColorScheme else AegisLightColorScheme
     val semanticColors = if (darkTheme) AegisDarkSemanticColors else AegisLightSemanticColors
 
@@ -53,8 +57,9 @@ fun AegisBoxTheme(
             val window = view.context.findActivityWindow()
             if (window != null) {
                 val controller = WindowCompat.getInsetsController(window, view)
-                controller.isAppearanceLightStatusBars = !darkTheme
-                controller.isAppearanceLightNavigationBars = !darkTheme
+                val lightBars = if (immersive) false else !darkTheme
+                controller.isAppearanceLightStatusBars = lightBars
+                controller.isAppearanceLightNavigationBars = lightBars
             }
         }
     }

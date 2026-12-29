@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
@@ -127,6 +128,8 @@ internal fun BoxScope.DesktopFloatingControlBall(
     onPasteClipboard: () -> Unit,
     onToggleExternalMonitor: (Int) -> Unit,
     onReconnect: () -> Unit,
+    landscapeLocked: Boolean = false,
+    onToggleRotate: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -134,12 +137,15 @@ internal fun BoxScope.DesktopFloatingControlBall(
     val haptic = LocalHapticFeedback.current
     val ballPx = with(density) { 46.dp.toPx() }
     val marginPx = with(density) { 12.dp.toPx() }
+    val bottomSafePx = with(density) { 56.dp.toPx() }
     val maxX = (containerWidthPx - ballPx - marginPx).coerceAtLeast(marginPx)
-    val maxY = (containerHeightPx - ballPx - marginPx).coerceAtLeast(marginPx)
+    val safeMaxY = (containerHeightPx - ballPx - bottomSafePx).coerceAtLeast(marginPx)
 
-    var initialized by remember { mutableStateOf(false) }
-    var offsetX by remember { mutableFloatStateOf(marginPx) }
-    var offsetY by remember { mutableFloatStateOf(marginPx) }
+    var snappedRight by remember { mutableStateOf(true) }
+    var yFraction by remember { mutableFloatStateOf(0.42f) }
+    var isDragging by remember { mutableStateOf(false) }
+    var dragX by remember { mutableFloatStateOf(marginPx) }
+    var dragY by remember { mutableFloatStateOf(marginPx) }
     var menuExpanded by remember { mutableStateOf(false) }
     var lastInteractionMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var dimmed by remember { mutableStateOf(false) }
@@ -147,6 +153,10 @@ internal fun BoxScope.DesktopFloatingControlBall(
     fun markInteracted() {
         dimmed = false
         lastInteractionMs = System.currentTimeMillis()
+    }
+
+    LaunchedEffect(containerWidthPx, containerHeightPx) {
+        isDragging = false
     }
 
     LaunchedEffect(lastInteractionMs, menuExpanded) {
@@ -165,14 +175,10 @@ internal fun BoxScope.DesktopFloatingControlBall(
         label = "floating_ball_alpha",
     )
 
-    if (!initialized && containerWidthPx > 0f && containerHeightPx > 0f) {
-        offsetX = maxX
-        offsetY = (maxY * 0.72f).coerceIn(marginPx, maxY)
-        initialized = true
-    } else if (containerWidthPx > 0f && containerHeightPx > 0f) {
-        offsetX = offsetX.coerceIn(marginPx, maxX)
-        offsetY = offsetY.coerceIn(marginPx, maxY)
-    }
+    val settledX = if (snappedRight) maxX else marginPx
+    val settledY = (marginPx + (safeMaxY - marginPx) * yFraction.coerceIn(0f, 1f)).coerceIn(marginPx, safeMaxY)
+    val displayX = if (isDragging) dragX.coerceIn(marginPx, maxX) else settledX
+    val displayY = if (isDragging) dragY.coerceIn(marginPx, safeMaxY) else settledY
 
     AnimatedVisibility(
         visible = menuExpanded,
@@ -186,7 +192,7 @@ internal fun BoxScope.DesktopFloatingControlBall(
                 .widthIn(min = 248.dp, max = 312.dp)
                 .testTag("desktop_hud_menu"),
             shape = RoundedCornerShape(AegisRadius.card),
-            colors = CardDefaults.cardColors(containerColor = semantic.terminalCanvas.copy(alpha = 0.94f)),
+            colors = CardDefaults.cardColors(containerColor = semantic.terminalCanvas.copy(alpha = 0.98f)),
             border = BorderStroke(0.75.dp, semantic.terminalBorder),
             elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         ) {
@@ -231,6 +237,16 @@ internal fun BoxScope.DesktopFloatingControlBall(
                         active = desktop.desktopFullscreen,
                         onClick = {
                             onToggleFullscreen()
+                            menuExpanded = false
+                            markInteracted()
+                        },
+                    )
+                    HudActionPill(
+                        icon = Icons.Rounded.ScreenRotation,
+                        label = stringResource(R.string.desktop_ctrl_rotate),
+                        active = landscapeLocked,
+                        onClick = {
+                            onToggleRotate()
                             menuExpanded = false
                             markInteracted()
                         },
@@ -347,43 +363,57 @@ internal fun BoxScope.DesktopFloatingControlBall(
         }
     }
 
-    Box(
-        modifier = Modifier
-            .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
-            .alpha(ballAlpha)
-            .size(46.dp)
-            .testTag("desktop_floating_ball")
-            .clip(CircleShape)
-            .background(semantic.terminalCanvas.copy(alpha = 0.86f))
-            .border(0.75.dp, semantic.terminalBorder, CircleShape)
-            .pointerInput(maxX, maxY) {
-                detectDragGestures(
-                    onDragStart = { markInteracted() },
-                    onDragEnd = {
-                        offsetX = if (offsetX + ballPx / 2f < containerWidthPx / 2f) marginPx else maxX
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        markInteracted()
-                    },
-                    onDragCancel = { markInteracted() },
-                ) { change, dragAmount ->
-                    change.consume()
-                    offsetX = (offsetX + dragAmount.x).coerceIn(marginPx, maxX)
-                    offsetY = (offsetY + dragAmount.y).coerceIn(marginPx, maxY)
+    if (!menuExpanded) {
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(displayX.roundToInt(), displayY.roundToInt()) }
+                .alpha(ballAlpha)
+                .size(46.dp)
+                .testTag("desktop_floating_ball")
+                .clip(CircleShape)
+                .background(semantic.terminalCanvas.copy(alpha = 0.86f))
+                .border(0.75.dp, semantic.terminalBorder, CircleShape)
+                .pointerInput(containerWidthPx, maxX, safeMaxY) {
+                    detectDragGestures(
+                        onDragStart = {
+                            isDragging = true
+                            dragX = if (snappedRight) maxX else marginPx
+                            dragY = (marginPx + (safeMaxY - marginPx) * yFraction.coerceIn(0f, 1f))
+                                .coerceIn(marginPx, safeMaxY)
+                            markInteracted()
+                        },
+                        onDragEnd = {
+                            snappedRight = (dragX + ballPx / 2f) >= (containerWidthPx / 2f)
+                            val spanY = (safeMaxY - marginPx).coerceAtLeast(1f)
+                            yFraction = ((dragY - marginPx) / spanY).coerceIn(0f, 1f)
+                            isDragging = false
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            markInteracted()
+                        },
+                        onDragCancel = {
+                            isDragging = false
+                            markInteracted()
+                        },
+                    ) { change, dragAmount ->
+                        change.consume()
+                        dragX = (dragX + dragAmount.x).coerceIn(marginPx, maxX)
+                        dragY = (dragY + dragAmount.y).coerceIn(marginPx, safeMaxY)
+                    }
                 }
-            }
-            .clickable {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                menuExpanded = !menuExpanded
-                markInteracted()
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            imageVector = if (menuExpanded) Icons.Rounded.Close else Icons.Rounded.Tune,
-            contentDescription = stringResource(R.string.workspace_floating_controls),
-            tint = semantic.terminalInk,
-            modifier = Modifier.size(21.dp),
-        )
+                .clickable {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    menuExpanded = true
+                    markInteracted()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Tune,
+                contentDescription = stringResource(R.string.workspace_floating_controls),
+                tint = semantic.terminalInk,
+                modifier = Modifier.size(21.dp),
+            )
+        }
     }
 }
 

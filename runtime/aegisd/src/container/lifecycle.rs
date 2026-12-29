@@ -17,7 +17,10 @@ use std::thread;
 use std::time::Instant;
 
 use crate::storage::{check_host_data_reserve, file_allocated_and_logical_bytes, run_e2fsck};
-use crate::trust::{discover_driver_overlay, sanitize_proxy_url};
+use crate::trust::{
+    discover_driver_overlay, resolve_guest_tz_in_root, sanitize_posix_tz_str, sanitize_proxy_url,
+    sanitize_timezone_str,
+};
 use crate::unix_util::{reap_pid_blocking, recv_single_fd, WakePipe};
 
 use super::bootstrap::run_container_leader_child;
@@ -156,6 +159,8 @@ impl ContainerRuntime {
         }
 
         let validated_proxy_url = sanitize_proxy_url(params.proxy_url.clone())?;
+        params.timezone = sanitize_timezone_str(params.timezone.as_deref())?;
+        params.tz_posix = sanitize_posix_tz_str(params.tz_posix.as_deref())?;
         let prepared_oci =
             prepare_oci_start(self, params, inst_gen, restart_tracker.restart_count)?;
         if prepared_oci.is_some() {
@@ -172,7 +177,7 @@ impl ContainerRuntime {
             )
             .ok()
         };
-        let effective_gpu_mode = select_effective_gpu_mode(
+        let mut effective_gpu_mode = select_effective_gpu_mode(
             is_oci,
             params.gpu_mode,
             self.probe.has_kgsl,
@@ -196,6 +201,9 @@ impl ContainerRuntime {
                     }
                     Err(e) => eprintln!("[aegisd] Track 2 virgl_test_server warning: {e}"),
                 }
+            }
+            if virgl_pid.is_none() {
+                effective_gpu_mode = GpuMode::Track3Software;
             }
         }
 
@@ -698,6 +706,11 @@ impl ContainerRuntime {
             sudo_policy: params.sudo_policy,
             sudo_token: params.sudo_token.clone(),
             proxy_url: validated_proxy_url,
+            guest_tz: resolve_guest_tz_in_root(
+                Path::new(&format!("/proc/{leader_pid}/root")),
+                params.timezone.as_deref(),
+                params.tz_posix.as_deref(),
+            ),
             power_profile: params.power_profile,
             pid_ns_active: use_pid_ns,
             sudo_inflight: Arc::clone(&sudo_inflight),

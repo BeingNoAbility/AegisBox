@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -36,15 +37,25 @@ class AegisForegroundService : Service() {
         const val ACTION_THAW_ALL = "${BuildConfig.APPLICATION_ID}.ACTION_THAW_ALL"
         const val ACTION_STOP_ALL = "${BuildConfig.APPLICATION_ID}.ACTION_STOP_ALL"
         const val ACTION_BOOT_AUTOSTART = "${BuildConfig.APPLICATION_ID}.ACTION_BOOT_AUTOSTART"
+        const val ACTION_REFRESH_LOCALE = "${BuildConfig.APPLICATION_ID}.ACTION_REFRESH_LOCALE"
         const val EXTRA_STATUS_TEXT = "status_text"
         const val EXTRA_HAS_FROZEN = "has_frozen"
         const val EXTRA_HAS_RUNNING = "has_running"
+        const val EXTRA_RUNNING_COUNT = "running_count"
+        const val EXTRA_FROZEN_COUNT = "frozen_count"
+        const val EXTRA_STORAGE_GUARD = "storage_guard"
+
+        @Volatile
+        private var serviceActive: Boolean = false
 
         fun start(
             context: Context,
             statusText: String? = null,
             hasFrozen: Boolean = false,
             hasRunning: Boolean = true,
+            runningCount: Int = -1,
+            frozenCount: Int = -1,
+            storageGuardPaused: Boolean = false,
         ) {
             val resolved = statusText ?: context.getString(R.string.notif_runtime_active)
             val intent = Intent(context, AegisForegroundService::class.java).apply {
@@ -52,8 +63,19 @@ class AegisForegroundService : Service() {
                 putExtra(EXTRA_STATUS_TEXT, resolved)
                 putExtra(EXTRA_HAS_FROZEN, hasFrozen)
                 putExtra(EXTRA_HAS_RUNNING, hasRunning)
+                putExtra(EXTRA_RUNNING_COUNT, runningCount)
+                putExtra(EXTRA_FROZEN_COUNT, frozenCount)
+                putExtra(EXTRA_STORAGE_GUARD, storageGuardPaused)
             }
             context.startForegroundService(intent)
+        }
+
+        fun refreshLocale(context: Context) {
+            if (!serviceActive) return
+            val intent = Intent(context, AegisForegroundService::class.java).apply {
+                action = ACTION_REFRESH_LOCALE
+            }
+            runCatching { context.startForegroundService(intent) }
         }
 
         fun startForBootAutoStart(context: Context) {
@@ -87,6 +109,15 @@ class AegisForegroundService : Service() {
     @Volatile
     private var hasRunningInstances: Boolean = false
 
+    @Volatile
+    private var lastRunningCount: Int = -1
+
+    @Volatile
+    private var lastFrozenCount: Int = -1
+
+    @Volatile
+    private var lastStorageGuardPaused: Boolean = false
+
     private val shutdownReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_SHUTDOWN) {
@@ -119,6 +150,7 @@ class AegisForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        serviceActive = true
         AegisRuntimeHolder.init(applicationContext)
         ensureChannel()
         ContextCompat.registerReceiver(
@@ -159,8 +191,23 @@ class AegisForegroundService : Service() {
         if (intent?.hasExtra(EXTRA_HAS_RUNNING) == true) {
             hasRunningInstances = intent.getBooleanExtra(EXTRA_HAS_RUNNING, false)
         }
-        lastStatusText = text
-        startForeground(NOTIF_ID, buildNotification(text), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        if (intent?.hasExtra(EXTRA_RUNNING_COUNT) == true) {
+            lastRunningCount = intent.getIntExtra(EXTRA_RUNNING_COUNT, -1)
+        }
+        if (intent?.hasExtra(EXTRA_FROZEN_COUNT) == true) {
+            lastFrozenCount = intent.getIntExtra(EXTRA_FROZEN_COUNT, -1)
+        }
+        if (intent?.hasExtra(EXTRA_STORAGE_GUARD) == true) {
+            lastStorageGuardPaused = intent.getBooleanExtra(EXTRA_STORAGE_GUARD, false)
+        }
+        val effectiveText = if (intent?.action == ACTION_REFRESH_LOCALE) {
+            ensureChannel()
+            formatCurrentSummaryText()
+        } else {
+            text
+        }
+        lastStatusText = effectiveText
+        startForeground(NOTIF_ID, buildNotification(effectiveText), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
 
         when (intent?.action) {
             ACTION_FREEZE_ALL -> worker.execute { freezeAllRunning() }
@@ -171,7 +218,14 @@ class AegisForegroundService : Service() {
         return START_STICKY
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        ensureChannel()
+        updateNotification(formatCurrentSummaryText())
+    }
+
     override fun onDestroy() {
+        serviceActive = false
         pendingScreenOffTask?.cancel(false)
         pendingScreenOffTask = null
         runCatching { unregisterReceiver(shutdownReceiver) }
@@ -455,6 +509,16 @@ class AegisForegroundService : Service() {
                 }
             }, 15L, TimeUnit.SECONDS)
         }
+    }
+
+    private fun formatCurrentSummaryText(): String = when {
+        lastStorageGuardPaused -> getString(R.string.notif_summary_storage_guard)
+        lastRunningCount > 0 && lastFrozenCount > 0 ->
+            getString(R.string.notif_summary_running_paused, lastRunningCount, lastFrozenCount)
+        lastRunningCount > 0 -> getString(R.string.notif_summary_running, lastRunningCount)
+        lastFrozenCount > 0 -> getString(R.string.notif_summary_paused, lastFrozenCount)
+        lastRunningCount == 0 && lastFrozenCount == 0 -> getString(R.string.notif_summary_idle)
+        else -> getString(R.string.notif_runtime_active)
     }
 
     private fun updateNotification(text: String) {

@@ -4,6 +4,8 @@ import io.github.beingnoability.aegisbox.core.BackupManifestDto
 import io.github.beingnoability.aegisbox.core.DaemonExecResult
 import io.github.beingnoability.aegisbox.core.DaemonGateway
 import io.github.beingnoability.aegisbox.core.DistroSpec
+import io.github.beingnoability.aegisbox.core.ExchangeExportResult
+import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.ExecStreamHandle
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
@@ -122,6 +124,8 @@ class ComposeDeployCoordinatorTest {
             resolvedEnv: List<String>,
             netRelaySockPath: String?,
             netRelayToken: String?,
+            timezone: String?,
+            tzPosix: String?,
         ) {
             val svc = cfg.serviceName ?: cfg.name
             if (failOnStartService == svc) {
@@ -155,7 +159,7 @@ class ComposeDeployCoordinatorTest {
         override fun probeRawJson(): String = "{}"
         override fun updateNetRelay(sockPath: String?, token: String?) {}
         override fun extractRootfs(imagePath: String, tarPath: String, instId: Int, username: String) {}
-        override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?) {}
+        override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?, timezone: String?, tzPosix: String?) {}
         override fun updateProxyUrl(id: Int, proxyUrl: String?) {}
         override fun setPowerProfile(id: Int, profile: String) {}
         override fun exportBackupToStream(cfg: InstanceConfig, output: OutputStream, onBytes: (Long) -> Unit): BackupManifestDto = BackupManifestDto()
@@ -163,6 +167,8 @@ class ComposeDeployCoordinatorTest {
         override fun createCheckpoint(deltaPath: String, label: String) {}
         override fun commitCheckpoint(id: Int, imagePath: String, deltaPath: String) {}
         override fun copyExchangeFile(id: Int, hostSrcPath: String, guestFilename: String): String = ""
+        override fun listExchangeFiles(id: Int): List<ExchangeFileEntry> = emptyList()
+        override fun exportExchangeFileToStream(id: Int, guestFilename: String, out: OutputStream, onProgress: (Long) -> Unit): ExchangeExportResult = ExchangeExportResult(guestFilename, 0L)
         override fun launchPresenter(id: Int, displaySockPath: String, width: Int, height: Int, token: String, testPattern: Boolean, refreshHz: Int): String = ""
         override fun stopPresenter(id: Int) {}
         override fun freezeInstance(id: Int) {}

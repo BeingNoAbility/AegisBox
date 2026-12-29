@@ -27,6 +27,17 @@
       "op": "refresh_xlorie_xkb",
       "id": 1
     },
+    "list_exchange_files": {
+      "op": "list_exchange_files",
+      "id": 1
+    },
+    "export_exchange_file": {
+      "op": "export_exchange_file",
+      "id": 1,
+      "guest_filename": "report.pdf",
+      "export_sock_path": "/data/user/0/io.github.beingnoability.aegisbox/cache/run/exchange_export_1.sock",
+      "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
     "resize_instance": {
       "op": "resize_image",
       "target": {
@@ -83,7 +94,9 @@
       "proxy_url": "http://aegis:pw@127.0.0.1:44444",
       "power_profile": "performance",
       "enable_oci_ctl": true,
-      "oci_ctl_token": "ctl_tok"
+      "oci_ctl_token": "ctl_tok",
+      "timezone": "Asia/Shanghai",
+      "tz_posix": "<+08>-8"
     },
     "start_oci": {
       "op": "start_instance",
@@ -200,6 +213,17 @@
         "logical_bytes": 68719476736,
         "allocated_bytes": 536870912,
         "reclaimed_bytes": 67108864
+      },
+      "exchange_files": [
+        {
+          "name": "report.pdf",
+          "size_bytes": 4096,
+          "modified_epoch_secs": 1735466859
+        }
+      ],
+      "exchange_export": {
+        "guest_filename": "report.pdf",
+        "bytes_exported": 4096
       }
     },
     "err_sample": {

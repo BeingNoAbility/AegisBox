@@ -18,7 +18,7 @@ mod unix_impl {
         eprintln!(
             "Usage: aegis-oci <command> [args]\n\
              Commands:\n\
-               ps                       List OCI containers\n\
+               ps [-a|--all]            List OCI containers\n\
                inspect <id|name>        Show non-secret metadata of an OCI container\n\
                health <id|name>         Show live HEALTHCHECK status of an OCI container\n\
                logs <id|name> [--tail N] Print bounded container logs (default 100 lines)\n\
@@ -39,7 +39,21 @@ mod unix_impl {
         let mut tail_lines: Option<u32> = None;
 
         match action.as_str() {
-            "ps" => {}
+            "ps" => {
+                for arg in args.iter().skip(1) {
+                    match arg.as_str() {
+                        "-a" | "--all" => {}
+                        "-h" | "--help" => {
+                            usage();
+                            return 0;
+                        }
+                        other => {
+                            eprintln!("aegis-oci: unknown option '{other}' for 'ps' (supported: -a, --all)");
+                            return 2;
+                        }
+                    }
+                }
+            }
             "inspect" | "health" | "stop" | "restart" => {
                 if args.len() < 2 || args[1].trim().is_empty() {
                     eprintln!("aegis-oci: '{action}' requires <id|name>");

@@ -1,8 +1,10 @@
 package io.github.beingnoability.aegisbox.ui.oci
 
+import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciPortConfig
 import io.github.beingnoability.aegisbox.core.OciVolumeMountConfig
+import io.github.beingnoability.aegisbox.ui.UiText
 import java.security.SecureRandom
 
 data class OciContainerFormResult(
@@ -111,6 +113,32 @@ fun parsePosixArgv(input: String): List<String> {
     return out
 }
 
+sealed interface OciFormValidationResult {
+    data class Valid(val value: OciContainerFormResult) : OciFormValidationResult
+    data class Invalid(val error: UiText) : OciFormValidationResult
+}
+
+internal fun isInvalidHostPortDraft(
+    draft: PortRowDraft,
+    allRows: List<PortRowDraft>,
+    index: Int,
+): Boolean {
+    if (draft.hostPort.isBlank() && draft.containerPort.isBlank()) return false
+    val hp = draft.hostPort.trim().toIntOrNull() ?: return true
+    if (hp !in 1024..65535) return true
+    return allRows.withIndex().any { (i, other) ->
+        i != index &&
+            other.hostPort.trim().toIntOrNull() == hp &&
+            other.protocol.equals(draft.protocol, ignoreCase = true)
+    }
+}
+
+internal fun isInvalidContainerPortDraft(draft: PortRowDraft): Boolean {
+    if (draft.hostPort.isBlank() && draft.containerPort.isBlank()) return false
+    val cp = draft.containerPort.trim().toIntOrNull() ?: return true
+    return cp !in 1..65535
+}
+
 fun validateOciContainerForm(
     existing: OciContainerConfig?,
     secretsLoadError: String?,
@@ -133,9 +161,11 @@ fun validateOciContainerForm(
     powerProfile: String,
     restartPolicy: String,
     sizeGb: Int,
-): Result<OciContainerFormResult> {
+): OciFormValidationResult {
     if (secretsLoadError != null) {
-        return Result.failure(IllegalStateException("Refusing to save: Keystore secrets failed to decrypt ($secretsLoadError)"))
+        return OciFormValidationResult.Invalid(
+            UiText.Res(R.string.oci_form_err_secrets_decrypt, secretsLoadError),
+        )
     }
     val ports = mutableListOf<OciPortConfig>()
     if (networkMode == "isolated_net_ns") {
@@ -145,10 +175,14 @@ fun validateOciContainerForm(
             val hp = r.hostPort.trim().toIntOrNull()
             val cp = r.containerPort.trim().toIntOrNull()
             if (hp == null || cp == null || hp !in 1024..65535 || cp !in 1..65535) {
-                return Result.failure(IllegalArgumentException("Invalid port '${r.hostPort}:${r.containerPort}' (host 1024..65535, container 1..65535)"))
+                return OciFormValidationResult.Invalid(
+                    UiText.Res(R.string.oci_form_err_invalid_port, r.hostPort, r.containerPort),
+                )
             }
             if (!seen.add(hp to r.protocol)) {
-                return Result.failure(IllegalArgumentException("Duplicate host port $hp/${r.protocol}"))
+                return OciFormValidationResult.Invalid(
+                    UiText.Res(R.string.oci_form_err_dup_host_port, hp, r.protocol),
+                )
             }
             ports.add(OciPortConfig(hp, cp, r.protocol, r.bindLan))
         }
@@ -160,13 +194,19 @@ fun validateOciContainerForm(
         val t = vm.targetPath.trim()
         if (vm.volumeName.isBlank()) continue
         if (!t.startsWith("/") || t == "/" || t.split('/').any { it == ".." }) {
-            return Result.failure(IllegalArgumentException("Invalid volume mount target '$t' (must be absolute path like /data)"))
+            return OciFormValidationResult.Invalid(
+                UiText.Res(R.string.oci_form_err_invalid_vol_target, t),
+            )
         }
         if (!seenVolNames.add(vm.volumeName)) {
-            return Result.failure(IllegalArgumentException("Duplicate volume '${vm.volumeName}'"))
+            return OciFormValidationResult.Invalid(
+                UiText.Res(R.string.oci_form_err_dup_vol_name, vm.volumeName),
+            )
         }
         if (!seenTargets.add(t)) {
-            return Result.failure(IllegalArgumentException("Duplicate mount target '$t'"))
+            return OciFormValidationResult.Invalid(
+                UiText.Res(R.string.oci_form_err_dup_vol_target, t),
+            )
         }
         cleanVols.add(vm.copy(targetPath = t))
     }
@@ -183,7 +223,9 @@ fun validateOciContainerForm(
         val k = er.key.trim()
         if (k.isEmpty()) continue
         if (!keyRegex.matches(k)) {
-            return Result.failure(IllegalArgumentException("Invalid env key '$k' (must match [A-Za-z_][A-Za-z0-9_]*)"))
+            return OciFormValidationResult.Invalid(
+                UiText.Res(R.string.oci_form_err_invalid_env_key, k),
+            )
         }
         if (er.isSecret) secretEnv[k] = er.value else plainEnv.add("$k=${er.value}")
     }
@@ -193,8 +235,8 @@ fun validateOciContainerForm(
         } else {
             if (!entrypointEdited || entrypointStr.isBlank()) null else parsePosixArgv(entrypointStr.trim())
         }
-    } catch (e: IllegalArgumentException) {
-        return Result.failure(e)
+    } catch (_: IllegalArgumentException) {
+        return OciFormValidationResult.Invalid(UiText.Res(R.string.oci_form_err_unclosed_quote))
     }
     val parsedCmd: List<String> = try {
         if (existing != null) {
@@ -202,10 +244,10 @@ fun validateOciContainerForm(
         } else {
             if (!cmdEdited || cmdStr.isBlank()) emptyList() else listOf("/bin/sh", "-c", cmdStr.trim())
         }
-    } catch (e: IllegalArgumentException) {
-        return Result.failure(e)
+    } catch (_: IllegalArgumentException) {
+        return OciFormValidationResult.Invalid(UiText.Res(R.string.oci_form_err_unclosed_quote))
     }
-    return Result.success(
+    return OciFormValidationResult.Valid(
         OciContainerFormResult(
             name = name.trim().ifBlank { initialName },
             networkMode = networkMode,

@@ -128,7 +128,7 @@
     <string name="detail_delete_instance">Delete Linux Host</string>
 
     <!-- Containers Tab -->
-    <string name="oci_seg_containers">Containers &amp; Pods</string>
+    <string name="oci_seg_containers">Containers</string>
     <string name="oci_seg_images">Images</string>
     <string name="oci_seg_volumes">Volumes</string>
     <string name="oci_action_compose">Compose</string>
@@ -243,8 +243,13 @@
     <string name="oci_compose_sample_nginx">Nginx + Healthcheck</string>
     <string name="oci_compose_sample_web_redis">Web + Redis Pod</string>
     <string name="oci_compose_ready_summary">Ready: \'%1$s\' · %2$d service(s): %3$s</string>
-    <string name="oci_compose_ready_volumes"> · Volumes: %1$s</string>
-    <string name="oci_compose_ready_secrets"> · Encrypted secrets: %1$d</string>
+    <string name="oci_compose_ready_prefix">Ready: \'%1$s\'</string>
+    <string name="oci_service_count_one">%1$d service</string>
+    <string name="oci_service_count_other">%1$d services</string>
+    <string name="oci_compose_ready_volumes">Volumes: %1$s</string>
+    <string name="oci_compose_ready_secrets">Encrypted secrets: %1$d</string>
+    <string name="oci_compose_preview_healthcheck">Healthcheck</string>
+    <string name="oci_compose_preview_secrets">Secrets: %1$s</string>
     <string name="oci_compose_validation_err">Validation error: %1$s</string>
     <string name="oci_logs_title">Container Logs</string>
     <string name="oci_logs_auto_scroll">Auto-Scroll</string>
@@ -389,17 +394,17 @@
     <!-- Structured Progress Events -->
     <string name="prog_querying_distro_index">Querying official distribution index…</string>
     <string name="prog_using_cached_distro">Using verified cached %1$s</string>
-    <string name="prog_downloading_distro_pct">Downloading %1$s: %2$d%% (%3$.1f / %4$.1f MB)</string>
+    <string name="prog_downloading_distro_pct">Downloading %1$s (%2$.1f / %3$.1f MB)</string>
     <string name="prog_downloading_distro_mb">Downloading %1$s: %2$.1f MB</string>
     <string name="prog_downloading_distro_start">Downloading %1$s…</string>
     <string name="prog_verifying_distro">Verified SHA-256 for %1$s</string>
     <string name="prog_resolving_image">Resolving %1$s (%2$s) via %3$s…</string>
     <string name="prog_endpoint_fallback">%1$s unavailable (%2$s), trying next endpoint…</string>
     <string name="prog_selected_manifest">Selected linux/%1$s manifest (%2$s)…</string>
-    <string name="prog_downloading_config_pct">Pulling image config: %1$d%% (%2$.1f MB)</string>
+    <string name="prog_downloading_config_pct">Pulling image config (%1$.1f MB)</string>
     <string name="prog_downloading_config_mb">Pulling image config: %1$.1f MB</string>
     <string name="prog_config_cache_hit">Image config cache hit (%1$s)</string>
-    <string name="prog_downloading_layer_pct">Pulling layer %1$d/%2$d: %3$d%% (%4$.1f MB)</string>
+    <string name="prog_downloading_layer_pct">Pulling layer %1$d/%2$d (%3$.1f MB)</string>
     <string name="prog_downloading_layer_mb">Pulling layer %1$d/%2$d: %3$.1f MB</string>
     <string name="prog_layer_cache_hit">Cache hit for layer %1$d/%2$d</string>
     <string name="prog_verifying_layer">Verifying layer %1$d/%2$d…</string>
@@ -440,12 +445,12 @@
     <string name="msg_instance_starting">Starting \'%1$s\'…</string>
     <string name="msg_instance_running">Host \'%1$s\' is running</string>
     <string name="msg_instance_start_failed">Start failed: %1$s</string>
-    <string name="msg_instance_stopping">Stopping host #%1$d…</string>
-    <string name="msg_instance_stopped">Host #%1$d stopped cleanly</string>
+    <string name="msg_instance_stopping">Stopping \'%1$s\'…</string>
+    <string name="msg_instance_stopped">Host \'%1$s\' stopped cleanly</string>
     <string name="msg_instance_stop_failed">Stop failed: %1$s</string>
-    <string name="msg_instance_deleted">Deleted host #%1$d</string>
-    <string name="msg_instance_resumed">Resumed host #%1$d</string>
-    <string name="msg_instance_paused">Paused host #%1$d</string>
+    <string name="msg_instance_deleted">Deleted host \'%1$s\'</string>
+    <string name="msg_instance_resumed">Resumed host \'%1$s\'</string>
+    <string name="msg_instance_paused">Paused host \'%1$s\'</string>
     <string name="msg_instance_freeze_failed">Pause/resume failed: %1$s</string>
     <string name="msg_trim_done">Reclaimed disk space (#%1$d): %2$s</string>
     <string name="msg_trim_failed">Reclaim space failed: %1$s</string>
@@ -484,7 +489,7 @@
     <string name="msg_backup_restoring">Restoring backup: %1$.1f MB…</string>
     <string name="msg_backup_restored">Restored \'%1$s\' (%2$s, SHA-256 verified)</string>
     <string name="msg_backup_restore_failed">Backup restore failed: %1$s</string>
-    <string name="msg_sudo_token_copied">Copied elevation token for host #%1$d</string>
+    <string name="msg_sudo_token_copied">Copied elevation command for \'%1$s\'</string>
     <string name="msg_driver_importing">Importing external GPU driver…</string>
     <string name="msg_driver_imported">Imported GPU driver \'%1$s\'</string>
     <string name="msg_driver_import_failed">Driver import failed: %1$s</string>
@@ -539,11 +544,11 @@
     <string name="msg_oci_ct_restarting">Restarting \'%1$s\'…</string>
     <string name="msg_oci_ct_restarted">Restarted \'%1$s\'</string>
     <string name="msg_oci_ct_restart_failed">Restart failed: %1$s</string>
-    <string name="msg_oci_ct_stopping">Stopping container #%1$d…</string>
-    <string name="msg_oci_ct_stopped">Container #%1$d stopped</string>
+    <string name="msg_oci_ct_stopping">Stopping container \'%1$s\'…</string>
+    <string name="msg_oci_ct_stopped">Container \'%1$s\' stopped</string>
     <string name="msg_oci_ct_stop_failed">Container stop failed: %1$s</string>
-    <string name="msg_oci_ct_deleted">Deleted container #%1$d</string>
-    <string name="msg_oci_logs_exported">Exported logs for #%1$d (%2$d bytes)</string>
+    <string name="msg_oci_ct_deleted">Deleted container \'%1$s\'</string>
+    <string name="msg_oci_logs_exported">Exported logs for \'%1$s\' (%2$d bytes)</string>
     <string name="msg_oci_logs_export_failed">Log export failed: %1$s</string>
 
     <!-- Desktop Session Status -->
@@ -611,7 +616,7 @@
     <string name="disk_card_usage_fmt">%1$s / %2$d GB used</string>
     <string name="disk_detail_auto_reclaim_hint">On-demand storage · Automatically reclaims free space on stop</string>
     <string name="disk_detail_delta_used_fmt">Includes checkpoint delta %1$s</string>
-    <string name="disk_detail_stop_to_expand">Stop this host to expand disk capacity losslessly.</string>
+    <string name="disk_detail_stop_to_expand">Stop this host to expand disk capacity losslessly or export an .abox backup.</string>
     <string name="disk_detail_checkpoint_expand_hint">Save or roll back the checkpoint before expanding the disk.</string>
     <string name="disk_detail_expand_base_recovery">Expand Base Disk to Save</string>
     <string name="disk_detail_resize_btn">Expand Disk</string>
@@ -683,4 +688,75 @@
     <string name="de_msg_switched">Switched \'%1$s\' desktop to %2$s</string>
     <string name="de_probing">Checking installed desktops…</string>
     <string name="detail_desktop_row_title">Graphical Desktop</string>
+
+    <!-- Wave 1 UX Polish, Language Switcher, Exchange Export & Diagnostics -->
+    <string name="settings_language_label">Language</string>
+    <string name="settings_language_system">System</string>
+    <string name="settings_language_en">English</string>
+    <string name="settings_language_zh">简体中文</string>
+    <string name="detail_export_exchange_btn">Export from ~/Exchange</string>
+    <string name="detail_export_exchange_title">Export from ~/Exchange</string>
+    <string name="detail_export_exchange_empty">No files in /home/aegis/Exchange yet.</string>
+    <string name="detail_export_exchange_loading">Listing files in ~/Exchange…</string>
+    <string name="detail_export_exchange_success">Exported \'%1$s\' from \'%2$s\' (%3$s)</string>
+    <string name="detail_export_exchange_exporting">Exporting \'%1$s\' (%2$s)…</string>
+    <string name="detail_export_exchange_failed">Export failed: %1$s</string>
+    <string name="detail_export_exchange_list_failed">Could not list ~/Exchange: %1$s</string>
+    <string name="desktop_clipboard_empty">Clipboard is empty</string>
+    <string name="desktop_clipboard_pasted">Synced to desktop clipboard and pasted</string>
+    <string name="desktop_clipboard_failed">Could not sync clipboard (desktop disconnected or text exceeds 256 KB)</string>
+    <string name="desktop_ctrl_rotate">Rotate Screen</string>
+    <string name="status_paused">Paused</string>
+    <string name="action_resume">Resume</string>
+    <string name="linux_card_paused_badge">Paused</string>
+    <string name="disk_capacity_range_error">Enter an integer between %1$d and %2$d GB</string>
+    <string name="checkpoint_create_confirm_title">Stop Host &amp; Create Checkpoint?</string>
+    <string name="checkpoint_create_confirm_body">\'%1$s\' will be stopped briefly to create a clean safety checkpoint. Active terminal or desktop apps will close.</string>
+    <string name="host_overview_refreshed">Host service status refreshed</string>
+    <string name="host_overview_open_diag_short">Diagnostics</string>
+    <string name="sudo_token_usage_hint">Usage: AEGIS_SUDO_TOKEN=&lt;token&gt; sudo &lt;cmd&gt;</string>
+    <string name="sudo_copy_export_cmd">Copy Export Command</string>
+    <string name="distro_saf_custom_label">Custom Imported Linux</string>
+    <string name="terminal_no_session_short">No active session</string>
+    <string name="terminal_select_running_host_hint">Tap a running host above to open a terminal.</string>
+    <string name="diag_dev_smoke_prereq_hint">Requires a running Linux host with Desktop opened at least once for 3D GPU gears.</string>
+    <string name="diag_audio_note">Audio streams over the private AAudio bridge while a Linux host is running.</string>
+    <string name="oci_image_layers_one">%1$d layer</string>
+    <string name="oci_image_layers_other">%1$d layers</string>
+    <string name="host_tasks_one">%1$d task</string>
+    <string name="host_tasks_other">%1$d tasks</string>
+    <string name="desktop_error_insufficient_inodes">Not enough free file slots (inodes) inside Linux (%1$d free, need %2$d). Stop this host and expand its virtual disk first.</string>
+    <string name="desktop_error_exit_139_16kb">Process crashed with SIGSEGV (exit 139) on this 16KB page-size kernel. Use a 16KB-ready distro (Ubuntu 24.04, Debian 13, or Arch Linux) instead of legacy 4KB-only binaries.</string>
+    <string name="desktop_error_exit_139_sigsegv">Desktop setup process crashed with SIGSEGV (exit 139). Check available memory/storage or try Lightweight Desktop.</string>
+    <string name="desktop_status_x11_install_failed_no_tail">Desktop setup failed (exit code %1$d)</string>
+    <string name="desktop_status_gpu_demo_install_failed_no_tail">3D GPU setup failed (exit code %1$d)</string>
+    <string name="desktop_status_x11_output_empty">Desktop session failed to start (exit code %1$d)</string>
+
+    <!-- Wave 2 Localized Form & Compose Validation -->
+    <string name="oci_form_err_secrets_decrypt">Refusing to save: Keystore secrets failed to decrypt (%1$s).</string>
+    <string name="oci_form_err_invalid_port">Invalid port \'%1$s:%2$s\' (host port must be 1024–65535, container port 1–65535).</string>
+    <string name="oci_form_err_dup_host_port">Duplicate host port %1$d/%2$s.</string>
+    <string name="oci_form_err_invalid_vol_target">Invalid mount path \'%1$s\' (must be an absolute path like /data).</string>
+    <string name="oci_form_err_dup_vol_name">Duplicate named volume \'%1$s\'.</string>
+    <string name="oci_form_err_dup_vol_target">Duplicate mount path \'%1$s\'.</string>
+    <string name="oci_form_err_invalid_env_key">Invalid environment key \'%1$s\' (use letters, digits, and _ starting with a letter or _).</string>
+    <string name="oci_form_err_unclosed_quote">Unclosed quote or trailing escape in Entrypoint or Command.</string>
+    <string name="compose_err_empty">Compose YAML is empty.</string>
+    <string name="compose_err_too_large">Compose YAML exceeds the 256 KiB size limit.</string>
+    <string name="compose_err_missing_services">Compose YAML must define a top-level \'services:\' mapping with at least one service.</string>
+    <string name="compose_err_forbidden_directive">Directive \'%1$s\' in service \'%2$s\' is blocked by AegisBox security policy.</string>
+    <string name="compose_err_forbidden_network_mode">Directive \'network_mode: %1$s\' in service \'%2$s\' is blocked by AegisBox security policy (Compose stacks run inside an isolated Pod network).</string>
+    <string name="compose_err_forbidden_top_level">Top-level \'%1$s:\' is blocked by AegisBox security policy. Put secrets in service \'environment:\' so AegisBox encrypts them in Hardware Keystore.</string>
+    <string name="compose_err_forbidden_bind_mount">Host bind mount \'%1$s\' in service \'%2$s\' is blocked by AegisBox security policy. Use Named Volumes inside AegisBox vault instead.</string>
+    <string name="compose_err_protected_vol_target">Volume target \'%1$s\' in service \'%2$s\' is a protected system directory blocked by AegisBox security policy.</string>
+    <string name="compose_err_privileged_host_port">Host port %1$s in service \'%2$s\' is blocked by AegisBox security policy (must be 1024–65535).</string>
+    <string name="compose_err_dup_host_port">Duplicate host port %1$s in Compose stack (service \'%2$s\').</string>
+    <string name="compose_err_container_port_collision">Container port %1$s conflicts between \'%2$s\' and \'%3$s\' inside the shared Pod network.</string>
+    <string name="compose_err_dup_volume_share">Named Volume \'%1$s\' cannot be mounted by both \'%2$s\' and \'%3$s\' (single-writer volume lock).</string>
+    <string name="compose_err_dup_vol_target">Duplicate volume mount path \'%1$s\' in service \'%2$s\'.</string>
+    <string name="compose_err_cycle">Circular depends_on dependency cycle involving service \'%1$s\'.</string>
+    <string name="compose_err_unknown_dep">Service \'%1$s\' depends on unknown service \'%2$s\'.</string>
+    <string name="compose_err_missing_image">Service \'%1$s\' requires an \'image:\' reference.</string>
+    <string name="compose_err_yaml_syntax_line">YAML syntax error near line %1$d, column %2$d: %3$s</string>
+    <string name="compose_err_yaml_syntax">Invalid YAML syntax: %1$s</string>
 </resources>

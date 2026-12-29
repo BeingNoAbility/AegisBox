@@ -23,7 +23,7 @@ use crate::seccomp::{install_seccomp, SeccompProfile};
 use crate::storage::{
     attach_loop_autoclear, mount_ext4_loop, mount_ext4_loop_ro, resolve_confined_dest,
 };
-use crate::trust::synthesize_driver_icd_json;
+use crate::trust::{resolve_guest_tz_in_root, synthesize_driver_icd_json};
 use crate::unix_util::send_single_fd;
 
 use super::exec_child::run_l3_anchor_loop;
@@ -388,6 +388,25 @@ pub(super) fn run_container_leader_child(
         let _ = libc::setrlimit(libc::RLIMIT_NPROC, &lim);
     }
 
+    let guest_tz = resolve_guest_tz_in_root(
+        Path::new("/"),
+        params.timezone.as_deref(),
+        params.tz_posix.as_deref(),
+    );
+
+    if oci_spec.is_none() {
+        let oci_link = Path::new("/usr/local/bin/aegis-oci");
+        if params.enable_oci_ctl {
+            if let Some(parent) = oci_link.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::remove_file(oci_link);
+            let _ = std::os::unix::fs::symlink("/run/aegis/bin/aegis-oci", oci_link);
+        } else {
+            let _ = fs::remove_file(oci_link);
+        }
+    }
+
     // Resolve & validate OCI Config.User BEFORE signalling "OK" to parent
     let oci_resolved_user = if let Some(oci) = oci_spec {
         let uid_base = oci.oci_uid_base;
@@ -433,6 +452,7 @@ pub(super) fn run_container_leader_child(
             oci_cmd_argv,
             oci_host_root_pids,
             host_proxy_url,
+            guest_tz.as_deref(),
             oci_net_sync_rd,
             oci_notif_send_fd,
         );
@@ -456,7 +476,7 @@ pub(super) fn run_container_leader_child(
             unsafe {
                 libc::close(3);
             }
-            let _ = exec_lane_a_init(lane_a_uid);
+            let _ = exec_lane_a_init(lane_a_uid, guest_tz.as_deref());
             unsafe {
                 libc::_exit(1);
             }
@@ -473,7 +493,7 @@ pub(super) fn run_container_leader_child(
 
     // 9B. L1/L2 (GKI 5.15-6.6): drop directly into unprivileged Lane A aegis-init
     close_fds_from(3);
-    exec_lane_a_init(lane_a_uid)
+    exec_lane_a_init(lane_a_uid, guest_tz.as_deref())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -489,6 +509,7 @@ fn exec_oci_leader(
     oci_cmd_argv: &[String],
     oci_host_root_pids: &[i32],
     host_proxy_url: Option<&str>,
+    guest_tz: Option<&str>,
     oci_net_sync_rd: Option<RawFd>,
     oci_notif_send_fd: Option<RawFd>,
 ) -> Result<(), String> {
@@ -584,6 +605,7 @@ fn exec_oci_leader(
     let mut env_list: Vec<String> = Vec::new();
     let mut has_path = false;
     let mut has_ld_preload = false;
+    let mut has_tz = false;
     for kv in &oci.env {
         if let Some((k, _)) = kv.split_once('=') {
             if effective_proxy.is_some()
@@ -600,11 +622,19 @@ fn exec_oci_leader(
             if k == "LD_PRELOAD" {
                 has_ld_preload = true;
             }
+            if k == "TZ" {
+                has_tz = true;
+            }
             env_list.push(kv.clone());
         }
     }
     if !has_path {
         env_list.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+    }
+    if !has_tz {
+        if let Some(tz) = guest_tz {
+            env_list.push(format!("TZ={tz}"));
+        }
     }
     env_list.push(format!("AEGIS_PAGE_SIZE={}", probe.page_size));
     env_list.push("AEGIS_OCI=1".into());
@@ -710,9 +740,17 @@ fn exec_oci_leader(
     ))
 }
 
-pub(super) fn exec_lane_a_init(lane_a_uid: u32) -> Result<(), String> {
+pub(super) fn exec_lane_a_init(lane_a_uid: u32, guest_tz: Option<&str>) -> Result<(), String> {
     drop_to_lane_a(lane_a_uid, &[lane_a_uid, 3003])?;
     install_seccomp(SeccompProfile::LaneA)?;
+
+    if let Some(tz) = guest_tz {
+        if let (Ok(k), Ok(v)) = (CString::new("TZ"), CString::new(tz)) {
+            unsafe {
+                let _ = libc::setenv(k.as_ptr(), v.as_ptr(), 1);
+            }
+        }
+    }
 
     const INIT_BIN: &str = "/run/aegis/bin/aegis-init";
     if !Path::new(INIT_BIN).exists() {

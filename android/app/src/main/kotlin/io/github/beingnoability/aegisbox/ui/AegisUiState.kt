@@ -1,9 +1,11 @@
 package io.github.beingnoability.aegisbox.ui
 
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.AppLanguageMode
 import io.github.beingnoability.aegisbox.core.DesktopInstallStage
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DiskUsageInfo
+import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.ExternalMonitorInfo
 import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.InstanceConfig
@@ -22,7 +24,7 @@ enum class DesktopBootPhase(val progress: Float) {
     IDLE(0f),
     CONNECTING_DISPLAY(0.20f),
     CHECKING_ENV(0.35f),
-    INSTALLING_DESKTOP(0.60f),
+    INSTALLING_DESKTOP(0.36f),
     STARTING_DESKTOP(0.85f),
     READY(1.0f),
     FAILED(0f),
@@ -87,6 +89,7 @@ data class AegisUiState(
     val vpnProxyPort: Int = 0,
     val displayRefreshHz: Int = 60,
     val themeMode: AegisThemeMode = AegisThemeMode.SYSTEM,
+    val appLanguageMode: AppLanguageMode = AppLanguageMode.SYSTEM,
     val screenOffFreezeDelaySec: Int = 60,
     val bootAutoStartEnabled: Boolean = false,
     val bootCircuitTripped: Boolean = false,
@@ -98,6 +101,9 @@ data class AegisUiState(
     val configs: List<InstanceConfig> = emptyList(),
     val driverProfiles: List<String> = emptyList(),
     val liveStatuses: Map<Int, LiveInstanceStatus> = emptyMap(),
+    val exchangeFilesByInstance: Map<Int, List<ExchangeFileEntry>> = emptyMap(),
+    val exchangeFilesLoadingInstanceId: Int? = null,
+    val exchangeFilesErrorByInstance: Map<Int, UiText> = emptyMap(),
     // Hardened Native OCI Runner & Opt-In Pods state
     val ociImages: List<OciImageRecord> = emptyList(),
     val ociVolumes: List<OciVolumeConfig> = emptyList(),
@@ -141,4 +147,7 @@ data class AegisUiState(
         statusBanner = msg,
         statusEventId = statusEventId + 1,
     )
+
+    fun consumeStatusBanner(eventId: Long): AegisUiState =
+        if (statusEventId == eventId) copy(statusBanner = null) else this
 }

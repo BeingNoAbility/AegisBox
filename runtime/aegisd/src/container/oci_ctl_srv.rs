@@ -290,8 +290,8 @@ fn dispatch_oci_ctl_action(rt: &Arc<ContainerRuntime>, req: &OciCtlRequest) -> O
     match req.action.as_str() {
         "ps" => {
             let mut rows = vec![format!(
-                "{:<6} {:<18} {:<9} {:<12} {:<6} {:<10} {}",
-                "ID", "NAME", "STATE", "POD", "TUN0", "HEALTH", "PORTS"
+                "{:<3} {:<12} {:<7} {:<4} {}",
+                "ID", "NAME", "STATE", "HLTH", "PORTS"
             )];
             let mut ocis: Vec<InstanceSummary> = rt
                 .list_instances()
@@ -301,7 +301,7 @@ fn dispatch_oci_ctl_action(rt: &Arc<ContainerRuntime>, req: &OciCtlRequest) -> O
             ocis.sort_by_key(|i| i.id);
             for i in ocis {
                 let st = if i.oci_crash_loop {
-                    "CRASHLOOP"
+                    "CRASHLP"
                 } else {
                     match i.state {
                         InstanceState::Running => "RUNNING",
@@ -309,33 +309,27 @@ fn dispatch_oci_ctl_action(rt: &Arc<ContainerRuntime>, req: &OciCtlRequest) -> O
                         InstanceState::Stopped => "EXITED",
                     }
                 };
-                let pod = i.oci_pod_id.as_deref().unwrap_or("-");
-                let tun = if i.oci_tun_active { "ON" } else { "OFF" };
                 let hc = match i.oci_health_status {
-                    Some(OciHealthStatus::Starting) => "starting",
-                    Some(OciHealthStatus::Healthy) => "healthy",
-                    Some(OciHealthStatus::Unhealthy) => "unhealthy",
+                    Some(OciHealthStatus::Starting) => "init",
+                    Some(OciHealthStatus::Healthy) => "ok",
+                    Some(OciHealthStatus::Unhealthy) => "fail",
                     None => "-",
                 };
                 let ports = i
                     .oci_ports
                     .iter()
-                    .map(|p| {
-                        let proto = match p.protocol {
-                            OciPortProtocol::Tcp => "tcp",
-                            OciPortProtocol::Udp => "udp",
-                        };
-                        format!("{}:{}/{}", p.host_port, p.container_port, proto)
+                    .map(|p| match p.protocol {
+                        OciPortProtocol::Tcp => format!("{}:{}", p.host_port, p.container_port),
+                        OciPortProtocol::Udp => format!("{}:{}/u", p.host_port, p.container_port),
                     })
                     .collect::<Vec<_>>()
                     .join(",");
+                let name_col: String = i.name.chars().take(12).collect();
                 rows.push(format!(
-                    "{:<6} {:<18} {:<9} {:<12} {:<6} {:<10} {}",
+                    "{:<3} {:<12} {:<7} {:<4} {}",
                     i.id,
-                    i.name.chars().take(18).collect::<String>(),
+                    name_col,
                     st,
-                    pod.chars().take(12).collect::<String>(),
-                    tun,
                     hc,
                     if ports.is_empty() {
                         "-".to_string()

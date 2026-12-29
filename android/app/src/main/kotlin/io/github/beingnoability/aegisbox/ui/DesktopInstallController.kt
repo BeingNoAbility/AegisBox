@@ -37,6 +37,7 @@ class DesktopInstallController(
     private val updateDesktop: ((DesktopUiState) -> DesktopUiState) -> Unit,
     private val onConfigsMutated: () -> Unit,
     private val onRefreshTelemetry: () -> Unit,
+    private val pageSizeProvider: () -> Long = { 4096L },
 ) {
     companion object {
         private const val MAX_LOG_LINES = 80
@@ -170,8 +171,16 @@ class DesktopInstallController(
         var lastUiEmitMs = 0L
         var handle: ExecStreamHandle? = null
 
+        updateDesktop { cur ->
+            cur.copy(
+                desktopInstallProgress = 0f,
+                desktopInstallStage = DesktopInstallStage.PREPARING,
+                desktopInstallDetail = "",
+            )
+        }
+
         return try {
-            // Dual-side preflight space & package-manager check before starting download
+            // Dual-side preflight space, inode & package-manager check before starting download
             val hostStorage = hostStorageProvider()
             if (hostStorage.totalBytes > 0L) {
                 val hostHeadroomMb = ((hostStorage.availBytes - hostStorage.reserveBytes).coerceAtLeast(0L)) / DiskStorageStats.MIB
@@ -190,6 +199,11 @@ class DesktopInstallController(
                 }
                 if (probe.freeMb > 0L && probe.freeMb < spec.minGuestFreeMb.toLong()) {
                     val err = UiText.Res(R.string.de_err_guest_space, probe.freeMb, spec.minGuestFreeMb)
+                    updateDesktop { cur -> cur.copy(desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance + (instId to err)) }
+                    return DesktopInstallOutcome.Failed(err)
+                }
+                if (probe.freeInodes > 0L && probe.freeInodes < spec.minGuestFreeInodes) {
+                    val err = UiText.Res(R.string.desktop_error_insufficient_inodes, probe.freeInodes, spec.minGuestFreeInodes)
                     updateDesktop { cur -> cur.copy(desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance + (instId to err)) }
                     return DesktopInstallOutcome.Failed(err)
                 }
@@ -262,7 +276,7 @@ class DesktopInstallController(
             }
             if (exitCode != 0) {
                 val tail = synchronized(logRing) { logRing.lastOrNull().orEmpty() }.take(140)
-                val err = UiText.Res(R.string.desktop_status_x11_install_failed, exitCode, tail)
+                val err = UiMessageMapper.formatDesktopInstallFailure(exitCode, tail, pageSizeProvider())
                 val finalLogs = synchronized(logRing) { logRing.toList() }
                 updateDesktop { cur ->
                     cur.copy(

@@ -4,6 +4,8 @@ import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.BackupManifestDto
 import io.github.beingnoability.aegisbox.core.DaemonExecResult
 import io.github.beingnoability.aegisbox.core.DaemonGateway
+import io.github.beingnoability.aegisbox.core.ExchangeExportResult
+import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.ExecStreamHandle
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
@@ -257,24 +259,32 @@ class Phase3WorkstationUnitTest {
         }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {
-            var activeReported: Int? = null
+            val activeReportedRef = java.util.concurrent.atomic.AtomicReference<Int?>(null)
+            val active1Latch = CountDownLatch(1)
+            val active101Latch = CountDownLatch(1)
             val ctrl = TerminalSessionController(
                 scope = scope,
                 daemon = fakeDaemon,
                 liveStatusesProvider = { emptyMap() },
                 onOpenWorkspaceTerminal = {},
-                onActiveSessionChanged = { activeReported = it },
+                onActiveSessionChanged = {
+                    activeReportedRef.set(it)
+                    if (it == 1) active1Latch.countDown()
+                    if (it == 101) active101Latch.countDown()
+                },
             )
 
             ctrl.attachTerminal(1, cols = 80, rows = 24)
+            assertTrue(active1Latch.await(3, TimeUnit.SECONDS))
             ctrl.attachTerminal(101, cols = 90, rows = 30)
             assertTrue(openedLatch.await(3, TimeUnit.SECONDS))
+            assertTrue(active101Latch.await(3, TimeUnit.SECONDS))
             assertEquals(listOf(1, 101), ctrl.sessions.value)
-            assertEquals(101, activeReported)
+            assertEquals(101, activeReportedRef.get())
 
             // Switching back to session 1 keeps session 101 alive and replays unmodified ANSI bytes
             ctrl.attachTerminal(1)
-            assertEquals(1, activeReported)
+            assertEquals(1, activeReportedRef.get())
             assertTrue(ctrl.hasOpenSession(101))
             val replay1 = String(ctrl.replayBytesFor(1), Charsets.UTF_8)
             assertTrue("Raw ANSI escape sequence must be preserved verbatim!", replay1.contains("\u001B[32mhost#1$ \u001B[0m"))
@@ -287,7 +297,7 @@ class Phase3WorkstationUnitTest {
             // Closing one session falls back cleanly to the remaining session
             ctrl.closePty(1)
             assertEquals(listOf(101), ctrl.sessions.value)
-            assertEquals(101, activeReported)
+            assertEquals(101, activeReportedRef.get())
             assertTrue(handles[1]?.closed == true)
             assertFalse(handles[101]?.closed == true)
 
@@ -412,6 +422,15 @@ class Phase3WorkstationUnitTest {
         assertEquals(errMsg, nextErrState.statusBanner)
         assertTrue(errMsg.isNotBlank())
         assertFalse(UiText.Dynamic("   ").isNotBlank())
+
+        // consumeStatusBanner clears statusBanner ONLY for matching eventId while preserving statusEventId
+        val staleConsume = nextErrState.consumeStatusBanner(1L)
+        assertEquals(2L, staleConsume.statusEventId)
+        assertEquals(errMsg, staleConsume.statusBanner)
+
+        val consumed = nextErrState.consumeStatusBanner(2L)
+        assertEquals(2L, consumed.statusEventId)
+        assertNull(consumed.statusBanner)
     }
 
     @Test
@@ -528,7 +547,7 @@ class Phase3WorkstationUnitTest {
         override fun trimInstanceOffline(id: Int, imagePath: String): StorageOpResultDto = StorageOpResultDto()
         override fun trimOciVolume(volumeName: String, volumeImagePath: String): StorageOpResultDto = StorageOpResultDto()
         override fun extractRootfs(imagePath: String, tarPath: String, instId: Int, username: String) {}
-        override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?) {}
+        override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?, timezone: String?, tzPosix: String?) {}
         override fun updateProxyUrl(id: Int, proxyUrl: String?) {}
         override fun setPowerProfile(id: Int, profile: String) {}
         override fun exportBackupToStream(cfg: InstanceConfig, output: OutputStream, onBytes: (Long) -> Unit): BackupManifestDto = BackupManifestDto()
@@ -536,6 +555,8 @@ class Phase3WorkstationUnitTest {
         override fun createCheckpoint(deltaPath: String, label: String) {}
         override fun commitCheckpoint(id: Int, imagePath: String, deltaPath: String) {}
         override fun copyExchangeFile(id: Int, hostSrcPath: String, guestFilename: String): String = ""
+        override fun listExchangeFiles(id: Int): List<ExchangeFileEntry> = emptyList()
+        override fun exportExchangeFileToStream(id: Int, guestFilename: String, out: OutputStream, onProgress: (Long) -> Unit): ExchangeExportResult = ExchangeExportResult(guestFilename, 0L)
         override fun launchPresenter(id: Int, displaySockPath: String, width: Int, height: Int, token: String, testPattern: Boolean, refreshHz: Int): String = ""
         override fun stopPresenter(id: Int) {}
         override fun stopInstance(id: Int) {}
@@ -548,7 +569,7 @@ class Phase3WorkstationUnitTest {
         override fun openPty(id: Int, cols: Int, rows: Int, onOutputBytes: (ByteArray) -> Unit, onExit: (Int) -> Unit): PtyHandle = throw UnsupportedOperationException()
         override fun applyOciLayers(imagePath: String, layers: List<Pair<String, String>>, instId: Int, ociUidBase: Int) {}
         override fun formatVolume(volumeName: String, volumeImagePath: String) {}
-        override fun startOciContainer(cfg: OciContainerConfig, dnsPort: Int, proxyUrl: String?, vaultMgr: VaultStore, resolvedEnv: List<String>, netRelaySockPath: String?, netRelayToken: String?) {}
+        override fun startOciContainer(cfg: OciContainerConfig, dnsPort: Int, proxyUrl: String?, vaultMgr: VaultStore, resolvedEnv: List<String>, netRelaySockPath: String?, netRelayToken: String?, timezone: String?, tzPosix: String?) {}
         override fun createPod(podId: String, name: String, dnsPort: Int, proxyUrl: String?, netRelaySockPath: String?, netRelayToken: String?): LivePodStatus = throw UnsupportedOperationException()
         override fun stopPod(podId: String) {}
         override fun listPods(): List<LivePodStatus> = emptyList()

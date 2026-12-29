@@ -5,7 +5,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -28,13 +27,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -47,22 +44,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.DiskUsageInfo
+import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.ui.DesktopUiState
 import io.github.beingnoability.aegisbox.ui.UiMessageMapper
+import io.github.beingnoability.aegisbox.ui.UiText
 import io.github.beingnoability.aegisbox.ui.asString
-import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
 import io.github.beingnoability.aegisbox.ui.components.DiskUsageMeter
 import io.github.beingnoability.aegisbox.ui.components.GroupedSettingsCard
-import io.github.beingnoability.aegisbox.ui.components.ResizeDiskDialog
 import io.github.beingnoability.aegisbox.ui.components.SettingsHairlineDivider
 import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
 import io.github.beingnoability.aegisbox.ui.components.StatusPill
@@ -103,19 +101,34 @@ fun InstanceDetailScreen(
     onSaveDefaultDesktop: (String) -> Unit = {},
     onInstallOrSwitchDesktop: (String, Boolean) -> Unit = { _, _ -> },
     onCancelDesktopInstall: () -> Unit = {},
+    exchangeFiles: List<ExchangeFileEntry> = emptyList(),
+    exchangeFilesLoading: Boolean = false,
+    exchangeFilesError: UiText? = null,
+    onListExchangeFiles: () -> Unit = {},
+    onExportExchangeFile: (String, Uri) -> Unit = { _, _ -> },
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
-    val running = live != null && live.state != "Stopped"
+    val running = live != null && !live.state.equals("Stopped", ignoreCase = true)
+    val frozen = live?.state.equals("frozen", ignoreCase = true)
+    val activeRunning = running && !frozen
     var showOciCtlConfirm by remember { mutableStateOf(false) }
+    var showCreateCheckpointConfirm by remember { mutableStateOf(false) }
     var showRollbackConfirm by remember { mutableStateOf(false) }
     var showCommitConfirm by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showResizeDialog by remember { mutableStateOf(false) }
     var showDesktopEnvSheet by remember { mutableStateOf(false) }
+    var showExchangeExportDialog by remember { mutableStateOf(false) }
+    var pendingExportFilename by remember { mutableStateOf<String?>(null) }
 
     val safExchangePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onSendSafFile(uri)
+    }
+    val safExchangeExportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val filename = pendingExportFilename
+        pendingExportFilename = null
+        if (uri != null && !filename.isNullOrBlank()) onExportExchangeFile(filename, uri)
     }
     val safExportPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream"),
@@ -123,75 +136,42 @@ fun InstanceDetailScreen(
         if (uri != null) onExportBackup(uri)
     }
 
-    if (showOciCtlConfirm) {
-        DangerConfirmDialog(
-            title = stringResource(R.string.detail_oci_cli_confirm_title),
-            message = stringResource(R.string.detail_oci_cli_confirm_body, cfg.name),
-            confirmLabel = stringResource(R.string.detail_oci_cli_confirm_btn),
-            accentColor = semantic.statusPaused,
-            onConfirm = { showOciCtlConfirm = false; onToggleOciCtl() },
-            onDismiss = { showOciCtlConfirm = false },
-            testTagPrefix = "confirm_oci_ctl",
-        )
-    }
-    if (showRollbackConfirm) {
-        DangerConfirmDialog(
-            title = stringResource(R.string.confirm_rollback_title),
-            message = stringResource(R.string.confirm_rollback_body, cfg.name),
-            confirmLabel = stringResource(R.string.detail_snapshot_rollback),
-            onConfirm = { showRollbackConfirm = false; onRollbackCheckpoint() },
-            onDismiss = { showRollbackConfirm = false },
-            testTagPrefix = "confirm_rollback",
-        )
-    }
-    if (showCommitConfirm) {
-        DangerConfirmDialog(
-            title = stringResource(R.string.confirm_commit_title),
-            message = stringResource(R.string.confirm_commit_body, cfg.name),
-            confirmLabel = stringResource(R.string.detail_snapshot_commit),
-            accentColor = semantic.statusPaused,
-            onConfirm = { showCommitConfirm = false; onCommitCheckpoint() },
-            onDismiss = { showCommitConfirm = false },
-            testTagPrefix = "confirm_commit",
-        )
-    }
-    if (showDeleteConfirm) {
-        DangerConfirmDialog(
-            title = stringResource(R.string.confirm_delete_linux_title),
-            message = stringResource(R.string.confirm_delete_linux_body, cfg.name),
-            confirmLabel = stringResource(R.string.action_delete),
-            onConfirm = { showDeleteConfirm = false; onDelete() },
-            onDismiss = { showDeleteConfirm = false },
-            testTagPrefix = "confirm_delete_instance",
-        )
-    }
-    if (showResizeDialog) {
-        ResizeDiskDialog(
-            targetName = cfg.name,
-            currentGb = cfg.sizeGb,
-            safeMaxGb = hostStorage.safeMaxLinuxGb,
-            hostAvailBytes = hostStorage.availBytes,
-            onDismiss = { showResizeDialog = false },
-            onConfirm = { newGb ->
-                showResizeDialog = false
-                onResizeDisk(newGb)
+    InstanceDetailDialogs(
+        cfg = cfg, live = live, daemonConnected = daemonConnected, busy = busy,
+        hostStorage = hostStorage, desktopState = desktopState,
+        showOciCtlConfirm = showOciCtlConfirm, showCreateCheckpointConfirm = showCreateCheckpointConfirm,
+        showRollbackConfirm = showRollbackConfirm, showCommitConfirm = showCommitConfirm,
+        showDeleteConfirm = showDeleteConfirm, showResizeDialog = showResizeDialog,
+        showDesktopEnvSheet = showDesktopEnvSheet,
+        onDismissOciCtl = { showOciCtlConfirm = false },
+        onConfirmOciCtl = { showOciCtlConfirm = false; onToggleOciCtl() },
+        onDismissCreateCheckpoint = { showCreateCheckpointConfirm = false },
+        onConfirmCreateCheckpoint = { showCreateCheckpointConfirm = false; onCreateCheckpoint() },
+        onDismissRollback = { showRollbackConfirm = false },
+        onConfirmRollback = { showRollbackConfirm = false; onRollbackCheckpoint() },
+        onDismissCommit = { showCommitConfirm = false },
+        onConfirmCommit = { showCommitConfirm = false; onCommitCheckpoint() },
+        onDismissDelete = { showDeleteConfirm = false },
+        onConfirmDelete = { showDeleteConfirm = false; onDelete() },
+        onDismissResize = { showResizeDialog = false },
+        onConfirmResize = { newGb -> showResizeDialog = false; onResizeDisk(newGb) },
+        onDismissDesktopEnv = { showDesktopEnvSheet = false },
+        onProbeDesktops = onProbeDesktops, onSaveDefaultDesktop = onSaveDefaultDesktop,
+        onInstallOrSwitchDesktop = onInstallOrSwitchDesktop, onCancelDesktopInstall = onCancelDesktopInstall,
+    )
+
+    if (showExchangeExportDialog) {
+        ExchangeExportPickerDialog(
+            files = exchangeFiles,
+            loading = exchangeFilesLoading,
+            error = exchangeFilesError,
+            onRefresh = onListExchangeFiles,
+            onSelectFile = { entry ->
+                pendingExportFilename = entry.name
+                showExchangeExportDialog = false
+                safExchangeExportPicker.launch(entry.name)
             },
-            testTagPrefix = "detail_resize",
-        )
-    }
-    if (showDesktopEnvSheet) {
-        DesktopEnvironmentSheet(
-            cfg = cfg,
-            running = live?.state == "Running",
-            isFrozen = live?.state == "Frozen",
-            daemonConnected = daemonConnected,
-            busy = busy,
-            desktop = desktopState,
-            onProbe = onProbeDesktops,
-            onSaveDefaultOnly = onSaveDefaultDesktop,
-            onInstallOrSwitch = onInstallOrSwitchDesktop,
-            onCancelInstall = onCancelDesktopInstall,
-            onDismiss = { showDesktopEnvSheet = false },
+            onDismiss = { showExchangeExportDialog = false },
         )
     }
 
@@ -200,6 +180,16 @@ fun InstanceDetailScreen(
         containerColor = cs.secondaryContainer,
         contentColor = cs.onSecondaryContainer,
     )
+    val statusText = when {
+        frozen -> stringResource(R.string.status_paused)
+        running -> stringResource(R.string.status_running)
+        else -> stringResource(R.string.status_stopped)
+    }
+    val statusColor = when {
+        frozen -> semantic.statusPaused
+        running -> semantic.statusRunning
+        else -> cs.onSurfaceVariant
+    }
 
     Scaffold(
         containerColor = cs.background,
@@ -213,11 +203,7 @@ fun InstanceDetailScreen(
                     }
                 },
                 actions = {
-                    StatusPill(
-                        text = if (running) stringResource(R.string.status_running) else stringResource(R.string.status_stopped),
-                        color = if (running) semantic.statusRunning else cs.onSurfaceVariant,
-                        modifier = Modifier.padding(end = 12.dp),
-                    )
+                    StatusPill(text = statusText, color = statusColor, modifier = Modifier.padding(end = 12.dp))
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = cs.background),
             )
@@ -232,25 +218,26 @@ fun InstanceDetailScreen(
             verticalArrangement = Arrangement.spacedBy(AegisSpacing.lg),
         ) {
             GroupedSettingsCard(title = stringResource(R.string.detail_section_runtime)) {
-                Column(
-                    modifier = Modifier.padding(AegisSpacing.lg),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
+                Column(modifier = Modifier.padding(AegisSpacing.lg), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = stringResource(R.string.detail_disk_summary, cfg.distro, cfg.sizeGb),
+                        text = stringResource(R.string.detail_disk_summary, localizedDistroLabel(cfg.distro), cfg.sizeGb),
                         style = MaterialTheme.typography.bodyMedium.tabular(),
                         color = cs.onSurface,
                     )
-                    if (live != null && live.state != "Stopped") {
+                    if (live != null && running) {
                         val memMb = live.memoryBytes / (1024 * 1024)
                         val gpuText = when (live.gpuModeActive) {
                             "track1_adreno_turnip" -> stringResource(R.string.detail_gpu_turnip)
                             "track2_virgl_venus" -> stringResource(R.string.detail_gpu_virgl)
                             else -> stringResource(R.string.detail_gpu_software)
                         }
+                        val tasksText = stringResource(
+                            if (live.taskCount == 1) R.string.host_tasks_one else R.string.host_tasks_other,
+                            live.taskCount,
+                        )
                         val ckpt = if (live.overlayActive) " · ${stringResource(R.string.status_snapshot)}" else ""
                         Text(
-                            text = stringResource(R.string.linux_card_metrics_tasks, memMb, live.taskCount, gpuText) + ckpt,
+                            text = "$memMb MiB · $tasksText · $gpuText$ckpt",
                             style = MaterialTheme.typography.bodySmall.tabular(),
                             color = cs.onSurfaceVariant,
                         )
@@ -281,17 +268,10 @@ fun InstanceDetailScreen(
                             color = cs.onSurfaceVariant,
                         )
                     }
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                        contentDescription = null,
-                        tint = cs.onSurfaceVariant,
-                    )
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = cs.onSurfaceVariant)
                 }
                 SettingsHairlineDivider()
-                Column(
-                    modifier = Modifier.padding(AegisSpacing.lg),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
+                Column(modifier = Modifier.padding(AegisSpacing.lg), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (running) {
                         Text(
                             stringResource(R.string.detail_stop_to_edit),
@@ -330,9 +310,17 @@ fun InstanceDetailScreen(
                         onSelect = onSetSudoPolicy,
                     )
                     if (cfg.sudoPolicy == "require_token") {
-                        FilledTonalButton(onClick = onCopySudoToken, shape = btnShape, colors = tonalColors) {
-                            Text(stringResource(R.string.detail_copy_sudo_token))
-                        }
+                        Text(
+                            text = stringResource(R.string.sudo_token_usage_hint),
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = cs.onSurfaceVariant,
+                        )
+                        FilledTonalButton(
+                            modifier = Modifier.testTag("detail_copy_sudo_token_btn"),
+                            onClick = onCopySudoToken,
+                            shape = btnShape,
+                            colors = tonalColors,
+                        ) { Text(stringResource(R.string.sudo_copy_export_cmd)) }
                     }
                     ChoiceChipSection(
                         label = stringResource(R.string.detail_power_profile),
@@ -367,10 +355,7 @@ fun InstanceDetailScreen(
             }
 
             GroupedSettingsCard(title = stringResource(R.string.detail_section_snapshots)) {
-                Column(
-                    modifier = Modifier.padding(AegisSpacing.lg),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
+                Column(modifier = Modifier.padding(AegisSpacing.lg), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
                         text = if (cfg.hasCheckpoint) stringResource(R.string.detail_snapshot_active_desc)
                         else stringResource(R.string.detail_snapshot_idle_desc),
@@ -379,13 +364,14 @@ fun InstanceDetailScreen(
                     )
                     if (!cfg.hasCheckpoint) {
                         FilledTonalButton(
-                            onClick = onCreateCheckpoint,
+                            modifier = Modifier.testTag("detail_create_checkpoint_btn"),
+                            onClick = {
+                                if (running) showCreateCheckpointConfirm = true else onCreateCheckpoint()
+                            },
                             enabled = daemonConnected && !busy,
                             shape = btnShape,
                             colors = tonalColors,
-                        ) {
-                            Text(stringResource(R.string.detail_snapshot_create), fontWeight = FontWeight.Medium)
-                        }
+                        ) { Text(stringResource(R.string.detail_snapshot_create), fontWeight = FontWeight.Medium) }
                     } else {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             OutlinedButton(
@@ -395,12 +381,7 @@ fun InstanceDetailScreen(
                                 shape = btnShape,
                                 border = BorderStroke(1.dp, cs.error.copy(alpha = 0.45f)),
                             ) {
-                                Text(
-                                    stringResource(R.string.detail_snapshot_rollback),
-                                    color = cs.error,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Text(stringResource(R.string.detail_snapshot_rollback), color = cs.error, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             Button(
                                 modifier = Modifier.weight(1f).testTag("detail_commit_btn"),
@@ -408,12 +389,7 @@ fun InstanceDetailScreen(
                                 enabled = daemonConnected && !busy,
                                 shape = btnShape,
                             ) {
-                                Text(
-                                    stringResource(R.string.detail_snapshot_commit),
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Text(stringResource(R.string.detail_snapshot_commit), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -421,10 +397,7 @@ fun InstanceDetailScreen(
             }
 
             GroupedSettingsCard(title = stringResource(R.string.detail_section_storage)) {
-                Column(
-                    modifier = Modifier.padding(AegisSpacing.lg),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
+                Column(modifier = Modifier.padding(AegisSpacing.lg), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     val deltaBytes = diskUsage?.deltaAllocatedBytes ?: 0L
                     val usageCaption = buildString {
                         append(stringResource(R.string.disk_detail_auto_reclaim_hint))
@@ -442,10 +415,7 @@ fun InstanceDetailScreen(
                     Text(stringResource(R.string.detail_exchange_hint), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                     val expandAllowed = daemonConnected && !busy && !running && hostStorage.hasResize2fs &&
                         (!cfg.hasCheckpoint || commitNeedsBaseExpand)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilledTonalButton(
                             modifier = Modifier.testTag("detail_resize_btn"),
                             onClick = { showResizeDialog = true },
@@ -469,10 +439,20 @@ fun InstanceDetailScreen(
                         ) { Text(stringResource(R.string.detail_trim_btn)) }
                         FilledTonalButton(
                             onClick = { safExchangePicker.launch(arrayOf("*/*")) },
-                            enabled = running && !busy,
+                            enabled = activeRunning && !busy,
                             shape = btnShape,
                             colors = tonalColors,
                         ) { Text(stringResource(R.string.linux_menu_send_file)) }
+                        FilledTonalButton(
+                            modifier = Modifier.testTag("detail_export_exchange_btn"),
+                            onClick = {
+                                showExchangeExportDialog = true
+                                onListExchangeFiles()
+                            },
+                            enabled = activeRunning && !busy,
+                            shape = btnShape,
+                            colors = tonalColors,
+                        ) { Text(stringResource(R.string.detail_export_exchange_btn)) }
                         FilledTonalButton(
                             onClick = { safExportPicker.launch("${cfg.name}.abox") },
                             enabled = daemonConnected && !busy && !running && !cfg.hasCheckpoint,
@@ -480,29 +460,16 @@ fun InstanceDetailScreen(
                             colors = tonalColors,
                         ) { Text(stringResource(R.string.detail_export_btn)) }
                     }
-                    when {
-                        !hostStorage.hasResize2fs -> Text(
-                            stringResource(R.string.disk_detail_resize_unavailable),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = cs.onSurfaceVariant,
-                        )
-                        running -> Text(
-                            stringResource(R.string.disk_detail_stop_to_expand),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = cs.onSurfaceVariant,
-                        )
-                        cfg.hasCheckpoint && !commitNeedsBaseExpand -> Text(
-                            stringResource(R.string.disk_detail_checkpoint_expand_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = semantic.statusPaused,
-                        )
+                    if (!hostStorage.hasResize2fs) {
+                        Text(stringResource(R.string.disk_detail_resize_unavailable), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    }
+                    if (running) {
+                        Text(stringResource(R.string.disk_detail_stop_to_expand), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    } else if (cfg.hasCheckpoint && !commitNeedsBaseExpand) {
+                        Text(stringResource(R.string.disk_detail_checkpoint_expand_hint), style = MaterialTheme.typography.bodySmall, color = semantic.statusPaused)
                     }
                     if (cfg.hasCheckpoint) {
-                        Text(
-                            stringResource(R.string.detail_export_snapshot_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = semantic.statusPaused,
-                        )
+                        Text(stringResource(R.string.detail_export_snapshot_hint), style = MaterialTheme.typography.bodySmall, color = semantic.statusPaused)
                     }
                 }
             }
@@ -526,54 +493,5 @@ fun InstanceDetailScreen(
             }
             Spacer(Modifier.height(16.dp))
         }
-    }
-}
-
-@Composable
-private fun ChoiceChipSection(
-    label: String,
-    options: List<Pair<String, String>>,
-    selectedKey: String,
-    enabled: Boolean,
-    onSelect: (String) -> Unit,
-) {
-    val cs = MaterialTheme.colorScheme
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(label, style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            options.forEach { (key, title) ->
-                FilterChip(
-                    selected = selectedKey == key,
-                    onClick = { onSelect(key) },
-                    enabled = enabled,
-                    label = { Text(title, style = MaterialTheme.typography.labelMedium) },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ToggleRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    enabled: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    val cs = MaterialTheme.colorScheme
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = AegisSpacing.lg, vertical = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, color = cs.onSurface, fontWeight = FontWeight.Medium)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-        }
-        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
     }
 }

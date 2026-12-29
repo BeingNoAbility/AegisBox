@@ -326,7 +326,9 @@ fun OciContainerDetailScreen(
             if (ct.ports.isNotEmpty()) {
                 GroupedSettingsCard(title = stringResource(R.string.oci_section_ports)) {
                     Column(modifier = Modifier.padding(AegisSpacing.lg), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(stringResource(R.string.oci_ct_open_port_hint), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                        if (running) {
+                            Text(stringResource(R.string.oci_ct_open_port_hint), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                        }
                         Row(
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -338,7 +340,7 @@ fun OciContainerDetailScreen(
                                     text = "$bind:${p.hostPort} → ${p.containerPort}/${p.protocol}",
                                     color = if (p.bindLan) semantic.statusPaused else cs.onSurfaceVariant,
                                     showDot = p.bindLan,
-                                    onClick = if (isTcp) {
+                                    onClick = if (running && isTcp) {
                                         { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("http://127.0.0.1:${p.hostPort}"))) } }
                                     } else null,
                                 )
@@ -387,7 +389,7 @@ fun OciContainerDetailScreen(
                     val netLabel = stringResource(if (ct.networkMode == "isolated_net_ns") R.string.oci_net_isolated else R.string.oci_net_host)
                     Text(stringResource(R.string.oci_meta_network, netLabel), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                     if (!ct.podId.isNullOrBlank()) {
-                        Text(stringResource(R.string.oci_meta_pod, ct.podId, ct.serviceName ?: ct.name), style = MaterialTheme.typography.bodySmall, color = cs.onSurface)
+                        Text(stringResource(R.string.oci_meta_pod, ct.podId.removePrefix("pod_"), ct.serviceName ?: ct.name), style = MaterialTheme.typography.bodySmall, color = cs.onSurface)
                     }
                     Text(
                         stringResource(R.string.oci_meta_uid_block, ct.ociUidBase, ct.ociUidBase + 99),
