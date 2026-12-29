@@ -269,9 +269,14 @@ pub(super) fn exec_child_in_container(
                 extern "C" fn forward_sig(sig: libc::c_int) {
                     let target = PIDNS_GP.load(Ordering::SeqCst);
                     if target > 0 {
+                        let out_sig = if sig == libc::SIGUSR1 {
+                            libc::SIGKILL
+                        } else {
+                            sig
+                        };
                         unsafe {
-                            let _ = libc::kill(-target, sig);
-                            let _ = libc::kill(target, sig);
+                            let _ = libc::kill(-target, out_sig);
+                            let _ = libc::kill(target, out_sig);
                         }
                     }
                 }
@@ -279,6 +284,7 @@ pub(super) fn exec_child_in_container(
                     libc::signal(libc::SIGTERM, forward_sig as *const () as usize);
                     libc::signal(libc::SIGHUP, forward_sig as *const () as usize);
                     libc::signal(libc::SIGINT, forward_sig as *const () as usize);
+                    libc::signal(libc::SIGUSR1, forward_sig as *const () as usize);
                 }
                 let _ = drop_to_lane_b();
                 let mut st: libc::c_int = 0;

@@ -24,9 +24,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -36,6 +38,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -111,7 +114,7 @@ internal fun DesktopProfileSegmentedPicker(
         }
         Text(
             text = stringResource(UiMessageMapper.desktopProfileDescRes(normalized)) +
-                " " + stringResource(R.string.de_create_hint),
+                "\n" + stringResource(R.string.de_create_hint),
             style = MaterialTheme.typography.bodySmall,
             color = cs.onSurfaceVariant,
         )
@@ -127,6 +130,7 @@ internal fun DesktopProfileSegmentedPicker(
 fun DesktopEnvironmentSheet(
     cfg: InstanceConfig,
     running: Boolean,
+    isFrozen: Boolean = false,
     daemonConnected: Boolean,
     busy: Boolean,
     desktop: DesktopUiState,
@@ -146,14 +150,23 @@ fun DesktopEnvironmentSheet(
     val guestFreeMb = desktop.guestFreeMbByInstance[cfg.id]
     val isInstallingThis = desktop.desktopInstallInstanceId == cfg.id
     val isProbingThis = desktop.probingDesktopInstanceId == cfg.id
+    val instanceError = desktop.desktopInstallErrorByInstance[cfg.id]
+    val instanceLogs = desktop.desktopInstallLogsByInstance[cfg.id].orEmpty()
+    val installingNow by rememberUpdatedState(isInstallingThis)
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { target -> target != SheetValue.Hidden || !installingNow },
+    )
 
-    LaunchedEffect(cfg.id, running, daemonConnected) {
-        if (running && daemonConnected) onProbe()
+    // Probe strictly on actively Running (non-Frozen) instances to prevent deadlocking frozen cgroups
+    LaunchedEffect(cfg.id, running, isFrozen, daemonConnected) {
+        if (running && !isFrozen && daemonConnected) onProbe()
     }
 
     ModalBottomSheet(
         onDismissRequest = { if (!isInstallingThis) onDismiss() },
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetState = sheetState,
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = !isInstallingThis),
         shape = RoundedCornerShape(topStart = AegisRadius.sheet, topEnd = AegisRadius.sheet),
         containerColor = cs.surfaceContainerLow,
     ) {
@@ -170,7 +183,13 @@ fun DesktopEnvironmentSheet(
                 style = MaterialTheme.typography.bodySmall,
                 color = cs.onSurfaceVariant,
             )
-            if (!running) {
+            if (isFrozen) {
+                Text(
+                    text = stringResource(R.string.de_sheet_frozen_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = semantic.statusPaused,
+                )
+            } else if (!running) {
                 Text(
                     text = stringResource(R.string.de_sheet_stopped_hint),
                     style = MaterialTheme.typography.bodySmall,
@@ -316,11 +335,15 @@ fun DesktopEnvironmentSheet(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        TextButton(
-                            onClick = { showLogs = !showLogs },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                        ) {
-                            Text(stringResource(if (showLogs) R.string.de_details_hide else R.string.de_details_show))
+                        if (desktop.desktopInstallLogs.isNotEmpty()) {
+                            TextButton(
+                                onClick = { showLogs = !showLogs },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Text(stringResource(if (showLogs) R.string.de_details_hide else R.string.de_details_show))
+                            }
+                        } else {
+                            Spacer(Modifier.height(1.dp))
                         }
                         if (desktop.desktopInstallCancellable) {
                             OutlinedButton(
@@ -336,17 +359,45 @@ fun DesktopEnvironmentSheet(
                     }
                 }
             } else {
-                desktop.desktopInstallError?.asString()?.takeIf { it.isNotBlank() }?.let { errText ->
-                    Text(
-                        text = errText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = cs.error,
-                    )
+                instanceError?.asString()?.takeIf { it.isNotBlank() }?.let { errText ->
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = errText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.error,
+                            modifier = Modifier.testTag("de_sheet_error_text"),
+                        )
+                        if (instanceLogs.isNotEmpty()) {
+                            TextButton(
+                                modifier = Modifier.testTag("de_sheet_error_logs_toggle"),
+                                onClick = { showLogs = !showLogs },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                            ) {
+                                Text(stringResource(if (showLogs) R.string.de_details_hide else R.string.de_details_show))
+                            }
+                            if (showLogs) {
+                                Text(
+                                    text = instanceLogs.takeLast(16).joinToString("\n"),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = semantic.terminalInk,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 140.dp)
+                                        .clip(RoundedCornerShape(AegisRadius.control))
+                                        .background(semantic.terminalCanvas)
+                                        .border(0.75.dp, semantic.terminalBorder, RoundedCornerShape(AegisRadius.control))
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(8.dp),
+                                )
+                            }
+                        }
+                    }
                 }
 
                 val shortLabel = UiMessageMapper.desktopProfileShortName(selectedProfile).asString()
                 val selectedInstalled = selectedProfile in installed
                 val primaryLabel = when {
+                    isFrozen -> stringResource(R.string.de_cta_resume_and_install, shortLabel)
                     !running -> stringResource(R.string.de_cta_start_and_install, shortLabel)
                     selectedInstalled && selectedProfile == currentProfile -> stringResource(R.string.de_cta_open_desktop)
                     selectedInstalled -> stringResource(R.string.de_cta_switch_now, shortLabel)
@@ -358,7 +409,7 @@ fun DesktopEnvironmentSheet(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (!running && selectedProfile != currentProfile) {
+                    if ((!running || isFrozen) && selectedProfile != currentProfile) {
                         OutlinedButton(
                             modifier = Modifier.weight(1f).testTag("de_sheet_save_default_btn"),
                             onClick = {

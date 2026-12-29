@@ -275,6 +275,11 @@ impl ContainerRuntime {
             let inst = guard
                 .get(&id)
                 .ok_or_else(|| format!("instance {id} is not running"))?;
+            if inst.state == aegis_proto::InstanceState::Frozen {
+                return Err(format!(
+                    "INSTANCE_FROZEN: instance {id} is paused; resume it first"
+                ));
+            }
             (
                 inst.leader_pid,
                 inst.lane_a_uid,
@@ -584,6 +589,11 @@ impl ContainerRuntime {
             let inst = guard
                 .get(&id)
                 .ok_or_else(|| format!("instance {id} is not running"))?;
+            if inst.state == aegis_proto::InstanceState::Frozen {
+                return Err(format!(
+                    "INSTANCE_FROZEN: instance {id} is paused; resume it first"
+                ));
+            }
             (inst.leader_pid, inst.lane_a_uid)
         };
         let safe_name: String = guest_filename

@@ -3,6 +3,8 @@ package io.github.beingnoability.aegisbox.core
 import io.github.beingnoability.aegisbox.ui.DesktopInstallController
 import io.github.beingnoability.aegisbox.ui.DesktopInstallOutcome
 import io.github.beingnoability.aegisbox.ui.DesktopUiState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,6 +15,8 @@ import org.junit.rules.TemporaryFolder
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -33,15 +37,20 @@ class DesktopProfilesTest {
     }
 
     @Test
-    fun installScriptsEnforceNoDisplayManagersNoScreenLockersAndMultiDistroRepos() {
+    fun installScriptsEnforceNoDisplayManagersNoScreenLockersZeroPgrepAndMultiDistroRepos() {
         val forbidden = listOf("lightdm", "sddm", "gdm", "xfce4-screensaver", "light-locker", "xscreensaver", "xfce4-power-manager")
         for (spec in DesktopProfiles.ALL) {
             val script = DesktopProfiles.installProfileScript(spec.id)
             for (pkg in forbidden) {
                 assertFalse("Profile ${spec.id} install script must never install $pkg", script.contains(pkg))
             }
+            assertFalse("Must use /proc/[0-9]*/comm instead of pgrep (minimal rootfs lacks procps)", script.contains("pgrep"))
+            assertTrue("Must scan /proc/[0-9]*/comm for active pkg managers", script.contains("/proc/[0-9]*/comm"))
             assertTrue("Alpine community enablement missing for ${spec.id}", script.contains("/etc/apk/repositories") && script.contains("community"))
-            assertTrue("Alpine apk post-install fail-closed verification missing for ${spec.id}", script.contains("apk_rc=") && script.contains("exit \"\$apk_rc\""))
+            assertTrue(
+                "Alpine apk fail-closed pkg+binary verification missing for ${spec.id}",
+                script.contains("apk_rc=") && script.contains("apk info -e") && script.contains("exit \"\$apk_rc\""),
+            )
             assertTrue("Debian/Ubuntu policy-rc.d guard missing for ${spec.id}", script.contains("/usr/sbin/policy-rc.d") && script.contains("exit 101"))
             assertTrue("Ubuntu universe enablement missing for ${spec.id}", script.contains("ubuntu.sources") && script.contains("universe"))
             assertTrue("apt --no-install-recommends missing for ${spec.id}", script.contains("--no-install-recommends"))
@@ -56,13 +65,14 @@ class DesktopProfilesTest {
     }
 
     @Test
-    fun startScriptsHaveUnindentedHeredocTerminatorsPathDbusAndPgidIsolation() {
+    fun startScriptsHaveUnindentedHeredocTerminatorsPathDbusPgidIsolationAndLivenessCheck() {
         for (spec in DesktopProfiles.ALL) {
             val script = DesktopProfiles.startDesktopSessionScript(spec.id, dpi = 120)
             val lines = script.lines()
             assertTrue("AELAUNCHEOF must sit at column 0 for ${spec.id}", lines.any { it == "AELAUNCHEOF" })
             assertTrue("Must disable DPMS/screensaver for ${spec.id}", script.contains("xset s off -dpms"))
             assertTrue("Must record session PGID for ${spec.id}", script.contains("aegis-de.pgid"))
+            assertTrue("Must verify post-launch PGID liveness for ${spec.id}", script.contains("kill -0 -\"\$de_pgid\""))
             assertTrue("Must apply Xft.dpi for ${spec.id}", script.contains("Xft.dpi: 120"))
             assertFalse("Must never use dbus-run-session (abstract socket blocked on L3)", script.contains("dbus-run-session"))
             if (spec.id == DesktopProfiles.ID_XFCE) {
@@ -109,7 +119,7 @@ class DesktopProfilesTest {
         assertEquals(DesktopInstallStage.INSTALLING, prog.stage)
         assertTrue(prog.progress >= p2)
 
-        // APT & Pacman parsing
+        // APT & Pacman parsing (and CONFIGURING never dips progress below 0.95)
         var aptProg = DesktopInstallProgress(DesktopInstallStage.UPDATING_INDEX, 0.20f, "")
         aptProg = DesktopProfiles.parseProgressLine("Get:12 http://archive.ubuntu.com/ubuntu noble/universe xfwm4", aptProg)
         assertEquals(DesktopInstallStage.DOWNLOADING, aptProg.stage)
@@ -117,6 +127,8 @@ class DesktopProfilesTest {
         assertEquals(DesktopInstallStage.INSTALLING, aptProg.stage)
         aptProg = DesktopProfiles.parseProgressLine("Setting up xfwm4 (4.18.0) ...", aptProg)
         assertEquals(DesktopInstallStage.CONFIGURING, aptProg.stage)
+        val preCfg = DesktopInstallProgress(DesktopInstallStage.CONFIGURING, 0.95f, "")
+        assertEquals(0.95f, DesktopProfiles.parseProgressLine("AEGIS_STAGE:CONFIGURING", preCfg).progress, 0.001f)
 
         var pacProg = DesktopInstallProgress(DesktopInstallStage.UPDATING_INDEX, 0.20f, "")
         pacProg = DesktopProfiles.parseProgressLine("(12/24) installing lxqt-panel", pacProg)
@@ -125,7 +137,7 @@ class DesktopProfilesTest {
     }
 
     @Test
-    fun installControllerPreflightsSpaceStreamsTrimsAndReleasesMaintenanceFlag() = runTest {
+    fun installControllerPreflightsHostAndGuestSpaceStreamsTrimsAndReleasesMaintenanceFlag() = runTest {
         val vault = VaultManager(tempFolder.newFolder("f_de1"), tempFolder.newFolder("c_de1"))
         val cfg = vault.allocateSparseInstance("deb13", "Debian 13", 16, desktopProfile = "openbox")
         assertEquals("openbox", cfg.desktopProfile)
@@ -136,6 +148,11 @@ class DesktopProfilesTest {
         var refreshedXkb = false
         var probeFreeMb = 300L // too small for xfce (needs 800 MB)
         var probePm = "apt"
+        var hostSnapshot = HostStorageSnapshot(
+            totalBytes = 128L * DiskStorageStats.GIB,
+            availBytes = 12_500L * DiskStorageStats.MIB, // only ~500 MB above 12 GiB reserve (< 1024 MB for xfce!)
+            reserveBytes = 12L * DiskStorageStats.GIB,
+        )
 
         val fakeDaemon = object : StubDaemonForDe() {
             override fun execCommand(id: Int, laneB: Boolean, argv: List<String>, cwd: String): DaemonExecResult {
@@ -179,40 +196,52 @@ class DesktopProfilesTest {
             daemon = fakeDaemon,
             vault = vault,
             activeMaintenanceIds = maintenanceIds,
-            hostStorageProvider = { HostStorageSnapshot(totalBytes = 128L * DiskStorageStats.GIB, availBytes = 40L * DiskStorageStats.GIB, reserveBytes = 12L * DiskStorageStats.GIB) },
+            hostStorageProvider = { hostSnapshot },
             updateDesktop = { fn -> stateRef.set(fn(stateRef.get())) },
             onConfigsMutated = {},
             onRefreshTelemetry = {},
         )
 
-        // 1. Insufficient guest free space -> rejected pre-flight!
+        // 1. Insufficient HOST headroom -> rejected pre-flight and scoped strictly to cfg.id!
+        val lowHost = controller.installProfileSuspend(cfg.id, "xfce")
+        assertTrue(lowHost is DesktopInstallOutcome.Failed)
+        assertTrue(stateRef.get().desktopInstallErrorByInstance.containsKey(cfg.id))
+        assertFalse(stateRef.get().desktopInstallErrorByInstance.containsKey(999))
+        assertTrue(maintenanceIds.isEmpty())
+
+        // 2. Sufficient host headroom, insufficient guest free space -> rejected pre-flight!
+        hostSnapshot = HostStorageSnapshot(totalBytes = 128L * DiskStorageStats.GIB, availBytes = 40L * DiskStorageStats.GIB, reserveBytes = 12L * DiskStorageStats.GIB)
         val lowGuest = controller.installProfileSuspend(cfg.id, "xfce")
         assertTrue(lowGuest is DesktopInstallOutcome.Failed)
         assertFalse(trimmed)
         assertTrue(maintenanceIds.isEmpty())
 
-        // 2. Unknown package manager -> rejected pre-flight!
+        // 3. Unknown package manager -> rejected pre-flight!
         probeFreeMb = 4096L
         probePm = "unknown"
         val badPm = controller.installProfileSuspend(cfg.id, "xfce")
         assertTrue(badPm is DesktopInstallOutcome.Failed)
 
-        // 3. Sufficient space + apt -> streams, trims, refreshes XKB, persists profile, clears maintenance flag
+        // 4. Sufficient space + apt -> streams, trims, refreshes XKB, persists profile, clears maintenance flag & error
         probePm = "apt"
         val ok = controller.installProfileSuspend(cfg.id, "xfce")
         assertTrue("Expected Installed outcome, got $ok", ok is DesktopInstallOutcome.Installed && ok.xlorieRestarted)
         assertTrue(trimmed)
         assertTrue(refreshedXkb)
         assertTrue("Maintenance flag must always be released in finally", maintenanceIds.isEmpty())
+        assertFalse(stateRef.get().desktopInstallErrorByInstance.containsKey(cfg.id))
         assertEquals("xfce", vault.listConfigs().first { it.id == cfg.id }.desktopProfile)
     }
 
     @Test
-    fun installControllerCancelSignalsHandleAndClearsMaintenanceLock() = runTest {
+    fun installControllerRealInFlightCancelAndSingleFlightBusyPreserveWinnerLock() = runTest {
         val vault = VaultManager(tempFolder.newFolder("f_de2"), tempFolder.newFolder("c_de2"))
         val cfg = vault.allocateSparseInstance("alp", "Alpine 3.21", 8)
         val maintenanceIds = ConcurrentHashMap.newKeySet<Int>()
         val stateRef = AtomicReference(DesktopUiState())
+
+        val streamStarted = CountDownLatch(1)
+        val releaseExit = CountDownLatch(1)
         val handleCancelled = AtomicBoolean(false)
 
         val fakeDaemon = object : StubDaemonForDe() {
@@ -228,8 +257,15 @@ class DesktopProfilesTest {
                 onLine: (String, Boolean) -> Unit,
                 onExit: (Int) -> Unit,
             ): ExecStreamHandle = object : ExecStreamHandle {
-                override fun cancel() { handleCancelled.set(true) }
-                override fun awaitExit(timeoutMs: Long): Int = -1
+                override fun cancel() {
+                    handleCancelled.set(true)
+                    releaseExit.countDown()
+                }
+                override fun awaitExit(timeoutMs: Long): Int {
+                    streamStarted.countDown()
+                    releaseExit.await(5, TimeUnit.SECONDS)
+                    return -1
+                }
                 override fun close() { cancel() }
             }
         }
@@ -244,14 +280,24 @@ class DesktopProfilesTest {
             onRefreshTelemetry = {},
         )
 
-        // Simulate exit code -1 after cancel
-        val outcome = controller.installProfileSuspend(cfg.id, "lxqt")
-        assertTrue(outcome is DesktopInstallOutcome.Failed)
-        assertTrue(maintenanceIds.isEmpty())
+        val winnerJob = async(Dispatchers.IO) { controller.installProfileSuspend(cfg.id, "lxqt") }
+        assertTrue("Stream should start promptly", streamStarted.await(3, TimeUnit.SECONDS))
+        assertTrue(controller.isInstalling(cfg.id))
+        assertTrue(cfg.id in maintenanceIds)
+
+        // Concurrent loser MUST return Busy and MUST NOT strip the winner's activeMaintenanceIds or UI state!
+        val loserOutcome = controller.installProfileSuspend(cfg.id, "xfce")
+        assertEquals(DesktopInstallOutcome.Busy, loserOutcome)
+        assertTrue("Winner maintenance lock must stay intact after concurrent Busy", cfg.id in maintenanceIds)
+        assertEquals(cfg.id, stateRef.get().desktopInstallInstanceId)
+
+        // Now trigger REAL in-flight cancellation while awaitExit is blocked!
+        assertTrue(controller.cancelInstall(cfg.id))
+        val winnerOutcome = winnerJob.await()
+        assertEquals(DesktopInstallOutcome.Cancelled, winnerOutcome)
+        assertTrue("Underlying ExecStreamHandle.cancel() must be invoked", handleCancelled.get())
+        assertTrue("Maintenance lock must be cleared after cancel", maintenanceIds.isEmpty())
         assertFalse(controller.isInstalling(cfg.id))
-        // Explicit cancel on idle returns false cleanly without throwing
-        assertFalse(controller.cancelInstall(cfg.id))
-        assertFalse(handleCancelled.get())
     }
 
     private open class StubDaemonForDe : DaemonGateway {

@@ -487,7 +487,7 @@ class DesktopSessionController(
                     x11Booting = true,
                     desktopBootPhase = DesktopBootPhase.CONNECTING_DISPLAY,
                     desktopBootError = null,
-                    desktopInstallError = null,
+                    desktopInstallErrorByInstance = it.desktopInstallErrorByInstance - instId,
                     desktopStatus = UiText.Res(R.string.desktop_boot_connecting_display),
                 )
             }
@@ -568,7 +568,7 @@ class DesktopSessionController(
                             activeDesktopProfile = profileId,
                             desktopBootPhase = DesktopBootPhase.READY,
                             desktopBootError = null,
-                            desktopInstallError = null,
+                            desktopInstallErrorByInstance = it.desktopInstallErrorByInstance - instId,
                             desktopStatus = UiText.Res(R.string.desktop_status_live, it.desktopWidth, it.desktopHeight, it.displayRefreshHz, it.gpuTrackLabel),
                         )
                     }
@@ -607,18 +607,37 @@ class DesktopSessionController(
             onStatusBanner(UiText.Res(R.string.msg_connect_first))
             return
         }
-        sheetInstallJob?.cancel()
+        if (installController.isInstalling(cfg.id)) {
+            onStatusBanner(UiText.Res(R.string.de_install_busy))
+            return
+        }
         sheetInstallJob = scope.launch(Dispatchers.IO) {
-            val running = liveStatusesProvider()[cfg.id]?.state?.let { it != "Stopped" } == true
-            if (!running) {
+            val liveState = liveStatusesProvider()[cfg.id]?.state
+            if (liveState == "Frozen") {
+                try {
+                    daemon.thawInstance(cfg.id)
+                    onRefreshTelemetry()
+                } catch (e: Exception) {
+                    val raw = e.message.orEmpty()
+                    val msg = if (raw.contains("STORAGE_GUARD_LOW_SPACE") || raw.contains("low space guard")) {
+                        UiText.Res(R.string.msg_storage_guard_resume_blocked)
+                    } else {
+                        UiText.Res(R.string.msg_instance_freeze_failed, raw)
+                    }
+                    onStatusBanner(msg)
+                    return@launch
+                }
+            } else if (liveState == null || liveState == "Stopped") {
                 if (!startInstanceSync(cfg)) return@launch
             }
             val check = runCatching {
                 daemon.execCommand(cfg.id, false, listOf("/bin/sh", "-c", DesktopProfiles.checkProfileInstalledScript(pid)))
             }.getOrNull()
+            var xlorieRestarted = false
             if (check == null || check.exitCode != 0) {
                 when (val outcome = installController.installProfileSuspend(cfg.id, pid)) {
                     is DesktopInstallOutcome.Installed -> {
+                        xlorieRestarted = outcome.xlorieRestarted
                         onStatusBanner(UiText.Res(R.string.de_msg_installed, UiMessageMapper.desktopProfileName(pid), cfg.name))
                     }
                     DesktopInstallOutcome.Cancelled -> {
@@ -644,6 +663,10 @@ class DesktopSessionController(
                 withContext(Dispatchers.Main) { onDesktopOpened() }
                 openDesktopTab(cfg.id)
             } else if (liveStatusesProvider()[cfg.id]?.xloriePid != null) {
+                if (xlorieRestarted) {
+                    reconnectDesktopPresenter()
+                    delay(300L)
+                }
                 launchRealX11Desktop(cfg.id, pid)
             }
         }
@@ -695,11 +718,15 @@ class DesktopSessionController(
     fun startAudioBridgeForInstance(instId: Int): String = audioExternalBridge.startAudioBridgeForInstance(instId)
     fun stopAudioBridgeForInstance(instId: Int) {
         installController.cancelInstall(instId)
-        installController.clearInstanceProbeCache(instId)
+        installController.clearInstanceCache(instId)
         bootedDesktopInstances.remove(instId)
         audioExternalBridge.stopAudioBridgeForInstance(instId)
     }
-    fun stopAllAudioBridges() { bootedDesktopInstances.clear(); audioExternalBridge.stopAllAudioBridges() }
+    fun stopAllAudioBridges() {
+        installController.cancelAllInstalls()
+        bootedDesktopInstances.clear()
+        audioExternalBridge.stopAllAudioBridges()
+    }
     fun stopWatchingExternalDisplays() = audioExternalBridge.stopWatchingExternalDisplays()
     fun clearActiveSurfaceRef() { activeSurface = null }
     fun testContainerAudio(instId: Int) = audioExternalBridge.testContainerAudio(instId)

@@ -2,17 +2,24 @@ package io.github.beingnoability.aegisbox.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import io.github.beingnoability.aegisbox.core.DesktopInstallStage
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.InstanceConfig
@@ -22,6 +29,7 @@ import io.github.beingnoability.aegisbox.ui.theme.AegisBoxTheme
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopPreWarmOverlay
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -36,21 +44,32 @@ class DesktopEnvironmentSheetUiTest {
     val rule = createComposeRule()
 
     @Test
-    fun segmentedPickerSwitchesAcrossThreeOrthogonalTiers() {
+    fun segmentedPickerFitsNarrow360dpAt130FontScaleWithoutClipping() {
         var selected = DesktopProfiles.ID_OPENBOX
         rule.setContent {
-            AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
-                var cur by remember { mutableStateOf(DesktopProfiles.ID_OPENBOX) }
-                DesktopProfileSegmentedPicker(
-                    selectedProfile = cur,
-                    onSelect = {
-                        cur = it
-                        selected = it
-                    },
-                    testTagPrefix = "pick_de",
-                )
+            val base = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(base.density, fontScale = 1.3f)) {
+                AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
+                    Box(Modifier.size(360.dp, 640.dp).testTag("narrow_root")) {
+                        var cur by remember { mutableStateOf(DesktopProfiles.ID_OPENBOX) }
+                        DesktopProfileSegmentedPicker(
+                            selectedProfile = cur,
+                            onSelect = {
+                                cur = it
+                                selected = it
+                            },
+                            testTagPrefix = "pick_de",
+                        )
+                    }
+                }
             }
         }
+        val rootBounds = rule.onNodeWithTag("narrow_root").getUnclippedBoundsInRoot()
+        for (id in listOf("openbox", "xfce", "lxqt")) {
+            val b = rule.onNodeWithTag("pick_de_$id").assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue("pick_de_$id right ${b.right} exceeds ${rootBounds.right}", b.right <= rootBounds.right + 1.dp)
+        }
+
         rule.onNodeWithTag("pick_de_xfce").performClick()
         rule.waitForIdle()
         assertEquals("xfce", selected)
@@ -86,6 +105,7 @@ class DesktopEnvironmentSheetUiTest {
                 DesktopEnvironmentSheet(
                     cfg = cfg,
                     running = true,
+                    isFrozen = false,
                     daemonConnected = true,
                     busy = false,
                     desktop = stateInstalling.value,
@@ -112,6 +132,7 @@ class DesktopEnvironmentSheetUiTest {
             desktopInstallStage = DesktopInstallStage.DOWNLOADING,
             desktopInstallProgress = 0.48f,
             desktopInstallDetail = "Get:12 xfwm4",
+            desktopInstallLogs = listOf("Get:12 xfwm4"),
             desktopInstallCancellable = true,
         )
         rule.waitForIdle()
@@ -122,7 +143,61 @@ class DesktopEnvironmentSheetUiTest {
     }
 
     @Test
-    fun preWarmOverlayExposesCancelDuringInstallAndOpenboxFallbackOnXfceFailure() {
+    fun desktopSheetSkipsProbeOnFrozenHostIsolatesErrorsPerInstanceAndShowsFailureLogs() {
+        val cfgFrozen = InstanceConfig(
+            id = 2,
+            name = "ubuntu-paused",
+            distro = "Ubuntu 24.04",
+            sizeGb = 16,
+            imagePath = "/tmp/u.img",
+            desktopProfile = "openbox",
+        )
+        var probed = false
+        var savedDefault: String? = null
+        val ds = DesktopUiState(
+            // Error on instance #1 MUST NOT bleed onto instance #2!
+            desktopInstallErrorByInstance = mapOf(
+                1 to UiText.Dynamic("Instance 1 error must not leak"),
+                2 to UiText.Dynamic("Instance 2 space error"),
+            ),
+            desktopInstallLogsByInstance = mapOf(
+                2 to listOf("E: Write error - write (28: No space left on device)"),
+            ),
+        )
+
+        rule.setContent {
+            AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
+                DesktopEnvironmentSheet(
+                    cfg = cfgFrozen,
+                    running = false,
+                    isFrozen = true,
+                    daemonConnected = true,
+                    busy = false,
+                    desktop = ds,
+                    onProbe = { probed = true },
+                    onSaveDefaultOnly = { savedDefault = it },
+                    onInstallOrSwitch = { _, _ -> },
+                    onCancelInstall = {},
+                    onDismiss = {},
+                )
+            }
+        }
+
+        rule.waitForIdle()
+        assertFalse("Frozen host MUST NOT invoke onProbe() (prevents frozen-cgroup deadlock)", probed)
+        rule.onNodeWithTag("de_sheet_error_text").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("Instance 2 space error").assertIsDisplayed()
+        rule.onNodeWithTag("de_sheet_error_logs_toggle").performScrollTo().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("E: Write error - write (28: No space left on device)").performScrollTo().assertIsDisplayed()
+
+        rule.onNodeWithTag("de_option_lxqt").performScrollTo().performClick()
+        rule.onNodeWithTag("de_sheet_save_default_btn").performScrollTo().performClick()
+        assertEquals("lxqt", savedDefault)
+    }
+
+    @Test
+    fun preWarmOverlayNarrow360dpAt130FontScaleRendersCancelFailureLogsAndUnclippedDualButtons() {
         var cancelled = false
         var fellBack = false
         var retried = false
@@ -134,20 +209,25 @@ class DesktopEnvironmentSheetUiTest {
                 desktopInstallStage = DesktopInstallStage.INSTALLING,
                 desktopInstallProgress = 0.65f,
                 desktopInstallDetail = "Unpacking xfce4-panel",
+                desktopInstallLogs = listOf("Unpacking xfce4-panel", "Setting up xfwm4"),
+                desktopInstallLogsByInstance = mapOf(1 to listOf("Unpacking xfce4-panel", "Setting up xfwm4")),
                 desktopInstallCancellable = true,
             )
         )
 
         rule.setContent {
-            AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
-                Box(Modifier.fillMaxSize()) {
-                    DesktopPreWarmOverlay(
-                        visible = true,
-                        desktop = ds.value,
-                        onRetry = { retried = true },
-                        onCancelInstall = { cancelled = true },
-                        onFallbackOpenbox = { fellBack = true },
-                    )
+            val base = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(base.density, fontScale = 1.3f)) {
+                AegisBoxTheme(themeMode = AegisThemeMode.LIGHT) {
+                    Box(Modifier.size(360.dp, 640.dp).testTag("narrow_overlay_root")) {
+                        DesktopPreWarmOverlay(
+                            visible = true,
+                            desktop = ds.value,
+                            onRetry = { retried = true },
+                            onCancelInstall = { cancelled = true },
+                            onFallbackOpenbox = { fellBack = true },
+                        )
+                    }
                 }
             }
         }
@@ -155,16 +235,24 @@ class DesktopEnvironmentSheetUiTest {
         rule.onNodeWithTag("desktop_boot_cancel_btn").assertIsDisplayed().performClick()
         assertTrue(cancelled)
 
-        // Transition to FAILED on XFCE -> both Retry and Use Lightweight Desktop escape buttons appear
+        // Transition to FAILED on XFCE -> Retry + Use Lightweight Desktop + failure Details drawer must fit cleanly in 360dp @ 1.3x!
         ds.value = ds.value.copy(
             desktopBootPhase = DesktopBootPhase.FAILED,
             desktopBootError = UiText.Dynamic("Mirror timeout"),
             desktopInstallCancellable = false,
         )
         rule.waitForIdle()
-        rule.onNodeWithText("Mirror timeout").assertIsDisplayed()
-        rule.onNodeWithTag("desktop_boot_fallback_openbox_btn").assertIsDisplayed().performClick()
-        rule.onNodeWithTag("desktop_boot_retry_btn").assertIsDisplayed().performClick()
+        val cardBounds = rule.onNodeWithTag("desktop_prewarm_card").getUnclippedBoundsInRoot()
+        val retryBounds = rule.onNodeWithTag("desktop_boot_retry_btn").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val fallbackBounds = rule.onNodeWithTag("desktop_boot_fallback_openbox_btn").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("Retry button right ${retryBounds.right} must stay inside card ${cardBounds.right}", retryBounds.right <= cardBounds.right + 1.dp)
+        assertTrue("Fallback and Retry must not overlap", fallbackBounds.right <= retryBounds.left + 1.dp)
+        assertTrue("Retry button height ${retryBounds.bottom - retryBounds.top} must not wrap vertically", (retryBounds.bottom - retryBounds.top) <= 64.dp)
+
+        rule.onNodeWithTag("desktop_boot_error_logs_toggle").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("desktop_boot_fallback_openbox_btn").performClick()
+        rule.onNodeWithTag("desktop_boot_retry_btn").performClick()
         assertTrue(fellBack)
         assertTrue(retried)
     }

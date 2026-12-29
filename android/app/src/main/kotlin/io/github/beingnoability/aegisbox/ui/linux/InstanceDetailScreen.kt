@@ -182,7 +182,8 @@ fun InstanceDetailScreen(
     if (showDesktopEnvSheet) {
         DesktopEnvironmentSheet(
             cfg = cfg,
-            running = running,
+            running = live?.state == "Running",
+            isFrozen = live?.state == "Frozen",
             daemonConnected = daemonConnected,
             busy = busy,
             desktop = desktopState,

@@ -102,10 +102,10 @@ object DesktopProfiles {
         if [ "${'$'}has_xkb" -eq 1 ] && command -v openbox >/dev/null 2>&1 && (command -v xterm >/dev/null 2>&1 || command -v xfce4-terminal >/dev/null 2>&1 || command -v qterminal >/dev/null 2>&1) && command -v xsetroot >/dev/null 2>&1; then
           inst="${'$'}{inst}openbox,"
         fi
-        if [ "${'$'}has_xkb" -eq 1 ] && command -v startxfce4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1 && command -v xfce4-panel >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1; then
+        if [ "${'$'}has_xkb" -eq 1 ] && command -v startxfce4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1 && command -v xfce4-panel >/dev/null 2>&1 && command -v xfdesktop >/dev/null 2>&1 && command -v xfce4-terminal >/dev/null 2>&1 && command -v thunar >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1; then
           inst="${'$'}{inst}xfce,"
         fi
-        if [ "${'$'}has_xkb" -eq 1 ] && command -v startlxqt >/dev/null 2>&1 && command -v openbox >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1; then
+        if [ "${'$'}has_xkb" -eq 1 ] && command -v startlxqt >/dev/null 2>&1 && command -v lxqt-panel >/dev/null 2>&1 && command -v pcmanfm-qt >/dev/null 2>&1 && command -v qterminal >/dev/null 2>&1 && command -v openbox >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1; then
           inst="${'$'}{inst}lxqt,"
         fi
         free_mb=${'$'}(df -Pk / 2>/dev/null | awk 'NR==2{print int(${'$'}4/1024)}' || echo 0)
@@ -147,8 +147,8 @@ object DesktopProfiles {
     private fun checkExprFor(pid: String): String {
         val xkbCheck = "([ -d /usr/share/X11/xkb ] || [ -d /usr/share/xkeyboard-config-2 ])"
         return when (pid) {
-            ID_XFCE -> "command -v startxfce4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1 && command -v xfce4-panel >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1 && command -v xsetroot >/dev/null 2>&1 && $xkbCheck"
-            ID_LXQT -> "command -v startlxqt >/dev/null 2>&1 && command -v openbox >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1 && command -v xsetroot >/dev/null 2>&1 && $xkbCheck"
+            ID_XFCE -> "command -v startxfce4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1 && command -v xfce4-panel >/dev/null 2>&1 && command -v xfdesktop >/dev/null 2>&1 && command -v xfce4-terminal >/dev/null 2>&1 && command -v thunar >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1 && command -v xsetroot >/dev/null 2>&1 && $xkbCheck"
+            ID_LXQT -> "command -v startlxqt >/dev/null 2>&1 && command -v lxqt-panel >/dev/null 2>&1 && command -v pcmanfm-qt >/dev/null 2>&1 && command -v qterminal >/dev/null 2>&1 && command -v openbox >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1 && command -v xsetroot >/dev/null 2>&1 && $xkbCheck"
             else -> "command -v openbox >/dev/null 2>&1 && (command -v xterm >/dev/null 2>&1 || command -v xfce4-terminal >/dev/null 2>&1 || command -v qterminal >/dev/null 2>&1) && command -v xsetroot >/dev/null 2>&1 && $xkbCheck"
         }
     }
@@ -209,8 +209,9 @@ object DesktopProfiles {
             appendLine("  apk_rc=0")
             appendLine("  apk add --no-cache $apkPkgs || apk_rc=\$?")
             appendLine("  if [ \"\$apk_rc\" -ne 0 ]; then")
-            appendLine("    if ! (${checkExprFor(pid)}); then exit \"\$apk_rc\"; fi")
+            appendLine("    if ! apk info -e $apkPkgs >/dev/null 2>&1 || ! (${checkExprFor(pid)}); then exit \"\$apk_rc\"; fi")
             appendLine("  fi")
+            appendLine("  apk add --no-cache xrdb 2>/dev/null || true")
             appendLine("  apk add --no-cache font-dejavu 2>/dev/null || apk add --no-cache ttf-dejavu 2>/dev/null || true")
             if (needCjkAlpine) {
                 appendLine("  apk add --no-cache font-wqy-zenhei 2>/dev/null || apk add --no-cache font-noto-cjk 2>/dev/null || true")
@@ -220,11 +221,10 @@ object DesktopProfiles {
             appendLine("  if [ ! -x /usr/sbin/policy-rc.d ]; then")
             appendLine("    mkdir -p /usr/sbin && printf '#!/bin/sh\\nexit 101\\n' > /usr/sbin/policy-rc.d && chmod 755 /usr/sbin/policy-rc.d")
             appendLine("  fi")
-            appendLine("  if [ -f /etc/apt/sources.list.d/ubuntu.sources ] && ! grep -q 'universe' /etc/apt/sources.list.d/ubuntu.sources; then")
-            appendLine("    sed -i 's/^Components: main\$/Components: main restricted universe/' /etc/apt/sources.list.d/ubuntu.sources")
-            appendLine("    sed -i 's/^Components: main restricted\$/Components: main restricted universe/' /etc/apt/sources.list.d/ubuntu.sources")
+            appendLine("  if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then")
+            appendLine("    sed -i '/^Components:/ { /universe/! s/$/ universe/; }' /etc/apt/sources.list.d/ubuntu.sources")
             appendLine("  fi")
-            appendLine("  if ! pgrep -x dpkg >/dev/null 2>&1 && ! pgrep -x apt-get >/dev/null 2>&1; then")
+            appendLine("  if ! grep -qxE 'dpkg|apt-get' /proc/[0-9]*/comm 2>/dev/null; then")
             appendLine("    dpkg --configure -a || true")
             appendLine("    apt-get install -f -y || true")
             appendLine("  fi")
@@ -236,7 +236,7 @@ object DesktopProfiles {
             appendLine("  apt-get clean && rm -rf /var/lib/apt/lists/*")
             appendLine("elif command -v pacman >/dev/null 2>&1; then")
             appendLine("  [ -d /etc/pacman.d/gnupg ] || (pacman-key --init && pacman-key --populate)")
-            appendLine("  if [ -f /var/lib/pacman/db.lck ] && ! pgrep -x pacman >/dev/null 2>&1; then")
+            appendLine("  if [ -f /var/lib/pacman/db.lck ] && ! grep -qx 'pacman' /proc/[0-9]*/comm 2>/dev/null; then")
             appendLine("    rm -f /var/lib/pacman/db.lck")
             appendLine("  fi")
             appendLine("  echo 'AEGIS_STAGE:UPDATING_INDEX'")
@@ -393,7 +393,13 @@ object DesktopProfiles {
             appendLine("else")
             appendLine("  nohup \"\$XDG_RUNTIME_DIR/aegis-launch-de.sh\" </dev/null >/tmp/aegis-desktop.log 2>&1 &")
             appendLine("fi")
-            appendLine("sleep 0.5")
+            appendLine("sleep 0.6")
+            appendLine("de_pgid=\$(cat \"\$PGID_FILE\" 2>/dev/null || true)")
+            appendLine("if [ -z \"\$de_pgid\" ] || (! kill -0 -\"\$de_pgid\" 2>/dev/null && ! kill -0 \"\$de_pgid\" 2>/dev/null); then")
+            appendLine("  echo \"Desktop session exited immediately\" >&2")
+            appendLine("  tail -n 12 /tmp/aegis-desktop.log /tmp/aegis-dbus.log 2>/dev/null >&2 || true")
+            appendLine("  exit 1")
+            appendLine("fi")
             appendLine("echo \"X11_DESKTOP_LAUNCHED:$pid\"")
         }
     }
@@ -413,7 +419,7 @@ object DesktopProfiles {
             "AEGIS_STAGE:UPDATING_INDEX" -> return DesktopInstallProgress(DesktopInstallStage.UPDATING_INDEX, 0.20f, "")
             "AEGIS_STAGE:DOWNLOADING" -> return DesktopInstallProgress(DesktopInstallStage.DOWNLOADING, 0.35f, "")
             "AEGIS_STAGE:INSTALLING" -> return DesktopInstallProgress(DesktopInstallStage.INSTALLING, 0.58f, "")
-            "AEGIS_STAGE:CONFIGURING" -> return DesktopInstallProgress(DesktopInstallStage.CONFIGURING, 0.92f, "")
+            "AEGIS_STAGE:CONFIGURING" -> return DesktopInstallProgress(DesktopInstallStage.CONFIGURING, maxOf(previous.progress, 0.92f), "")
         }
         fun advance(cand: DesktopInstallStage, frac: Float): DesktopInstallProgress {
             val stage = if (cand.ordinal >= previous.stage.ordinal) cand else previous.stage

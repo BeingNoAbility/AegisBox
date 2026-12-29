@@ -639,19 +639,20 @@
 
     <!-- One-Click Multi-Desktop Environment -->
     <string name="de_section_label">Desktop Environment</string>
-    <string name="de_short_openbox">Lightweight</string>
+    <string name="de_short_openbox">Light</string>
     <string name="de_short_xfce">Classic</string>
     <string name="de_short_lxqt">Modern</string>
     <string name="de_name_openbox">Lightweight (Openbox)</string>
     <string name="de_name_xfce">Classic Desktop (XFCE)</string>
     <string name="de_name_lxqt">Modern Light (LXQt)</string>
-    <string name="de_desc_openbox">Fastest startup and minimal memory (~60 MB). Ready out of the box.</string>
+    <string name="de_desc_openbox">Fastest startup with minimal memory (~60 MB).</string>
     <string name="de_desc_xfce">Complete classic desktop with taskbar, file manager, and settings (~400 MB).</string>
-    <string name="de_desc_lxqt">Crisp, modern Qt desktop with lower memory use (~280 MB).</string>
-    <string name="de_create_hint">Downloads automatically the first time you open Desktop — does not slow down creation.</string>
+    <string name="de_desc_lxqt">Crisp, modern desktop with lower memory use (~280 MB).</string>
+    <string name="de_create_hint">Installed automatically on first Desktop launch — does not slow down creation.</string>
     <string name="de_sheet_title">Graphical Desktop</string>
     <string name="de_sheet_subtitle">Install or switch desktop environments for \'%1$s\'. Open terminal sessions stay uninterrupted.</string>
     <string name="de_sheet_stopped_hint">This host is stopped. Save a default for next launch, or start the host to install right away.</string>
+    <string name="de_sheet_frozen_hint">This host is paused. Save a default now, or resume it to install or switch right away.</string>
     <string name="de_sheet_checkpoint_hint">Tip: Create a Safety Checkpoint first if you want one-tap rollback after trying a new desktop.</string>
     <string name="de_badge_current">Current</string>
     <string name="de_badge_installed">Installed</string>
@@ -659,9 +660,11 @@
     <string name="de_guest_free_fmt">Available inside Linux: %1$d MB</string>
     <string name="de_cta_install_and_use">Install &amp; Open %1$s</string>
     <string name="de_cta_start_and_install">Start &amp; Install %1$s</string>
+    <string name="de_cta_resume_and_install">Resume &amp; Use %1$s</string>
     <string name="de_cta_switch_now">Switch to %1$s</string>
     <string name="de_cta_open_desktop">Open Desktop</string>
     <string name="de_cta_set_default_only">Save as Default</string>
+    <string name="de_boot_installing_full_hint">First-time full desktop setup usually takes 1–3 minutes depending on network speed. Future launches are instant.</string>
     <string name="de_stage_preparing">Preparing installation…</string>
     <string name="de_stage_updating_index">Updating software index…</string>
     <string name="de_stage_downloading">Downloading desktop packages…</string>

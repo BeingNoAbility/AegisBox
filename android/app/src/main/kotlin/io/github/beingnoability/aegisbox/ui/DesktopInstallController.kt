@@ -43,12 +43,13 @@ class DesktopInstallController(
         private val ANSI_CSI_RE = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
     }
 
+    private val inFlightInstalls = ConcurrentHashMap.newKeySet<Int>()
     private val activeHandles = ConcurrentHashMap<Int, ExecStreamHandle>()
     private val cancelledIds = ConcurrentHashMap.newKeySet<Int>()
 
-    fun isInstalling(instId: Int): Boolean = activeHandles.containsKey(instId)
+    fun isInstalling(instId: Int): Boolean = instId in inFlightInstalls
 
-    /** Probe installed desktop profiles, guest `/` free MiB, and package manager on a running instance. */
+    /** Probe installed desktop profiles, guest `/` free MiB, and package manager on a RUNNING instance. */
     fun probeGuestDesktopEnvSync(instId: Int): GuestDesktopProbe? {
         if (!daemon.isConnected) return null
         updateDesktop { it.copy(probingDesktopInstanceId = instId) }
@@ -68,7 +69,6 @@ class DesktopInstallController(
             updateDesktop { cur ->
                 cur.copy(
                     probingDesktopInstanceId = if (cur.probingDesktopInstanceId == instId) null else cur.probingDesktopInstanceId,
-                    desktopInstallError = null,
                     installedDesktopProfilesByInstance = cur.installedDesktopProfilesByInstance + (instId to probe.installedProfiles),
                     guestFreeMbByInstance = cur.guestFreeMbByInstance + (instId to probe.freeMb),
                     guestPackageManagerByInstance = cur.guestPackageManagerByInstance + (instId to probe.packageManager),
@@ -83,12 +83,20 @@ class DesktopInstallController(
         }
     }
 
-    fun clearInstanceProbeCache(instId: Int) {
+    fun clearInstanceError(instId: Int) {
+        updateDesktop { cur ->
+            cur.copy(desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance - instId)
+        }
+    }
+
+    fun clearInstanceCache(instId: Int) {
         updateDesktop { cur ->
             cur.copy(
                 installedDesktopProfilesByInstance = cur.installedDesktopProfilesByInstance - instId,
                 guestFreeMbByInstance = cur.guestFreeMbByInstance - instId,
                 guestPackageManagerByInstance = cur.guestPackageManagerByInstance - instId,
+                desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance - instId,
+                desktopInstallLogsByInstance = cur.desktopInstallLogsByInstance - instId,
             )
         }
     }
@@ -99,9 +107,10 @@ class DesktopInstallController(
      * group cleanly (`SIGTERM` 4s grace -> `SIGKILL`), never interrupting `ctrl.sock`.
      */
     fun cancelInstall(instId: Int): Boolean {
+        val wasActive = instId in inFlightInstalls || activeHandles.containsKey(instId)
+        if (!wasActive) return false
         cancelledIds.add(instId)
-        val handle = activeHandles.remove(instId)
-        handle?.cancel()
+        activeHandles.remove(instId)?.cancel()
         updateDesktop { cur ->
             if (cur.desktopInstallInstanceId == instId) {
                 cur.copy(
@@ -111,19 +120,36 @@ class DesktopInstallController(
                     desktopInstallProgress = 0f,
                     desktopInstallDetail = "",
                     desktopInstallCancellable = false,
-                    desktopInstallError = null,
+                    desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance - instId,
                 )
             } else {
                 cur
             }
         }
-        return handle != null
+        return true
+    }
+
+    /** Cancel all active desktop installs (invoked on Stop All / ViewModel cleanup). */
+    fun cancelAllInstalls() {
+        val ids = (inFlightInstalls + activeHandles.keys).toSet()
+        for (id in ids) {
+            cancelInstall(id)
+        }
+        updateDesktop { cur ->
+            cur.copy(
+                installedDesktopProfilesByInstance = emptyMap(),
+                guestFreeMbByInstance = emptyMap(),
+                guestPackageManagerByInstance = emptyMap(),
+                desktopInstallErrorByInstance = emptyMap(),
+                desktopInstallLogsByInstance = emptyMap(),
+            )
+        }
     }
 
     /**
-     * Execute dual-side space preflight + streaming `ExecStream` installation of [profileId] on
-     * running instance [instId]. Persists [profileId] as the instance default and runs `FITRIM`
-     * + `RefreshXlorieXkb` automatically on success.
+     * Execute atomic single-flight dual-side space preflight + streaming `ExecStream` installation
+     * of [profileId] on running instance [instId]. Persists [profileId] as default and runs
+     * `FITRIM` + `RefreshXlorieXkb` automatically on success.
      */
     suspend fun installProfileSuspend(instId: Int, profileId: String): DesktopInstallOutcome {
         val pid = DesktopProfiles.normalizeId(profileId)
@@ -131,32 +157,10 @@ class DesktopInstallController(
         if (!daemon.isConnected) {
             return DesktopInstallOutcome.Failed(UiText.Res(R.string.msg_connect_first))
         }
-        if (activeHandles.containsKey(instId)) {
+        // Atomic single-flight claim BEFORE preflight/openExecStream so a losing concurrent caller
+        // can NEVER clear the winner's maintenance lock or UI state in finally!
+        if (!inFlightInstalls.add(instId)) {
             return DesktopInstallOutcome.Busy
-        }
-
-        // Dual-side preflight space & package-manager check before starting download
-        val hostStorage = hostStorageProvider()
-        if (hostStorage.totalBytes > 0L) {
-            val hostHeadroomMb = ((hostStorage.availBytes - hostStorage.reserveBytes).coerceAtLeast(0L)) / DiskStorageStats.MIB
-            if (hostHeadroomMb < spec.minHostHeadroomMb.toLong()) {
-                val err = UiText.Res(R.string.de_err_host_space, hostHeadroomMb, spec.minHostHeadroomMb)
-                updateDesktop { it.copy(desktopInstallError = err) }
-                return DesktopInstallOutcome.Failed(err)
-            }
-        }
-        val probe = probeGuestDesktopEnvSync(instId)
-        if (probe != null) {
-            if (probe.packageManager == "unknown") {
-                val err = UiText.Res(R.string.de_err_unsupported_pm)
-                updateDesktop { it.copy(desktopInstallError = err) }
-                return DesktopInstallOutcome.Failed(err)
-            }
-            if (probe.freeMb > 0L && probe.freeMb < spec.minGuestFreeMb.toLong()) {
-                val err = UiText.Res(R.string.de_err_guest_space, probe.freeMb, spec.minGuestFreeMb)
-                updateDesktop { it.copy(desktopInstallError = err) }
-                return DesktopInstallOutcome.Failed(err)
-            }
         }
 
         cancelledIds.remove(instId)
@@ -164,22 +168,50 @@ class DesktopInstallController(
         val logRing = ArrayDeque<String>(MAX_LOG_LINES + 1)
         val progressRef = AtomicReference(DesktopInstallProgress(DesktopInstallStage.PREPARING, 0.06f, ""))
         var lastUiEmitMs = 0L
-
-        updateDesktop {
-            it.copy(
-                desktopInstallInstanceId = instId,
-                desktopInstallProfileId = pid,
-                desktopInstallStage = DesktopInstallStage.PREPARING,
-                desktopInstallProgress = 0.06f,
-                desktopInstallDetail = "",
-                desktopInstallLogs = emptyList(),
-                desktopInstallCancellable = true,
-                desktopInstallError = null,
-            )
-        }
-
         var handle: ExecStreamHandle? = null
+
         return try {
+            // Dual-side preflight space & package-manager check before starting download
+            val hostStorage = hostStorageProvider()
+            if (hostStorage.totalBytes > 0L) {
+                val hostHeadroomMb = ((hostStorage.availBytes - hostStorage.reserveBytes).coerceAtLeast(0L)) / DiskStorageStats.MIB
+                if (hostHeadroomMb < spec.minHostHeadroomMb.toLong()) {
+                    val err = UiText.Res(R.string.de_err_host_space, hostHeadroomMb, spec.minHostHeadroomMb)
+                    updateDesktop { cur -> cur.copy(desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance + (instId to err)) }
+                    return DesktopInstallOutcome.Failed(err)
+                }
+            }
+            val probe = probeGuestDesktopEnvSync(instId)
+            if (probe != null) {
+                if (probe.packageManager == "unknown") {
+                    val err = UiText.Res(R.string.de_err_unsupported_pm)
+                    updateDesktop { cur -> cur.copy(desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance + (instId to err)) }
+                    return DesktopInstallOutcome.Failed(err)
+                }
+                if (probe.freeMb > 0L && probe.freeMb < spec.minGuestFreeMb.toLong()) {
+                    val err = UiText.Res(R.string.de_err_guest_space, probe.freeMb, spec.minGuestFreeMb)
+                    updateDesktop { cur -> cur.copy(desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance + (instId to err)) }
+                    return DesktopInstallOutcome.Failed(err)
+                }
+            }
+            if (cancelledIds.remove(instId)) {
+                return DesktopInstallOutcome.Cancelled
+            }
+
+            updateDesktop { cur ->
+                cur.copy(
+                    desktopInstallInstanceId = instId,
+                    desktopInstallProfileId = pid,
+                    desktopInstallStage = DesktopInstallStage.PREPARING,
+                    desktopInstallProgress = 0.06f,
+                    desktopInstallDetail = "",
+                    desktopInstallLogs = emptyList(),
+                    desktopInstallLogsByInstance = cur.desktopInstallLogsByInstance - instId,
+                    desktopInstallCancellable = true,
+                    desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance - instId,
+                )
+            }
+
             handle = daemon.openExecStream(
                 id = instId,
                 laneB = true,
@@ -208,6 +240,7 @@ class DesktopInstallController(
                                     desktopInstallProgress = next.progress,
                                     desktopInstallDetail = next.detailLine,
                                     desktopInstallLogs = snapshotLogs,
+                                    desktopInstallLogsByInstance = cur.desktopInstallLogsByInstance + (instId to snapshotLogs),
                                 )
                             } else {
                                 cur
@@ -216,10 +249,11 @@ class DesktopInstallController(
                     }
                 },
             )
-            val prev = activeHandles.putIfAbsent(instId, handle)
-            if (prev != null) {
+            activeHandles[instId] = handle
+            // Close the race window if user tapped Cancel while openExecStream() was connecting!
+            if (cancelledIds.remove(instId)) {
                 runCatching { handle.cancel() }
-                return DesktopInstallOutcome.Busy
+                return DesktopInstallOutcome.Cancelled
             }
 
             val exitCode = runInterruptible(Dispatchers.IO) { handle.awaitExit(1_200_000L) }
@@ -230,18 +264,19 @@ class DesktopInstallController(
                 val tail = synchronized(logRing) { logRing.lastOrNull().orEmpty() }.take(140)
                 val err = UiText.Res(R.string.desktop_status_x11_install_failed, exitCode, tail)
                 val finalLogs = synchronized(logRing) { logRing.toList() }
-                updateDesktop {
-                    it.copy(
+                updateDesktop { cur ->
+                    cur.copy(
                         desktopInstallLogs = finalLogs,
-                        desktopInstallError = err,
+                        desktopInstallLogsByInstance = cur.desktopInstallLogsByInstance + (instId to finalLogs),
+                        desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance + (instId to err),
                     )
                 }
                 return DesktopInstallOutcome.Failed(err)
             }
 
             // Post-install maintenance: reclaim sparse package-cache holes, refresh Xlorie XKB, persist profile
-            updateDesktop {
-                it.copy(
+            updateDesktop { cur ->
+                cur.copy(
                     desktopInstallStage = DesktopInstallStage.CONFIGURING,
                     desktopInstallProgress = 0.96f,
                 )
@@ -254,12 +289,13 @@ class DesktopInstallController(
             onRefreshTelemetry()
 
             val finalLogs = synchronized(logRing) { logRing.toList() }
-            updateDesktop {
-                it.copy(
+            updateDesktop { cur ->
+                cur.copy(
                     activeDesktopProfile = pid,
                     desktopInstallProgress = 1.0f,
                     desktopInstallLogs = finalLogs,
-                    desktopInstallError = null,
+                    desktopInstallLogsByInstance = cur.desktopInstallLogsByInstance + (instId to finalLogs),
+                    desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance - instId,
                 )
             }
             DesktopInstallOutcome.Installed(xlorieRestarted = xlorieRestarted)
@@ -276,12 +312,20 @@ class DesktopInstallController(
                     DesktopInstallOutcome.Busy
                 } else {
                     val err = UiText.Res(R.string.desktop_status_x11_error, raw.take(140))
-                    updateDesktop { it.copy(desktopInstallError = err) }
+                    val finalLogs = synchronized(logRing) { logRing.toList() }
+                    updateDesktop { cur ->
+                        cur.copy(
+                            desktopInstallLogs = finalLogs,
+                            desktopInstallLogsByInstance = cur.desktopInstallLogsByInstance + (instId to finalLogs),
+                            desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance + (instId to err),
+                        )
+                    }
                     DesktopInstallOutcome.Failed(err)
                 }
             }
         } finally {
-            activeHandles.remove(instId, handle)
+            if (handle != null) activeHandles.remove(instId, handle)
+            inFlightInstalls.remove(instId)
             activeMaintenanceIds.remove(instId)
             updateDesktop { cur ->
                 if (cur.desktopInstallInstanceId == instId) {

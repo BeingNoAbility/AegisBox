@@ -231,8 +231,10 @@ class DaemonStreams(
         val token = vault.newSessionToken64()
         val tokenBytes = token.toByteArray(Charsets.UTF_8)
         val srv = UnixServerSocket(sockPath, 0b110_000_000 /* 0600 */)
+        val activeClientRef = AtomicReference<UnixClientSocket?>(null)
         val acceptFuture = executor.submit<UnixClientSocket> {
             val c = srv.accept(expectedPeerUid = 0)
+            activeClientRef.set(c)
             try {
                 val peerLine = ByteArray(65)
                 c.readExact(peerLine)
@@ -244,6 +246,7 @@ class DaemonStreams(
                 c.outputStream.flush()
                 c
             } catch (e: Exception) {
+                activeClientRef.compareAndSet(c, null)
                 runCatching { c.close() }
                 throw e
             }
@@ -268,6 +271,7 @@ class DaemonStreams(
             acceptFuture.get(8, TimeUnit.SECONDS)
         } catch (e: Exception) {
             acceptFuture.cancel(true)
+            runCatching { activeClientRef.getAndSet(null)?.close() }
             runCatching { srv.close() }
             runCatching { File(sockPath).delete() }
             throw if (e is IOException) e else IOException("exec_stream accept timeout/error: ${e.message}", e)
@@ -291,7 +295,11 @@ class DaemonStreams(
             }
 
             override fun awaitExit(timeoutMs: Long): Int {
-                exitLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+                val finished = exitLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+                if (!finished) {
+                    cancel()
+                    exitLatch.await(5_000L, TimeUnit.MILLISECONDS)
+                }
                 return exitCodeRef.get()
             }
 

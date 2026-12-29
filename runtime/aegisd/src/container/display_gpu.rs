@@ -109,7 +109,7 @@ impl ContainerRuntime {
             .unwrap_or(false);
         if !xlorie_alive && !test_pattern {
             if let Some(xlorie_bin) = self.resolve_xlorie_bin(&canon_presenter) {
-                self.spawn_xlorie_for_instance(id, &xlorie_bin, &host_socket_dir, leader_pid, width, height, hz);
+                let _ = self.spawn_xlorie_for_instance(id, &xlorie_bin, &host_socket_dir, leader_pid, width, height, hz);
             }
         }
         Ok(ppid)
@@ -155,7 +155,7 @@ impl ContainerRuntime {
         width: u32,
         height: u32,
         hz: u32,
-    ) {
+    ) -> Result<(), String> {
         let mut xcmd = std::process::Command::new(xlorie_bin);
         xcmd.args([
             "--host-dir",
@@ -174,38 +174,38 @@ impl ContainerRuntime {
         if let Some(ref xkb) = guest_xkb {
             xcmd.args(["--xkb-dir", xkb]);
         }
-        if let Ok(mut xchild) = xcmd
+        let mut xchild = xcmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
             .spawn()
-        {
-            let xpid = xchild.id() as i32;
-            let _ = self.cgroups.attach_helper_pid(id, xpid);
-            if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
-                inst.xlorie_pid = Some(xpid);
-                inst.xlorie_has_xkb = has_xkb;
-                inst.xlorie_params = Some((
-                    xlorie_bin.to_string_lossy().into_owned(),
-                    width,
-                    height,
-                    hz,
-                ));
-            }
-            let rt_x = Arc::clone(self);
-            let _ = thread::Builder::new()
-                .name(format!("reap-xlorie-{id}"))
-                .spawn(move || {
-                    let _ = xchild.wait();
-                    if let Ok(mut guard) = rt_x.instances.lock() {
-                        if let Some(inst) = guard.get_mut(&id) {
-                            if inst.xlorie_pid == Some(xpid) {
-                                inst.xlorie_pid = None;
-                            }
+            .map_err(|e| format!("spawn Xlorie {} failed: {e}", xlorie_bin.display()))?;
+        let xpid = xchild.id() as i32;
+        let _ = self.cgroups.attach_helper_pid(id, xpid);
+        if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
+            inst.xlorie_pid = Some(xpid);
+            inst.xlorie_has_xkb = has_xkb;
+            inst.xlorie_params = Some((
+                xlorie_bin.to_string_lossy().into_owned(),
+                width,
+                height,
+                hz,
+            ));
+        }
+        let rt_x = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name(format!("reap-xlorie-{id}"))
+            .spawn(move || {
+                let _ = xchild.wait();
+                if let Ok(mut guard) = rt_x.instances.lock() {
+                    if let Some(inst) = guard.get_mut(&id) {
+                        if inst.xlorie_pid == Some(xpid) {
+                            inst.xlorie_pid = None;
                         }
                     }
-                });
-        }
+                }
+            });
+        Ok(())
     }
 
     /// Smoothly restart `Xlorie` with `--xkb-dir` if it initially started before guest XKB keymaps
@@ -227,18 +227,31 @@ impl ContainerRuntime {
         if has_xkb || Self::find_guest_xkb_dir(leader_pid).is_none() {
             return Ok(false);
         }
-        let Some((xlorie_bin, w, h, hz)) = params else {
+        let Some((stored_bin, w, h, hz)) = params else {
             return Ok(false);
         };
         let Some(xpid) = old_pid else {
             return Ok(false);
         };
+        let resolved_bin = self
+            .validate_trusted_helper_exe(Path::new(&stored_bin), "libaegis_xlorie.so")
+            .or_else(|_| {
+                self.native_lib_dir
+                    .as_ref()
+                    .ok_or_else(|| "native_lib_dir unavailable".to_string())
+                    .and_then(|d| {
+                        self.validate_trusted_helper_exe(
+                            &d.join("libaegis_xlorie.so"),
+                            "libaegis_xlorie.so",
+                        )
+                    })
+            })?;
         if xpid > 1 {
             terminate_pid_bounded(xpid, 500);
         }
         let _ = std::fs::remove_file(format!("{host_socket_dir}/X11-unix/X0"));
         let _ = std::fs::remove_file(format!("{host_socket_dir}/.X0-lock"));
-        self.spawn_xlorie_for_instance(id, Path::new(&xlorie_bin), &host_socket_dir, leader_pid, w, h, hz);
+        self.spawn_xlorie_for_instance(id, &resolved_bin, &host_socket_dir, leader_pid, w, h, hz)?;
         // Brief poll (<= 1.2s) for new X0 socket to become ready before launching DE
         let x0 = format!("{host_socket_dir}/X11-unix/X0");
         for _ in 0..24 {

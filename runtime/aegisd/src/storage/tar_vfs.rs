@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::RawFd;
 use std::path::{Component, Path, PathBuf};
 
@@ -779,11 +780,14 @@ fn provision_extracted_rootfs(uid: u32, user: &str, host_page_size: u64) -> Resu
         }
         hex.push('\n');
         let _ = write_file_no_symlink(mid_path, hex.as_bytes());
+        let _ = fs::set_permissions(mid_path, fs::Permissions::from_mode(0o644));
         if fs::symlink_metadata("/var/lib/dbus")
             .map(|m| m.is_dir())
             .unwrap_or(false)
         {
-            let _ = write_file_no_symlink(Path::new("/var/lib/dbus/machine-id"), hex.as_bytes());
+            let dbus_mid = Path::new("/var/lib/dbus/machine-id");
+            let _ = write_file_no_symlink(dbus_mid, hex.as_bytes());
+            let _ = fs::set_permissions(dbus_mid, fs::Permissions::from_mode(0o644));
         }
     }
 

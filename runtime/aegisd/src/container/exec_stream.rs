@@ -135,8 +135,17 @@ fn try_wait_exit_nonblocking(handle: &mut SpawnHandle) -> Option<i32> {
     }
 }
 
+fn pgid_is_empty(pid: i32) -> bool {
+    if pid <= 1 {
+        return true;
+    }
+    let r = unsafe { libc::kill(-pid, 0) };
+    r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 fn cancel_and_reap(mut handle: SpawnHandle) {
     let pid = handle.pid;
+    let mut leader_reaped = false;
     if pid > 1 {
         unsafe {
             let _ = libc::kill(-pid, libc::SIGTERM);
@@ -144,17 +153,37 @@ fn cancel_and_reap(mut handle: SpawnHandle) {
         }
         let deadline = Instant::now() + Duration::from_millis(CANCEL_GRACE_MS);
         while Instant::now() < deadline {
-            if try_wait_exit_nonblocking(&mut handle).is_some() {
+            if !leader_reaped && try_wait_exit_nonblocking(&mut handle).is_some() {
+                leader_reaped = true;
+            }
+            if leader_reaped && pgid_is_empty(pid) {
                 return;
             }
             thread::sleep(Duration::from_millis(50));
         }
+        // Escalate: notify Tier-2 PID_NS wrapper via SIGUSR1 (-> SIGKILL -target) before killing -pid/pid
+        unsafe {
+            let _ = libc::kill(pid, libc::SIGUSR1);
+        }
+        thread::sleep(Duration::from_millis(50));
         unsafe {
             let _ = libc::kill(-pid, libc::SIGKILL);
             let _ = libc::kill(pid, libc::SIGKILL);
         }
+        let kill_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < kill_deadline {
+            if !leader_reaped && try_wait_exit_nonblocking(&mut handle).is_some() {
+                leader_reaped = true;
+            }
+            if leader_reaped && pgid_is_empty(pid) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
     }
-    let _ = handle.wait_exit_code();
+    if !leader_reaped {
+        let _ = handle.wait_exit_code();
+    }
 }
 
 fn pump_exec_stream(
@@ -377,8 +406,16 @@ impl ContainerRuntime {
             let mut line = Vec::with_capacity(65);
             line.extend_from_slice(token.as_bytes());
             line.push(b'\n');
-            sock.write_all(&line)
-                .map_err(|e| format!("exec_stream send token failed: {e}"))?;
+            let wr = sock
+                .write_all(&line)
+                .map_err(|e| format!("exec_stream send token failed: {e}"));
+            for b in &mut line {
+                unsafe {
+                    std::ptr::write_volatile(b, 0);
+                }
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            wr?;
             let mut ack = [0u8; 3];
             sock.read_exact(&mut ack)
                 .map_err(|e| format!("exec_stream read auth ack failed: {e}"))?;
