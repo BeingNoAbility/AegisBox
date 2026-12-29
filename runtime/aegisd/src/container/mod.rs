@@ -447,6 +447,16 @@ impl ContainerRuntime {
             let Ok(_lc_guard) = lc_mu.try_lock() else {
                 continue;
             };
+            let still_running = self
+                .instances
+                .lock()
+                .unwrap()
+                .get(&id)
+                .map(|i| i.state == InstanceState::Running)
+                .unwrap_or(false);
+            if !still_running {
+                continue;
+            }
             if let Ok(r) = self.trim_instance_locked(id, minlen) {
                 total_reclaimed = total_reclaimed.saturating_add(r.reclaimed_bytes);
             }
@@ -722,15 +732,13 @@ impl ContainerRuntime {
     }
 
     /// Caller MUST hold `self.lifecycle_mutex(id)` so `ov_upper_fd` and `leader_pid` cannot be torn down mid-trim.
+    /// Supports both `Running` and `Frozen` instances (enabling self-rescue reclaim after Tier-2 storage-guard freeze).
     fn trim_instance_locked(&self, id: u32, minlen: u64) -> Result<StorageOpResult, String> {
         let (leader_pid, ov_upper_fd, writable_img_path) = {
             let guard = self.instances.lock().unwrap();
             let inst = guard
                 .get(&id)
                 .ok_or_else(|| format!("instance {id} not running"))?;
-            if inst.state != InstanceState::Running {
-                return Err(format!("instance {id} is not in Running state"));
-            }
             let path = inst
                 .overlay_delta_path
                 .clone()
