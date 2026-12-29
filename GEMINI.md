@@ -65,8 +65,9 @@
    - **Hard-Rejected OCI Anti-Patterns (Never Implement)**: `dockerd`/`containerd`/`docker.sock`, `pasta`/`passt` (requires `USER_NS` & bypasses Android `VpnService` `uidrange`), cross-container shared read-only ext4 OverlayFS for OCI layers (no `MOUNT_ATTR_IDMAP` without `CONFIG_USER_NS=y`, would break disjoint 100-ID OCI UID blocks), host `veth`/`iptables` NAT, `/sdcard` bind-mounts, in-container `docker build`/BuildKit, unauthenticated loopback `SOCKS5 UDP ASSOCIATE`, and plaintext secrets/credentials.
    - **Explicitly Out of Scope for v1.0 (v2.0+ reserved interfaces only)**: custom Wayland compositor, `AvfBackend`, `AMediaCodec`↔VA-API bridge (6-fold structural mismatch: parsed slice VA-API vs bitstream `AMediaCodec`, missing `/dev/dri/renderD128`, `DRM_PRIME_2` DMA-BUF requirement, glibc/musl `libva` ABI skew, SELinux `tclass=fd` & `media.codec` attack surface, UBWC detile bandwidth cliff — v2.0+ frame-level proxy only, never slice-level `libva`), vendor proprietary NPU/Hexagon SDKs, `Box64`/`FEX`.
 
-## 4. Verification & Toolchain Discipline
+## 4. Verification, Release Notes & Toolchain Discipline
 
 - Verify all empirical kernel/Android/GPU claims against live docs or live AVD execution — never guess from memory.
+- **GitHub Release Notes convention**: Every GitHub Release MUST open with a concise, plain-language, one-sentence user-facing summary of what practical problem(s) the release solves (EN + 简体中文, zero internal/technical jargon), followed by direct commit / compare links for technical details.
 - For visual verification of emulator UI or desktop rendering, prefer short `adb shell screenrecord` MP4 videos inspected with `read_file` (video mode) or `android layout` + `android screen capture`, rather than guessing from text logs alone.
 - Host environment paths: `ANDROID_HOME=C:\Workspace\android-sdk`, `ANDROID_NDK_HOME=C:\Workspace\android-sdk\ndk\28.2.13676358`, `android` CLI at `C:\Users\Agent\AppData\AndroidCLI\android.exe`, Rust toolchain at `C:\Users\Agent\.cargo\bin`, JDK 21 in `JAVA_HOME`.
