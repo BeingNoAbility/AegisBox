@@ -745,6 +745,8 @@ fn probe_report_and_instance_summary_full_roundtrip() {
         safe_max_disk_gb: 103,
         has_resize2fs: true,
         host_low_storage: false,
+        daemon_protocol_rev: DAEMON_PROTOCOL_REV,
+        daemon_exe_deleted: false,
         cgroup: CgroupProbe {
             v2_root: "/sys/fs/cgroup".into(),
             v2_has_kill: true,
@@ -763,6 +765,8 @@ fn probe_report_and_instance_summary_full_roundtrip() {
     assert_eq!(pr_dec.page_size, 16384);
     assert_eq!(pr_dec.security_tier, SecurityTier::L3LandlockV6);
     assert!(pr_dec.has_netns_tun);
+    assert_eq!(pr_dec.daemon_protocol_rev, DAEMON_PROTOCOL_REV);
+    assert!(!pr_dec.daemon_exe_deleted);
 
     let summary = InstanceSummary {
         id: 100,

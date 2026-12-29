@@ -427,6 +427,8 @@
     <string name="msg_daemon_recovered">Connected to background service (session restored)</string>
     <string name="msg_daemon_connecting">Starting local bridges and connecting to background service…</string>
     <string name="msg_daemon_connected">Connected to background service</string>
+    <string name="msg_daemon_upgrading">Updating background service to the new version…</string>
+    <string name="msg_daemon_upgrade_pending">Background service update ready — stop running hosts to apply.</string>
     <string name="msg_daemon_waiting_root">Waiting for root authorization (%1$s)</string>
     <string name="msg_daemon_connect_failed">Connection failed: %1$s</string>
     <string name="msg_connect_first">Connect to background service first.</string>

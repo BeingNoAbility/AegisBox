@@ -385,7 +385,12 @@ impl ContainerRuntime {
             .any(|i| i.state == InstanceState::Running)
     }
 
-    /// Return a `ProbeReport` with live host `/data` free space, reserve, safe cap, and low-storage state.
+    pub fn has_active_workloads(&self) -> bool {
+        !self.instances.lock().unwrap().is_empty() || !self.pods.lock().unwrap().is_empty()
+    }
+
+    /// Return a `ProbeReport` with live host `/data` free space, reserve, safe cap, low-storage state,
+    /// and live `/proc/self/exe` deleted status for seamless APK upgrade handoff.
     pub fn fresh_probe_report(&self) -> ProbeReport {
         let mut p = self.probe.clone();
         let (total, avail) = statvfs_data();
@@ -397,6 +402,8 @@ impl ContainerRuntime {
         p.data_reserve_bytes = reserve;
         p.safe_max_disk_gb = compute_safe_max_disk_gb(total, avail, DISK_LINUX_MAX_GB);
         p.host_low_storage = low;
+        p.daemon_protocol_rev = aegis_proto::DAEMON_PROTOCOL_REV;
+        p.daemon_exe_deleted = crate::watchdog::is_self_exe_deleted();
         p
     }
 

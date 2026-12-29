@@ -121,6 +121,7 @@ static void aegisResizeNotifyCallback(int fd, int __unused ready, void __unused 
     }
     if (pvfb && pvfb->state) {
         pvfb->state->drawRequested = TRUE;
+        QueueWorkProc(lorieRedraw, NULL, NULL);
         lorieWakeRenderer();
     }
 }
@@ -137,6 +138,20 @@ void ddxReady(void) {
     txt = txt.replace(
         "mmHeight = ((double) (mode->mode.width)) * 25.4 / monitorResolution;",
         "mmHeight = ((double) (mode->mode.height)) * 25.4 / monitorResolution;",
+        1,
+    )
+    txt = txt.replace(
+        "modeinfo.hTotal     = info->htotal;",
+        """modeinfo.hTotal     = info->htotal;
+    if (width > 0 && modeinfo.width != (CARD16)width) {
+        int diff = width - (int)modeinfo.width;
+        modeinfo.width = (CARD16)width;
+        modeinfo.hSyncStart += diff;
+        modeinfo.hSyncEnd += diff;
+        modeinfo.hTotal += diff;
+        snprintf(name, sizeof name, "%dx%d", width, height);
+        modeinfo.nameLength = strlen(name);
+    }""",
         1,
     )
     open(init_out, "w", encoding="utf-8").write(txt)

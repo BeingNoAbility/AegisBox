@@ -428,6 +428,10 @@ object DesktopProfiles {
                     appendLine("  [ -S \"\$BUS_SOCK\" ] && break")
                     appendLine("  sleep 0.1")
                     appendLine("done")
+                    appendLine("if command -v xfconf-query >/dev/null 2>&1; then")
+                    appendLine("  xfconf-query -c xsettings -p /Xft/DPI -s $safeDpi 2>/dev/null || xfconf-query -c xsettings -p /Xft/DPI -n -t int -s $safeDpi 2>/dev/null || true")
+                    appendLine("  xfconf-query -c xsettings -p /Gtk/CursorThemeSize -s $safeCursor 2>/dev/null || xfconf-query -c xsettings -p /Gtk/CursorThemeSize -n -t int -s $safeCursor 2>/dev/null || true")
+                    appendLine("fi")
                     appendLine("exec startxfce4")
                 }
                 ID_LXQT -> {
@@ -473,11 +477,16 @@ object DesktopProfiles {
         }
     }
 
-    /** Lightweight non-blocking `xrdb -merge` to apply DPI & cursor size on a running X11 desktop. */
+    /** Lightweight non-blocking `xrdb -merge` + Xfce4 `xfconf-query` to apply DPI & cursor size live. */
     fun applyRuntimeDpiCursorScript(dpi: Int, cursorSize: Int): String {
         val d = dpi.coerceIn(72, 240)
         val c = cursorSize.coerceIn(16, 64)
-        return "export DISPLAY=:0; command -v xrdb >/dev/null 2>&1 && printf 'Xft.dpi: $d\\nXcursor.size: $c\\n' | xrdb -merge 2>/dev/null || true"
+        return "export DISPLAY=:0; rdir=\"\${XDG_RUNTIME_DIR:-/run/user/\$(id -u)}\"; " +
+            "(command -v xrdb >/dev/null 2>&1 && printf 'Xft.dpi: $d\\nXcursor.size: $c\\n' | xrdb -merge 2>/dev/null) || true; " +
+            "if [ -S \"\$rdir/bus\" ] && command -v xfconf-query >/dev/null 2>&1; then " +
+            "export DBUS_SESSION_BUS_ADDRESS=\"unix:path=\$rdir/bus\"; " +
+            "xfconf-query -c xsettings -p /Xft/DPI -s $d 2>/dev/null || xfconf-query -c xsettings -p /Xft/DPI -n -t int -s $d 2>/dev/null || true; " +
+            "xfconf-query -c xsettings -p /Gtk/CursorThemeSize -s $c 2>/dev/null || xfconf-query -c xsettings -p /Gtk/CursorThemeSize -n -t int -s $c 2>/dev/null || true; fi"
     }
 
     private val APK_PROGRESS_RE = Regex("^\\((\\d+)/(\\d+)\\)\\s+(?:Installing|Upgrading|Purging)\\s+(.+)$")

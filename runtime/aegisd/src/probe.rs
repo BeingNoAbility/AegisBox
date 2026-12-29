@@ -1,6 +1,6 @@
 use aegis_proto::{
     compute_safe_max_disk_gb, host_data_reserve_bytes, CgroupProbe, GpuMode, ProbeReport,
-    SecurityTier, DISK_LINUX_MAX_GB, HOST_DATA_LOW_WARNING_BUFFER_BYTES,
+    SecurityTier, DAEMON_PROTOCOL_REV, DISK_LINUX_MAX_GB, HOST_DATA_LOW_WARNING_BUFFER_BYTES,
 };
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -369,6 +369,8 @@ pub fn probe_system() -> ProbeReport {
         safe_max_disk_gb,
         has_resize2fs,
         host_low_storage,
+        daemon_protocol_rev: DAEMON_PROTOCOL_REV,
+        daemon_exe_deleted: crate::watchdog::is_self_exe_deleted(),
         cgroup,
     }
 }

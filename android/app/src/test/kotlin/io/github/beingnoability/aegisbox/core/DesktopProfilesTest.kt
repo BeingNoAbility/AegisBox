@@ -83,8 +83,12 @@ class DesktopProfilesTest {
                 assertTrue("XMLEOF must sit at column 0 for xfce", lines.any { it == "XMLEOF" })
                 assertTrue("xfwm4 compositing must default false", script.contains("use_compositing\" type=\"bool\" value=\"false\""))
                 assertTrue("Path-based dbus-daemon missing for xfce", script.contains("dbus-daemon --session --address=\"unix:path="))
+                assertTrue("xfconf-query Xft/DPI sync missing for xfce startup", script.contains("xfconf-query -c xsettings -p /Xft/DPI"))
                 assertTrue("startxfce4 missing", script.contains("exec startxfce4"))
             }
+            val liveDpiScript = DesktopProfiles.applyRuntimeDpiCursorScript(120, 32)
+            assertTrue("Runtime DPI script must merge xrdb", liveDpiScript.contains("xrdb -merge") && liveDpiScript.contains("Xft.dpi: 120"))
+            assertTrue("Runtime DPI script must sync Xfce4 xfconf-query over path bus", liveDpiScript.contains("/run/user/\$(id -u)") && liveDpiScript.contains("xfconf-query -c xsettings -p /Xft/DPI -s 120"))
             if (spec.id == DesktopProfiles.ID_LXQT) {
                 assertTrue("LXQt window_manager=openbox missing", script.contains("window_manager=openbox"))
                 assertTrue("LXQt icon theme lxqt.conf missing", script.contains("lxqt.conf") && script.contains("icon_theme="))

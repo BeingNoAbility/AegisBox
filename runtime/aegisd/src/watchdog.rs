@@ -141,21 +141,26 @@ fn is_app_dir_gone(path: &str) -> bool {
     st.st_nlink == 0
 }
 
-fn is_self_exe_deleted() -> bool {
+pub(crate) fn is_self_exe_deleted() -> bool {
     fs::read_link("/proc/self/exe")
         .map(|p| p.to_string_lossy().ends_with(" (deleted)"))
         .unwrap_or(false)
 }
 
-/// Dual-AND Uninstall Self-Destruct Watchdog.
-/// Never triggers solely on control socket disconnect (so APK upgrade keeps containers running!).
-pub fn spawn_uninstall_watchdog<F>(
+/// Dual-AND Uninstall Self-Destruct Watchdog + Idle In-Place Upgrade Handoff.
+/// Never triggers solely on control socket disconnect or while any workload is active,
+/// guaranteeing APK upgrade (`adb install -r`) NEVER kills running containers!
+/// Once all containers/pods stop after an in-place APK upgrade (`exe_deleted && pkg installed`),
+/// sets `stop = true` so `aegisd` exits gracefully and hands off to the new APK's binary.
+pub fn spawn_uninstall_watchdog<F, W>(
     pkg: String,
     app_data_dir: String,
     stop: Arc<AtomicBool>,
+    has_active_workloads: W,
     on_uninstall: F,
 ) where
     F: FnOnce() + Send + 'static,
+    W: Fn() -> bool + Send + 'static,
 {
     let _ = thread::Builder::new()
         .name("uninstall-watch".into())
@@ -178,6 +183,7 @@ pub fn spawn_uninstall_watchdog<F>(
             let mut last_exe_pkg_check = Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now);
+            let mut idle_upgrade_ticks: u32 = 0;
             while !stop.load(Ordering::Relaxed) {
                 let mut dir_deleted_event = false;
                 if inotify_fd >= 0 && wd >= 0 {
@@ -206,7 +212,8 @@ pub fn spawn_uninstall_watchdog<F>(
                     thread::sleep(Duration::from_millis(300));
                     let still_gone = is_app_dir_gone(&app_data_dir);
                     let still_exe_deleted = is_self_exe_deleted();
-                    if (still_gone || still_exe_deleted) && !is_package_installed(&pkg) {
+                    let pkg_installed = is_package_installed(&pkg);
+                    if (still_gone || still_exe_deleted) && !pkg_installed {
                         eprintln!(
                             "[aegisd] DUAL-AND uninstall confirmed for {pkg} (dir_gone={still_gone}, exe_deleted={still_exe_deleted}, pkg removed). Executing emergency traceless teardown!"
                         );
@@ -215,7 +222,21 @@ pub fn spawn_uninstall_watchdog<F>(
                         }
                         on_uninstall();
                         return;
+                    } else if still_exe_deleted && !still_gone && pkg_installed {
+                        if !has_active_workloads() {
+                            idle_upgrade_ticks = idle_upgrade_ticks.saturating_add(1);
+                            if idle_upgrade_ticks >= 2 {
+                                eprintln!(
+                                    "[aegisd] In-place APK upgrade detected for {pkg} with 0 active workloads; requesting graceful handoff to new binary."
+                                );
+                                stop.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        } else {
+                            idle_upgrade_ticks = 0;
+                        }
                     } else if !still_gone && inotify_fd >= 0 && dir_deleted_event {
+                        idle_upgrade_ticks = 0;
                         // Directory recreated (e.g., clear-data or reinstall): re-arm watch
                         if let Ok(cpath) = CString::new(app_data_dir.as_str()) {
                             wd = unsafe {

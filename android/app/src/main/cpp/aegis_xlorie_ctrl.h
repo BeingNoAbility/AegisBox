@@ -105,7 +105,7 @@ static void *aegis_ctrl_thread_fn(void *arg) {
         if (cfd < 0) continue;
 
         /* Enforce root-only peer (aegisd) on top of 0700 .xaux + 0600 ctrl.sock */
-        struct ucred cred;
+        struct ucred cred = {0};
         socklen_t clen = sizeof(cred);
         if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 || cred.uid != 0) {
             ALOGW("Rejected non-root ctrl.sock peer uid=%u", cred.uid);

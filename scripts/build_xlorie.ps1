@@ -125,6 +125,7 @@ static void aegisResizeNotifyCallback(int fd, int __unused ready, void __unused 
     }
     if (pvfb && pvfb->state) {
         pvfb->state->drawRequested = TRUE;
+        QueueWorkProc(lorieRedraw, NULL, NULL);
         lorieWakeRenderer();
     }
 }
@@ -135,6 +136,8 @@ static void aegisResizeNotifyCallback(int fd, int __unused ready, void __unused 
     $io = $io -replace '(SetNotifyFd\(eventFd, lorieWorkingQueueCallback, X_NOTIFY_READ, NULL\);)', "`$1`n    if (g_aegis_vsync_fd >= 0) SetNotifyFd(g_aegis_vsync_fd, aegisVsyncNotifyCallback, X_NOTIFY_READ, NULL);`n    if (g_aegis_resize_fd >= 0) SetNotifyFd(g_aegis_resize_fd, aegisResizeNotifyCallback, X_NOTIFY_READ, NULL);"
     # Fix upstream termux-x11 bug where mmHeight mistakenly used mode->mode.width instead of mode->mode.height!
     $io = $io -replace 'mmHeight = \(\(double\) \(mode->mode\.width\)\) \* 25\.4 / monitorResolution;', 'mmHeight = ((double) (mode->mode.height)) * 25.4 / monitorResolution;'
+    # Preserve exact even display width in lorieCvt() instead of libxcvt's 8-pixel CRT floor / 1360->1366 adjustment (keeps 1:1 NEON blit!)
+    $io = $io -replace '(modeinfo\.hTotal\s+=\s+info->htotal;)', "`$1`n    if (width > 0 && modeinfo.width != (CARD16)width) {`n        int diff = width - (int)modeinfo.width;`n        modeinfo.width = (CARD16)width;`n        modeinfo.hSyncStart += diff;`n        modeinfo.hSyncEnd += diff;`n        modeinfo.hTotal += diff;`n        snprintf(name, sizeof name, `"%dx%d`", width, height);`n        modeinfo.nameLength = strlen(name);`n    }"
     Set-Content -Path $initOutC -Value $io -NoNewline
     Write-Host ">>> Patched lorie/xserver/InitOutput.c (initial_mode + dpi + vsync_fd + resize_fd + mmHeight fix + on_ready)" -ForegroundColor Cyan
 }

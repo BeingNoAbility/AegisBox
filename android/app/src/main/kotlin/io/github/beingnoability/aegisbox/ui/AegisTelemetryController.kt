@@ -9,6 +9,7 @@ import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.DiskUsageInfo
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
+import io.github.beingnoability.aegisbox.core.LivePodStatus
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciVolumeConfig
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
@@ -21,9 +22,61 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal const val REQUIRED_DAEMON_PROTOCOL_REV: Int = 2
+
+internal fun isStaleDaemonProbe(probe: JSONObject): Boolean =
+    probe.optInt("daemon_protocol_rev", 1) < REQUIRED_DAEMON_PROTOCOL_REV ||
+        probe.optBoolean("daemon_exe_deleted", false)
+
+internal enum class DaemonUpgradeDecision {
+    CURRENT,
+    UPGRADE_NOW,
+    SHOW_PENDING_BANNER,
+    NO_OP,
+}
+
 /**
- * Owns dual-track storage accounting, live daemon telemetry polling, and foreground service
- * notification synchronization for [AegisViewModel].
+ * Pure, 1-shot guarded state machine deciding when a stale pre-upgrade `aegisd` can safely hand
+ * off to the new APK's binary (ONLY when 0 containers/pods are active) vs. showing a calm pending
+ * notice while keeping running containers completely untouched.
+ */
+internal class DaemonUpgradeCoordinator {
+    private val upgradeTriggered = AtomicBoolean(false)
+    private val pendingNotified = AtomicBoolean(false)
+
+    fun resetTriggerForManualRetry() {
+        upgradeTriggered.set(false)
+    }
+
+    fun evaluate(
+        probe: JSONObject,
+        live: Map<Int, LiveInstanceStatus>,
+        livePods: Map<String, LivePodStatus>,
+    ): DaemonUpgradeDecision {
+        if (!isStaleDaemonProbe(probe)) {
+            upgradeTriggered.set(false)
+            pendingNotified.set(false)
+            return DaemonUpgradeDecision.CURRENT
+        }
+        val hasActiveWorkloads = live.values.any { it.state != "Stopped" } || livePods.isNotEmpty()
+        if (!hasActiveWorkloads) {
+            return if (upgradeTriggered.compareAndSet(false, true)) {
+                DaemonUpgradeDecision.UPGRADE_NOW
+            } else {
+                DaemonUpgradeDecision.NO_OP
+            }
+        }
+        return if (pendingNotified.compareAndSet(false, true)) {
+            DaemonUpgradeDecision.SHOW_PENDING_BANNER
+        } else {
+            DaemonUpgradeDecision.NO_OP
+        }
+    }
+}
+
+/**
+ * Owns dual-track storage accounting, live daemon telemetry polling, seamless stale-daemon
+ * upgrade handoff, and foreground service notification synchronization for [AegisViewModel].
  */
 internal class AegisTelemetryController(
     private val app: Application,
@@ -34,14 +87,36 @@ internal class AegisTelemetryController(
     private val effectiveProxyUrlProvider: () -> String?,
     private val ociEgressProxyUrlProvider: () -> String?,
     private val netRelayProvider: () -> Pair<String, String>?,
+    private val onUpgradeStaleDaemon: () -> Unit = {},
 ) {
     private val liveTelemetryInFlight = AtomicBoolean(false)
+    private val upgradeCoordinator = DaemonUpgradeCoordinator()
 
     @Volatile
     private var lastNotifStateKey: String = ""
 
     fun resetNotificationCache() {
         lastNotifStateKey = ""
+    }
+
+    private fun handleStaleDaemonHandoff(
+        probe: JSONObject,
+        live: Map<Int, LiveInstanceStatus>,
+        livePods: Map<String, LivePodStatus>,
+        userInitiated: Boolean = false,
+    ): Boolean {
+        if (userInitiated) upgradeCoordinator.resetTriggerForManualRetry()
+        return when (upgradeCoordinator.evaluate(probe, live, livePods)) {
+            DaemonUpgradeDecision.UPGRADE_NOW -> {
+                onUpgradeStaleDaemon()
+                true
+            }
+            DaemonUpgradeDecision.SHOW_PENDING_BANNER -> {
+                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_daemon_upgrade_pending), busy = false) }
+                false
+            }
+            DaemonUpgradeDecision.CURRENT, DaemonUpgradeDecision.NO_OP -> false
+        }
     }
 
     fun refreshConfigs() {
@@ -80,7 +155,10 @@ internal class AegisTelemetryController(
                 val probe = JSONObject(container.daemonGateway.probeRawJson())
                 val live = container.daemonGateway.listInstances().associateBy { it.id }
                 val livePods = runCatching { container.daemonGateway.listPods().associateBy { it.podId } }
-                    .getOrDefault(emptyMap())
+                    .getOrDefault(stateFlow.value.livePods)
+                if (handleStaleDaemonHandoff(probe, live, livePods, userInitiated)) {
+                    return@runCatching
+                }
                 val relayPair = netRelayProvider()
                 if (relayPair != null) {
                     runCatching { container.daemonGateway.updateNetRelay(relayPair.first, relayPair.second) }
@@ -149,6 +227,11 @@ internal class AegisTelemetryController(
             try {
                 val probe = JSONObject(container.daemonGateway.probeRawJson())
                 val live = container.daemonGateway.listInstances().associateBy { it.id }
+                val livePods = runCatching { container.daemonGateway.listPods().associateBy { it.podId } }
+                    .getOrDefault(stateFlow.value.livePods)
+                if (handleStaleDaemonHandoff(probe, live, livePods)) {
+                    return@launch
+                }
                 val cur = stateFlow.value
                 val (instDisk, volAlloc) = computeDualTrackStorageMaps(
                     cur.configs,

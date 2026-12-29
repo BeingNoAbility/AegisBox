@@ -49,20 +49,23 @@ fn enter_global_mount_namespace() {
     }
 }
 
-/// Clean up any stale orphaned `libaegisd.so` from a PREVIOUS uninstalled installation
-/// (strictly different `--app-uid`, deleted `/proc/<pid>/exe`, and zero running containers).
-/// Never touches a live daemon from an `adb install -r` APK upgrade (which keeps the same `app_uid`).
-fn reap_stale_uninstalled_daemons(my_app_uid: u32) {
+/// Clean up any idle stale `libaegisd.so` whose executable was unlinked (`/proc/<pid>/exe` ends
+/// with `" (deleted)"`) from EITHER an in-place APK upgrade of THIS app (`old_uid == my_app_uid`)
+/// OR a previously uninstalled installation (`!is_package_installed(old_pkg)`).
+/// Strictly aborts if ANY non-supervisor workload slice (`inst_*`, `helpers_*`, `pod_*`) holds
+/// live processes so an APK upgrade NEVER kills running containers or pods!
+fn reap_stale_deleted_daemons(my_app_uid: u32) {
     let aegis_root = Path::new("/sys/fs/cgroup/aegis");
-    // Abort cleanup if any container slice still holds live processes
+    // Abort cleanup if any container, helper, or pod slice still holds live processes
     if let Ok(entries) = fs::read_dir(aegis_root) {
         for ent in entries.flatten() {
             let name = ent.file_name().to_string_lossy().to_string();
-            if name.starts_with("inst_") {
-                if let Ok(procs) = fs::read_to_string(ent.path().join("cgroup.procs")) {
-                    if procs.lines().any(|l| !l.trim().is_empty()) {
-                        return;
-                    }
+            if name == "supervisor" {
+                continue;
+            }
+            if let Ok(procs) = fs::read_to_string(ent.path().join("cgroup.procs")) {
+                if procs.lines().any(|l| !l.trim().is_empty()) {
+                    return;
                 }
             }
         }
@@ -93,16 +96,22 @@ fn reap_stale_uninstalled_daemons(my_app_uid: u32) {
             continue;
         }
         let mut old_uid: Option<u32> = None;
+        let mut old_pkg: Option<String> = None;
         for w in argv.windows(2) {
             if w[0] == "--app-uid" {
                 old_uid = w[1].parse().ok();
-                break;
+            } else if w[0] == "--pkg" {
+                old_pkg = Some(w[1].clone());
             }
         }
-        if let Some(u) = old_uid {
-            if u != my_app_uid {
-                targets.push(pid);
-            }
+        let is_same_app_upgrade = old_uid == Some(my_app_uid);
+        let is_uninstalled_other = old_uid.map(|u| u != my_app_uid).unwrap_or(false)
+            && old_pkg
+                .as_deref()
+                .map(|p| !watchdog::is_package_installed(p))
+                .unwrap_or(false);
+        if is_same_app_upgrade || is_uninstalled_other {
+            targets.push(pid);
         }
     }
     for &pid in &targets {
@@ -237,7 +246,7 @@ fn main() {
     // 0. Exit Zygote's IsolateAppData Mount NS so uninstall watchdog sees true global ENOENT
     //    and aegisd never pins a zombie bind-mount on /data/user/0/<pkg> on KernelSU!
     enter_global_mount_namespace();
-    reap_stale_uninstalled_daemons(app_uid);
+    reap_stale_deleted_daemons(app_uid);
 
     // 0b. Hardened singleton daemon lock strictly inside App's persistent vault dir
     //     (`/data/user/0/<pkg>/files/vault/.aegisd.lock` — immune to Android "Clear Cache" yet
@@ -389,16 +398,23 @@ fn main() {
         });
     }
 
-    // 5. Start Dual-AND Uninstall Self-Destruct Watchdog (safe against APK upgrade!)
+    // 5. Start Dual-AND Uninstall Self-Destruct Watchdog + Idle Upgrade Handoff (safe against APK upgrade!)
     {
         let rt_u = Arc::clone(&runtime);
+        let rt_w = Arc::clone(&runtime);
         let sh_u = Arc::clone(&shutdown);
-        watchdog::spawn_uninstall_watchdog(pkg_name, app_data_dir, Arc::clone(&shutdown), move || {
-            rt_u.stop_all(500);
-            rt_u.cgroups.cleanup_all_root_slices();
-            sh_u.store(true, Ordering::SeqCst);
-            std::process::exit(0);
-        });
+        watchdog::spawn_uninstall_watchdog(
+            pkg_name,
+            app_data_dir,
+            Arc::clone(&shutdown),
+            move || rt_w.has_active_workloads(),
+            move || {
+                rt_u.stop_all(500);
+                rt_u.cgroups.cleanup_all_root_slices();
+                sh_u.store(true, Ordering::SeqCst);
+                std::process::exit(0);
+            },
+        );
     }
 
     // 5b. Start zero-idle-wakeup host /data storage reserve guard (5s poll ONLY while running > 0)

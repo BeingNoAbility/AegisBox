@@ -33,6 +33,7 @@ import io.github.beingnoability.aegisbox.ui.workspace.DesktopInputMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopViewportState
 import io.github.beingnoability.aegisbox.ui.workspace.ExtraKeyLayoutConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -40,6 +41,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Thin AndroidViewModel facade wiring [AegisAppContainer] and domain controllers
@@ -109,6 +111,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         effectiveProxyUrlProvider = { effectiveProxyUrl() },
         ociEgressProxyUrlProvider = { ensureOciEgressProxyUrl() },
         netRelayProvider = { ensureNetRelayPair() },
+        onUpgradeStaleDaemon = { upgradeStaleDaemon() },
     )
 
     private val ociController: OciController = OciController(
@@ -151,6 +154,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var daemonStatusCallback: ((Boolean, String) -> Unit)? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val daemonUpgradeInFlight = AtomicBoolean(false)
 
     private val runtimeEventListener: (Boolean) -> Unit = { stoppedAll ->
         if (stoppedAll) {
@@ -358,6 +362,20 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             }
             daemonStatusCallback = statusCb
             container.daemonGateway.startServerAndConnect(port, statusCb)
+        }
+    }
+
+    private fun upgradeStaleDaemon() {
+        if (!daemonUpgradeInFlight.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                _state.update { it.withBusy(UiText.Res(R.string.msg_daemon_upgrading)).copy(daemonConnected = false) }
+                runCatching { container.daemonGateway.shutdownDaemon() }
+                delay(450L)
+                connectDaemon()
+            } finally {
+                daemonUpgradeInFlight.set(false)
+            }
         }
     }
 

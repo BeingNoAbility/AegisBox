@@ -18,7 +18,7 @@ class DesktopViewportAndResolutionTest {
             aspectMode = DesktopAspectMode.AUTO_FIT,
             scale = DesktopDisplayScale.NATIVE_100,
         )
-        assertEquals(DesktopRenderTarget(2480, 1116, dpi = 168, cursorSize = 48), t100)
+        assertEquals(DesktopRenderTarget(2480, 1116, dpi = 96, cursorSize = 24), t100)
 
         val t125 = DesktopResolutionPolicy.computeScaledResolution(
             viewWidthPx = 2480,
@@ -26,7 +26,7 @@ class DesktopViewportAndResolutionTest {
             aspectMode = DesktopAspectMode.AUTO_FIT,
             scale = DesktopDisplayScale.COMFORT_125,
         )
-        assertEquals(DesktopRenderTarget(1984, 892, dpi = 120, cursorSize = 32), t125)
+        assertEquals(DesktopRenderTarget(1984, 892, dpi = 96, cursorSize = 24), t125)
 
         val t150 = DesktopResolutionPolicy.computeScaledResolution(
             viewWidthPx = 2480,
@@ -34,7 +34,7 @@ class DesktopViewportAndResolutionTest {
             aspectMode = DesktopAspectMode.AUTO_FIT,
             scale = DesktopDisplayScale.LARGE_150,
         )
-        assertEquals(DesktopRenderTarget(1654, 744, dpi = 108, cursorSize = 24), t150)
+        assertEquals(DesktopRenderTarget(1654, 744, dpi = 96, cursorSize = 24), t150)
 
         val t200 = DesktopResolutionPolicy.computeScaledResolution(
             viewWidthPx = 2480,
@@ -43,6 +43,12 @@ class DesktopViewportAndResolutionTest {
             scale = DesktopDisplayScale.XLARGE_200,
         )
         assertEquals(DesktopRenderTarget(1240, 558, dpi = 96, cursorSize = 24), t200)
+
+        // Effective screen-space DPI (`scaleFactor * dpi`) must be strictly monotonic (96 < 120 < 144 < 192)
+        val effDpis = DesktopDisplayScale.entries.map { it.scaleFactor * it.dpi }
+        for (i in 1 until effDpis.size) {
+            assertTrue("Effective DPI must strictly increase: $effDpis", effDpis[i] > effDpis[i - 1])
+        }
 
         val nativeAspect = 2480f / 1116f
         for (target in listOf(t100, t125, t150, t200)) {

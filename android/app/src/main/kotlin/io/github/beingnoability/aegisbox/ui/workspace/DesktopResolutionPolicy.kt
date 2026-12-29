@@ -57,8 +57,10 @@ enum class DesktopAspectMode(
 /**
  * Orthogonal display scale applied in [DesktopAspectMode.AUTO_FIT] on phones/tablets.
  *
- * Dividing physical viewport dimensions by [scaleFactor] preserves exact aspect ratio (0 black bars)
- * while making every X11 app uniformly legible and reducing 3x AHardwareBuffer VRAM consumption.
+ * Dividing physical viewport dimensions by [scaleFactor] at a uniform 96 DPI / 24 px cursor baseline
+ * preserves exact aspect ratio (0 black bars) and scales every widget, font, icon, titlebar, and
+ * cursor strictly monotonically (`1.00x / 1.25x / 1.50x / 2.00x` -> effective `96 / 120 / 144 / 192`
+ * screen-space DPI) with zero font-vs-panel mismatch and lower 3x AHardwareBuffer VRAM usage.
  */
 enum class DesktopDisplayScale(
     val id: String,
@@ -66,9 +68,9 @@ enum class DesktopDisplayScale(
     val dpi: Int,
     val cursorSize: Int,
 ) {
-    NATIVE_100("100", 1.00f, 168, 48),
-    COMFORT_125("125", 1.25f, 120, 32),
-    LARGE_150("150", 1.50f, 108, 24),
+    NATIVE_100("100", 1.00f, 96, 24),
+    COMFORT_125("125", 1.25f, 96, 24),
+    LARGE_150("150", 1.50f, 96, 24),
     XLARGE_200("200", 2.00f, 96, 24),
     ;
 

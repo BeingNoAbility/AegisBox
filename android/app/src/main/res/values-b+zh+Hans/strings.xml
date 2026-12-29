@@ -427,6 +427,8 @@
     <string name="msg_daemon_recovered">已连接后台服务（已恢复运行会话）</string>
     <string name="msg_daemon_connecting">正在启动本地桥接并连接后台服务…</string>
     <string name="msg_daemon_connected">后台服务已连接</string>
+    <string name="msg_daemon_upgrading">正在切换至新版后台服务…</string>
+    <string name="msg_daemon_upgrade_pending">后台服务已更新，停止运行中的主机后将自动切换至新版。</string>
     <string name="msg_daemon_waiting_root">等待 Root 授权（%1$s）</string>
     <string name="msg_daemon_connect_failed">连接失败：%1$s</string>
     <string name="msg_connect_first">请先连接后台服务。</string>
