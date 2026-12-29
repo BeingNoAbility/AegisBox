@@ -396,9 +396,15 @@ Java_io_github_beingnoability_aegisbox_core_NativeAudioBridge_nativeStartServer(
     atomic_init(&b->rb_write, 0);
 
     const char *path = (*env)->GetStringUTFChars(env, jsockPath, NULL);
+    if (!path) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        free(b);
+        return 0;
+    }
     const char *tok = (*env)->GetStringUTFChars(env, jtoken, NULL);
-    if (!path || !tok || strlen(tok) != AEGIS_AUDIO_TOKEN_LEN || strlen(path) >= sizeof(b->sock_path)) {
-        if (path) (*env)->ReleaseStringUTFChars(env, jsockPath, path);
+    if (!tok || strlen(tok) != AEGIS_AUDIO_TOKEN_LEN || strlen(path) >= sizeof(b->sock_path)) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->ReleaseStringUTFChars(env, jsockPath, path);
         if (tok) (*env)->ReleaseStringUTFChars(env, jtoken, tok);
         free(b);
         return 0;

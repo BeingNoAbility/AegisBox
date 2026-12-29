@@ -2,10 +2,15 @@ package io.github.beingnoability.aegisbox.core
 
 import android.view.KeyEvent
 import android.view.Surface
+import androidx.annotation.Keep
 
+@Keep
 interface DisplaySessionCallback {
+    @Keep
     fun onGpuStatus(trackId: Int, hasDmabuf: Boolean, gpuName: String)
+    @Keep
     fun onFrameStats(fps: Int, totalFrames: Int)
+    @Keep
     fun onError(message: String)
 }
 

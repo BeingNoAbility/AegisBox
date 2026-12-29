@@ -1,15 +1,22 @@
 # AegisBox R8 / ProGuard Rules
 
-# 1. Preserve JNI native bridge classes and all native method signatures
+# 1. Preserve JNI native bridge classes, native method signatures, and JNI-invoked callbacks
 -keep class io.github.beingnoability.aegisbox.core.NativeUnixSocket { *; }
 -keep class io.github.beingnoability.aegisbox.core.NativeDisplayBridge { *; }
 -keep class io.github.beingnoability.aegisbox.core.NativeAudioBridge { *; }
+-keep interface io.github.beingnoability.aegisbox.core.DisplaySessionCallback { *; }
+-keep class * implements io.github.beingnoability.aegisbox.core.DisplaySessionCallback {
+    public void onGpuStatus(int, boolean, java.lang.String);
+    public void onFrameStats(int, int);
+    public void onError(java.lang.String);
+}
 -keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
 }
 
-# 2. Preserve ConnectBot termlib JNI classes
+# 2. Preserve ConnectBot termlib JNI classes & callbacks
 -keep class org.connectbot.terminal.** { *; }
+-keep class * implements org.connectbot.terminal.TerminalCallbacks { *; }
 
 # 3. Preserve Android manifest components
 -keep class io.github.beingnoability.aegisbox.MainActivity { *; }

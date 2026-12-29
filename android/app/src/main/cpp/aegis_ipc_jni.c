@@ -149,6 +149,7 @@ Java_io_github_beingnoability_aegisbox_core_NativeUnixSocket_nativeRead(
     }
     if (n > 0) {
         (*env)->SetByteArrayRegion(env, jbuf, off, (jsize)n, tmp);
+        if ((*env)->ExceptionCheck(env)) return -1;
     }
     return (jint)n;
 }

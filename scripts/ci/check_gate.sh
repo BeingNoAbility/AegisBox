@@ -43,6 +43,61 @@ for mpath in manifests:
     if app_el is None or app_el.attrib.get(f"{android_ns}allowBackup") != "false":
         failures.append(f'Red Line #3 violation: {mpath} missing android:allowBackup="false"')
 
+# 1b. R8 / ProGuard JNI Callback Preservation Gate (prevents v1.0.0 DisplaySessionCallback stripping regression)
+proguard_path = os.path.join(root, "android", "app", "proguard-rules.pro")
+if not os.path.isfile(proguard_path):
+    failures.append("Missing android/app/proguard-rules.pro")
+else:
+    pg_txt = open(proguard_path, "r", encoding="utf-8").read()
+    for required_rule in (
+        "-keep interface io.github.beingnoability.aegisbox.core.DisplaySessionCallback",
+        "-keep class * implements io.github.beingnoability.aegisbox.core.DisplaySessionCallback",
+    ):
+        if required_rule not in pg_txt:
+            failures.append(f"R8 gate: proguard-rules.pro missing required JNI callback rule: {required_rule}")
+
+mapping_root = os.path.join(root, "android", "app", "build", "outputs", "mapping")
+if with_merged and os.path.isdir(mapping_root):
+    for variant in sorted(os.listdir(mapping_root)):
+        vdir = os.path.join(mapping_root, variant)
+        usage_p = os.path.join(vdir, "usage.txt")
+        map_p = os.path.join(vdir, "mapping.txt")
+        if os.path.isfile(usage_p):
+            in_cb = False
+            with open(usage_p, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line.startswith(" "):
+                        in_cb = (
+                            "DisplaySessionCallback" in line
+                            or "DesktopSessionController$attachDesktopSurfaceLocked$cb" in line
+                        )
+                    elif in_cb and re.search(r"\b(onGpuStatus|onFrameStats|onError)\(", line):
+                        failures.append(f"R8 gate ({variant}): JNI callback method stripped in usage.txt: {line.strip()}")
+        if os.path.isfile(map_p):
+            cb_methods_seen = set()
+            impl_methods_seen = set()
+            cur_cls = ""
+            with open(map_p, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line.startswith(" ") and " -> " in line:
+                        cur_cls = line.split(" -> ", 1)[0].strip()
+                    elif line.startswith("    "):
+                        m = re.search(r"\b(onGpuStatus|onFrameStats|onError)\([^)]*\)(?::[0-9:]+)?\s*->\s*(\S+)", line)
+                        if m and (
+                            cur_cls == "io.github.beingnoability.aegisbox.core.DisplaySessionCallback"
+                            or cur_cls.startswith("io.github.beingnoability.aegisbox.ui.DesktopSessionController$")
+                        ):
+                            orig_m, mapped_m = m.group(1), m.group(2)
+                            if mapped_m != orig_m:
+                                failures.append(f"R8 gate ({variant}): {cur_cls}.{orig_m} was renamed to {mapped_m}")
+                            if cur_cls == "io.github.beingnoability.aegisbox.core.DisplaySessionCallback":
+                                cb_methods_seen.add(orig_m)
+                            else:
+                                impl_methods_seen.add(orig_m)
+            for req in ("onGpuStatus", "onFrameStats", "onError"):
+                if req not in impl_methods_seen:
+                    failures.append(f"R8 gate ({variant}): DisplaySessionCallback implementor missing preserved method {req} in mapping.txt")
+
 # 2. Static Red-Line, Dead Self-Compat & Design-System Checks
 def walk_sources(base_dirs, exts, exclude_parts=()):
     out = []

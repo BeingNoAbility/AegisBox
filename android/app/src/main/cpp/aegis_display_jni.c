@@ -184,9 +184,36 @@ static uint64_t now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
+static jstring new_safe_ascii_jstring(JNIEnv *env, const char *raw) {
+    char safe[128];
+    const char *src = raw ? raw : "";
+    size_t i = 0;
+    for (; i < sizeof(safe) - 1 && src[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)src[i];
+        safe[i] = (c >= 0x20 && c <= 0x7E) ? (char)c : '?';
+    }
+    safe[i] = '\0';
+    jstring js = (*env)->NewStringUTF(env, safe);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    return js;
+}
+
+static jmethodID lookup_cb_method(JNIEnv *env, jclass cls, const char *name, const char *sig) {
+    jmethodID mid = (*env)->GetMethodID(env, cls, name, sig);
+    if ((*env)->ExceptionCheck(env)) {
+        DLOGE("DisplaySessionCallback lookup failed for %s%s", name, sig);
+        (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    return mid;
+}
+
 static void notify_error(JNIEnv *env, AegisDisplaySession *s, const char *msg) {
     if (!env || !s->callback_ref || !s->on_error_mid) return;
-    jstring jmsg = (*env)->NewStringUTF(env, msg ? msg : "unknown error");
+    jstring jmsg = new_safe_ascii_jstring(env, msg ? msg : "unknown error");
     if (jmsg) {
         (*env)->CallVoidMethod(env, s->callback_ref, s->on_error_mid, jmsg);
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
@@ -296,7 +323,7 @@ static void *display_worker_thread(void *arg) {
             st.gpu_name[sizeof(st.gpu_name) - 1] = '\0';
             DLOGI("Presenter GPU ready: track=%u dmabuf=%u gpu=%s", st.track_id, st.has_dmabuf_ext, st.gpu_name);
             if (env && s->callback_ref && s->on_gpu_status_mid) {
-                jstring jgpu = (*env)->NewStringUTF(env, st.gpu_name);
+                jstring jgpu = new_safe_ascii_jstring(env, st.gpu_name);
                 if (jgpu) {
                     (*env)->CallVoidMethod(env, s->callback_ref, s->on_gpu_status_mid,
                                            (jint)st.track_id, (jboolean)(st.has_dmabuf_ext != 0), jgpu);
@@ -419,9 +446,16 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeCreateSess
     (*env)->GetJavaVM(env, &s->jvm);
 
     const char *sock_c = (*env)->GetStringUTFChars(env, jsockPath, NULL);
+    if (!sock_c) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        pthread_mutex_destroy(&s->write_mtx);
+        free(s);
+        return 0;
+    }
     const char *tok_c = (*env)->GetStringUTFChars(env, jtoken, NULL);
-    if (!sock_c || !tok_c || strlen(tok_c) != AEGIS_DISPLAY_TOKEN_LEN || strlen(sock_c) >= sizeof(s->sock_path)) {
-        if (sock_c) (*env)->ReleaseStringUTFChars(env, jsockPath, sock_c);
+    if (!tok_c || strlen(tok_c) != AEGIS_DISPLAY_TOKEN_LEN || strlen(sock_c) >= sizeof(s->sock_path)) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->ReleaseStringUTFChars(env, jsockPath, sock_c);
         if (tok_c) (*env)->ReleaseStringUTFChars(env, jtoken, tok_c);
         pthread_mutex_destroy(&s->write_mtx);
         free(s);
@@ -434,12 +468,22 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeCreateSess
 
     if (jcallback) {
         s->callback_ref = (*env)->NewGlobalRef(env, jcallback);
-        jclass cb_cls = (*env)->GetObjectClass(env, jcallback);
-        if (cb_cls) {
-            s->on_gpu_status_mid = (*env)->GetMethodID(env, cb_cls, "onGpuStatus", "(IZLjava/lang/String;)V");
-            s->on_frame_stats_mid = (*env)->GetMethodID(env, cb_cls, "onFrameStats", "(II)V");
-            s->on_error_mid = (*env)->GetMethodID(env, cb_cls, "onError", "(Ljava/lang/String;)V");
-            (*env)->DeleteLocalRef(env, cb_cls);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            s->callback_ref = NULL;
+        }
+        if (s->callback_ref) {
+            jclass cb_cls = (*env)->GetObjectClass(env, jcallback);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+                cb_cls = NULL;
+            }
+            if (cb_cls) {
+                s->on_gpu_status_mid = lookup_cb_method(env, cb_cls, "onGpuStatus", "(IZLjava/lang/String;)V");
+                s->on_frame_stats_mid = lookup_cb_method(env, cb_cls, "onFrameStats", "(II)V");
+                s->on_error_mid = lookup_cb_method(env, cb_cls, "onError", "(Ljava/lang/String;)V");
+                (*env)->DeleteLocalRef(env, cb_cls);
+            }
         }
     }
 

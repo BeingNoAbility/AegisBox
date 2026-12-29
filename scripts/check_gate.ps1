@@ -130,7 +130,39 @@ try {
         $rel = $h.Path.Replace($RepoRoot + '\', '')
         $failures.Add("Design-system violation (raw Color(0x...) outside ui/theme) in ${rel}:$($h.LineNumber): $($h.Line.Trim())")
     }
-    Write-Host "  Manifest, design-system & static red-line checks completed (failures so far: $($failures.Count))."
+
+    # R8 / ProGuard JNI callback preservation gate
+    $pgPath = Join-Path $RepoRoot "android\app\proguard-rules.pro"
+    if (-not (Test-Path $pgPath)) {
+        $failures.Add("R8 gate: missing android\app\proguard-rules.pro")
+    } else {
+        $pgTxt = Get-Content $pgPath -Raw
+        foreach ($rule in @(
+            '-keep interface io.github.beingnoability.aegisbox.core.DisplaySessionCallback',
+            '-keep class * implements io.github.beingnoability.aegisbox.core.DisplaySessionCallback'
+        )) {
+            if ($pgTxt -notmatch [regex]::Escape($rule)) {
+                $failures.Add("R8 gate: proguard-rules.pro missing required rule: $rule")
+            }
+        }
+    }
+    $mapRoot = Join-Path $RepoRoot "android\app\build\outputs\mapping"
+    if (-not $SkipBuild -and (Test-Path $mapRoot)) {
+        Get-ChildItem $mapRoot -Directory | ForEach-Object {
+            $uFile = Join-Path $_.FullName "usage.txt"
+            if (Test-Path $uFile) {
+                $inCb = $false
+                foreach ($line in Get-Content $uFile) {
+                    if ($line -notmatch '^\s') {
+                        $inCb = ($line -match 'DisplaySessionCallback|DesktopSessionController\$attachDesktopSurfaceLocked\$cb')
+                    } elseif ($inCb -and $line -match '\b(onGpuStatus|onFrameStats|onError)\(') {
+                        $failures.Add("R8 gate ($($_.Name)): JNI callback stripped in usage.txt: $($line.Trim())")
+                    }
+                }
+            }
+        }
+    }
+    Write-Host "  Manifest, design-system, R8 JNI & static red-line checks completed (failures so far: $($failures.Count))."
 
     # 5. Per-File LOC Soft & Hard Limits
     Step-Header "5/5 Per-File LOC Gate (ALL categories ALWAYS ENFORCED repo-wide)"
