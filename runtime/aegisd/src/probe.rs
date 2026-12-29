@@ -1,4 +1,7 @@
-use aegis_proto::{CgroupProbe, GpuMode, ProbeReport, SecurityTier};
+use aegis_proto::{
+    compute_safe_max_disk_gb, host_data_reserve_bytes, CgroupProbe, GpuMode, ProbeReport,
+    SecurityTier, DISK_LINUX_MAX_GB, HOST_DATA_LOW_WARNING_BUFFER_BYTES,
+};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::Path;
@@ -328,6 +331,13 @@ pub fn probe_system() -> ProbeReport {
     };
 
     let (data_total_bytes, data_avail_bytes) = statvfs_data();
+    let data_reserve_bytes = host_data_reserve_bytes(data_total_bytes);
+    let safe_max_disk_gb =
+        compute_safe_max_disk_gb(data_total_bytes, data_avail_bytes, DISK_LINUX_MAX_GB);
+    let has_resize2fs = crate::storage::has_resize2fs();
+    let host_low_storage = data_total_bytes > 0
+        && data_avail_bytes
+            < data_reserve_bytes.saturating_add(HOST_DATA_LOW_WARNING_BUFFER_BYTES);
     let cgroup = probe_cgroups();
 
     ProbeReport {
@@ -355,6 +365,10 @@ pub fn probe_system() -> ProbeReport {
         recommended_gpu_mode,
         data_total_bytes,
         data_avail_bytes,
+        data_reserve_bytes,
+        safe_max_disk_gb,
+        has_resize2fs,
+        host_low_storage,
         cgroup,
     }
 }

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-use crate::storage::{check_host_data_reserve, run_e2fsck};
+use crate::storage::{check_host_data_reserve, file_allocated_and_logical_bytes, run_e2fsck};
 use crate::trust::{discover_driver_overlay, sanitize_proxy_url};
 use crate::unix_util::{reap_pid_blocking, recv_single_fd, WakePipe};
 
@@ -735,11 +735,23 @@ impl ContainerRuntime {
             oci_ctl_stop: Arc::clone(&oci_ctl_stop),
             oci_ctl_wake_wr: Mutex::new(oci_ctl_wake_wr),
             oci_ctl_inflight: Arc::clone(&oci_ctl_inflight),
+            storage_guard_frozen: false,
         };
 
         let summary_id = params.id;
         let summary_name = params.name.clone();
         let summary_power = params.power_profile;
+        let (disk_used_bytes, disk_logical_bytes) =
+            file_allocated_and_logical_bytes(&params.image_path);
+        let delta_used_bytes = if overlay_active {
+            params
+                .overlay_delta_path
+                .as_deref()
+                .map(|p| file_allocated_and_logical_bytes(p).0)
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
         {
             self.exited_oci_codes.lock().unwrap().remove(&summary_id);
@@ -747,6 +759,7 @@ impl ContainerRuntime {
             guard.insert(summary_id, inst);
         }
         rollback.disarm();
+        self.wake_storage_guard();
 
         if let Some(listener) = sudo_listener {
             let rt_clone = Arc::clone(self);
@@ -833,6 +846,10 @@ impl ContainerRuntime {
             oci_health_status: initial_health_status,
             oci_health_failing_streak: 0,
             oci_ctl_enabled: enable_oci_ctl,
+            disk_used_bytes,
+            disk_logical_bytes,
+            delta_used_bytes,
+            storage_guard_frozen: false,
         })
     }
 }

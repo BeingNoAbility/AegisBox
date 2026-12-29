@@ -23,21 +23,29 @@ mod volume_lock;
 mod tests;
 
 use aegis_proto::{
-    GpuMode, InstanceState, InstanceSummary, OciHealthStatus, OciNetworkMode, OciPortMapping,
-    OciRestartPolicy, PowerProfile, ProbeReport, StartInstanceParams, SudoPolicy,
+    compute_safe_max_disk_gb, host_data_reserve_bytes, GpuMode, InstanceState, InstanceSummary,
+    OciHealthStatus, OciNetworkMode, OciPortMapping, OciRestartPolicy, PowerProfile, ProbeReport,
+    ResizeTarget, StartInstanceParams, StorageOpResult, SudoPolicy, DISK_LINUX_MAX_GB,
+    DISK_OCI_VOLUME_MAX_GB, HOST_DATA_LOW_WARNING_BUFFER_BYTES,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
+use crate::backup::validate_confined_vault_image_path;
 use crate::cgroup::HybridCgroupManager;
+use crate::oci::validate_confined_volume_image_path;
 use crate::oci_net::{extract_proxy_port, OciNetBridge};
 use crate::oci_tun::NetRelayConfig;
-use crate::storage::{fstrim_fd, fstrim_path};
+use crate::probe::statvfs_data;
+use crate::storage::{
+    check_host_data_reserve, file_allocated_and_logical_bytes, fstrim_fd_minlen,
+    fstrim_path_minlen, offline_trim_ext4_image_minlen, resize_ext4_image_offline,
+};
 use crate::trust::{
     sanitize_proxy_url, validate_helper_bin_dir, validate_presenter_bin,
     validate_trusted_helper_exe,
@@ -204,6 +212,7 @@ pub struct RunningInstance {
     pub oci_ctl_stop: Arc<AtomicBool>,
     pub oci_ctl_wake_wr: Mutex<Option<fs::File>>,
     pub oci_ctl_inflight: Arc<AtomicUsize>,
+    pub storage_guard_frozen: bool,
 }
 
 impl Drop for RunningInstance {
@@ -314,6 +323,8 @@ pub struct ContainerRuntime {
     pub(super) pending_restarts: Mutex<HashMap<u32, Arc<AtomicBool>>>,
     pub(super) shutting_down: AtomicBool,
     pub mounted_volumes: Mutex<HashMap<PathBuf, (u32, u64, fs::File)>>,
+    pub storage_guard_wake: Arc<(Mutex<bool>, Condvar)>,
+    pub host_low_storage: Arc<AtomicBool>,
 }
 
 impl ContainerRuntime {
@@ -345,7 +356,81 @@ impl ContainerRuntime {
             pending_restarts: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             mounted_volumes: Mutex::new(HashMap::new()),
+            storage_guard_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            host_low_storage: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn wake_storage_guard(&self) {
+        let (lock, cvar) = &*self.storage_guard_wake;
+        if let Ok(mut notified) = lock.lock() {
+            *notified = true;
+            cvar.notify_all();
+        }
+    }
+
+    pub fn has_running_non_frozen_instances(&self) -> bool {
+        self.instances
+            .lock()
+            .unwrap()
+            .values()
+            .any(|i| i.state == InstanceState::Running)
+    }
+
+    /// Return a `ProbeReport` with live host `/data` free space, reserve, safe cap, and low-storage state.
+    pub fn fresh_probe_report(&self) -> ProbeReport {
+        let mut p = self.probe.clone();
+        let (total, avail) = statvfs_data();
+        let reserve = host_data_reserve_bytes(total);
+        p.data_total_bytes = total;
+        p.data_avail_bytes = avail;
+        p.data_reserve_bytes = reserve;
+        p.safe_max_disk_gb = compute_safe_max_disk_gb(total, avail, DISK_LINUX_MAX_GB);
+        p.host_low_storage = self.host_low_storage.load(Ordering::Relaxed)
+            || (total > 0 && avail < reserve.saturating_add(HOST_DATA_LOW_WARNING_BUFFER_BYTES));
+        p
+    }
+
+    /// Tier-2 storage guard: atomically `cgroup.freeze` all currently Running instances (< 1ms).
+    pub fn freeze_running_for_storage_guard(&self) -> usize {
+        let ids: Vec<u32> = {
+            let guard = self.instances.lock().unwrap();
+            guard
+                .values()
+                .filter(|i| i.state == InstanceState::Running)
+                .map(|i| i.id)
+                .collect()
+        };
+        let mut frozen = 0usize;
+        for id in ids {
+            if self.cgroups.freeze(id).is_ok() {
+                if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
+                    inst.state = InstanceState::Frozen;
+                    inst.storage_guard_frozen = true;
+                }
+                frozen += 1;
+            }
+        }
+        frozen
+    }
+
+    /// Tier-1 storage guard: trigger online `FITRIM(minlen)` on all currently Running instances.
+    pub fn auto_trim_running_instances(&self, minlen: u64) -> u64 {
+        let ids: Vec<u32> = {
+            let guard = self.instances.lock().unwrap();
+            guard
+                .values()
+                .filter(|i| i.state == InstanceState::Running)
+                .map(|i| i.id)
+                .collect()
+        };
+        let mut total_reclaimed = 0u64;
+        for id in ids {
+            if let Ok(r) = self.trim_instance_minlen(id, minlen) {
+                total_reclaimed = total_reclaimed.saturating_add(r.reclaimed_bytes);
+            }
+        }
+        total_reclaimed
     }
 
     pub(super) fn lifecycle_mutex(&self, id: u32) -> Arc<Mutex<()>> {
@@ -431,6 +516,13 @@ impl ContainerRuntime {
                 .map(|inst| {
                     let pids = self.cgroups.list_pids(inst.id);
                     let mem = self.cgroups.memory_usage_bytes(inst.id);
+                    let (disk_used_bytes, disk_logical_bytes) =
+                        file_allocated_and_logical_bytes(&inst.image_path);
+                    let delta_used_bytes = inst
+                        .overlay_delta_path
+                        .as_deref()
+                        .map(|p| file_allocated_and_logical_bytes(p).0)
+                        .unwrap_or(0);
                     InstanceSummary {
                         id: inst.id,
                         name: inst.name.clone(),
@@ -462,6 +554,10 @@ impl ContainerRuntime {
                             .oci_health_failing_streak
                             .load(Ordering::Relaxed),
                         oci_ctl_enabled: inst.oci_ctl_enabled,
+                        disk_used_bytes,
+                        disk_logical_bytes,
+                        delta_used_bytes,
+                        storage_guard_frozen: inst.storage_guard_frozen,
                     }
                 })
                 .collect()
@@ -501,6 +597,10 @@ impl ContainerRuntime {
                 oci_health_status: None,
                 oci_health_failing_streak: 0,
                 oci_ctl_enabled: false,
+                disk_used_bytes: 0,
+                disk_logical_bytes: 0,
+                delta_used_bytes: 0,
+                storage_guard_frozen: false,
             });
         }
         out
@@ -570,23 +670,56 @@ impl ContainerRuntime {
     }
 
     pub fn thaw_instance(&self, id: u32) -> Result<(), String> {
+        let was_guard_frozen = self
+            .instances
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|i| i.storage_guard_frozen)
+            .unwrap_or(false);
+        if let Err(e) = check_host_data_reserve() {
+            if was_guard_frozen {
+                return Err(format!("STORAGE_GUARD_LOW_SPACE: {e}"));
+            }
+            return Err(e);
+        }
         self.cgroups.thaw(id)?;
         if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
             inst.state = InstanceState::Running;
+            inst.storage_guard_frozen = false;
         }
+        self.wake_storage_guard();
         Ok(())
     }
 
-    pub fn trim_instance(&self, id: u32) -> Result<u64, String> {
-        let (leader_pid, ov_upper_fd) = {
+    pub fn trim_instance(&self, id: u32) -> Result<StorageOpResult, String> {
+        self.trim_instance_minlen(id, 0)
+    }
+
+    pub fn trim_instance_minlen(&self, id: u32, minlen: u64) -> Result<StorageOpResult, String> {
+        let (leader_pid, ov_upper_fd, writable_img_path) = {
             let guard = self.instances.lock().unwrap();
             let inst = guard
                 .get(&id)
                 .ok_or_else(|| format!("instance {id} not running"))?;
-            (inst.leader_pid, inst.ov_upper_fd)
+            let path = inst
+                .overlay_delta_path
+                .clone()
+                .unwrap_or_else(|| inst.image_path.clone());
+            (inst.leader_pid, inst.ov_upper_fd, path)
         };
+        let (alloc_before, _) = file_allocated_and_logical_bytes(&writable_img_path);
         if let Some(fd) = ov_upper_fd {
-            return fstrim_fd(fd);
+            fstrim_fd_minlen(fd, minlen)?;
+            unsafe {
+                libc::sync();
+            }
+            let (alloc_after, logical_after) = file_allocated_and_logical_bytes(&writable_img_path);
+            return Ok(StorageOpResult {
+                logical_bytes: logical_after,
+                allocated_bytes: alloc_after,
+                reclaimed_bytes: alloc_before.saturating_sub(alloc_after),
+            });
         }
         let mut p = [0i32; 2];
         if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -599,7 +732,11 @@ impl ContainerRuntime {
             }
             let r = (|| -> Result<u64, String> {
                 mounts::enter_ns(leader_pid, "mnt", libc::CLONE_NEWNS)?;
-                fstrim_path("/")
+                let n = fstrim_path_minlen("/", minlen)?;
+                unsafe {
+                    libc::sync();
+                }
+                Ok(n)
             })();
             let out = match r {
                 Ok(n) => format!("OK:{n}"),
@@ -622,10 +759,79 @@ impl ContainerRuntime {
             let _ = libc::waitpid(cpid, &mut st, 0);
         }
         let s = String::from_utf8_lossy(&buf[..n.max(0) as usize]);
-        if let Some(v) = s.strip_prefix("OK:") {
-            Ok(v.parse::<u64>().unwrap_or(0))
+        if s.starts_with("OK:") {
+            let (alloc_after, logical_after) = file_allocated_and_logical_bytes(&writable_img_path);
+            Ok(StorageOpResult {
+                logical_bytes: logical_after,
+                allocated_bytes: alloc_after,
+                reclaimed_bytes: alloc_before.saturating_sub(alloc_after),
+            })
         } else {
             Err(s.strip_prefix("ERR:").unwrap_or(&s).to_string())
+        }
+    }
+
+    /// Offline grow-only resize for a stopped instance rootfs (or base.img) or an unmounted OCI Named Volume.
+    pub fn resize_image_target(
+        &self,
+        target: &ResizeTarget,
+        new_size_gb: u32,
+    ) -> Result<StorageOpResult, String> {
+        match target {
+            ResizeTarget::InstanceRootfs { id, image_path } => {
+                let lc_mu = self.lifecycle_mutex(*id);
+                let _lc_guard = lc_mu.lock().unwrap();
+                let canon = validate_confined_vault_image_path(&self.app_data_dir, image_path)?;
+                let canon_str = canon.to_string_lossy().into_owned();
+                if self.is_running(*id) || self.is_image_in_use(&canon_str) {
+                    return Err("cannot resize an image while its instance is running".into());
+                }
+                resize_ext4_image_offline(&canon_str, new_size_gb, DISK_LINUX_MAX_GB)
+            }
+            ResizeTarget::OciVolume {
+                volume_name,
+                volume_image_path,
+            } => {
+                let canon =
+                    validate_confined_volume_image_path(&self.app_data_dir, volume_image_path)?;
+                let canon_str = canon.to_string_lossy().into_owned();
+                if self.is_volume_in_use(&canon_str) {
+                    return Err(format!(
+                        "VOLUME_BUSY: cannot resize volume '{volume_name}' while mounted"
+                    ));
+                }
+                resize_ext4_image_offline(&canon_str, new_size_gb, DISK_OCI_VOLUME_MAX_GB)
+            }
+        }
+    }
+
+    /// Full offline `FITRIM(minlen = 0)` for a stopped instance image or an unmounted OCI Named Volume.
+    pub fn trim_offline_target(&self, target: &ResizeTarget) -> Result<StorageOpResult, String> {
+        match target {
+            ResizeTarget::InstanceRootfs { id, image_path } => {
+                let lc_mu = self.lifecycle_mutex(*id);
+                let _lc_guard = lc_mu.lock().unwrap();
+                let canon = validate_confined_vault_image_path(&self.app_data_dir, image_path)?;
+                let canon_str = canon.to_string_lossy().into_owned();
+                if self.is_running(*id) || self.is_image_in_use(&canon_str) {
+                    return Err("instance is running; use trim_instance for online trim".into());
+                }
+                offline_trim_ext4_image_minlen(&canon_str, 0)
+            }
+            ResizeTarget::OciVolume {
+                volume_name,
+                volume_image_path,
+            } => {
+                let canon =
+                    validate_confined_volume_image_path(&self.app_data_dir, volume_image_path)?;
+                let canon_str = canon.to_string_lossy().into_owned();
+                if self.is_volume_in_use(&canon_str) {
+                    return Err(format!(
+                        "VOLUME_BUSY: cannot trim volume '{volume_name}' while mounted"
+                    ));
+                }
+                offline_trim_ext4_image_minlen(&canon_str, 0)
+            }
         }
     }
 }

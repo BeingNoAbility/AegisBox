@@ -597,4 +597,42 @@
     <string name="notif_action_freeze">暂停</string>
     <string name="notif_action_resume">恢复</string>
     <string name="notif_action_stop_all">全部停止</string>
+    <string name="notif_summary_storage_guard">因存储保护已暂停 — 请清理手机空间</string>
+
+    <!-- Elastic Sparse Disk, Expansion & Storage Guard -->
+    <string name="disk_capacity_limit_label">容量上限</string>
+    <string name="disk_phone_avail_fmt">手机可用 %1$s</string>
+    <string name="disk_match_available">按可用空间 (%1$d GB)</string>
+    <string name="disk_custom_chip">自定义</string>
+    <string name="disk_custom_range_hint">自定义容量（%1$d–%2$d GB）</string>
+    <string name="disk_sparse_reassurance">按实际文件占用手机空间，不会立即扣除全部容量。</string>
+    <string name="disk_used_phone_fmt">已占手机空间 %1$s</string>
+    <string name="disk_cap_limit_fmt">上限 %1$d GB</string>
+    <string name="disk_card_usage_fmt">已占 %1$s / %2$d GB</string>
+    <string name="disk_detail_auto_reclaim_hint">按需占用 · 停机时自动回收空闲空间</string>
+    <string name="disk_detail_delta_used_fmt">含还原点增量 %1$s</string>
+    <string name="disk_detail_stop_to_expand">停机后可无损扩容磁盘容量。</string>
+    <string name="disk_detail_checkpoint_expand_hint">请先保存或回滚还原点后再扩容磁盘。</string>
+    <string name="disk_detail_expand_base_recovery">扩展基础盘以保存还原点</string>
+    <string name="disk_detail_resize_btn">扩容磁盘</string>
+    <string name="disk_detail_resize_unavailable">当前系统缺少 resize2fs，暂不支持离线扩容。</string>
+    <string name="disk_resize_title">扩容磁盘（%1$s）</string>
+    <string name="disk_resize_no_headroom">当前上限（%1$d GB）已达手机安全可用上限（%2$d GB），清理手机空间后可继续扩容。</string>
+    <string name="disk_resize_transition">%1$d GB → %2$d GB</string>
+    <string name="disk_resize_max_hint">手机可用 %1$s · 安全上限 %2$d GB</string>
+    <string name="disk_resize_lossless_hint">无损只扩不缩，不清除现有文件，仍按实际写入占用手机空间。</string>
+    <string name="disk_resize_action">确认扩容</string>
+    <string name="disk_guard_low_banner">手机可用空间偏低，系统已自动清理闲置块。</string>
+    <string name="disk_guard_paused_badge">因存储保护已暂停</string>
+    <string name="msg_storage_guard_resume_blocked">手机可用空间低于安全预留，请先清理手机空间后再恢复。</string>
+    <string name="msg_resize_running">正在校验文件系统并将“%1$s”扩容至 %2$d GB…</string>
+    <string name="msg_resize_done">已将“%1$s”无损扩容至 %2$d GB（当前实占 %3$s）</string>
+    <string name="msg_resize_failed">磁盘扩容失败：%1$s</string>
+    <string name="msg_trim_reclaimed">已回收 %1$s 手机空间</string>
+    <string name="msg_trim_already_compact">磁盘已是紧凑状态，暂无可回收空间</string>
+    <string name="oci_vol_resize_btn">扩容</string>
+    <string name="oci_vol_trim_btn">回收</string>
+    <string name="oci_vol_usage_meta">已占 %1$s / %2$d GB</string>
+    <string name="diag_cap_storage_guard">存储预留与扩容</string>
+    <string name="diag_val_storage_guard">预留 %1$s · 扩容%2$s</string>
 </resources>

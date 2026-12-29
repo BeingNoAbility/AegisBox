@@ -51,6 +51,7 @@ interface VaultStore {
     fun updateInstancePowerProfile(id: Int, powerProfile: String)
     fun updateInstanceAutoStart(id: Int, autoStart: Boolean)
     fun updateInstanceOciCtl(id: Int, enableOciCtl: Boolean)
+    fun updateInstanceSizeGb(id: Int, newSizeGb: Int)
     fun listDriverProfiles(): List<String>
     fun driverProfileDir(profile: String): File?
     fun importDriverProfile(fileName: String, input: InputStream): String
@@ -68,6 +69,7 @@ interface VaultStore {
     fun deleteOciImage(id: String)
     fun listOciVolumes(): List<OciVolumeConfig>
     fun allocateNamedVolume(rawName: String, sizeGb: Int = 1): OciVolumeConfig
+    fun updateNamedVolumeSizeGb(name: String, newSizeGb: Int)
     fun deleteNamedVolume(name: String)
     fun listOciContainers(): List<OciContainerConfig>
     fun allocateOciContainer(

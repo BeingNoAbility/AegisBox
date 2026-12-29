@@ -401,10 +401,14 @@ fn main() {
         });
     }
 
+    // 5b. Start zero-idle-wakeup host /data storage reserve guard (5s poll ONLY while running > 0)
+    storage::spawn_storage_guard(Arc::clone(&runtime), Arc::clone(&shutdown));
+
     // 6. Reverse-connect control loop to App's ctrl.sock
     ipc::run_reverse_connect_loop(&ctrl_sock, app_uid, &auth_token, Arc::clone(&runtime), dns.clone(), Arc::clone(&shutdown));
 
     // Final clean exit
+    runtime.wake_storage_guard();
     if let Some(d) = dns {
         d.stop();
     }

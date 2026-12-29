@@ -23,6 +23,29 @@ internal data class FormatExt4Rpc(
     val op: String = "format_ext4",
     @SerialName("image_path") val imagePath: String,
     val label: String,
+    @SerialName("reserved_blocks_pct") val reservedBlocksPct: Int = 1,
+)
+
+@Serializable
+internal data class ResizeTargetWire(
+    val kind: String,
+    val id: Int? = null,
+    @SerialName("image_path") val imagePath: String? = null,
+    @SerialName("volume_name") val volumeName: String? = null,
+    @SerialName("volume_image_path") val volumeImagePath: String? = null,
+)
+
+@Serializable
+internal data class ResizeImageRpc(
+    val op: String = "resize_image",
+    val target: ResizeTargetWire,
+    @SerialName("new_size_gb") val newSizeGb: Int,
+)
+
+@Serializable
+internal data class TrimImageRpc(
+    val op: String = "trim_image",
+    val target: ResizeTargetWire,
 )
 
 @Serializable
@@ -257,8 +280,48 @@ object DaemonWireBuilder {
     fun trimInstance(id: Int): String = DaemonJson.encodeToString(InstanceIdRpc("trim_instance", id))
     fun stopPresenter(id: Int): String = DaemonJson.encodeToString(InstanceIdRpc("stop_presenter", id))
 
-    fun formatExt4(imagePath: String, label: String): String =
-        DaemonJson.encodeToString(FormatExt4Rpc(imagePath = imagePath, label = label))
+    fun formatExt4(imagePath: String, label: String, reservedBlocksPct: Int = 1): String =
+        DaemonJson.encodeToString(
+            FormatExt4Rpc(imagePath = imagePath, label = label, reservedBlocksPct = reservedBlocksPct)
+        )
+
+    fun resizeInstanceRootfs(id: Int, imagePath: String, newSizeGb: Int): String =
+        DaemonJson.encodeToString(
+            ResizeImageRpc(
+                target = ResizeTargetWire(kind = "instance_rootfs", id = id, imagePath = imagePath),
+                newSizeGb = newSizeGb,
+            )
+        )
+
+    fun resizeOciVolume(volumeName: String, volumeImagePath: String, newSizeGb: Int): String =
+        DaemonJson.encodeToString(
+            ResizeImageRpc(
+                target = ResizeTargetWire(
+                    kind = "oci_volume",
+                    volumeName = volumeName,
+                    volumeImagePath = volumeImagePath,
+                ),
+                newSizeGb = newSizeGb,
+            )
+        )
+
+    fun trimInstanceOffline(id: Int, imagePath: String): String =
+        DaemonJson.encodeToString(
+            TrimImageRpc(
+                target = ResizeTargetWire(kind = "instance_rootfs", id = id, imagePath = imagePath),
+            )
+        )
+
+    fun trimOciVolume(volumeName: String, volumeImagePath: String): String =
+        DaemonJson.encodeToString(
+            TrimImageRpc(
+                target = ResizeTargetWire(
+                    kind = "oci_volume",
+                    volumeName = volumeName,
+                    volumeImagePath = volumeImagePath,
+                ),
+            )
+        )
 
     fun extractRootfs(imagePath: String, tarPath: String, instId: Int, username: String): String =
         DaemonJson.encodeToString(ExtractRootfsRpc(imagePath = imagePath, tarPath = tarPath, instId = instId, username = username))

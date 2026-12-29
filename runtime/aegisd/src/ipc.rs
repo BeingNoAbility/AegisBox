@@ -21,7 +21,8 @@ use crate::oci::{
     apply_oci_layers_into_image, format_volume_image, validate_confined_volume_image_path,
 };
 use crate::storage::{
-    commit_overlay_delta, extract_rootfs_into_image, format_ext4_image, prepare_overlay_delta,
+    commit_overlay_delta, extract_rootfs_into_image, format_ext4_image_with_opts,
+    prepare_overlay_delta,
 };
 use crate::unix_util::{constant_time_eq, verify_peer_uid, zeroize_string};
 
@@ -72,6 +73,7 @@ fn ok_msg(message: impl Into<String>) -> ControlResponse {
         exec: None,
         backup_manifest: None,
         pods: None,
+        storage_result: None,
     }
 }
 
@@ -163,11 +165,12 @@ pub fn handle_request(
         ControlRequest::Ping => ok_msg("pong"),
         ControlRequest::Probe => ControlResponse::Ok {
             message: "ok".into(),
-            probe: Some(runtime.probe.clone()),
+            probe: Some(runtime.fresh_probe_report()),
             instances: None,
             exec: None,
             backup_manifest: None,
             pods: None,
+            storage_result: None,
         },
         ControlRequest::ListInstances => ControlResponse::Ok {
             message: "ok".into(),
@@ -176,6 +179,7 @@ pub fn handle_request(
             exec: None,
             backup_manifest: None,
             pods: None,
+            storage_result: None,
         },
         ControlRequest::UpdateDnsPort { port } => {
             if let Some(d) = dns {
@@ -186,7 +190,11 @@ pub fn handle_request(
                 .store(port, std::sync::atomic::Ordering::SeqCst);
             ok_msg(format!("dns port updated to {port}"))
         }
-        ControlRequest::FormatExt4 { image_path, label } => {
+        ControlRequest::FormatExt4 {
+            image_path,
+            label,
+            reserved_blocks_pct,
+        } => {
             let canon = match validate_confined_vault_image_path(&runtime.app_data_dir, &image_path) {
                 Ok(p) => p.to_string_lossy().into_owned(),
                 Err(e) => {
@@ -202,7 +210,7 @@ pub fn handle_request(
                     message: "cannot format an image currently mounted by a running instance".into(),
                 };
             }
-            match format_ext4_image(&canon, &label) {
+            match format_ext4_image_with_opts(&canon, &label, reserved_blocks_pct) {
                 Ok(()) => ok_msg("formatted ext4 -b 4096"),
                 Err(e) => ControlResponse::Err {
                     code: "FORMAT_ERR".into(),
@@ -210,6 +218,39 @@ pub fn handle_request(
                 },
             }
         }
+        ControlRequest::ResizeImage {
+            target,
+            new_size_gb,
+        } => match runtime.resize_image_target(&target, new_size_gb) {
+            Ok(res) => ControlResponse::Ok {
+                message: format!("resized to {new_size_gb} GiB"),
+                probe: None,
+                instances: None,
+                exec: None,
+                backup_manifest: None,
+                pods: None,
+                storage_result: Some(res),
+            },
+            Err(e) => ControlResponse::Err {
+                code: "RESIZE_ERR".into(),
+                message: e,
+            },
+        },
+        ControlRequest::TrimImage { target } => match runtime.trim_offline_target(&target) {
+            Ok(res) => ControlResponse::Ok {
+                message: format!("reclaimed {} bytes", res.reclaimed_bytes),
+                probe: None,
+                instances: None,
+                exec: None,
+                backup_manifest: None,
+                pods: None,
+                storage_result: Some(res),
+            },
+            Err(e) => ControlResponse::Err {
+                code: "TRIM_ERR".into(),
+                message: e,
+            },
+        },
         ControlRequest::ExtractRootfs {
             image_path,
             tar_path,
@@ -268,6 +309,7 @@ pub fn handle_request(
                     exec: None,
                     backup_manifest: None,
                     pods: None,
+                    storage_result: None,
                 },
                 Err(e) => ControlResponse::Err {
                     code: "START_ERR".into(),
@@ -275,7 +317,7 @@ pub fn handle_request(
                 },
             }
         }
-        ControlRequest::StopInstance { id } => match runtime.stop_instance(id, 2500) {
+        ControlRequest::StopInstance { id } => match runtime.stop_instance_with_trim(id, 2500, true) {
             Ok(()) => ok_msg("stopped"),
             Err(e) => ControlResponse::Err {
                 code: "STOP_ERR".into(),
@@ -292,12 +334,24 @@ pub fn handle_request(
         ControlRequest::ThawInstance { id } => match runtime.thaw_instance(id) {
             Ok(()) => ok_msg("thawed"),
             Err(e) => ControlResponse::Err {
-                code: "THAW_ERR".into(),
+                code: if e.starts_with("STORAGE_GUARD_LOW_SPACE") {
+                    "STORAGE_GUARD_LOW_SPACE".into()
+                } else {
+                    "THAW_ERR".into()
+                },
                 message: e,
             },
         },
         ControlRequest::TrimInstance { id } => match runtime.trim_instance(id) {
-            Ok(trimmed) => ok_msg(format!("trimmed {trimmed} bytes")),
+            Ok(res) => ControlResponse::Ok {
+                message: format!("reclaimed {} bytes", res.reclaimed_bytes),
+                probe: None,
+                instances: None,
+                exec: None,
+                backup_manifest: None,
+                pods: None,
+                storage_result: Some(res),
+            },
             Err(e) => ControlResponse::Err {
                 code: "TRIM_ERR".into(),
                 message: e,
@@ -316,6 +370,7 @@ pub fn handle_request(
                 exec: Some(exec),
                 backup_manifest: None,
                 pods: None,
+                storage_result: None,
             },
             Err(e) => ControlResponse::Err {
                 code: "EXEC_ERR".into(),
@@ -512,6 +567,7 @@ pub fn handle_request(
                     exec: None,
                     backup_manifest: Some(manifest),
                     pods: None,
+                    storage_result: None,
                 },
                 Err(e) => ControlResponse::Err {
                     code: "BACKUP_ERR".into(),
@@ -545,6 +601,7 @@ pub fn handle_request(
                     exec: None,
                     backup_manifest: Some(manifest),
                     pods: None,
+                    storage_result: None,
                 },
                 Err(e) => ControlResponse::Err {
                     code: "BACKUP_ERR".into(),
@@ -651,6 +708,7 @@ pub fn handle_request(
                     exec: None,
                     backup_manifest: None,
                     pods: Some(vec![pod]),
+                    storage_result: None,
                 },
                 Err(e) => ControlResponse::Err {
                     code: "POD_ERR".into(),
@@ -672,6 +730,7 @@ pub fn handle_request(
             exec: None,
             backup_manifest: None,
             pods: Some(runtime.list_pods()),
+            storage_result: None,
         },
         ControlRequest::UpdateNetRelay {
             sock_path,

@@ -123,7 +123,7 @@ AegisBox 在运行时动态探测内核能力，绝不依赖 `Build.VERSION.SDK_
 <details>
 <summary><strong>存储、网络与图形渲染管线</strong></summary>
 
-- **跨页大小稀疏 `ext4` 存储**：全部宿主机、OCI 与数据卷镜像统一以 `ext4 -b 4096` 格式化（天然跨 4 KB / 16 KB 内存页设备迁移），以 `LO_FLAGS_AUTOCLEAR` 与缓冲 I/O（`data=ordered,barrier=1`，稀疏 `fscrypt` 镜像严禁 `O_DIRECT`）挂载，配套 `e2fsck -p`、`fstrim` 打洞回收及 `max(8 GB, 10%)` 宿主 `/data` 安全预留空间。
+- **弹性稀疏 `ext4` 存储与防爆盘哨兵**：全部宿主机（2–256 GB）、OCI 根文件系统（1–64 GB）与数据卷（1–128 GB）镜像统一以 `ext4 -b 4096 -i 32768` 格式化（天然跨 4 KB / 16 KB 内存页设备迁移，Linux 宿主 `-m 1` / OCI `-m 0`，`noinit_itable` 零元数据预占），以 `LO_FLAGS_AUTOCLEAR` 与缓冲 I/O（`data=ordered,barrier=1`，稀疏 `fscrypt` 镜像严禁 `O_DIRECT`）挂载。支持离线无损只增扩容（`e2fsck -p` + 同 inode `ftruncate64` + `resize2fs`）、优雅停机自动 `FITRIM` 打洞回收（以真实物理 `st_blocks` 计费）以及零空转唤醒的运行时 `/data` 防爆盘哨兵（`max(8 GB, 10%)` 预留红线、`reserve + 2 GB` 自动回收、低于红线毫秒级 `cgroup.freeze` 冻结）。
 - **零策略补丁 SELinux Loop 桥接**：`aegisd` 在 `LOOP_SET_FD` 前将镜像文件标为 `u:object_r:media_rw_data_file:s0`（同时满足 `kernel` loop 线程写权限与 `installd` 卸载删除权限的最小交集），父目录保持 `0700` App-UID `app_data_file` MCS，正常卸载后自动恢复 MCS 标签，全程零 AVC 拒绝。
 - **还原点与 `.abox` 备份**：单层 OverlayFS（只读 `rootfs.img` + 读写 `delta.img`）实现秒级回滚与冷合并；`.abox` 采用 `tar.zst` + `AGSP` 稀疏块映射 + SHA-256 校验，经安卓 SAF 流式读写，零临时副本膨胀。
 - **网络架构**：

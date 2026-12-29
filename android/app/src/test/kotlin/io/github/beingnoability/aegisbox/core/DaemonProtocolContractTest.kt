@@ -267,6 +267,16 @@ class DaemonProtocolContractTest {
         val fmt = parse(DaemonWireBuilder.formatExt4("/v/rootfs.img", "linux"))
         assertEquals("format_ext4", fmt["op"]?.jsonPrimitive?.content)
         assertEquals("/v/rootfs.img", fmt["image_path"]?.jsonPrimitive?.content)
+        assertEquals(1, fmt["reserved_blocks_pct"]?.jsonPrimitive?.int)
+
+        val rsz = parse(DaemonWireBuilder.resizeInstanceRootfs(1, "/v/rootfs.img", 64))
+        assertEquals("resize_image", rsz["op"]?.jsonPrimitive?.content)
+        assertEquals(64, rsz["new_size_gb"]?.jsonPrimitive?.int)
+        assertEquals("instance_rootfs", rsz["target"]!!.jsonObject["kind"]?.jsonPrimitive?.content)
+
+        val tv = parse(DaemonWireBuilder.trimOciVolume("pg", "/v/pg.img"))
+        assertEquals("trim_image", tv["op"]?.jsonPrimitive?.content)
+        assertEquals("oci_volume", tv["target"]!!.jsonObject["kind"]?.jsonPrimitive?.content)
 
         val ext = parse(DaemonWireBuilder.extractRootfs("/v/rootfs.img", "/v/a.tar.gz", 3, "aegis"))
         assertEquals("extract_rootfs", ext["op"]?.jsonPrimitive?.content)
@@ -459,11 +469,38 @@ class DaemonProtocolContractTest {
                 )
             )
         )
+        assertEquals(
+            reqs["resize_instance"]!!.jsonObject,
+            parse(
+                DaemonWireBuilder.resizeInstanceRootfs(
+                    id = 1,
+                    imagePath = "/data/user/0/io.github.beingnoability.aegisbox/files/vault/instances/inst_1/rootfs.img",
+                    newSizeGb = 64,
+                )
+            )
+        )
+        assertEquals(
+            reqs["trim_volume"]!!.jsonObject,
+            parse(
+                DaemonWireBuilder.trimOciVolume(
+                    volumeName = "redis_data",
+                    volumeImagePath = "/data/user/0/io.github.beingnoability.aegisbox/files/vault/volumes/redis_data.img",
+                )
+            )
+        )
 
         val resps = root["responses"]!!.jsonObject
         val okResp = DaemonWireBuilder.decodeResponse(resps["ok_full"]!!.toString())
         assertEquals("ok", okResp.status)
-        assertEquals("web-cache", okResp.instances!!.single().toDomain().name)
+        val goldenInst = okResp.instances!!.single().toDomain()
+        assertEquals("web-cache", goldenInst.name)
+        assertEquals(134217728L, goldenInst.diskUsedBytes)
+        assertEquals(2147483648L, goldenInst.diskLogicalBytes)
+        assertFalse(goldenInst.storageGuardFrozen)
+        val goldenStorage = okResp.storageResult!!.toDomain()
+        assertEquals(68719476736L, goldenStorage.logicalBytes)
+        assertEquals(536870912L, goldenStorage.allocatedBytes)
+        assertEquals(67108864L, goldenStorage.reclaimedBytes)
         val goldenPod = okResp.pods!!.single().toDomain()
         assertEquals("pod_web", goldenPod.podId)
         assertEquals(4321, goldenPod.holderPid)

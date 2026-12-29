@@ -1,13 +1,17 @@
 package io.github.beingnoability.aegisbox.ui.oci
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -25,10 +29,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.OciImageRecord
 import io.github.beingnoability.aegisbox.core.OciVolumeConfig
 import io.github.beingnoability.aegisbox.ui.components.AegisCard
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
+import io.github.beingnoability.aegisbox.ui.components.ResizeDiskDialog
 import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
 import io.github.beingnoability.aegisbox.ui.components.StatusPill
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
@@ -116,10 +123,22 @@ fun OciVolumeCard(
     busy: Boolean,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
+    allocatedBytes: Long? = null,
+    hostStorage: HostStorageSnapshot = HostStorageSnapshot(),
+    daemonConnected: Boolean = false,
+    mountedByRunning: Boolean = false,
+    onResize: (Int) -> Unit = {},
+    onTrim: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val inUse = referencingNames.isNotEmpty()
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showResizeDialog by remember { mutableStateOf(false) }
+    val btnShape = RoundedCornerShape(AegisRadius.control)
+    val tonalColors = ButtonDefaults.filledTonalButtonColors(
+        containerColor = cs.secondaryContainer,
+        contentColor = cs.onSecondaryContainer,
+    )
 
     if (showDeleteConfirm) {
         DangerConfirmDialog(
@@ -131,6 +150,20 @@ fun OciVolumeCard(
             testTagPrefix = "delete_volume_${volume.name}",
         )
     }
+    if (showResizeDialog) {
+        ResizeDiskDialog(
+            targetName = volume.name,
+            currentGb = volume.sizeGb,
+            safeMaxGb = hostStorage.safeMaxVolumeGb,
+            hostAvailBytes = hostStorage.availBytes,
+            onDismiss = { showResizeDialog = false },
+            onConfirm = { newGb ->
+                showResizeDialog = false
+                onResize(newGb)
+            },
+            testTagPrefix = "resize_volume_${volume.name}",
+        )
+    }
 
     AegisCard(modifier = modifier) {
         Row(
@@ -140,9 +173,13 @@ fun OciVolumeCard(
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 SingleLineTitle(text = volume.name, fontSize = 14.sp)
+                val sizeLabel = if (allocatedBytes != null) {
+                    stringResource(R.string.oci_vol_usage_meta, DiskStorageStats.formatBytes(allocatedBytes), volume.sizeGb)
+                } else {
+                    stringResource(R.string.oci_volume_size_meta, volume.sizeGb)
+                }
                 Text(
-                    text = stringResource(R.string.oci_volume_size_meta, volume.sizeGb) +
-                        if (inUse) " · ${referencingNames.joinToString(", ")}" else "",
+                    text = sizeLabel + if (inUse) " · ${referencingNames.joinToString(", ")}" else "",
                     style = MaterialTheme.typography.bodySmall.tabular(),
                     color = cs.onSurfaceVariant,
                     maxLines = 1,
@@ -156,13 +193,37 @@ fun OciVolumeCard(
                     showDot = false,
                 )
             }
+        }
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (hostStorage.hasResize2fs) {
+                FilledTonalButton(
+                    modifier = Modifier.testTag("volume_resize_${volume.name}"),
+                    onClick = { showResizeDialog = true },
+                    enabled = daemonConnected && !busy && !mountedByRunning,
+                    shape = btnShape,
+                    colors = tonalColors,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) { Text(stringResource(R.string.oci_vol_resize_btn), fontSize = 12.sp) }
+            }
+            FilledTonalButton(
+                modifier = Modifier.testTag("volume_trim_${volume.name}"),
+                onClick = onTrim,
+                enabled = daemonConnected && !busy && !mountedByRunning,
+                shape = btnShape,
+                colors = tonalColors,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            ) { Text(stringResource(R.string.oci_vol_trim_btn), fontSize = 12.sp) }
             OutlinedButton(
                 modifier = Modifier.testTag("volume_delete_${volume.name}"),
                 onClick = { showDeleteConfirm = true },
                 enabled = !busy && !inUse,
-                shape = RoundedCornerShape(AegisRadius.control),
+                shape = btnShape,
                 border = BorderStroke(1.dp, if (inUse) cs.outlineVariant else cs.error.copy(alpha = 0.4f)),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
             ) {
                 Text(
                     stringResource(R.string.action_delete),

@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::storage::{
-    attach_loop_autoclear, format_ext4_image, isolate_private_staging_mnt, mount_ext4_loop,
-    read_child_pipe_result, SelinuxRestoreGuard,
+    attach_loop_autoclear, format_ext4_image_with_opts, isolate_private_staging_mnt,
+    mount_ext4_loop, read_child_pipe_result, SelinuxRestoreGuard,
 };
 
 /// Validate Named Volume identifier (`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`).
@@ -135,7 +135,7 @@ pub fn validate_volume_target_path(target: &str) -> Result<String, String> {
 /// inside a private Mount NS so both root and non-root mapped OCI services can write cleanly.
 pub fn format_volume_image(volume_image_path: &str, volume_name: &str) -> Result<(), String> {
     validate_volume_name(volume_name)?;
-    format_ext4_image(volume_image_path, &format!("vol_{volume_name}"))?;
+    format_ext4_image_with_opts(volume_image_path, &format!("vol_{volume_name}"), 0)?;
 
     let mut pipe_fds = [0i32; 2];
     if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {

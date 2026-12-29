@@ -10,6 +10,7 @@ import io.github.beingnoability.aegisbox.core.LivePodStatus
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.ProgressEvent
 import io.github.beingnoability.aegisbox.core.PtyHandle
+import io.github.beingnoability.aegisbox.core.StorageOpResultDto
 import io.github.beingnoability.aegisbox.core.VaultStore
 import io.github.beingnoability.aegisbox.ui.oci.isValidOciVolumeName
 import io.github.beingnoability.aegisbox.ui.workspace.AEGIS_ANSI_16_PALETTE
@@ -520,7 +521,11 @@ class Phase3WorkstationUnitTest {
         override fun probeRawJson(): String = "{}"
         override fun updateNetRelay(sockPath: String?, token: String?) {}
         override fun listInstances(): List<LiveInstanceStatus> = emptyList()
-        override fun formatExt4(imagePath: String, label: String) {}
+        override fun formatExt4(imagePath: String, label: String, reservedBlocksPct: Int) {}
+        override fun resizeInstanceRootfs(id: Int, imagePath: String, newSizeGb: Int): StorageOpResultDto = StorageOpResultDto()
+        override fun resizeOciVolume(volumeName: String, volumeImagePath: String, newSizeGb: Int): StorageOpResultDto = StorageOpResultDto()
+        override fun trimInstanceOffline(id: Int, imagePath: String): StorageOpResultDto = StorageOpResultDto()
+        override fun trimOciVolume(volumeName: String, volumeImagePath: String): StorageOpResultDto = StorageOpResultDto()
         override fun extractRootfs(imagePath: String, tarPath: String, instId: Int, username: String) {}
         override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?) {}
         override fun updateProxyUrl(id: Int, proxyUrl: String?) {}
@@ -535,7 +540,7 @@ class Phase3WorkstationUnitTest {
         override fun stopInstance(id: Int) {}
         override fun freezeInstance(id: Int) {}
         override fun thawInstance(id: Int) {}
-        override fun trimInstance(id: Int): String = ""
+        override fun trimInstance(id: Int): StorageOpResultDto = StorageOpResultDto()
         override fun execCommand(id: Int, laneB: Boolean, argv: List<String>, cwd: String): DaemonExecResult = DaemonExecResult(0, "", "")
         override fun openPty(id: Int, cols: Int, rows: Int, onOutputBytes: (ByteArray) -> Unit, onExit: (Int) -> Unit): PtyHandle = throw UnsupportedOperationException()
         override fun applyOciLayers(imagePath: String, layers: List<Pair<String, String>>, instId: Int, ociUidBase: Int) {}

@@ -597,4 +597,42 @@
     <string name="notif_action_freeze">Pause</string>
     <string name="notif_action_resume">Resume</string>
     <string name="notif_action_stop_all">Stop All</string>
+    <string name="notif_summary_storage_guard">Paused by storage guard — free up phone space</string>
+
+    <!-- Elastic Sparse Disk, Expansion & Storage Guard -->
+    <string name="disk_capacity_limit_label">Capacity Limit</string>
+    <string name="disk_phone_avail_fmt">Phone available %1$s</string>
+    <string name="disk_match_available">Match Available (%1$d GB)</string>
+    <string name="disk_custom_chip">Custom</string>
+    <string name="disk_custom_range_hint">Capacity (%1$d–%2$d GB)</string>
+    <string name="disk_sparse_reassurance">Uses phone storage only as files grow — full capacity is not deducted upfront.</string>
+    <string name="disk_used_phone_fmt">Phone space used %1$s</string>
+    <string name="disk_cap_limit_fmt">Limit %1$d GB</string>
+    <string name="disk_card_usage_fmt">%1$s / %2$d GB used</string>
+    <string name="disk_detail_auto_reclaim_hint">On-demand storage · Automatically reclaims free space on stop</string>
+    <string name="disk_detail_delta_used_fmt">Includes checkpoint delta %1$s</string>
+    <string name="disk_detail_stop_to_expand">Stop this host to expand disk capacity losslessly.</string>
+    <string name="disk_detail_checkpoint_expand_hint">Save or roll back the checkpoint before expanding the disk.</string>
+    <string name="disk_detail_expand_base_recovery">Expand Base Disk to Save</string>
+    <string name="disk_detail_resize_btn">Expand Disk</string>
+    <string name="disk_detail_resize_unavailable">Disk expansion is unavailable on this ROM (missing system resize2fs).</string>
+    <string name="disk_resize_title">Expand Disk (%1$s)</string>
+    <string name="disk_resize_no_headroom">Current limit (%1$d GB) already matches the safe available phone space (%2$d GB). Free up phone storage to expand further.</string>
+    <string name="disk_resize_transition">%1$d GB → %2$d GB</string>
+    <string name="disk_resize_max_hint">Phone available %1$s · Safe limit %2$d GB</string>
+    <string name="disk_resize_lossless_hint">Lossless expansion only — existing files are kept intact and storage still grows on demand.</string>
+    <string name="disk_resize_action">Expand</string>
+    <string name="disk_guard_low_banner">Phone storage is running low — idle blocks were automatically reclaimed.</string>
+    <string name="disk_guard_paused_badge">Paused by storage guard</string>
+    <string name="msg_storage_guard_resume_blocked">Phone storage is below the safety reserve. Free up space on your phone before resuming.</string>
+    <string name="msg_resize_running">Checking filesystem and expanding \'%1$s\' to %2$d GB…</string>
+    <string name="msg_resize_done">Expanded \'%1$s\' to %2$d GB (using %3$s)</string>
+    <string name="msg_resize_failed">Disk expansion failed: %1$s</string>
+    <string name="msg_trim_reclaimed">Reclaimed %1$s of phone storage</string>
+    <string name="msg_trim_already_compact">Disk is already compact — no additional space to reclaim</string>
+    <string name="oci_vol_resize_btn">Expand</string>
+    <string name="oci_vol_trim_btn">Reclaim</string>
+    <string name="oci_vol_usage_meta">%1$s / %2$d GB used</string>
+    <string name="diag_cap_storage_guard">Storage Reserve &amp; Expand</string>
+    <string name="diag_val_storage_guard">Reserve %1$s · Expand %2$s</string>
 </resources>

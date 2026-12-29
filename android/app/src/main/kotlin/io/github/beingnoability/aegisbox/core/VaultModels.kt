@@ -167,6 +167,7 @@ data class BackupManifestDto(
     @SerialName("gpu_mode") val gpuMode: String = "auto",
     @SerialName("sudo_policy") val sudoPolicy: String = "passwordless",
     @SerialName("rootfs_logical_bytes") val rootfsLogicalBytes: Long = 0L,
+    @SerialName("rootfs_allocated_bytes") val rootfsAllocatedBytes: Long = 0L,
     @SerialName("rootfs_sha256") val rootfsSha256: String = "",
     @SerialName("created_utc") val createdUtc: String = "",
 )

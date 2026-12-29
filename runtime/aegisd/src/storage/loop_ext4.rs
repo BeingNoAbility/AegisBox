@@ -1,13 +1,14 @@
 //! Sparse `ext4 -b 4096` formatting, `e2fsck`, `LO_FLAGS_AUTOCLEAR` loop attachment,
 //! `media_rw_data_file` <-> `app_data_file` SELinux MCS transitions, and `FITRIM` hole-punching.
 
+use aegis_proto::StorageOpResult;
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::Path;
 use std::process::Command;
 
-use super::check_host_data_reserve;
+use super::{check_host_data_reserve, file_allocated_and_logical_bytes};
 
 const LOOP_SET_FD: libc::c_ulong = 0x4C00;
 const LOOP_CLR_FD: libc::c_ulong = 0x4C01;
@@ -42,9 +43,16 @@ struct FstrimRange {
     minlen: u64,
 }
 
-/// Format an ALREADY App-created sparse file as ext4 -b 4096 without replacing its inode
-/// (preserves App UID/GID & app_data_file MCS SELinux context).
-pub fn format_ext4_image(image_path: &str, label: &str) -> Result<(), String> {
+/// Format an ALREADY App-created sparse file as `ext4 -b 4096 -i 32768` without replacing its inode
+/// (preserves App UID/GID & `app_data_file` MCS SELinux context).
+/// Prefers `-E assume_storage_prezeroed=1` (`e2fsprogs` 1.47+, zero sparse inflation & zero
+/// `ext4lazyinit` wakeup) and automatically falls back to `-E lazy_itable_init=1,lazy_journal_init=1`
+/// on older Android 13 `e2fsprogs` (paired with `noinit_itable` at mount time).
+pub fn format_ext4_image_with_opts(
+    image_path: &str,
+    label: &str,
+    reserved_blocks_pct: u8,
+) -> Result<(), String> {
     if !Path::new(image_path).exists() {
         return Err(format!(
             "image does not exist (must be created by App first): {image_path}"
@@ -68,31 +76,61 @@ pub fn format_ext4_image(image_path: &str, label: &str) -> Result<(), String> {
     } else {
         safe_label
     };
+    let reserved_arg = reserved_blocks_pct.min(5).to_string();
 
-    let output = Command::new(mke2fs)
-        .args([
-            "-t",
-            "ext4",
-            "-b",
-            "4096",
-            "-F",
-            "-L",
-            &label_arg,
-            "-O",
-            "has_journal,metadata_csum,dir_index",
-            image_path,
-        ])
-        .output()
-        .map_err(|e| format!("failed to run mke2fs: {e}"))?;
+    let run_mke2fs = |ext_opts: &str| {
+        Command::new(mke2fs)
+            .args([
+                "-t",
+                "ext4",
+                "-b",
+                "4096",
+                "-i",
+                "32768",
+                "-m",
+                &reserved_arg,
+                "-F",
+                "-L",
+                &label_arg,
+                "-O",
+                "has_journal,metadata_csum,dir_index",
+                "-E",
+                ext_opts,
+                image_path,
+            ])
+            .output()
+            .map_err(|e| format!("failed to run mke2fs: {e}"))
+    };
 
-    if !output.status.success() {
+    let output = run_mke2fs("assume_storage_prezeroed=1")?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr_first = String::from_utf8_lossy(&output.stderr);
+    // Fallback for Android 13 e2fsprogs (< 1.47) lacking `assume_storage_prezeroed`.
+    if stderr_first.contains("assume_storage_prezeroed")
+        || stderr_first.contains("Bad options")
+        || stderr_first.contains("Invalid")
+    {
+        let fallback = run_mke2fs("lazy_itable_init=1,lazy_journal_init=1")?;
+        if fallback.status.success() {
+            return Ok(());
+        }
         return Err(format!(
             "mke2fs failed (code={:?}): {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
+            fallback.status.code(),
+            String::from_utf8_lossy(&fallback.stderr)
         ));
     }
-    Ok(())
+    Err(format!(
+        "mke2fs failed (code={:?}): {stderr_first}",
+        output.status.code(),
+    ))
+}
+
+/// Format an App-created Linux rootfs sparse file (`-m 1`, `-i 32768`, `-b 4096`).
+pub fn format_ext4_image(image_path: &str, label: &str) -> Result<(), String> {
+    format_ext4_image_with_opts(image_path, label, 1)
 }
 
 /// Run non-interactive journal recovery & filesystem check before mounting.
@@ -134,8 +172,8 @@ fn set_loop_selinux_context(image_path: &str) {
 }
 
 /// Wait deterministically for the Linux kernel's async `delayed_fput` / `LO_FLAGS_AUTOCLEAR`
-/// loop teardown to detach `image_path` BEFORE restoring `app_data_file` MCS context.
-fn wait_loop_detached(image_path: &str) {
+/// loop teardown to detach `image_path` BEFORE restoring `app_data_file` MCS context or resizing.
+pub(crate) fn wait_loop_detached(image_path: &str) {
     if !image_path.ends_with(".img") {
         return;
     }
@@ -326,12 +364,17 @@ pub fn attach_loop_autoclear(image_path: &str) -> Result<(RawFd, String), String
     Err("exhausted retries allocating free loop device".into())
 }
 
-/// Mount ext4 image with safe buffered I/O + `data=ordered,barrier=1,discard`.
+/// Mount ext4 image with safe buffered I/O + `data=ordered,barrier=1,noinit_itable`.
+/// - `noinit_itable` stays active on ALL kernels so neither fresh formatting (A13 fallback)
+///   nor offline `resize2fs` (which marks new block groups `EXT2_BG_INODE_UNINIT`) wakes
+///   `ext4lazyinit` to inflate sparse backing images!
+/// - Inline `-o discard` is intentionally omitted to avoid F2FS fragmentation & sync storms
+///   during `apt`/`cargo` deletes; space reclamation uses clean stop/Tier-1/manual `FITRIM`.
 pub fn mount_ext4_loop(dev_path: &str, target_dir: &str) -> Result<(), String> {
     let src = CString::new(dev_path).unwrap();
     let dst = CString::new(target_dir).unwrap();
     let fstype = CString::new("ext4").unwrap();
-    let data = CString::new("data=ordered,barrier=1,discard").unwrap();
+    let data = CString::new("data=ordered,barrier=1,noinit_itable").unwrap();
 
     let rc = unsafe {
         libc::mount(
@@ -408,12 +451,12 @@ pub fn mount_ext4_loop_ro(dev_path: &str, target_dir: &str) -> Result<(), String
     Ok(())
 }
 
-/// Issue `FITRIM` ioctl directly on an open directory FD belonging to a mounted ext4 filesystem.
-pub fn fstrim_fd(fd: RawFd) -> Result<u64, String> {
+/// Issue `FITRIM` ioctl directly on an open directory FD with configurable `minlen`.
+pub fn fstrim_fd_minlen(fd: RawFd, minlen: u64) -> Result<u64, String> {
     let mut range = FstrimRange {
         start: 0,
         len: u64::MAX,
-        minlen: 0,
+        minlen,
     };
     let rc = unsafe { libc::ioctl(fd, FITRIM as _, &mut range) };
     if rc != 0 {
@@ -422,17 +465,23 @@ pub fn fstrim_fd(fd: RawFd) -> Result<u64, String> {
     Ok(range.len)
 }
 
-/// Issue `FITRIM` ioctl on a mounted ext4 filesystem to punch holes back to host F2FS.
-pub fn fstrim_path(mount_path: &str) -> Result<u64, String> {
+/// Issue `FITRIM` ioctl on a mounted ext4 filesystem with configurable `minlen`.
+pub fn fstrim_path_minlen(mount_path: &str, minlen: u64) -> Result<u64, String> {
     let f = OpenOptions::new()
         .read(true)
         .open(mount_path)
         .map_err(|e| format!("open {mount_path} for FITRIM failed: {e}"))?;
-    fstrim_fd(f.as_raw_fd())
+    fstrim_fd_minlen(f.as_raw_fd(), minlen)
 }
 
-/// Offline `FITRIM` of an unmounted ext4 image inside a private Mount NS.
-pub fn offline_trim_ext4_image(image_path: &str) -> Result<u64, String> {
+/// Offline `FITRIM` of an unmounted ext4 image inside a private Mount NS, measuring TRUTHFUL
+/// physical host storage reclaimed (`before_st_blocks*512 - after_st_blocks*512`) rather than
+/// `FITRIM`'s virtual `range.len` (which over-counts already-sparse holes!).
+pub fn offline_trim_ext4_image_minlen(
+    image_path: &str,
+    minlen: u64,
+) -> Result<StorageOpResult, String> {
+    let (alloc_before, _) = file_allocated_and_logical_bytes(image_path);
     let mut pipe_fds = [0i32; 2];
     if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err("pipe2 failed".into());
@@ -458,7 +507,7 @@ pub fn offline_trim_ext4_image(image_path: &str) -> Result<u64, String> {
             unsafe {
                 libc::close(loop_fd);
             }
-            let trimmed = fstrim_path(mnt).unwrap_or(0);
+            let trimmed = fstrim_path_minlen(mnt, minlen).unwrap_or(0);
             unsafe {
                 libc::sync();
             }
@@ -476,45 +525,59 @@ pub fn offline_trim_ext4_image(image_path: &str) -> Result<u64, String> {
             libc::_exit(0);
         }
     }
-    let _restore_guard = SelinuxRestoreGuard(image_path.to_string());
-    unsafe {
-        libc::close(pipe_fds[1]);
-    }
-    let mut out = Vec::new();
-    let mut tmp = [0u8; 256];
-    loop {
-        let n = unsafe {
-            libc::read(
-                pipe_fds[0],
-                tmp.as_mut_ptr() as *mut libc::c_void,
-                tmp.len(),
-            )
-        };
-        if n > 0 {
-            out.extend_from_slice(&tmp[..n as usize]);
-        } else if n == 0 {
-            break;
-        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        } else {
-            break;
+    let trim_ok = {
+        let _restore_guard = SelinuxRestoreGuard(image_path.to_string());
+        unsafe {
+            libc::close(pipe_fds[1]);
         }
-    }
-    unsafe {
-        libc::close(pipe_fds[0]);
-        let mut st: libc::c_int = 0;
-        while libc::waitpid(pid, &mut st, 0) < 0 {
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 256];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    pipe_fds[0],
+                    tmp.as_mut_ptr() as *mut libc::c_void,
+                    tmp.len(),
+                )
+            };
+            if n > 0 {
+                out.extend_from_slice(&tmp[..n as usize]);
+            } else if n == 0 {
+                break;
+            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            } else {
                 break;
             }
         }
-    }
-    let s = String::from_utf8_lossy(&out);
-    if let Some(v) = s.strip_prefix("OK:") {
-        Ok(v.parse::<u64>().unwrap_or(0))
-    } else {
-        Err(s.strip_prefix("ERR:").unwrap_or(&s).to_string())
-    }
+        unsafe {
+            libc::close(pipe_fds[0]);
+            let mut st: libc::c_int = 0;
+            while libc::waitpid(pid, &mut st, 0) < 0 {
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
+        }
+        let s = String::from_utf8_lossy(&out).to_string();
+        if s.starts_with("OK:") {
+            Ok(())
+        } else {
+            Err(s.strip_prefix("ERR:").unwrap_or(&s).to_string())
+        }
+    };
+    trim_ok?;
+    let (alloc_after, logical_after) = file_allocated_and_logical_bytes(image_path);
+    Ok(StorageOpResult {
+        logical_bytes: logical_after,
+        allocated_bytes: alloc_after,
+        reclaimed_bytes: alloc_before.saturating_sub(alloc_after),
+    })
+}
+
+/// Full offline `FITRIM` (`minlen = 0`) returning real physical host bytes reclaimed.
+pub fn offline_trim_ext4_image(image_path: &str) -> Result<u64, String> {
+    offline_trim_ext4_image_minlen(image_path, 0).map(|r| r.reclaimed_bytes)
 }
 
 pub(crate) fn isolate_private_staging_mnt() -> Result<(), String> {

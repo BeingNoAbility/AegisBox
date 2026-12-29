@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.RegistryCredSummary
 import io.github.beingnoability.aegisbox.ui.AegisUiState
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
@@ -474,6 +475,9 @@ private fun CapabilityChecklist(probe: JSONObject, netRelayActive: Boolean) {
     val hasTun = probe.optBoolean("has_netns_tun", false)
     val hasUts = probe.optBoolean("has_uts_ns", false)
     val hasPidNs = probe.optBoolean("has_pid_ns", false)
+    val hasResize2fs = probe.optBoolean("has_resize2fs", false)
+    val reserveBytes = probe.optLong("data_reserve_bytes", 0L).takeIf { it > 0L }
+        ?: DiskStorageStats.hostReserveBytes(probe.optLong("data_total_bytes", 0L))
     val selinuxLabel = stringResource(if (selinuxEnforcing) R.string.diag_val_enforcing else R.string.diag_val_permissive)
 
     // Single-line Protection Tier header
@@ -502,6 +506,11 @@ private fun CapabilityChecklist(probe: JSONObject, netRelayActive: Boolean) {
         ),
         stringResource(R.string.diag_cap_uts) to stringResource(if (hasUts) R.string.diag_val_supported else R.string.diag_val_unavailable),
         stringResource(R.string.diag_cap_pid_ns) to stringResource(if (hasPidNs) R.string.diag_val_supported else R.string.diag_val_host_filtered),
+        stringResource(R.string.diag_cap_storage_guard) to stringResource(
+            R.string.diag_val_storage_guard,
+            DiskStorageStats.formatBytes(reserveBytes),
+            stringResource(if (hasResize2fs) R.string.diag_val_supported else R.string.diag_val_unavailable),
+        ),
     )
     rows.forEach { (label, value) ->
         SettingsHairlineDivider()

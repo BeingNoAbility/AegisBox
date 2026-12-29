@@ -176,6 +176,14 @@ class InstanceVault(private val paths: VaultPaths) {
         saveConfigs(updated)
     }
 
+    fun updateInstanceSizeGb(id: Int, newSizeGb: Int) {
+        val safe = newSizeGb.coerceIn(DiskStorageStats.LINUX_MIN_GB, DiskStorageStats.LINUX_MAX_GB)
+        val updated = listConfigs().map { cfg ->
+            if (cfg.id == id) cfg.copy(sizeGb = safe) else cfg
+        }
+        saveConfigs(updated)
+    }
+
     /* ==================== External GPU Driver Profiles ==================== */
 
     fun listDriverProfiles(): List<String> =
@@ -318,16 +326,17 @@ class InstanceVault(private val paths: VaultPaths) {
         val instDir = File(paths.instancesRoot, "inst_$nextId").apply { mkdirs() }
         val imgFile = File(instDir, "rootfs.img")
 
+        val safeGb = sizeGb.coerceIn(DiskStorageStats.LINUX_MIN_GB, DiskStorageStats.LINUX_MAX_GB)
         // Create sparse file natively owned by App UID with app_data_file MCS label
         RandomAccessFile(imgFile, "rw").use { raf ->
-            raf.setLength(sizeGb.toLong() * 1024L * 1024L * 1024L)
+            raf.setLength(safeGb.toLong() * 1024L * 1024L * 1024L)
         }
 
         val cfg = InstanceConfig(
             id = nextId,
             name = name.ifBlank { "linux-$nextId" },
             distro = distro,
-            sizeGb = sizeGb,
+            sizeGb = safeGb,
             imagePath = imgFile.absolutePath,
             deltaImagePath = paths.deltaImageFile(nextId).absolutePath,
             hasCheckpoint = false,
@@ -368,7 +377,8 @@ class InstanceVault(private val paths: VaultPaths) {
         val uniqueName = if (existing.any { it.name == rawName }) "${rawName}-restored-$id" else rawName
         val safeGpu = manifest.gpuMode.takeIf { it in ALLOWED_GPU_MODES } ?: "auto"
         val safeSudo = manifest.sudoPolicy.takeIf { it in ALLOWED_SUDO_POLICIES } ?: "passwordless"
-        val resolvedSizeGb = (if (manifest.sizeGb > 0) manifest.sizeGb else logicalGb).coerceIn(1, 128)
+        val resolvedSizeGb = (if (manifest.sizeGb > 0) manifest.sizeGb else logicalGb)
+            .coerceIn(1, DiskStorageStats.LINUX_MAX_GB)
         val cfg = InstanceConfig(
             id = id,
             name = uniqueName,

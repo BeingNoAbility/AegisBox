@@ -26,15 +26,17 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::storage::{check_host_data_reserve, offline_trim_ext4_image, run_e2fsck};
+use crate::storage::{
+    check_host_data_reserve, file_allocated_and_logical_bytes, offline_trim_ext4_image, run_e2fsck,
+};
 use crate::unix_util::{constant_time_eq_bytes, verify_peer_uid};
 
 const AGSP_MAGIC: &[u8; 4] = b"AGSP";
 const AGSP_VERSION: u32 = 1;
 const AGSP_EOF_SENTINEL: u64 = u64::MAX;
 const AGSP_MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB per extent record
-const AGSP_MAX_EXTENTS: u64 = 2_000_000;
-const MAX_RESTORE_LOGICAL_BYTES: u64 = 128 * 1024 * 1024 * 1024; // 128 GiB hard cap
+const AGSP_MAX_EXTENTS: u64 = 4_000_000;
+const MAX_RESTORE_LOGICAL_BYTES: u64 = 256 * 1024 * 1024 * 1024; // 256 GiB hard cap
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const BACKUP_IO_TIMEOUT_SECS: u64 = 60;
 
@@ -371,6 +373,7 @@ pub fn export_abox_backup(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let (allocated_bytes, _) = file_allocated_and_logical_bytes(&canon_str);
     let manifest = BackupManifest {
         format_version: 1,
         aegisbox_version: env!("CARGO_PKG_VERSION").into(),
@@ -383,6 +386,7 @@ pub fn export_abox_backup(
         gpu_mode,
         sudo_policy,
         rootfs_logical_bytes: logical_bytes,
+        rootfs_allocated_bytes: allocated_bytes,
         rootfs_sha256: sha256_hex,
         created_utc: format!("unix:{now_secs}"),
     };

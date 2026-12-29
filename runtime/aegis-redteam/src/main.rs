@@ -7,6 +7,8 @@ mod harness;
 #[cfg(unix)]
 mod suite_core;
 #[cfg(unix)]
+mod suite_elastic_storage;
+#[cfg(unix)]
 mod suite_graphics;
 #[cfg(unix)]
 mod suite_oci_core;
@@ -158,6 +160,7 @@ fn main_impl() -> i32 {
         .rpc(&ControlRequest::FormatExt4 {
             image_path: outside_img.clone(),
             label: "evil".into(),
+            reserved_blocks_pct: 1,
         })
         .expect("format outside rpc");
     let _ = fs::remove_file(&outside_img);
@@ -190,6 +193,7 @@ fn main_impl() -> i32 {
             .rpc(&ControlRequest::FormatExt4 {
                 image_path: img1.clone(),
                 label: "aegisrt1".into(),
+                reserved_blocks_pct: 1,
             })
             .expect("format_ext4");
         assert!(matches!(r_fmt, ControlResponse::Ok { .. }), "format failed: {r_fmt:?}");

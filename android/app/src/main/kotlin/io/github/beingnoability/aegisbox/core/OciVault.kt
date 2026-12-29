@@ -84,7 +84,7 @@ class OciVault(private val paths: VaultPaths) {
         if (existing.any { it.name == name }) {
             throw IllegalArgumentException("Volume '$name' already exists")
         }
-        val safeGb = sizeGb.coerceIn(1, 32)
+        val safeGb = sizeGb.coerceIn(DiskStorageStats.OCI_VOLUME_MIN_GB, DiskStorageStats.OCI_VOLUME_MAX_GB)
         val imgFile = paths.volumeImageFile(name)
         RandomAccessFile(imgFile, "rw").use { raf ->
             raf.setLength(safeGb.toLong() * 1024L * 1024L * 1024L)
@@ -92,6 +92,15 @@ class OciVault(private val paths: VaultPaths) {
         val cfg = OciVolumeConfig(name = name, sizeGb = safeGb, imagePath = imgFile.absolutePath)
         saveOciVolumes(existing + cfg)
         return cfg
+    }
+
+    @Synchronized
+    fun updateNamedVolumeSizeGb(name: String, newSizeGb: Int) {
+        val safeGb = newSizeGb.coerceIn(DiskStorageStats.OCI_VOLUME_MIN_GB, DiskStorageStats.OCI_VOLUME_MAX_GB)
+        val updated = listOciVolumes().map { vol ->
+            if (vol.name == name) vol.copy(sizeGb = safeGb) else vol
+        }
+        saveOciVolumes(updated)
     }
 
     @Synchronized
@@ -154,7 +163,7 @@ class OciVault(private val paths: VaultPaths) {
         }
         val instDir = File(paths.instancesRoot, "inst_$nextId").apply { mkdirs() }
         val imgFile = File(instDir, "rootfs.img")
-        val safeGb = sizeGb.coerceIn(1, 32)
+        val safeGb = sizeGb.coerceIn(DiskStorageStats.OCI_ROOTFS_MIN_GB, DiskStorageStats.OCI_ROOTFS_MAX_GB)
         RandomAccessFile(imgFile, "rw").use { raf ->
             raf.setLength(safeGb.toLong() * 1024L * 1024L * 1024L)
         }
@@ -279,7 +288,7 @@ class OciVault(private val paths: VaultPaths) {
         } else {
             false
         }
-        val safeGb = sizeGb.coerceIn(1, 32)
+        val safeGb = sizeGb.coerceIn(DiskStorageStats.OCI_ROOTFS_MIN_GB, DiskStorageStats.OCI_ROOTFS_MAX_GB)
         try {
             RandomAccessFile(imgFile, "rw").use { raf ->
                 raf.setLength(safeGb.toLong() * 1024L * 1024L * 1024L)

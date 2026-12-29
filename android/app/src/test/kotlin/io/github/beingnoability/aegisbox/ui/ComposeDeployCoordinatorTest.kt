@@ -18,6 +18,7 @@ import io.github.beingnoability.aegisbox.core.OciVolumeMountConfig
 import io.github.beingnoability.aegisbox.core.PtyHandle
 import io.github.beingnoability.aegisbox.core.RegistryCredSummary
 import io.github.beingnoability.aegisbox.core.SecretVault
+import io.github.beingnoability.aegisbox.core.StorageOpResultDto
 import io.github.beingnoability.aegisbox.core.VaultManager
 import io.github.beingnoability.aegisbox.core.VaultStore
 import kotlinx.coroutines.CancellationException
@@ -102,7 +103,11 @@ class ComposeDeployCoordinatorTest {
         }
 
         override fun listPods(): List<LivePodStatus> = livePods.values.toList()
-        override fun formatExt4(imagePath: String, label: String) {}
+        override fun formatExt4(imagePath: String, label: String, reservedBlocksPct: Int) {}
+        override fun resizeInstanceRootfs(id: Int, imagePath: String, newSizeGb: Int): StorageOpResultDto = StorageOpResultDto()
+        override fun resizeOciVolume(volumeName: String, volumeImagePath: String, newSizeGb: Int): StorageOpResultDto = StorageOpResultDto()
+        override fun trimInstanceOffline(id: Int, imagePath: String): StorageOpResultDto = StorageOpResultDto()
+        override fun trimOciVolume(volumeName: String, volumeImagePath: String): StorageOpResultDto = StorageOpResultDto()
         override fun applyOciLayers(imagePath: String, layers: List<Pair<String, String>>, instId: Int, ociUidBase: Int) {}
         override fun formatVolume(volumeName: String, volumeImagePath: String) {
             formattedVolumes.add(volumeName)
@@ -161,7 +166,7 @@ class ComposeDeployCoordinatorTest {
         override fun stopPresenter(id: Int) {}
         override fun freezeInstance(id: Int) {}
         override fun thawInstance(id: Int) {}
-        override fun trimInstance(id: Int): String = ""
+        override fun trimInstance(id: Int): StorageOpResultDto = StorageOpResultDto()
         override fun execCommand(id: Int, laneB: Boolean, argv: List<String>, cwd: String): DaemonExecResult = DaemonExecResult(0, "", "")
         override fun openPty(id: Int, cols: Int, rows: Int, onOutputBytes: (ByteArray) -> Unit, onExit: (Int) -> Unit): PtyHandle = throw UnsupportedOperationException()
         override fun shutdownDaemon() {}

@@ -1,6 +1,5 @@
 package io.github.beingnoability.aegisbox.ui.linux
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,7 +15,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -39,9 +37,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.VaultManager
 import io.github.beingnoability.aegisbox.ui.UiMessageMapper
 import io.github.beingnoability.aegisbox.ui.components.AegisCard
+import io.github.beingnoability.aegisbox.ui.components.DiskCapacitySelector
 import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
 import io.github.beingnoability.aegisbox.ui.theme.aegisTextFieldColors
@@ -52,6 +53,7 @@ import io.github.beingnoability.aegisbox.ui.theme.tabular
 internal fun CreateLinuxHostSheet(
     daemonConnected: Boolean,
     busy: Boolean,
+    hostStorage: HostStorageSnapshot = HostStorageSnapshot(),
     onDismiss: () -> Unit,
     onDeployDistro: (distroId: String, name: String, sizeGb: Int) -> Unit,
     onPickBackup: () -> Unit,
@@ -63,7 +65,7 @@ internal fun CreateLinuxHostSheet(
     val selectedSpec = VaultManager.DISTRO_CATALOG.first { it.id == selectedDistroId }
     var customName by remember(selectedDistroId) { mutableStateOf(selectedSpec.defaultInstanceName) }
     var tarName by remember { mutableStateOf("custom-linux") }
-    var sizeGb by remember { mutableIntStateOf(8) }
+    var sizeGb by remember(hostStorage.defaultLinuxDiskGb) { mutableIntStateOf(hostStorage.defaultLinuxDiskGb) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -153,7 +155,15 @@ internal fun CreateLinuxHostSheet(
                         label = { Text(stringResource(R.string.linux_instance_name)) },
                         colors = aegisTextFieldColors(),
                     )
-                    DiskSizeRow(sizeGb = sizeGb, onSelect = { sizeGb = it })
+                    DiskCapacitySelector(
+                        sizeGb = sizeGb,
+                        minGb = DiskStorageStats.LINUX_MIN_GB,
+                        safeMaxGb = hostStorage.safeMaxLinuxGb,
+                        hostAvailBytes = hostStorage.availBytes,
+                        presets = listOf(16, 32, 64),
+                        onSelectGb = { sizeGb = it },
+                        testTagPrefix = "linux_disk",
+                    )
                     Button(
                         onClick = { onDeployDistro(selectedDistroId, customName, sizeGb) },
                         enabled = daemonConnected && !busy,
@@ -181,7 +191,15 @@ internal fun CreateLinuxHostSheet(
                         label = { Text(stringResource(R.string.linux_instance_name)) },
                         colors = aegisTextFieldColors(),
                     )
-                    DiskSizeRow(sizeGb = sizeGb, onSelect = { sizeGb = it })
+                    DiskCapacitySelector(
+                        sizeGb = sizeGb,
+                        minGb = DiskStorageStats.LINUX_MIN_GB,
+                        safeMaxGb = hostStorage.safeMaxLinuxGb,
+                        hostAvailBytes = hostStorage.availBytes,
+                        presets = listOf(16, 32, 64),
+                        onSelectGb = { sizeGb = it },
+                        testTagPrefix = "tar_disk",
+                    )
                     Button(
                         onClick = { onPickTarball(tarName, sizeGb) },
                         enabled = daemonConnected && !busy,
@@ -191,22 +209,6 @@ internal fun CreateLinuxHostSheet(
                 }
             }
             Spacer(Modifier.height(16.dp))
-        }
-    }
-}
-
-@Composable
-private fun DiskSizeRow(sizeGb: Int, onSelect: (Int) -> Unit) {
-    val cs = MaterialTheme.colorScheme
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(stringResource(R.string.linux_disk_size), style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            listOf(4, 8, 16, 32).forEach { gb ->
-                FilterChip(selected = sizeGb == gb, onClick = { onSelect(gb) }, label = { Text("$gb GB") })
-            }
         }
     }
 }

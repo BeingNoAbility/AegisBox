@@ -49,11 +49,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciImageRecord
 import io.github.beingnoability.aegisbox.core.OciVolumeConfig
 import io.github.beingnoability.aegisbox.ui.components.AegisCard
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
+import io.github.beingnoability.aegisbox.ui.components.DiskCapacitySelector
 import io.github.beingnoability.aegisbox.ui.components.SectionHeader
 import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
@@ -75,6 +78,7 @@ fun OciContainerFormScreen(
     onCreateAndRun: (OciContainerFormResult) -> Unit,
     onSaveEdit: (OciContainerConfig, Map<String, String>, Boolean) -> Unit,
     onRecreateRootfs: (OciContainerConfig, OciImageRecord, Boolean) -> Unit,
+    hostStorage: HostStorageSnapshot = HostStorageSnapshot(),
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -114,7 +118,9 @@ fun OciContainerFormScreen(
     var newEnvKey by remember { mutableStateOf("") }
     var newEnvVal by remember { mutableStateOf("") }
     var newEnvSecret by remember { mutableStateOf(false) }
-    var sizeGb by remember { mutableIntStateOf(existing?.sizeGb ?: 2) }
+    var sizeGb by remember(existing?.sizeGb, hostStorage.defaultOciRootfsGb) {
+        mutableIntStateOf(existing?.sizeGb ?: hostStorage.defaultOciRootfsGb)
+    }
     var memoryLimitMb by remember { mutableIntStateOf(existing?.memoryLimitMb ?: 512) }
     var powerProfile by remember { mutableStateOf(existing?.powerProfile ?: "server") }
     var restartPolicy by remember { mutableStateOf(existing?.restartPolicy ?: "no") }
@@ -336,15 +342,16 @@ fun OciContainerFormScreen(
             AegisCard {
                 SectionHeader(stringResource(R.string.oci_form_resources_title))
                 if (!isEdit) {
-                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(1, 2, 4, 8, 16).forEach { gb ->
-                            FilterChip(
-                                selected = sizeGb == gb,
-                                onClick = { sizeGb = gb },
-                                label = { Text(stringResource(R.string.oci_form_disk_chip, gb), fontSize = 11.sp) },
-                            )
-                        }
-                    }
+                    DiskCapacitySelector(
+                        sizeGb = sizeGb,
+                        minGb = DiskStorageStats.OCI_ROOTFS_MIN_GB,
+                        safeMaxGb = hostStorage.safeMaxOciRootfsGb,
+                        hostAvailBytes = hostStorage.availBytes,
+                        presets = listOf(2, 4, 8, 16),
+                        onSelectGb = { sizeGb = it },
+                        showReassurance = false,
+                        testTagPrefix = "oci_ct_disk",
+                    )
                 }
                 val autoMemLabel = stringResource(R.string.oci_mem_auto)
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {

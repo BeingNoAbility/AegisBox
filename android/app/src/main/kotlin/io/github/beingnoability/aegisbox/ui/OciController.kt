@@ -5,11 +5,13 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DaemonGateway
+import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.OciComposeParser
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciImageRecord
 import io.github.beingnoability.aegisbox.core.OciPortConfig
 import io.github.beingnoability.aegisbox.core.OciRegistryClient
+import io.github.beingnoability.aegisbox.core.OciVolumeConfig
 import io.github.beingnoability.aegisbox.core.OciVolumeMountConfig
 import io.github.beingnoability.aegisbox.core.SecretVault
 import io.github.beingnoability.aegisbox.core.VaultStore
@@ -364,24 +366,79 @@ class OciController(
         }
     }
 
-    fun createNamedVolume(name: String, sizeGb: Int = 1) {
+    fun createNamedVolume(name: String, sizeGb: Int = 8) {
         if (!daemon.isConnected) {
             stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
             return
         }
         scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_oci_vol_creating, name, sizeGb)) }
+            val safeCap = stateFlow.value.hostStorage.safeMaxVolumeGb.coerceAtLeast(DiskStorageStats.OCI_VOLUME_MIN_GB)
+            val safeGb = sizeGb.coerceIn(DiskStorageStats.OCI_VOLUME_MIN_GB, safeCap)
+            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_oci_vol_creating, name, safeGb)) }
             var createdName: String? = null
             try {
-                val vol = vault.allocateNamedVolume(name, sizeGb)
+                val vol = vault.allocateNamedVolume(name, safeGb)
                 createdName = vol.name
                 daemon.formatVolume(vol.name, vol.imagePath)
-                refreshConfigs()
+                refreshDaemonState()
                 stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_vol_created, vol.name, vol.sizeGb), busy = false) }
             } catch (e: Exception) {
                 createdName?.let { runCatching { vault.deleteNamedVolume(it) } }
                 refreshConfigs()
                 stateFlow.update { it.withBanner(UiText.Res(R.string.msg_oci_vol_create_failed, e.message.orEmpty()), busy = false) }
+            }
+        }
+    }
+
+    fun resizeNamedVolume(vol: OciVolumeConfig, newSizeGb: Int) {
+        if (!daemon.isConnected) {
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            stateFlow.update {
+                it.withBusy(UiText.Res(R.string.msg_resize_running, vol.name, newSizeGb), progress = 0.35f)
+            }
+            try {
+                val res = daemon.resizeOciVolume(vol.name, vol.imagePath, newSizeGb)
+                vault.updateNamedVolumeSizeGb(vol.name, newSizeGb)
+                stateFlow.update {
+                    it.withBanner(
+                        UiText.Res(
+                            R.string.msg_resize_done,
+                            vol.name,
+                            newSizeGb,
+                            DiskStorageStats.formatBytes(res.allocatedBytes),
+                        ),
+                        busy = false,
+                    )
+                }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                stateFlow.update {
+                    it.withBanner(UiText.Res(R.string.msg_resize_failed, e.message.orEmpty()), busy = false)
+                }
+            }
+        }
+    }
+
+    fun trimNamedVolume(vol: OciVolumeConfig) {
+        if (!daemon.isConnected) {
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            try {
+                val res = daemon.trimOciVolume(vol.name, vol.imagePath)
+                val banner = if (res.reclaimedBytes >= DiskStorageStats.MIB) {
+                    UiText.Res(R.string.msg_trim_reclaimed, DiskStorageStats.formatBytes(res.reclaimedBytes))
+                } else {
+                    UiText.Res(R.string.msg_trim_already_compact)
+                }
+                stateFlow.update { it.withBanner(banner) }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_trim_failed, e.message.orEmpty())) }
             }
         }
     }
@@ -446,7 +503,7 @@ class OciController(
                 createdId = cfg.id
                 if (secretEnv.isNotEmpty()) secrets.setContainerSecrets(cfg.id, secretEnv)
                 stateFlow.update { it.withBusy(UiText.Res(R.string.msg_deploy_formatting, cfg.name)) }
-                daemon.formatExt4(cfg.imagePath, cfg.name)
+                daemon.formatExt4(cfg.imagePath, cfg.name, reservedBlocksPct = 0)
 
                 stateFlow.update {
                     it.withBusy(UiText.Res(R.string.msg_oci_ct_applying_layers, image.layerDigests.size, cfg.name))
@@ -553,7 +610,7 @@ class OciController(
                 backupFile = bak
                 rootfsStaged = true
 
-                daemon.formatExt4(cfg.imagePath, cfg.name)
+                daemon.formatExt4(cfg.imagePath, cfg.name, reservedBlocksPct = 0)
                 daemon.applyOciLayers(cfg.imagePath, layerPairs, cfg.id, cfg.ociUidBase)
                 vault.commitRecreateOciRootfs(backupFile)
                 backupFile = null

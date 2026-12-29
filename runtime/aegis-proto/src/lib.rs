@@ -25,6 +25,41 @@ pub const DNS_FORWARD_BIND_ADDR: &str = "127.0.53.1:53";
 /// Minimum reserved space on host /data: max(8 GiB, 10%).
 pub const HOST_DATA_MIN_RESERVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const HOST_DATA_MIN_RESERVE_PCT: u64 = 10;
+/// Low-storage Tier-1 auto-trim warning buffer above the hard reserve (2 GiB).
+pub const HOST_DATA_LOW_WARNING_BUFFER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Category hard bounds for sparse ext4 logical virtual disk capacities (GiB).
+pub const DISK_LINUX_MIN_GB: u32 = 2;
+pub const DISK_LINUX_MAX_GB: u32 = 256;
+pub const DISK_OCI_VOLUME_MIN_GB: u32 = 1;
+pub const DISK_OCI_VOLUME_MAX_GB: u32 = 128;
+pub const DISK_OCI_ROOTFS_MIN_GB: u32 = 1;
+pub const DISK_OCI_ROOTFS_MAX_GB: u32 = 64;
+
+/// Compute host `/data` safety reserve: `max(8 GiB, 10%)` on `>= 32 GiB` phones,
+/// or `max(1 GiB, 10%)` on small test AVD disks. Returns 0 when `total == 0`.
+pub fn host_data_reserve_bytes(total: u64) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    let pct_reserve = (total / 100).saturating_mul(HOST_DATA_MIN_RESERVE_PCT);
+    let min_fixed = if total >= 32 * 1024 * 1024 * 1024 {
+        HOST_DATA_MIN_RESERVE_BYTES
+    } else {
+        1024 * 1024 * 1024
+    };
+    pct_reserve.max(min_fixed)
+}
+
+/// Compute single-disk physical safe cap in GiB: `floor((avail - reserve) / 1 GiB).min(cap_gb)`.
+pub fn compute_safe_max_disk_gb(total: u64, avail: u64, cap_gb: u32) -> u32 {
+    if total == 0 {
+        return cap_gb;
+    }
+    let reserve = host_data_reserve_bytes(total);
+    let usable = avail.saturating_sub(reserve);
+    let gb = usable / (1024 * 1024 * 1024);
+    (gb.min(cap_gb as u64)) as u32
+}
 
 /// Compute the deterministic Lane A UID/GID for an instance slot.
 pub fn instance_uid(inst_id: u32) -> u32 {
@@ -253,6 +288,8 @@ pub struct BackupManifest {
     #[serde(default)]
     pub sudo_policy: SudoPolicy,
     pub rootfs_logical_bytes: u64,
+    #[serde(default)]
+    pub rootfs_allocated_bytes: u64,
     pub rootfs_sha256: String,
     pub created_utc: String,
 }
@@ -321,6 +358,14 @@ pub struct ProbeReport {
     pub recommended_gpu_mode: GpuMode,
     pub data_total_bytes: u64,
     pub data_avail_bytes: u64,
+    #[serde(default)]
+    pub data_reserve_bytes: u64,
+    #[serde(default)]
+    pub safe_max_disk_gb: u32,
+    #[serde(default)]
+    pub has_resize2fs: bool,
+    #[serde(default)]
+    pub host_low_storage: bool,
     pub cgroup: CgroupProbe,
 }
 
@@ -361,6 +406,39 @@ pub struct InstanceSummary {
     pub oci_health_status: Option<OciHealthStatus>,
     pub oci_health_failing_streak: u32,
     pub oci_ctl_enabled: bool,
+    #[serde(default)]
+    pub disk_used_bytes: u64,
+    #[serde(default)]
+    pub disk_logical_bytes: u64,
+    #[serde(default)]
+    pub delta_used_bytes: u64,
+    #[serde(default)]
+    pub storage_guard_frozen: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResizeTarget {
+    InstanceRootfs {
+        id: u32,
+        image_path: String,
+    },
+    OciVolume {
+        volume_name: String,
+        volume_image_path: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageOpResult {
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+    #[serde(default)]
+    pub reclaimed_bytes: u64,
+}
+
+fn default_reserved_blocks_pct() -> u8 {
+    1
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -443,6 +521,17 @@ pub enum ControlRequest {
     FormatExt4 {
         image_path: String,
         label: String,
+        #[serde(default = "default_reserved_blocks_pct")]
+        reserved_blocks_pct: u8,
+    },
+    /// Offline grow-only ext4 expansion via `/system/bin/resize2fs` (preserves App UID + MCS).
+    ResizeImage {
+        target: ResizeTarget,
+        new_size_gb: u32,
+    },
+    /// Offline `FITRIM` hole-punch on a stopped instance image or unmounted OCI Named Volume.
+    TrimImage {
+        target: ResizeTarget,
     },
     ExtractRootfs {
         image_path: String,
@@ -602,6 +691,8 @@ pub enum ControlResponse {
         backup_manifest: Option<BackupManifest>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pods: Option<Vec<PodSummary>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        storage_result: Option<StorageOpResult>,
     },
     Err {
         code: String,

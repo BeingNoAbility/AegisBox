@@ -162,8 +162,28 @@ fn control_rpc_core_variants_roundtrip() {
             ControlRequest::FormatExt4 {
                 image_path: "/data/user/0/pkg/files/vault/instances/1/rootfs.img".into(),
                 label: "aegis1".into(),
+                reserved_blocks_pct: 1,
             },
             "\"op\":\"format_ext4\"",
+        ),
+        (
+            ControlRequest::ResizeImage {
+                target: ResizeTarget::InstanceRootfs {
+                    id: 1,
+                    image_path: "/data/user/0/pkg/files/vault/instances/inst_1/rootfs.img".into(),
+                },
+                new_size_gb: 64,
+            },
+            "\"op\":\"resize_image\"",
+        ),
+        (
+            ControlRequest::TrimImage {
+                target: ResizeTarget::OciVolume {
+                    volume_name: "pgdata".into(),
+                    volume_image_path: "/data/user/0/pkg/files/vault/volumes/pgdata.img".into(),
+                },
+            },
+            "\"op\":\"trim_image\"",
         ),
         (
             ControlRequest::ExtractRootfs {
@@ -366,6 +386,11 @@ fn control_response_ok_and_err_serde() {
         }),
         backup_manifest: None,
         pods: None,
+        storage_result: Some(StorageOpResult {
+            logical_bytes: 32 * 1024 * 1024 * 1024,
+            allocated_bytes: 512 * 1024 * 1024,
+            reclaimed_bytes: 128 * 1024 * 1024,
+        }),
     };
     let raw = serde_json::to_string(&ok).unwrap();
     assert!(raw.contains("\"status\":\"ok\""));
@@ -618,6 +643,7 @@ fn backup_manifest_and_pod_summary_roundtrip() {
         gpu_mode: GpuMode::Track1AdrenoTurnip,
         sudo_policy: SudoPolicy::Passwordless,
         rootfs_logical_bytes: 8 * 1024 * 1024 * 1024,
+        rootfs_allocated_bytes: 512 * 1024 * 1024,
         rootfs_sha256: "f".repeat(64),
         created_utc: "unix:1700000000".into(),
     };
@@ -668,6 +694,10 @@ fn probe_report_and_instance_summary_full_roundtrip() {
         recommended_gpu_mode: GpuMode::Track1AdrenoTurnip,
         data_total_bytes: 256 * 1024 * 1024 * 1024,
         data_avail_bytes: 128 * 1024 * 1024 * 1024,
+        data_reserve_bytes: 25 * 1024 * 1024 * 1024,
+        safe_max_disk_gb: 103,
+        has_resize2fs: true,
+        host_low_storage: false,
         cgroup: CgroupProbe {
             v2_root: "/sys/fs/cgroup".into(),
             v2_has_kill: true,
@@ -721,12 +751,33 @@ fn probe_report_and_instance_summary_full_roundtrip() {
         oci_health_status: Some(OciHealthStatus::Healthy),
         oci_health_failing_streak: 0,
         oci_ctl_enabled: false,
+        disk_used_bytes: 128 * 1024 * 1024,
+        disk_logical_bytes: 2 * 1024 * 1024 * 1024,
+        delta_used_bytes: 0,
+        storage_guard_frozen: false,
     };
     let s_raw = serde_json::to_string(&summary).unwrap();
     let s_dec: InstanceSummary = serde_json::from_str(&s_raw).unwrap();
     assert_eq!(s_dec.id, 100);
     assert_eq!(s_dec.oci_health_status, Some(OciHealthStatus::Healthy));
     assert_eq!(s_dec.oci_uid_base, Some(200_008_000));
+}
+
+#[test]
+fn host_reserve_and_safe_max_disk_gb_bounds() {
+    let gib = 1024u64 * 1024 * 1024;
+    // Production 256 GiB phone -> 10% = 25.6 GiB reserve
+    let res256 = host_data_reserve_bytes(256 * gib);
+    assert_eq!(res256, (256 * gib / 100) * 10);
+    // 64 GiB phone -> max(8 GiB, 6.4 GiB) = 8 GiB
+    assert_eq!(host_data_reserve_bytes(64 * gib), 8 * gib);
+    // Small 16 GiB AVD -> max(1 GiB, 1.6 GiB) = 1.6 GiB
+    assert_eq!(host_data_reserve_bytes(16 * gib), (16 * gib / 100) * 10);
+    // Safe max calculation caps properly and never underflows
+    assert_eq!(compute_safe_max_disk_gb(64 * gib, 20 * gib, DISK_LINUX_MAX_GB), 12);
+    assert_eq!(compute_safe_max_disk_gb(64 * gib, 5 * gib, DISK_LINUX_MAX_GB), 0);
+    assert_eq!(compute_safe_max_disk_gb(512 * gib, 400 * gib, DISK_LINUX_MAX_GB), 256);
+    assert_eq!(compute_safe_max_disk_gb(512 * gib, 400 * gib, DISK_OCI_VOLUME_MAX_GB), 128);
 }
 
 #[test]

@@ -14,6 +14,7 @@ import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.AegisAppContainer
 import io.github.beingnoability.aegisbox.core.AegisForegroundService
 import io.github.beingnoability.aegisbox.core.DaemonGateway
+import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.GuestScripts
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.KeystoreTokenManager
@@ -58,7 +59,7 @@ class InstancesController(
         activeDeployJob?.cancel(CancellationException("Deployment cancelled by user"))
     }
 
-    fun deployDistro(distroId: String, name: String, sizeGb: Int = 8) {
+    fun deployDistro(distroId: String, name: String, sizeGb: Int = 32) {
         if (!daemon.isConnected) {
             stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
             return
@@ -82,7 +83,8 @@ class InstancesController(
                     }
                 }
                 val instName = name.trim().ifBlank { spec.defaultInstanceName }
-                val safeSizeGb = sizeGb.coerceIn(2, 64)
+                val safeCap = stateFlow.value.hostStorage.safeMaxLinuxGb.coerceAtLeast(DiskStorageStats.LINUX_MIN_GB)
+                val safeSizeGb = sizeGb.coerceIn(DiskStorageStats.LINUX_MIN_GB, safeCap)
                 stateFlow.update {
                     it.withBusy(UiText.Res(R.string.msg_deploy_allocating, safeSizeGb, instName), progress = 0.84f)
                 }
@@ -116,7 +118,7 @@ class InstancesController(
         }
     }
 
-    fun importSafTarball(uri: Uri, name: String = "custom-linux", sizeGb: Int = 8) {
+    fun importSafTarball(uri: Uri, name: String = "custom-linux", sizeGb: Int = 32) {
         if (!daemon.isConnected) {
             stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
             return
@@ -129,7 +131,9 @@ class InstancesController(
                 val inp = app.contentResolver.openInputStream(uri)
                     ?: throw IllegalStateException("Cannot open selected SAF URI")
                 tarFile = vault.copySafTarballToCache(inp, "saf_${System.currentTimeMillis()}.tar.gz")
-                val cfg = vault.allocateSparseInstance(name, "SAF Custom Rootfs", sizeGb)
+                val safeCap = stateFlow.value.hostStorage.safeMaxLinuxGb.coerceAtLeast(DiskStorageStats.LINUX_MIN_GB)
+                val safeSizeGb = sizeGb.coerceIn(DiskStorageStats.LINUX_MIN_GB, safeCap)
+                val cfg = vault.allocateSparseInstance(name, "SAF Custom Rootfs", safeSizeGb)
                 createdId = cfg.id
                 stateFlow.update { it.withBusy(UiText.Res(R.string.msg_deploy_formatting, cfg.name)) }
                 daemon.formatExt4(cfg.imagePath, cfg.name)
@@ -205,7 +209,13 @@ class InstancesController(
                 val resId = if (isFrozen) R.string.msg_instance_resumed else R.string.msg_instance_paused
                 stateFlow.update { it.withBanner(UiText.Res(resId, id), busy = false) }
             } catch (e: Exception) {
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_instance_freeze_failed, e.message.orEmpty()), busy = false) }
+                val raw = e.message.orEmpty()
+                val msg = if (raw.contains("STORAGE_GUARD_LOW_SPACE") || raw.contains("low space guard")) {
+                    UiText.Res(R.string.msg_storage_guard_resume_blocked)
+                } else {
+                    UiText.Res(R.string.msg_instance_freeze_failed, raw)
+                }
+                stateFlow.update { it.withBanner(msg, busy = false) }
             }
         }
     }
@@ -213,10 +223,60 @@ class InstancesController(
     fun trimInstance(id: Int) {
         scope.launch(Dispatchers.IO) {
             try {
-                val msg = daemon.trimInstance(id)
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_trim_done, id, msg)) }
+                val live = stateFlow.value.liveStatuses[id]
+                val running = live != null && live.state != "Stopped"
+                val res = if (running) {
+                    daemon.trimInstance(id)
+                } else {
+                    val cfg = vault.listConfigs().firstOrNull { it.id == id }
+                    val targetPath = when {
+                        cfg != null && cfg.hasCheckpoint -> cfg.deltaImagePath
+                        cfg != null -> cfg.imagePath
+                        else -> vault.listOciContainers().firstOrNull { it.id == id }?.imagePath
+                    } ?: throw IllegalStateException("Instance #$id image not found")
+                    daemon.trimInstanceOffline(id, targetPath)
+                }
+                val banner = if (res.reclaimedBytes >= DiskStorageStats.MIB) {
+                    UiText.Res(R.string.msg_trim_reclaimed, DiskStorageStats.formatBytes(res.reclaimedBytes))
+                } else {
+                    UiText.Res(R.string.msg_trim_already_compact)
+                }
+                stateFlow.update { it.withBanner(banner) }
+                refreshDaemonState()
             } catch (e: Exception) {
                 stateFlow.update { it.withBanner(UiText.Res(R.string.msg_trim_failed, e.message.orEmpty())) }
+            }
+        }
+    }
+
+    fun resizeInstanceDisk(cfg: InstanceConfig, newSizeGb: Int) {
+        if (!daemon.isConnected) {
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            stateFlow.update {
+                it.withBusy(UiText.Res(R.string.msg_resize_running, cfg.name, newSizeGb), progress = 0.35f)
+            }
+            try {
+                val res = daemon.resizeInstanceRootfs(cfg.id, cfg.imagePath, newSizeGb)
+                vault.updateInstanceSizeGb(cfg.id, newSizeGb)
+                stateFlow.update { cur ->
+                    cur.withBanner(
+                        UiText.Res(
+                            R.string.msg_resize_done,
+                            cfg.name,
+                            newSizeGb,
+                            DiskStorageStats.formatBytes(res.allocatedBytes),
+                        ),
+                        busy = false,
+                    ).copy(commitNeedsBaseExpandIds = cur.commitNeedsBaseExpandIds - cfg.id)
+                }
+                refreshDaemonState()
+            } catch (e: Exception) {
+                stateFlow.update {
+                    it.withBanner(UiText.Res(R.string.msg_resize_failed, e.message.orEmpty()), busy = false)
+                }
             }
         }
     }
@@ -318,7 +378,11 @@ class InstancesController(
                     detachResourcesForInstance(cfg.id)
                     daemon.stopInstance(cfg.id)
                 }
-                val deltaFile = vault.allocateCheckpointDelta(cfg.id, 2)
+                val deltaGb = DiskStorageStats.recommendedDeltaSizeGb(
+                    cfg.sizeGb,
+                    stateFlow.value.hostStorage.safeMaxLinuxGb,
+                )
+                val deltaFile = vault.allocateCheckpointDelta(cfg.id, deltaGb)
                 daemon.createCheckpoint(deltaFile.absolutePath, "ov_${cfg.id}")
                 stateFlow.update { it.withBanner(UiText.Res(R.string.msg_checkpoint_created, cfg.name), busy = false) }
                 refreshDaemonState()
@@ -337,7 +401,10 @@ class InstancesController(
                     daemon.stopInstance(cfg.id)
                 }
                 vault.deleteCheckpointDelta(cfg.id)
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_checkpoint_rolled_back, cfg.name), busy = false) }
+                stateFlow.update {
+                    it.withBanner(UiText.Res(R.string.msg_checkpoint_rolled_back, cfg.name), busy = false)
+                        .copy(commitNeedsBaseExpandIds = it.commitNeedsBaseExpandIds - cfg.id)
+                }
                 refreshDaemonState()
             } catch (e: Exception) {
                 stateFlow.update { it.withBanner(UiText.Res(R.string.msg_checkpoint_rollback_failed, e.message.orEmpty()), busy = false) }
@@ -352,10 +419,24 @@ class InstancesController(
                 detachResourcesForInstance(cfg.id)
                 daemon.commitCheckpoint(cfg.id, cfg.imagePath, cfg.deltaImagePath)
                 vault.deleteCheckpointDelta(cfg.id)
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_checkpoint_committed), busy = false) }
+                stateFlow.update {
+                    it.withBanner(UiText.Res(R.string.msg_checkpoint_committed), busy = false)
+                        .copy(commitNeedsBaseExpandIds = it.commitNeedsBaseExpandIds - cfg.id)
+                }
                 refreshDaemonState()
             } catch (e: Exception) {
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_checkpoint_commit_failed, e.message.orEmpty()), busy = false) }
+                val raw = e.message.orEmpty()
+                val needsBaseExpand = raw.contains("insufficient free space", ignoreCase = true)
+                stateFlow.update {
+                    it.withBanner(UiText.Res(R.string.msg_checkpoint_commit_failed, raw), busy = false)
+                        .copy(
+                            commitNeedsBaseExpandIds = if (needsBaseExpand) {
+                                it.commitNeedsBaseExpandIds + cfg.id
+                            } else {
+                                it.commitNeedsBaseExpandIds
+                            }
+                        )
+                }
             }
         }
     }

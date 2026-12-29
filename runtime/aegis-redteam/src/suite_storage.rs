@@ -522,6 +522,7 @@ pub fn run(ctx: &mut RedTeamCtx) {
     let _ = ctx.client.rpc(&ControlRequest::FormatExt4 {
         image_path: img2.clone(),
         label: "aegisrt2".into(),
+        reserved_blocks_pct: 1,
     });
     let _ = ctx.client.rpc(&ControlRequest::ExtractRootfs {
         image_path: img2.clone(),
@@ -576,4 +577,6 @@ pub fn run(ctx: &mut RedTeamCtx) {
         r_post_rm.stdout.contains("CONTAINER_WIPED") && host_intact,
         format!("container={} host_intact={}", r_post_rm.stdout.trim(), host_intact),
     );
+
+    crate::suite_elastic_storage::run(ctx, &shell_bin, &vault_img_dir, &ct2_sock_dir);
 }

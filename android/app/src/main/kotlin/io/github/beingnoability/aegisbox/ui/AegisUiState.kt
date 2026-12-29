@@ -1,7 +1,9 @@
 package io.github.beingnoability.aegisbox.ui
 
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DiskUsageInfo
 import io.github.beingnoability.aegisbox.core.ExternalMonitorInfo
+import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.LivePodStatus
@@ -73,6 +75,10 @@ data class AegisUiState(
     val bootAutoStartEnabled: Boolean = false,
     val bootCircuitTripped: Boolean = false,
     val probeJson: JSONObject? = null,
+    val hostStorage: HostStorageSnapshot = HostStorageSnapshot(),
+    val instanceDiskUsage: Map<Int, DiskUsageInfo> = emptyMap(),
+    val volumeAllocatedBytes: Map<String, Long> = emptyMap(),
+    val commitNeedsBaseExpandIds: Set<Int> = emptySet(),
     val configs: List<InstanceConfig> = emptyList(),
     val driverProfiles: List<String> = emptyList(),
     val liveStatuses: Map<Int, LiveInstanceStatus> = emptyMap(),

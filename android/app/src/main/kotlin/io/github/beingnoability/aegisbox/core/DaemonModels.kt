@@ -15,6 +15,12 @@ data class DaemonExecResult(
     val stderr: String,
 )
 
+data class StorageOpResultDto(
+    val logicalBytes: Long = 0L,
+    val allocatedBytes: Long = 0L,
+    val reclaimedBytes: Long = 0L,
+)
+
 data class LiveInstanceStatus(
     val id: Int,
     val name: String,
@@ -43,6 +49,10 @@ data class LiveInstanceStatus(
     val ociHealthStatus: String? = null, // "starting" | "healthy" | "unhealthy"
     val ociHealthFailingStreak: Int = 0,
     val ociCtlEnabled: Boolean = false,
+    val diskUsedBytes: Long = 0L,
+    val diskLogicalBytes: Long = 0L,
+    val deltaUsedBytes: Long = 0L,
+    val storageGuardFrozen: Boolean = false,
 )
 
 data class LivePodStatus(
@@ -122,7 +132,11 @@ interface DaemonGateway {
     ): LivePodStatus
     fun stopPod(podId: String)
     fun listPods(): List<LivePodStatus>
-    fun formatExt4(imagePath: String, label: String)
+    fun formatExt4(imagePath: String, label: String, reservedBlocksPct: Int = 1)
+    fun resizeInstanceRootfs(id: Int, imagePath: String, newSizeGb: Int): StorageOpResultDto
+    fun resizeOciVolume(volumeName: String, volumeImagePath: String, newSizeGb: Int): StorageOpResultDto
+    fun trimInstanceOffline(id: Int, imagePath: String): StorageOpResultDto
+    fun trimOciVolume(volumeName: String, volumeImagePath: String): StorageOpResultDto
     fun extractRootfs(imagePath: String, tarPath: String, instId: Int, username: String = "aegis")
     fun applyOciLayers(imagePath: String, layers: List<Pair<String, String>>, instId: Int, ociUidBase: Int)
     fun formatVolume(volumeName: String, volumeImagePath: String)
@@ -164,7 +178,7 @@ interface DaemonGateway {
     fun stopInstance(id: Int)
     fun freezeInstance(id: Int)
     fun thawInstance(id: Int)
-    fun trimInstance(id: Int): String
+    fun trimInstance(id: Int): StorageOpResultDto
     fun execCommand(id: Int, laneB: Boolean, argv: List<String>, cwd: String = "/"): DaemonExecResult
     fun openPty(
         id: Int,
@@ -217,6 +231,10 @@ data class InstanceSummaryWire(
     @SerialName("oci_health_status") val ociHealthStatus: String? = null,
     @SerialName("oci_health_failing_streak") val ociHealthFailingStreak: Int = 0,
     @SerialName("oci_ctl_enabled") val ociCtlEnabled: Boolean = false,
+    @SerialName("disk_used_bytes") val diskUsedBytes: Long = 0L,
+    @SerialName("disk_logical_bytes") val diskLogicalBytes: Long = 0L,
+    @SerialName("delta_used_bytes") val deltaUsedBytes: Long = 0L,
+    @SerialName("storage_guard_frozen") val storageGuardFrozen: Boolean = false,
 ) {
     fun toDomain(): LiveInstanceStatus = LiveInstanceStatus(
         id = id,
@@ -246,6 +264,23 @@ data class InstanceSummaryWire(
         ociHealthStatus = ociHealthStatus?.takeIf { it.isNotBlank() },
         ociHealthFailingStreak = ociHealthFailingStreak,
         ociCtlEnabled = ociCtlEnabled,
+        diskUsedBytes = diskUsedBytes,
+        diskLogicalBytes = diskLogicalBytes,
+        deltaUsedBytes = deltaUsedBytes,
+        storageGuardFrozen = storageGuardFrozen,
+    )
+}
+
+@Serializable
+data class StorageOpResultWire(
+    @SerialName("logical_bytes") val logicalBytes: Long = 0L,
+    @SerialName("allocated_bytes") val allocatedBytes: Long = 0L,
+    @SerialName("reclaimed_bytes") val reclaimedBytes: Long = 0L,
+) {
+    fun toDomain(): StorageOpResultDto = StorageOpResultDto(
+        logicalBytes = logicalBytes,
+        allocatedBytes = allocatedBytes,
+        reclaimedBytes = reclaimedBytes,
     )
 }
 
@@ -278,4 +313,5 @@ data class RpcResponseWire(
     val exec: ExecResultWire? = null,
     @SerialName("backup_manifest") val backupManifest: BackupManifestDto? = null,
     val pods: List<PodSummaryWire>? = null,
+    @SerialName("storage_result") val storageResult: StorageOpResultWire? = null,
 )

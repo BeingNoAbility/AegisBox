@@ -3,41 +3,57 @@
 //! - Uses `LOOP_CTL_GET_FREE` + `LO_FLAGS_AUTOCLEAR` (NEVER `LO_FLAGS_DIRECT_IO` on sparse `fscrypt` images!).
 //! - Preserves App-owned inode UID/GID and `app_data_file` MCS SELinux label on `vault/*.img`.
 
+mod guard;
 mod loop_ext4;
 mod overlay;
+mod resize;
 mod tar_vfs;
 #[cfg(test)]
 mod tests;
 
+pub use guard::spawn_storage_guard;
 pub use loop_ext4::{
-    attach_loop_autoclear, format_ext4_image, fstrim_fd, fstrim_path, mount_ext4_loop,
-    mount_ext4_loop_ro, offline_trim_ext4_image, restore_parent_selinux_context, run_e2fsck,
-    SelinuxRestoreGuard,
+    attach_loop_autoclear, format_ext4_image_with_opts, fstrim_fd_minlen, fstrim_path_minlen,
+    mount_ext4_loop, mount_ext4_loop_ro, offline_trim_ext4_image, offline_trim_ext4_image_minlen,
+    restore_parent_selinux_context, run_e2fsck, SelinuxRestoreGuard,
 };
 pub(crate) use loop_ext4::{isolate_private_staging_mnt, read_child_pipe_result};
 pub use overlay::{commit_overlay_delta, prepare_overlay_delta};
 pub(crate) use overlay::{
     apply_owner_mode, apply_timestamps, path_to_cstring, remove_existing_target,
 };
+pub use resize::{has_resize2fs, resize_ext4_image_offline};
 pub use tar_vfs::extract_rootfs_into_image;
 pub(crate) use tar_vfs::{ensure_real_dir, resolve_confined_dest, write_file_no_symlink};
 
-use aegis_proto::{HOST_DATA_MIN_RESERVE_BYTES, HOST_DATA_MIN_RESERVE_PCT};
+use aegis_proto::host_data_reserve_bytes;
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
+use std::path::Path;
 
 use crate::probe::statvfs_data;
+
+/// Query real physical allocated bytes (`st_blocks * 512`) and logical size (`st_size`) of a file.
+/// Returns `(0, 0)` if the file does not exist or cannot be stat'd.
+pub fn file_allocated_and_logical_bytes(path: &str) -> (u64, u64) {
+    let Ok(cpath) = CString::new(Path::new(path).as_os_str().as_bytes()) else {
+        return (0, 0);
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::lstat(cpath.as_ptr(), &mut st) } != 0 {
+        return (0, 0);
+    }
+    let allocated = (st.st_blocks.max(0) as u64).saturating_mul(512);
+    let logical = st.st_size.max(0) as u64;
+    (allocated, logical)
+}
 
 fn evaluate_reserve(total: u64, avail: u64) -> Result<(), String> {
     if total == 0 {
         return Ok(());
     }
-    let pct_reserve = (total / 100).saturating_mul(HOST_DATA_MIN_RESERVE_PCT);
-    let min_fixed = if total >= 32 * 1024 * 1024 * 1024 {
-        HOST_DATA_MIN_RESERVE_BYTES
-    } else {
-        1024 * 1024 * 1024 // 1 GiB reserve on small AVD virtual disks
-    };
-    let required = pct_reserve.max(min_fixed);
+    let required = host_data_reserve_bytes(total);
     if avail < required {
         return Err(format!(
             "host /data low space guard triggered: avail={} MiB < reserve={} MiB",

@@ -13,6 +13,23 @@
     "list_pods": {
       "op": "list_pods"
     },
+    "resize_instance": {
+      "op": "resize_image",
+      "target": {
+        "kind": "instance_rootfs",
+        "id": 1,
+        "image_path": "/data/user/0/io.github.beingnoability.aegisbox/files/vault/instances/inst_1/rootfs.img"
+      },
+      "new_size_gb": 64
+    },
+    "trim_volume": {
+      "op": "trim_image",
+      "target": {
+        "kind": "oci_volume",
+        "volume_name": "redis_data",
+        "volume_image_path": "/data/user/0/io.github.beingnoability.aegisbox/files/vault/volumes/redis_data.img"
+      }
+    },
     "create_pod": {
       "op": "create_pod",
       "pod_id": "pod_web",
@@ -143,7 +160,11 @@
           "oci_tun_active": true,
           "oci_health_status": "healthy",
           "oci_health_failing_streak": 0,
-          "oci_ctl_enabled": false
+          "oci_ctl_enabled": false,
+          "disk_used_bytes": 134217728,
+          "disk_logical_bytes": 2147483648,
+          "delta_used_bytes": 0,
+          "storage_guard_frozen": false
         }
       ],
       "pods": [
@@ -160,6 +181,11 @@
         "exit_code": 0,
         "stdout": "ok\n",
         "stderr": ""
+      },
+      "storage_result": {
+        "logical_bytes": 68719476736,
+        "allocated_bytes": 536870912,
+        "reclaimed_bytes": 67108864
       }
     },
     "err_sample": {

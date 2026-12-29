@@ -92,8 +92,45 @@ class DaemonClient(
         return resp.pods.orEmpty().map { it.toDomain() }
     }
 
-    override fun formatExt4(imagePath: String, label: String) {
-        requireOk(transport.sendRpc(DaemonWireBuilder.formatExt4(imagePath, label)), "format_ext4 failed")
+    override fun formatExt4(imagePath: String, label: String, reservedBlocksPct: Int) {
+        requireOk(
+            transport.sendRpc(DaemonWireBuilder.formatExt4(imagePath, label, reservedBlocksPct)),
+            "format_ext4 failed",
+        )
+    }
+
+    override fun resizeInstanceRootfs(id: Int, imagePath: String, newSizeGb: Int): StorageOpResultDto {
+        val resp = requireOk(
+            transport.sendRpc(DaemonWireBuilder.resizeInstanceRootfs(id, imagePath, newSizeGb)),
+            "resize_image failed",
+        )
+        return resp.storageResult?.toDomain()
+            ?: StorageOpResultDto(logicalBytes = newSizeGb.toLong() * DiskStorageStats.GIB)
+    }
+
+    override fun resizeOciVolume(volumeName: String, volumeImagePath: String, newSizeGb: Int): StorageOpResultDto {
+        val resp = requireOk(
+            transport.sendRpc(DaemonWireBuilder.resizeOciVolume(volumeName, volumeImagePath, newSizeGb)),
+            "resize_image (volume) failed",
+        )
+        return resp.storageResult?.toDomain()
+            ?: StorageOpResultDto(logicalBytes = newSizeGb.toLong() * DiskStorageStats.GIB)
+    }
+
+    override fun trimInstanceOffline(id: Int, imagePath: String): StorageOpResultDto {
+        val resp = requireOk(
+            transport.sendRpc(DaemonWireBuilder.trimInstanceOffline(id, imagePath)),
+            "trim_image failed",
+        )
+        return resp.storageResult?.toDomain() ?: StorageOpResultDto()
+    }
+
+    override fun trimOciVolume(volumeName: String, volumeImagePath: String): StorageOpResultDto {
+        val resp = requireOk(
+            transport.sendRpc(DaemonWireBuilder.trimOciVolume(volumeName, volumeImagePath)),
+            "trim_image (volume) failed",
+        )
+        return resp.storageResult?.toDomain() ?: StorageOpResultDto()
     }
 
     override fun extractRootfs(imagePath: String, tarPath: String, instId: Int, username: String) {
@@ -258,9 +295,9 @@ class DaemonClient(
         requireOk(transport.sendRpc(DaemonWireBuilder.thawInstance(id)), "thaw_instance failed")
     }
 
-    override fun trimInstance(id: Int): String {
+    override fun trimInstance(id: Int): StorageOpResultDto {
         val resp = requireOk(transport.sendRpc(DaemonWireBuilder.trimInstance(id)), "trim_instance failed")
-        return resp.message.ifBlank { "trimmed" }
+        return resp.storageResult?.toDomain() ?: StorageOpResultDto()
     }
 
     override fun execCommand(id: Int, laneB: Boolean, argv: List<String>, cwd: String): DaemonExecResult {

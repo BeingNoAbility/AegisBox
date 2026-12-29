@@ -8,6 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -48,10 +50,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.DiskUsageInfo
+import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
+import io.github.beingnoability.aegisbox.ui.components.DiskUsageMeter
 import io.github.beingnoability.aegisbox.ui.components.GroupedSettingsCard
+import io.github.beingnoability.aegisbox.ui.components.ResizeDiskDialog
 import io.github.beingnoability.aegisbox.ui.components.SettingsHairlineDivider
 import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
 import io.github.beingnoability.aegisbox.ui.components.StatusPill
@@ -60,7 +67,7 @@ import io.github.beingnoability.aegisbox.ui.theme.AegisSpacing
 import io.github.beingnoability.aegisbox.ui.theme.AegisTheme
 import io.github.beingnoability.aegisbox.ui.theme.tabular
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun InstanceDetailScreen(
     cfg: InstanceConfig,
@@ -83,6 +90,10 @@ fun InstanceDetailScreen(
     onTrim: () -> Unit,
     onExportBackup: (Uri) -> Unit,
     onDelete: () -> Unit,
+    diskUsage: DiskUsageInfo? = null,
+    hostStorage: HostStorageSnapshot = HostStorageSnapshot(),
+    commitNeedsBaseExpand: Boolean = false,
+    onResizeDisk: (Int) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -91,6 +102,7 @@ fun InstanceDetailScreen(
     var showRollbackConfirm by remember { mutableStateOf(false) }
     var showCommitConfirm by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showResizeDialog by remember { mutableStateOf(false) }
 
     val safExchangePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onSendSafFile(uri)
@@ -141,6 +153,20 @@ fun InstanceDetailScreen(
             onConfirm = { showDeleteConfirm = false; onDelete() },
             onDismiss = { showDeleteConfirm = false },
             testTagPrefix = "confirm_delete_instance",
+        )
+    }
+    if (showResizeDialog) {
+        ResizeDiskDialog(
+            targetName = cfg.name,
+            currentGb = cfg.sizeGb,
+            safeMaxGb = hostStorage.safeMaxLinuxGb,
+            hostAvailBytes = hostStorage.availBytes,
+            onDismiss = { showResizeDialog = false },
+            onConfirm = { newGb ->
+                showResizeDialog = false
+                onResizeDisk(newGb)
+            },
+            testTagPrefix = "detail_resize",
         )
     }
 
@@ -345,11 +371,48 @@ fun InstanceDetailScreen(
                     modifier = Modifier.padding(AegisSpacing.lg),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    val deltaBytes = diskUsage?.deltaAllocatedBytes ?: 0L
+                    val usageCaption = buildString {
+                        append(stringResource(R.string.disk_detail_auto_reclaim_hint))
+                        if (cfg.hasCheckpoint && deltaBytes > 0L) {
+                            append(" · ")
+                            append(stringResource(R.string.disk_detail_delta_used_fmt, DiskStorageStats.formatBytes(deltaBytes)))
+                        }
+                    }
+                    DiskUsageMeter(
+                        allocatedBytes = diskUsage?.allocatedBytes ?: 0L,
+                        logicalGb = cfg.sizeGb,
+                        deltaAllocatedBytes = deltaBytes,
+                        caption = usageCaption,
+                    )
                     Text(stringResource(R.string.detail_exchange_hint), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    val expandAllowed = daemonConnected && !busy && !running && hostStorage.hasResize2fs &&
+                        (!cfg.hasCheckpoint || commitNeedsBaseExpand)
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        FilledTonalButton(
+                            modifier = Modifier.testTag("detail_resize_btn"),
+                            onClick = { showResizeDialog = true },
+                            enabled = expandAllowed,
+                            shape = btnShape,
+                            colors = tonalColors,
+                        ) {
+                            Text(
+                                stringResource(
+                                    if (cfg.hasCheckpoint && commitNeedsBaseExpand) R.string.disk_detail_expand_base_recovery
+                                    else R.string.disk_detail_resize_btn,
+                                ),
+                            )
+                        }
+                        FilledTonalButton(
+                            modifier = Modifier.testTag("detail_trim_btn"),
+                            onClick = onTrim,
+                            enabled = daemonConnected && !busy,
+                            shape = btnShape,
+                            colors = tonalColors,
+                        ) { Text(stringResource(R.string.detail_trim_btn)) }
                         FilledTonalButton(
                             onClick = { safExchangePicker.launch(arrayOf("*/*")) },
                             enabled = running && !busy,
@@ -357,17 +420,28 @@ fun InstanceDetailScreen(
                             colors = tonalColors,
                         ) { Text(stringResource(R.string.linux_menu_send_file)) }
                         FilledTonalButton(
-                            onClick = onTrim,
-                            enabled = running && !busy,
-                            shape = btnShape,
-                            colors = tonalColors,
-                        ) { Text(stringResource(R.string.detail_trim_btn)) }
-                        FilledTonalButton(
                             onClick = { safExportPicker.launch("${cfg.name}.abox") },
                             enabled = daemonConnected && !busy && !running && !cfg.hasCheckpoint,
                             shape = btnShape,
                             colors = tonalColors,
                         ) { Text(stringResource(R.string.detail_export_btn)) }
+                    }
+                    when {
+                        !hostStorage.hasResize2fs -> Text(
+                            stringResource(R.string.disk_detail_resize_unavailable),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                        )
+                        running -> Text(
+                            stringResource(R.string.disk_detail_stop_to_expand),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                        )
+                        cfg.hasCheckpoint && !commitNeedsBaseExpand -> Text(
+                            stringResource(R.string.disk_detail_checkpoint_expand_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantic.statusPaused,
+                        )
                     }
                     if (cfg.hasCheckpoint) {
                         Text(

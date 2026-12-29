@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::io::RawFd;
 use std::sync::atomic::Ordering;
 
-use crate::storage::restore_parent_selinux_context;
+use crate::storage::{offline_trim_ext4_image_minlen, restore_parent_selinux_context};
 use crate::unix_util::{
     kill_process_group, reap_pid_blocking, remove_non_symlink_subdir, terminate_pid_bounded,
     WakePipe,
@@ -156,6 +156,19 @@ impl<'a> Drop for StartRollbackGuard<'a> {
 
 impl ContainerRuntime {
     pub fn stop_instance(&self, id: u32, graceful_ms: u64) -> Result<(), String> {
+        self.stop_instance_with_trim(id, graceful_ms, false)
+    }
+
+    /// Stop an instance cleanly; when `auto_trim == true` (user-initiated `StopInstance` ONLY —
+    /// NEVER on `stop_all`, `sys.shutdown.requested`, or forced uninstall watchdog!), runs a fast
+    /// `offline_trim_ext4_image_minlen(..., 1 MiB)` on the active writable image (`delta.img` if
+    /// OverlayFS checkpoint was active, otherwise `rootfs.img`) after all open-unlinked files exit.
+    pub fn stop_instance_with_trim(
+        &self,
+        id: u32,
+        graceful_ms: u64,
+        auto_trim: bool,
+    ) -> Result<(), String> {
         if let Some(flag) = self.pending_restarts.lock().unwrap().remove(&id) {
             flag.store(true, Ordering::SeqCst);
         }
@@ -172,6 +185,7 @@ impl ContainerRuntime {
         }
         self.exited_oci_codes.lock().unwrap().remove(&id);
         let removed = self.instances.lock().unwrap().remove(&id);
+        let mut trim_target: Option<String> = None;
         if let Some(mut inst) = removed {
             inst.cancel_restart.store(true, Ordering::SeqCst);
             inst.cancel_health.store(true, Ordering::SeqCst);
@@ -233,9 +247,23 @@ impl ContainerRuntime {
             if let Some(ref delta) = inst.overlay_delta_path {
                 restore_parent_selinux_context(delta);
             }
+            if auto_trim && !self.shutting_down.load(Ordering::SeqCst) {
+                // Only trim the writable layer (delta.img when checkpoint active, else rootfs.img)
+                trim_target = Some(
+                    inst.overlay_delta_path
+                        .clone()
+                        .unwrap_or_else(|| inst.image_path.clone()),
+                );
+            }
         } else {
             self.cgroups.atomic_kill_and_cleanup(id, graceful_ms)?;
         }
+        if let Some(ref path) = trim_target {
+            if !self.is_image_in_use(path) {
+                let _ = offline_trim_ext4_image_minlen(path, 1024 * 1024);
+            }
+        }
+        self.wake_storage_guard();
         Ok(())
     }
 

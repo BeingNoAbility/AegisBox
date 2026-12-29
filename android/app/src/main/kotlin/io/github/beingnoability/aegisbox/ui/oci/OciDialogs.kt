@@ -50,9 +50,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
+import io.github.beingnoability.aegisbox.ui.components.DiskCapacitySelector
 import io.github.beingnoability.aegisbox.ui.components.GroupedSettingsCard
 import io.github.beingnoability.aegisbox.ui.components.MetricChip
 import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
@@ -121,10 +124,11 @@ internal fun isValidOciVolumeName(raw: String): Boolean =
 fun CreateVolumeDialog(
     onDismiss: () -> Unit,
     onCreate: (String, Int) -> Unit,
+    hostStorage: HostStorageSnapshot = HostStorageSnapshot(),
 ) {
     val cs = MaterialTheme.colorScheme
     var name by remember { mutableStateOf("data_vol") }
-    var sizeGb by remember { mutableIntStateOf(2) }
+    var sizeGb by remember(hostStorage.defaultVolumeDiskGb) { mutableIntStateOf(hostStorage.defaultVolumeDiskGb) }
     val trimmed = name.trim()
     val validName = isValidOciVolumeName(trimmed)
     AlertDialog(
@@ -153,18 +157,16 @@ fun CreateVolumeDialog(
                         modifier = Modifier.testTag("create_volume_name_error"),
                     )
                 }
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    listOf(1, 2, 4, 8, 16, 32).forEach { gb ->
-                        FilterChip(
-                            selected = sizeGb == gb,
-                            onClick = { sizeGb = gb },
-                            label = { Text("$gb GB", fontSize = 11.sp) },
-                        )
-                    }
-                }
+                DiskCapacitySelector(
+                    sizeGb = sizeGb,
+                    minGb = DiskStorageStats.OCI_VOLUME_MIN_GB,
+                    safeMaxGb = hostStorage.safeMaxVolumeGb,
+                    hostAvailBytes = hostStorage.availBytes,
+                    presets = listOf(2, 8, 32),
+                    onSelectGb = { sizeGb = it },
+                    showReassurance = true,
+                    testTagPrefix = "vol_disk",
+                )
             }
         },
         confirmButton = {
@@ -306,10 +308,8 @@ fun OciContainerDetailScreen(
                         FilledTonalButton(onClick = onEdit, enabled = !busy, shape = btnShape, colors = tonalColors) {
                             Text(stringResource(R.string.oci_ct_configure))
                         }
-                        if (running) {
-                            FilledTonalButton(onClick = onTrim, enabled = !busy, shape = btnShape, colors = tonalColors) {
-                                Text(stringResource(R.string.oci_ct_trim))
-                            }
+                        FilledTonalButton(onClick = onTrim, enabled = daemonConnected && !busy, shape = btnShape, colors = tonalColors) {
+                            Text(stringResource(R.string.oci_ct_trim))
                         }
                     }
                 }

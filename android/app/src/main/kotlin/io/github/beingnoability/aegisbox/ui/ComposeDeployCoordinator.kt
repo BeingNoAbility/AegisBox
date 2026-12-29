@@ -200,7 +200,7 @@ class ComposeDeployCoordinator(
                     secrets.setContainerSecrets(cfg.id, svc.secretEnv)
                 }
                 onProgress(ProgressEvent.DeployingService(svc.serviceName, svcIndex + 1, totalSvcs, starting = false))
-                daemon.formatExt4(cfg.imagePath, cfg.name)
+                daemon.formatExt4(cfg.imagePath, cfg.name, reservedBlocksPct = 0)
                 val layerPairs = img.layerDigests.map { dig ->
                     val bf = vault.ociBlobFile(dig)
                     if (!bf.exists()) throw IllegalStateException("Missing cached OCI blob $dig")

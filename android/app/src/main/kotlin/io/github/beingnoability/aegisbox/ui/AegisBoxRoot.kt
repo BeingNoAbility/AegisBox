@@ -136,6 +136,10 @@ fun AegisBoxRoot(
                             vm.deleteInstance(cfg.id)
                             route = AegisRoute.Main
                         },
+                        diskUsage = state.instanceDiskUsage[cfg.id],
+                        hostStorage = state.hostStorage,
+                        commitNeedsBaseExpand = cfg.id in state.commitNeedsBaseExpandIds,
+                        onResizeDisk = { newGb -> vm.resizeInstanceDisk(cfg, newGb) },
                     )
                 }
             }
@@ -170,6 +174,7 @@ fun AegisBoxRoot(
                                 vm.recreateOciContainerRootfs(cfg, newImg, keepCustomCmd = keepCmd, restartAfter = true)
                                 route = AegisRoute.Main
                             },
+                            hostStorage = state.hostStorage,
                         )
                     }
                 } else if (targetImage != null) {
@@ -204,6 +209,7 @@ fun AegisBoxRoot(
                         },
                         onSaveEdit = { _, _, _ -> },
                         onRecreateRootfs = { _, _, _ -> },
+                        hostStorage = state.hostStorage,
                     )
                 }
             }
@@ -351,6 +357,8 @@ fun AegisBoxRoot(
                             },
                             onShell = { vm.attachTerminal(it) },
                             onDeleteContainer = { vm.deleteOciContainer(it) },
+                            onResizeVolume = { vol, newGb -> vm.resizeNamedVolume(vol, newGb) },
+                            onTrimVolume = { vol -> vm.trimNamedVolume(vol) },
                         )
                         2 -> WorkspaceTab(
                             vm = vm,

@@ -73,6 +73,8 @@ class VaultManager(
         instanceVault.updateInstanceAutoStart(id, autoStart)
     override fun updateInstanceOciCtl(id: Int, enableOciCtl: Boolean) =
         instanceVault.updateInstanceOciCtl(id, enableOciCtl)
+    override fun updateInstanceSizeGb(id: Int, newSizeGb: Int) =
+        instanceVault.updateInstanceSizeGb(id, newSizeGb)
     override fun listDriverProfiles(): List<String> = instanceVault.listDriverProfiles()
     override fun driverProfileDir(profile: String): File? = instanceVault.driverProfileDir(profile)
     override fun importDriverProfile(fileName: String, input: InputStream): String =
@@ -96,6 +98,8 @@ class VaultManager(
     override fun listOciVolumes(): List<OciVolumeConfig> = ociVault.listOciVolumes()
     override fun allocateNamedVolume(rawName: String, sizeGb: Int): OciVolumeConfig =
         ociVault.allocateNamedVolume(rawName, sizeGb)
+    override fun updateNamedVolumeSizeGb(name: String, newSizeGb: Int) =
+        ociVault.updateNamedVolumeSizeGb(name, newSizeGb)
     override fun deleteNamedVolume(name: String) = ociVault.deleteNamedVolume(name)
     override fun listOciContainers(): List<OciContainerConfig> = ociVault.listOciContainers()
     override fun allocateOciContainer(

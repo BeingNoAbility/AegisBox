@@ -230,6 +230,7 @@ impl RedTeamCtx {
         let _ = self.client.rpc(&ControlRequest::FormatExt4 {
             image_path: oci_img1.clone(),
             label: "aegisoci101".into(),
+            reserved_blocks_pct: 0,
         });
 
         let (oci_uid_base, _) = oci_uid_block_for_instance(101);

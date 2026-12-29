@@ -16,12 +16,17 @@ import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.AegisAppContainer
 import io.github.beingnoability.aegisbox.core.AegisForegroundService
 import io.github.beingnoability.aegisbox.core.AegisRuntimeHolder
+import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.DiskUsageInfo
 import io.github.beingnoability.aegisbox.core.InstanceConfig
+import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciImageRecord
 import io.github.beingnoability.aegisbox.core.OciPortConfig
+import io.github.beingnoability.aegisbox.core.OciVolumeConfig
 import io.github.beingnoability.aegisbox.core.OciVolumeMountConfig
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -260,15 +265,84 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         desktopController.openDesktopTab(targetId)
     }
 
+    private fun computeDualTrackStorageMaps(
+        configs: List<InstanceConfig>,
+        ociContainers: List<OciContainerConfig>,
+        ociVolumes: List<OciVolumeConfig>,
+        live: Map<Int, LiveInstanceStatus>,
+    ): Pair<Map<Int, DiskUsageInfo>, Map<String, Long>> {
+        val instMap = HashMap<Int, DiskUsageInfo>(configs.size + ociContainers.size)
+        for (cfg in configs) {
+            val st = live[cfg.id]
+            if (st != null && st.state != "Stopped") {
+                // Running: strictly read daemon-reported bytes (zero cross-domain SELinux stat!)
+                instMap[cfg.id] = DiskUsageInfo(
+                    allocatedBytes = st.diskUsedBytes,
+                    logicalBytes = st.diskLogicalBytes.takeIf { it > 0L } ?: (cfg.sizeGb.toLong() * DiskStorageStats.GIB),
+                    deltaAllocatedBytes = st.deltaUsedBytes,
+                )
+            } else {
+                // Stopped/Offline: App-owned native app_data_file MCS -> direct Os.lstat st_blocks*512
+                val (alloc, logical) = DiskStorageStats.readOfflineImageBytes(File(cfg.imagePath))
+                val deltaAlloc = if (cfg.hasCheckpoint) {
+                    DiskStorageStats.readOfflineImageBytes(File(cfg.deltaImagePath)).first
+                } else 0L
+                instMap[cfg.id] = DiskUsageInfo(
+                    allocatedBytes = alloc,
+                    logicalBytes = logical.takeIf { it > 0L } ?: (cfg.sizeGb.toLong() * DiskStorageStats.GIB),
+                    deltaAllocatedBytes = deltaAlloc,
+                )
+            }
+        }
+        for (ct in ociContainers) {
+            val st = live[ct.id]
+            if (st != null && st.state != "Stopped") {
+                instMap[ct.id] = DiskUsageInfo(
+                    allocatedBytes = st.diskUsedBytes,
+                    logicalBytes = st.diskLogicalBytes.takeIf { it > 0L } ?: (ct.sizeGb.toLong() * DiskStorageStats.GIB),
+                )
+            } else {
+                val (alloc, logical) = DiskStorageStats.readOfflineImageBytes(File(ct.imagePath))
+                instMap[ct.id] = DiskUsageInfo(
+                    allocatedBytes = alloc,
+                    logicalBytes = logical.takeIf { it > 0L } ?: (ct.sizeGb.toLong() * DiskStorageStats.GIB),
+                )
+            }
+        }
+        val runningMountedVols = ociContainers
+            .filter { ct -> live[ct.id]?.state?.let { it != "Stopped" } == true }
+            .flatMap { ct -> ct.volumes.map { it.volumeName } }
+            .toSet()
+        val volMap = HashMap<String, Long>(ociVolumes.size)
+        for (vol in ociVolumes) {
+            if (vol.name !in runningMountedVols) {
+                volMap[vol.name] = DiskStorageStats.readOfflineImageBytes(File(vol.imagePath)).first
+            } else {
+                // Preserve last known allocated size while mounted to avoid cross-domain stat
+                _state.value.volumeAllocatedBytes[vol.name]?.let { volMap[vol.name] = it }
+            }
+        }
+        return instMap to volMap
+    }
+
     fun refreshConfigs() {
         val vault = container.vaultStore
+        val configs = vault.listConfigs()
+        val ociContainers = vault.listOciContainers()
+        val ociVolumes = vault.listOciVolumes()
+        val live = _state.value.liveStatuses
+        val (instDisk, volAlloc) = computeDualTrackStorageMaps(configs, ociContainers, ociVolumes, live)
+        val hostStorage = DiskStorageStats.fromProbeOrFallback(_state.value.probeJson, vault.vaultRoot)
         _state.update {
             it.copy(
-                configs = vault.listConfigs(),
+                hostStorage = hostStorage,
+                instanceDiskUsage = instDisk,
+                volumeAllocatedBytes = volAlloc,
+                configs = configs,
                 driverProfiles = vault.listDriverProfiles(),
                 ociImages = vault.listOciImages(),
-                ociVolumes = vault.listOciVolumes(),
-                ociContainers = vault.listOciContainers(),
+                ociVolumes = ociVolumes,
+                ociContainers = ociContainers,
                 ociPods = vault.listOciPods(),
                 ociMirrors = vault.listOciMirrors(),
                 ociRegistryCreds = container.secretVault.listRegistryCredentials(),
@@ -332,7 +406,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 val ctx = getApplication<Application>()
                 val runningCount = live.values.count { it.state == "Running" }
                 val frozenCount = live.values.count { it.state == "Frozen" }
+                val storageGuardPaused = live.values.any { it.storageGuardFrozen }
                 val notifSummary = when {
+                    storageGuardPaused ->
+                        ctx.getString(R.string.notif_summary_storage_guard)
                     runningCount > 0 && frozenCount > 0 ->
                         ctx.getString(R.string.notif_summary_running_paused, runningCount, frozenCount)
                     runningCount > 0 ->
@@ -351,15 +428,23 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 val hz = desktopController.refreshDeviceHz()
+                val configs = vault.listConfigs()
+                val ociContainers = vault.listOciContainers()
+                val ociVolumes = vault.listOciVolumes()
+                val (instDisk, volAlloc) = computeDualTrackStorageMaps(configs, ociContainers, ociVolumes, live)
+                val hostStorage = DiskStorageStats.fromProbeOrFallback(probe, vault.vaultRoot)
                 _state.update {
                     it.copy(
                         daemonConnected = true,
                         probeJson = probe,
-                        configs = vault.listConfigs(),
+                        hostStorage = hostStorage,
+                        instanceDiskUsage = instDisk,
+                        volumeAllocatedBytes = volAlloc,
+                        configs = configs,
                         driverProfiles = vault.listDriverProfiles(),
                         ociImages = vault.listOciImages(),
-                        ociVolumes = vault.listOciVolumes(),
-                        ociContainers = vault.listOciContainers(),
+                        ociVolumes = ociVolumes,
+                        ociContainers = ociContainers,
                         ociPods = vault.listOciPods(),
                         livePods = livePods,
                         netRelayActive = relayPair != null,
@@ -383,15 +468,16 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Instances & System delegates
-    fun deployDistro(distroId: String, name: String, sizeGb: Int = 8) =
+    fun deployDistro(distroId: String, name: String, sizeGb: Int = 32) =
         instancesController.deployDistro(distroId, name, sizeGb)
-    fun importSafTarball(uri: Uri, name: String = "custom-linux", sizeGb: Int = 8) =
+    fun importSafTarball(uri: Uri, name: String = "custom-linux", sizeGb: Int = 32) =
         instancesController.importSafTarball(uri, name, sizeGb)
     fun startInstance(cfg: InstanceConfig) = instancesController.startInstance(cfg)
     fun stopInstance(id: Int) = instancesController.stopInstance(id)
     fun deleteInstance(id: Int) = instancesController.deleteInstance(id)
     fun toggleFreeze(id: Int, isFrozen: Boolean) = instancesController.toggleFreeze(id, isFrozen)
     fun trimInstance(id: Int) = instancesController.trimInstance(id)
+    fun resizeInstanceDisk(cfg: InstanceConfig, newSizeGb: Int) = instancesController.resizeInstanceDisk(cfg, newSizeGb)
     fun setInstanceGpuMode(cfg: InstanceConfig, mode: String) = instancesController.setInstanceGpuMode(cfg, mode)
     fun setInstanceDriverProfile(cfg: InstanceConfig, profile: String) =
         instancesController.setInstanceDriverProfile(cfg, profile)
@@ -495,7 +581,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun pullOciImage(rawRef: String) = ociController.pullOciImage(rawRef)
     fun importOciArchiveViaSaf(uri: Uri) = ociController.importOciArchiveViaSaf(uri)
     fun deleteOciImage(id: String) = ociController.deleteOciImage(id)
-    fun createNamedVolume(name: String, sizeGb: Int = 1) = ociController.createNamedVolume(name, sizeGb)
+    fun createNamedVolume(name: String, sizeGb: Int = 8) = ociController.createNamedVolume(name, sizeGb)
+    fun resizeNamedVolume(vol: OciVolumeConfig, newSizeGb: Int) = ociController.resizeNamedVolume(vol, newSizeGb)
+    fun trimNamedVolume(vol: OciVolumeConfig) = ociController.trimNamedVolume(vol)
     fun deleteNamedVolume(name: String) = ociController.deleteNamedVolume(name)
     fun createAndRunOciContainer(
         image: OciImageRecord,

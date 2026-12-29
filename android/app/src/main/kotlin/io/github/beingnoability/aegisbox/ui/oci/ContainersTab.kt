@@ -52,6 +52,7 @@ import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciImageRecord
 import io.github.beingnoability.aegisbox.core.OciPortConfig
+import io.github.beingnoability.aegisbox.core.OciVolumeConfig
 import io.github.beingnoability.aegisbox.ui.AegisUiState
 import io.github.beingnoability.aegisbox.ui.components.AegisCard
 import io.github.beingnoability.aegisbox.ui.components.EmptyStateCard
@@ -87,6 +88,8 @@ fun ContainersTab(
     onShell: (Int) -> Unit,
     onDeleteContainer: (Int) -> Unit,
     initialSegment: Int = 0,
+    onResizeVolume: (OciVolumeConfig, Int) -> Unit = { _, _ -> },
+    onTrimVolume: (OciVolumeConfig) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -110,6 +113,7 @@ fun ContainersTab(
         CreateVolumeDialog(
             onDismiss = { showCreateVolDialog = false },
             onCreate = { name, sizeGb -> showCreateVolDialog = false; onCreateVolume(name, sizeGb) },
+            hostStorage = state.hostStorage,
         )
     }
 
@@ -351,11 +355,20 @@ fun ContainersTab(
                     } else {
                         items(state.ociVolumes, key = { "vol_${it.name}" }) { vol ->
                             val refs = state.ociContainers.filter { ct -> ct.volumes.any { it.volumeName == vol.name } }
+                            val mountedRunning = refs.any { ct ->
+                                state.liveStatuses[ct.id]?.state?.let { it != "Stopped" } == true
+                            }
                             OciVolumeCard(
                                 volume = vol,
                                 referencingNames = refs.map { it.name },
                                 busy = state.busy,
                                 onDelete = { onDeleteVolume(vol.name) },
+                                allocatedBytes = state.volumeAllocatedBytes[vol.name],
+                                hostStorage = state.hostStorage,
+                                daemonConnected = state.daemonConnected,
+                                mountedByRunning = mountedRunning,
+                                onResize = { newGb -> onResizeVolume(vol, newGb) },
+                                onTrim = { onTrimVolume(vol) },
                             )
                         }
                     }

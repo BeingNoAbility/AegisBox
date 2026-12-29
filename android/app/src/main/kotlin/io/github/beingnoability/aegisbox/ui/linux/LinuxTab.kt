@@ -59,6 +59,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.DiskUsageInfo
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.ui.AegisUiState
@@ -112,6 +114,7 @@ fun LinuxTab(
         CreateLinuxHostSheet(
             daemonConnected = state.daemonConnected,
             busy = state.busy,
+            hostStorage = state.hostStorage,
             onDismiss = { showCreateSheet = false },
             onDeployDistro = { distroId, name, sizeGb ->
                 showCreateSheet = false
@@ -141,6 +144,23 @@ fun LinuxTab(
                 contentPadding = PaddingValues(start = AegisSpacing.lg, end = AegisSpacing.lg, top = AegisSpacing.md, bottom = 88.dp),
                 verticalArrangement = Arrangement.spacedBy(AegisSpacing.md),
             ) {
+                if (state.hostStorage.hostLowStorage) {
+                    item(key = "linux_low_storage") {
+                        AegisCard(containerColor = cs.surfaceContainer) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                StatusDot(color = AegisTheme.semantic.statusPaused, size = 6.dp)
+                                Text(
+                                    text = stringResource(R.string.disk_guard_low_banner),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = cs.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
                 if (state.configs.isEmpty()) {
                     item(key = "linux_empty") {
                         EmptyStateCard(
@@ -159,6 +179,7 @@ fun LinuxTab(
                         LinuxInstanceCard(
                             cfg = cfg,
                             live = state.liveStatuses[cfg.id],
+                            diskUsage = state.instanceDiskUsage[cfg.id],
                             daemonConnected = state.daemonConnected,
                             busy = state.busy,
                             onStart = { onStart(cfg) },
@@ -210,6 +231,7 @@ fun LinuxInstanceCard(
     onToggleFreeze: (Boolean) -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
+    diskUsage: DiskUsageInfo? = null,
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -233,12 +255,19 @@ fun LinuxInstanceCard(
         )
     }
 
+    val storageGuardFrozen = live?.storageGuardFrozen == true
     val dotColor = when {
-        frozen -> semantic.statusPaused
+        frozen || storageGuardFrozen -> semantic.statusPaused
         running -> semantic.statusRunning
         else -> cs.onSurfaceVariant
     }
     val checkpointSuffix = if (cfg.hasCheckpoint) " · ${stringResource(R.string.status_snapshot)}" else ""
+    val usedTotal = diskUsage?.let { it.allocatedBytes + it.deltaAllocatedBytes }
+    val diskSegment = if (usedTotal != null) {
+        stringResource(R.string.disk_card_usage_fmt, DiskStorageStats.formatBytes(usedTotal), cfg.sizeGb)
+    } else {
+        "${cfg.sizeGb} GB"
+    }
 
     AegisCard(
         modifier = modifier.testTag("linux_card_${cfg.id}"),
@@ -252,7 +281,7 @@ fun LinuxInstanceCard(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 SingleLineTitle(text = cfg.name, modifier = Modifier.testTag("linux_card_title_${cfg.id}"))
                 Text(
-                    text = "${cfg.distro} · ${cfg.sizeGb} GB$checkpointSuffix",
+                    text = "${cfg.distro} · $diskSegment$checkpointSuffix",
                     style = MaterialTheme.typography.bodySmall.tabular(),
                     color = cs.onSurfaceVariant,
                     maxLines = 1,
@@ -307,7 +336,15 @@ fun LinuxInstanceCard(
             }
         }
 
-        if (live != null && live.state != "Stopped") {
+        if (storageGuardFrozen) {
+            Text(
+                text = stringResource(R.string.disk_guard_paused_badge),
+                style = MaterialTheme.typography.bodySmall,
+                color = semantic.statusPaused,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else if (live != null && live.state != "Stopped") {
             val memMb = live.memoryBytes / (1024 * 1024)
             val gpuText = when (live.gpuModeActive) {
                 "track1_adreno_turnip" -> stringResource(R.string.detail_gpu_turnip)

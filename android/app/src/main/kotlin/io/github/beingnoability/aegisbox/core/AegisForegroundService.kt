@@ -225,10 +225,14 @@ class AegisForegroundService : Service() {
         // guaranteeing strict serialization AFTER any in-flight screen-off freeze RPC!
         worker.execute {
             if (autoFrozenIds.isEmpty() || !AegisRuntimeHolder.daemon.isConnected) return@execute
+            val liveById = runCatching { AegisRuntimeHolder.daemon.listInstances().associateBy { it.id } }
+                .getOrDefault(emptyMap())
             val toThaw = autoFrozenIds.toList()
             autoFrozenIds.clear()
             var thawed = 0
             for (id in toThaw) {
+                // Never auto-thaw an instance paused by Tier-2 Storage Guard on screen-on!
+                if (liveById[id]?.storageGuardFrozen == true) continue
                 runCatching {
                     AegisRuntimeHolder.daemon.thawInstance(id)
                     thawed++
