@@ -204,6 +204,11 @@ class DaemonProtocolContractTest {
         assertEquals("update_net_relay", nr["op"]?.jsonPrimitive?.content)
         assertEquals("/run/net_relay.sock", nr["sock_path"]?.jsonPrimitive?.content)
         assertEquals("tok64", nr["token"]?.jsonPrimitive?.content)
+
+        val vb = parse(DaemonWireBuilder.updateVpnProxyBridge("/run/vpn_proxy.sock", "tok64"))
+        assertEquals("update_vpn_proxy_bridge", vb["op"]?.jsonPrimitive?.content)
+        assertEquals("/run/vpn_proxy.sock", vb["sock_path"]?.jsonPrimitive?.content)
+        assertEquals("tok64", vb["token"]?.jsonPrimitive?.content)
     }
 
     @Test
@@ -440,6 +445,15 @@ class DaemonProtocolContractTest {
         assertEquals(reqs["probe"]!!.jsonObject, parse(DaemonWireBuilder.probe()))
         assertEquals(reqs["list_instances"]!!.jsonObject, parse(DaemonWireBuilder.listInstances()))
         assertEquals(reqs["list_pods"]!!.jsonObject, parse(DaemonWireBuilder.listPods()))
+        assertEquals(
+            reqs["update_vpn_proxy_bridge"]!!.jsonObject,
+            parse(
+                DaemonWireBuilder.updateVpnProxyBridge(
+                    sockPath = "/data/user/0/io.github.beingnoability.aegisbox/cache/run/vpn_proxy.sock",
+                    token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                )
+            )
+        )
         assertEquals(
             reqs["create_pod"]!!.jsonObject,
             parse(

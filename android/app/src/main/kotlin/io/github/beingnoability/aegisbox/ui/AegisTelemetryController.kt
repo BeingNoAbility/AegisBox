@@ -22,7 +22,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal const val REQUIRED_DAEMON_PROTOCOL_REV: Int = 2
+internal const val REQUIRED_DAEMON_PROTOCOL_REV: Int = 3
 
 internal fun isStaleDaemonProbe(probe: JSONObject): Boolean =
     probe.optInt("daemon_protocol_rev", 1) < REQUIRED_DAEMON_PROTOCOL_REV ||
@@ -162,6 +162,9 @@ internal class AegisTelemetryController(
                 val relayPair = netRelayProvider()
                 if (relayPair != null) {
                     runCatching { container.daemonGateway.updateNetRelay(relayPair.first, relayPair.second) }
+                }
+                container.vpnProxy.unixBridgeEndpoint()?.let { (sockPath, tok) ->
+                    runCatching { container.daemonGateway.updateVpnProxyBridge(sockPath, tok) }
                 }
                 val vault = container.vaultStore
                 val freshProxyUrl = effectiveProxyUrlProvider()

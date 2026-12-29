@@ -1,6 +1,7 @@
 //! Non-SUID `aegis-sudo` socket server (`/run/aegis/sudo.sock`):
 //! blocking `poll(-1)` + wake pipe (zero idle CPU wakeups), `SO_PEERCRED` + cgroup membership check,
 //! constant-time optional token check, server-side env allowlist, and bounded concurrency slot guard.
+//! Interactive foreground PTY execution is delegated to `sudo_pty`.
 
 use aegis_proto::{SudoPolicy, SudoProxyRequest, SudoProxyResponse};
 use std::fs;
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::trust::sanitize_sudo_env;
 use crate::unix_util::{constant_time_eq, get_peer_cred, recv_3_fds};
 
+use super::sudo_pty::serve_sudo_pty_session;
 use super::{ContainerRuntime, SpawnHandle, MAX_CONCURRENT_SUDO, MAX_SUDO_REQ_BYTES};
 
 pub(super) struct SlotGuard(Arc<AtomicUsize>);
@@ -125,13 +127,23 @@ pub(super) fn serve_sudo_socket(
     drop(wake_rd);
 }
 
-fn send_sudo_resp(stream: &mut UnixStream, resp: &SudoProxyResponse) {
+pub(super) fn send_sudo_resp(stream: &mut UnixStream, resp: &SudoProxyResponse) {
     if let Ok(mut s) = serde_json::to_string(resp) {
         s.push('\n');
         let _ = stream.write_all(s.as_bytes());
         let _ = stream.flush();
     }
     let _ = stream.shutdown(std::net::Shutdown::Write);
+}
+
+pub(super) fn close_fds(fds: [RawFd; 3]) {
+    for fd in fds {
+        if fd >= 0 {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
 }
 
 fn drain_unread_client_bytes(stream: &UnixStream) {
@@ -162,12 +174,12 @@ fn handle_sudo_client(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let (sudo_policy, sudo_token) = {
+    let (sudo_policy, sudo_token, leader_pid) = {
         let guard = rt.instances.lock().unwrap();
         let Some(inst) = guard.get(&inst_id) else {
             return;
         };
-        (inst.sudo_policy, inst.sudo_token.clone())
+        (inst.sudo_policy, inst.sudo_token.clone(), inst.leader_pid)
     };
 
     let peer = match get_peer_cred(stream.as_raw_fd()) {
@@ -203,11 +215,7 @@ fn handle_sudo_client(
     if sudo_policy == SudoPolicy::Disabled {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
         if let Ok(fds) = recv_3_fds(stream.as_raw_fd()) {
-            for fd in fds {
-                unsafe {
-                    libc::close(fd);
-                }
-            }
+            close_fds(fds);
         }
         send_sudo_resp(
             &mut stream,
@@ -242,11 +250,7 @@ fn handle_sudo_client(
     let reader_sock = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => {
-            for fd in fds {
-                unsafe {
-                    libc::close(fd);
-                }
-            }
+            close_fds(fds);
             return;
         }
     };
@@ -254,19 +258,11 @@ fn handle_sudo_client(
     let mut line = String::new();
     match reader.read_line(&mut line) {
         Ok(0) | Err(_) => {
-            for fd in fds {
-                unsafe {
-                    libc::close(fd);
-                }
-            }
+            close_fds(fds);
             return;
         }
         Ok(n) if (n as u64) >= MAX_SUDO_REQ_BYTES && !line.ends_with('\n') => {
-            for fd in fds {
-                unsafe {
-                    libc::close(fd);
-                }
-            }
+            close_fds(fds);
             send_sudo_resp(
                 &mut stream,
                 &SudoProxyResponse {
@@ -279,16 +275,12 @@ fn handle_sudo_client(
         }
         Ok(_) => {}
     }
-    let buffered_sigint = reader.into_inner().buffer().contains(&0x03);
+    let pre_buf: Vec<u8> = reader.into_inner().buffer().to_vec();
 
     let req: SudoProxyRequest = match serde_json::from_str(line.trim()) {
         Ok(r) => r,
         Err(e) => {
-            for fd in fds {
-                unsafe {
-                    libc::close(fd);
-                }
-            }
+            close_fds(fds);
             send_sudo_resp(
                 &mut stream,
                 &SudoProxyResponse {
@@ -302,11 +294,7 @@ fn handle_sudo_client(
     };
 
     if req.argv.is_empty() || req.argv.len() > 256 || req.argv[0].is_empty() {
-        for fd in fds {
-            unsafe {
-                libc::close(fd);
-            }
-        }
+        close_fds(fds);
         send_sudo_resp(
             &mut stream,
             &SudoProxyResponse {
@@ -324,11 +312,7 @@ fn handle_sudo_client(
             _ => false,
         };
         if !authorized {
-            for fd in fds {
-                unsafe {
-                    libc::close(fd);
-                }
-            }
+            close_fds(fds);
             send_sudo_resp(
                 &mut stream,
                 &SudoProxyResponse {
@@ -345,6 +329,13 @@ fn handle_sudo_client(
     }
 
     let safe_env = sanitize_sudo_env(&req.env);
+
+    if req.use_pty {
+        serve_sudo_pty_session(&rt, inst_id, leader_pid, &req, &safe_env, fds, pre_buf, &mut stream);
+        return;
+    }
+
+    let buffered_sigint = pre_buf.contains(&0x03);
     let spawn_res = rt.spawn_in_container(
         inst_id,
         true, // Lane B (UID 0)!
@@ -354,11 +345,7 @@ fn handle_sudo_client(
         fds,
         false,
     );
-    for fd in fds {
-        unsafe {
-            libc::close(fd);
-        }
-    }
+    close_fds(fds);
 
     let resp = match spawn_res {
         Ok(handle) => {
@@ -382,7 +369,7 @@ fn handle_sudo_client(
     send_sudo_resp(&mut stream, &resp);
 }
 
-fn send_lane_b_signal(pid: i32, sig: libc::c_int) {
+pub(super) fn send_lane_b_signal(pid: i32, sig: libc::c_int) {
     if pid <= 1 {
         return;
     }
@@ -403,7 +390,7 @@ fn status_to_exit_code(status: libc::c_int) -> i32 {
     }
 }
 
-fn read_wait_fd_exit_code(wfd: RawFd) -> i32 {
+pub(super) fn read_wait_fd_exit_code(wfd: RawFd) -> i32 {
     let mut buf = [0u8; 4];
     let mut off = 0usize;
     while off < 4 {
@@ -435,7 +422,7 @@ fn read_wait_fd_exit_code(wfd: RawFd) -> i32 {
     }
 }
 
-fn try_reap_child(pid: i32, wait_fd: &mut Option<RawFd>) -> Option<i32> {
+pub(super) fn try_reap_child(pid: i32, wait_fd: &mut Option<RawFd>) -> Option<i32> {
     if let Some(wfd) = *wait_fd {
         let mut pfd = libc::pollfd {
             fd: wfd,
@@ -461,7 +448,7 @@ fn try_reap_child(pid: i32, wait_fd: &mut Option<RawFd>) -> Option<i32> {
     }
 }
 
-fn wait_bounded_reap(pid: i32, wait_fd: &mut Option<RawFd>, max_ms: u64) -> Option<i32> {
+pub(super) fn wait_bounded_reap(pid: i32, wait_fd: &mut Option<RawFd>, max_ms: u64) -> Option<i32> {
     let deadline = Instant::now() + Duration::from_millis(max_ms);
     loop {
         if let Some(code) = try_reap_child(pid, wait_fd) {
@@ -474,9 +461,6 @@ fn wait_bounded_reap(pid: i32, wait_fd: &mut Option<RawFd>, max_ms: u64) -> Opti
     }
 }
 
-/// Wait for Lane B child while monitoring `stream` for client `0x03` (`Ctrl+C` -> `SIGINT`)
-/// and client disconnect (`POLLHUP`/EOF -> bounded `SIGINT` -> `SIGTERM` -> `SIGKILL` cleanup).
-/// Supports both L1/L2/PID_NS direct children (`wait_fd == None`) and L3 `aegis-anchor` (`wait_fd == Some`).
 fn wait_sudo_child_with_signals(handle: SpawnHandle, stream: &UnixStream) -> i32 {
     let pid = handle.pid;
     let mut wait_fd = handle.wait_fd;

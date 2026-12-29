@@ -152,6 +152,7 @@ interface DaemonGateway {
     fun probeRawJson(): String
     fun listInstances(): List<LiveInstanceStatus>
     fun updateNetRelay(sockPath: String?, token: String?)
+    fun updateVpnProxyBridge(sockPath: String?, token: String?) {}
     fun createPod(
         podId: String,
         name: String,

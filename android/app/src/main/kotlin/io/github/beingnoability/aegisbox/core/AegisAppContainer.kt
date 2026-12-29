@@ -148,7 +148,7 @@ class AegisAppContainer(appContext: Context) {
     val tokenManager: KeystoreTokenManager = KeystoreTokenManager(context)
     val ociSecrets: OciSecretStore = OciSecretStore(vault)
     val dnsServer: AegisDnsServer = AegisDnsServer(context)
-    val vpnProxy: AegisVpnProxy = AegisVpnProxy(context, tokenManager)
+    val vpnProxy: AegisVpnProxy = AegisVpnProxy(context, tokenManager, vault)
     val netRelay: AegisNetRelay = AegisNetRelay(context, vault, tokenManager)
     val daemon: DaemonClient = DaemonClient(
         context = context,
@@ -177,8 +177,11 @@ class AegisAppContainer(appContext: Context) {
             val needAlwaysProxy = desktopLoopbackProxy || liveInstances.any {
                 it.isOci && it.ociNetworkMode == "isolated_net_ns"
             }
-            if (needAlwaysProxy && vpnProxy.boundPort <= 0) {
+            if (needAlwaysProxy && (vpnProxy.boundPort <= 0 || vpnProxy.unixBridgeEndpoint() == null)) {
                 vpnProxy.start()
+            }
+            vpnProxy.unixBridgeEndpoint()?.let { (sockPath, tok) ->
+                runCatching { client.updateVpnProxyBridge(sockPath, tok) }
             }
             val proxyUrl = vpnProxy.httpProxyUrl().takeIf { it.isNotBlank() }
             for (inst in liveInstances) {
@@ -207,6 +210,7 @@ class AegisAppContainer(appContext: Context) {
     }
 
     fun onDeviceShutdown() {
+        runCatching { daemon.updateVpnProxyBridge(null, null) }
         runCatching { daemon.shutdownDaemon() }
         runCatching { dnsServer.stop() }
         runCatching { vpnProxy.stop() }

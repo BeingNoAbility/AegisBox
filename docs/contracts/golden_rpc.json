@@ -13,6 +13,11 @@
     "list_pods": {
       "op": "list_pods"
     },
+    "update_vpn_proxy_bridge": {
+      "op": "update_vpn_proxy_bridge",
+      "sock_path": "/data/user/0/io.github.beingnoability.aegisbox/cache/run/vpn_proxy.sock",
+      "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
     "exec_stream": {
       "op": "exec_stream",
       "id": 1,

@@ -216,6 +216,16 @@ object DaemonWireBuilder {
         )
     }
 
+    fun updateVpnProxyBridge(sockPath: String?, token: String?): String {
+        val hasBoth = !sockPath.isNullOrBlank() && !token.isNullOrBlank()
+        return DaemonJson.encodeToString(
+            UpdateVpnProxyBridgeRpc(
+                sockPath = if (hasBoth) sockPath else null,
+                token = if (hasBoth) token else null,
+            )
+        )
+    }
+
     fun updateProxyUrl(id: Int, proxyUrl: String?): String =
         DaemonJson.encodeToString(UpdateProxyUrlRpc(id = id, proxyUrl = proxyUrl?.takeIf { it.isNotBlank() }))
 

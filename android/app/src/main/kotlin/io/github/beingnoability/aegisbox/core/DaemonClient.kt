@@ -64,6 +64,13 @@ class DaemonClient(
         )
     }
 
+    override fun updateVpnProxyBridge(sockPath: String?, token: String?) {
+        requireOk(
+            transport.sendRpc(DaemonWireBuilder.updateVpnProxyBridge(sockPath, token)),
+            "update_vpn_proxy_bridge failed",
+        )
+    }
+
     override fun createPod(
         podId: String,
         name: String,

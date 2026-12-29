@@ -187,4 +187,61 @@ class AegisVpnProxyProtocolTest {
         assertTrue(LocalNetworkGuard.isDisallowedAddress(InetAddress.getByName("169.254.169.254"), checkLocalInterfaces = false))
         assertFalse(LocalNetworkGuard.isDisallowedAddress(InetAddress.getByName("1.1.1.1"), checkLocalInterfaces = false))
     }
+
+    @Test
+    fun socks5AllowsNoAuthOnlyOnAuthenticatedUnixBridgeAndNeverOnTcp() {
+        val host = "mozilla.org"
+        val makeStream = {
+            ByteArrayOutputStream().apply {
+                write(byteArrayOf(0x05, 0x01, 0x00)) // ONLY NO_AUTH (0x00)
+                write(byteArrayOf(0x05, 0x01, 0x00, 0x03, host.length.toByte()))
+                write(host.toByteArray())
+                write(byteArrayOf(0x01, 0xBB.toByte())) // port 443
+            }.toByteArray()
+        }
+
+        // TCP (requireAuth = true): MUST reject NO_AUTH with 0xFF
+        val tcpOut = ByteArrayOutputStream()
+        assertNull(
+            AegisVpnProxy.performSocks5HandshakeAndParseConnect(
+                ByteArrayInputStream(makeStream()),
+                tcpOut,
+                expectedPass,
+                requireAuth = true,
+            )
+        )
+        assertArrayEquals(byteArrayOf(0x05, 0xFF.toByte()), tcpOut.toByteArray())
+
+        // Authenticated Unix bridge (requireAuth = false): accepts 0x00 and parses target cleanly
+        val unixOut = ByteArrayOutputStream()
+        val parsed = AegisVpnProxy.performSocks5HandshakeAndParseConnect(
+            ByteArrayInputStream(makeStream()),
+            unixOut,
+            expectedPass,
+            requireAuth = false,
+        )
+        assertNotNull(parsed)
+        assertEquals(host, parsed!!.host)
+        assertEquals(443, parsed.port)
+        assertArrayEquals(byteArrayOf(0x05, 0x00), unixOut.toByteArray())
+    }
+
+    @Test
+    fun unixBridgeMutualHandshakeAcceptsExact64ByteTokenAndRejectsMismatch() {
+        val expected = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .toByteArray(Charsets.US_ASCII)
+        val okOut = ByteArrayOutputStream()
+        assertTrue(AegisVpnProxy.performUnixBridgeHandshake(ByteArrayInputStream(expected), okOut, expected))
+        assertArrayEquals(expected, okOut.toByteArray())
+
+        val badTok = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            .toByteArray(Charsets.US_ASCII)
+        val badOut = ByteArrayOutputStream()
+        assertFalse(AegisVpnProxy.performUnixBridgeHandshake(ByteArrayInputStream(badTok), badOut, expected))
+        assertEquals(0, badOut.size())
+
+        val shortOut = ByteArrayOutputStream()
+        assertFalse(AegisVpnProxy.performUnixBridgeHandshake(ByteArrayInputStream("short".toByteArray()), shortOut, expected))
+        assertEquals(0, shortOut.size())
+    }
 }

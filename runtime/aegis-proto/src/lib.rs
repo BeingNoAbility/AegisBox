@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 /// Base UID for Lane A container users (AOSP unallocated 60000..89999).
 pub const CONTAINER_UID_BASE: u32 = 60000;
 /// Monotonic daemon RPC/feature protocol revision checked by the Android app after in-place APK upgrades.
-pub const DAEMON_PROTOCOL_REV: u32 = 2;
+pub const DAEMON_PROTOCOL_REV: u32 = 3;
 /// Explicit unused GID for procfs hidepid=2 so UID 0 / GID 0 cannot silently bypass it.
 pub const PROCFS_HIDEPID_GID: u32 = 65533;
 /// Nobody/nogroup standard unprivileged sentinel UID/GID.
@@ -732,6 +732,14 @@ pub enum ControlRequest {
         #[serde(default)]
         token: Option<String>,
     },
+    /// v1.1.2: Update daemon's active App `0600` reverse-connect `AF_UNIX` desktop VPN proxy endpoint
+    /// (backed by kernel-UID-gated passwordless `127.0.53.1:<port>` listener in `aegisd`).
+    UpdateVpnProxyBridge {
+        #[serde(default)]
+        sock_path: Option<String>,
+        #[serde(default)]
+        token: Option<String>,
+    },
     ShutdownDaemon,
 }
 
@@ -779,6 +787,14 @@ pub struct SudoProxyRequest {
     pub env: Vec<String>,
     #[serde(default)]
     pub token: Option<String>,
+    /// When true (interactive foreground TTY), `aegisd` allocates an isolated `0600 root:root`
+    /// container `devpts` PTY (`set_ctty = true`) and performs a 2-step `0x06` handshake before spawn.
+    #[serde(default)]
+    pub use_pty: bool,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -830,3 +846,5 @@ pub const EXEC_STREAM_MSG_EXIT: u8 = 0x03;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod golden_tests;

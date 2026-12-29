@@ -33,6 +33,9 @@ object TokenDeriver {
     fun deriveVpnProxyPassword(masterToken: String): String =
         derive(masterToken, "vpn_proxy", 32)
 
+    fun deriveVpnProxyUnixToken(masterToken: String): String =
+        derive(masterToken, "vpn_proxy_unix_v1", 64)
+
     fun deriveNetRelayToken(masterToken: String): String =
         derive(masterToken, "net_relay_v1", 64)
 

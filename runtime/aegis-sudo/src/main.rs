@@ -3,235 +3,11 @@
 //! and delegates execution to aegisd (which authenticates SO_PEERCRED == 60000+inst_id
 //! and spawns a hardened Lane B UID 0 process with Landlock / 4-branch SECCOMP USER_NOTIF).
 
-use std::path::Path;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedInvocation {
-    argv: Vec<String>,
-    interactive_root_shell: bool,
-}
-
-fn default_root_shell(has_bash: bool) -> String {
-    if has_bash {
-        "/bin/bash".into()
-    } else {
-        "/bin/sh".into()
-    }
-}
-
-fn is_su_invocation(arg0: &str) -> bool {
-    Path::new(arg0)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|name| name == "su")
-        .unwrap_or(false)
-}
-
-/// Parse `su` or `sudo` CLI invocations cleanly.
-/// Hard security rule: `su` with any positional username != "root" is ALWAYS rejected with exit 1.
-fn parse_invocation(
-    arg0: &str,
-    raw_args: &[String],
-    has_bash: bool,
-) -> Result<ParsedInvocation, (i32, String)> {
-    if is_su_invocation(arg0) {
-        return parse_su_args(raw_args, has_bash);
-    }
-    parse_sudo_args(raw_args, has_bash)
-}
-
-fn parse_su_args(raw_args: &[String], has_bash: bool) -> Result<ParsedInvocation, (i32, String)> {
-    let mut target_user: Option<String> = None;
-    let mut command: Option<String> = None;
-    let mut custom_shell: Option<String> = None;
-    let mut extra_args: Vec<String> = Vec::new();
-    let mut end_of_opts = false;
-    let mut i = 0usize;
-
-    while i < raw_args.len() {
-        let arg = &raw_args[i];
-        if end_of_opts {
-            if target_user.is_none() {
-                target_user = Some(arg.clone());
-            } else {
-                extra_args.push(arg.clone());
-            }
-            i += 1;
-            continue;
-        }
-        match arg.as_str() {
-            "--" => {
-                end_of_opts = true;
-                i += 1;
-            }
-            "-" | "-l" | "--login" | "-p" | "-m" | "--preserve-environment" => {
-                i += 1;
-            }
-            "-c" | "--command" => {
-                let Some(val) = raw_args.get(i + 1) else {
-                    return Err((2, "aegis-su: option '-c' requires a command argument".into()));
-                };
-                command = Some(val.clone());
-                i += 2;
-            }
-            "-s" | "--shell" => {
-                let Some(val) = raw_args.get(i + 1) else {
-                    return Err((2, "aegis-su: option '-s' requires a shell argument".into()));
-                };
-                if val.is_empty() {
-                    return Err((2, "aegis-su: shell path must not be empty".into()));
-                }
-                custom_shell = Some(val.clone());
-                i += 2;
-            }
-            s if s.starts_with("--command=") => {
-                command = Some(s["--command=".len()..].to_string());
-                i += 1;
-            }
-            s if s.starts_with("--shell=") => {
-                let val = &s["--shell=".len()..];
-                if val.is_empty() {
-                    return Err((2, "aegis-su: shell path must not be empty".into()));
-                }
-                custom_shell = Some(val.to_string());
-                i += 1;
-            }
-            s if s.starts_with('-') && s.len() > 1 && !s.starts_with("--") => {
-                // Support combined short flags (e.g. -lp, -mp, -lc <cmd>, -c<cmd>)
-                let bytes = s.as_bytes();
-                let mut j = 1usize;
-                let mut consumed_next = false;
-                while j < bytes.len() {
-                    match bytes[j] {
-                        b'l' | b'p' | b'm' => j += 1,
-                        b'c' => {
-                            let rest = &s[j + 1..];
-                            if !rest.is_empty() {
-                                command = Some(rest.to_string());
-                            } else if let Some(val) = raw_args.get(i + 1) {
-                                command = Some(val.clone());
-                                consumed_next = true;
-                            } else {
-                                return Err((
-                                    2,
-                                    "aegis-su: option '-c' requires a command argument".into(),
-                                ));
-                            }
-                            break;
-                        }
-                        b's' => {
-                            let rest = &s[j + 1..];
-                            if !rest.is_empty() {
-                                custom_shell = Some(rest.to_string());
-                            } else if let Some(val) = raw_args.get(i + 1) {
-                                if val.is_empty() {
-                                    return Err((2, "aegis-su: shell path must not be empty".into()));
-                                }
-                                custom_shell = Some(val.clone());
-                                consumed_next = true;
-                            } else {
-                                return Err((
-                                    2,
-                                    "aegis-su: option '-s' requires a shell argument".into(),
-                                ));
-                            }
-                            break;
-                        }
-                        _ => {
-                            return Err((2, format!("aegis-su: unsupported option '{s}'")));
-                        }
-                    }
-                }
-                i += if consumed_next { 2 } else { 1 };
-            }
-            s if s.starts_with("--") => {
-                return Err((2, format!("aegis-su: unsupported option '{s}'")));
-            }
-            _ => {
-                if target_user.is_none() {
-                    target_user = Some(arg.clone());
-                } else {
-                    extra_args.push(arg.clone());
-                }
-                i += 1;
-            }
-        }
-    }
-
-    // HARD SECURITY RULE: never silently escalate non-root usernames to root!
-    if let Some(ref user) = target_user {
-        if user != "root" {
-            return Err((
-                1,
-                format!(
-                    "aegis-su: switching to non-root user '{user}' is not supported; use 'su' or 'sudo' for root."
-                ),
-            ));
-        }
-    }
-    if !extra_args.is_empty() && command.is_none() {
-        return Err((
-            2,
-            format!(
-                "aegis-su: unexpected argument '{}' (use -c '<command>' to run a command)",
-                extra_args[0]
-            ),
-        ));
-    }
-
-    let shell = custom_shell.unwrap_or_else(|| default_root_shell(has_bash));
-    if let Some(cmd) = command {
-        Ok(ParsedInvocation {
-            argv: vec![shell, "-c".into(), cmd],
-            interactive_root_shell: false,
-        })
-    } else {
-        Ok(ParsedInvocation {
-            argv: vec![shell, "-l".into()],
-            interactive_root_shell: true,
-        })
-    }
-}
-
-fn parse_sudo_args(raw_args: &[String], has_bash: bool) -> Result<ParsedInvocation, (i32, String)> {
-    let mut args = raw_args.to_vec();
-    let mut interactive_shell = false;
-    while let Some(first) = args.first() {
-        match first.as_str() {
-            "-i" | "-s" => {
-                interactive_shell = true;
-                args.remove(0);
-            }
-            "-E" | "-H" | "-n" => {
-                args.remove(0);
-            }
-            "--" => {
-                args.remove(0);
-                break;
-            }
-            _ => break,
-        }
-    }
-    if args.is_empty() {
-        if interactive_shell {
-            Ok(ParsedInvocation {
-                argv: vec![default_root_shell(has_bash), "-l".into()],
-                interactive_root_shell: true,
-            })
-        } else {
-            Err((2, "Usage: sudo <command> [args...]".into()))
-        }
-    } else {
-        Ok(ParsedInvocation {
-            argv: args,
-            interactive_root_shell: false,
-        })
-    }
-}
+mod cli;
 
 #[cfg(unix)]
 mod unix_impl {
-    use super::parse_invocation;
+    use super::cli::parse_invocation;
     use aegis_proto::{SudoProxyRequest, SudoProxyResponse};
     use std::env;
     use std::io::{self, ErrorKind, Write};
@@ -241,27 +17,47 @@ mod unix_impl {
 
     const SUDO_SOCK_PATH: &str = "/run/aegis/sudo.sock";
     const SIGINT_WIRE_BYTE: u8 = 0x03;
+    const SUDO_PTY_ACK: u8 = 0x06;
+    const SUDO_PTY_RESIZE_TAG: u8 = 0x02;
 
     static SIGINT_RECEIVED: AtomicBool = AtomicBool::new(false);
+    static SIGWINCH_RECEIVED: AtomicBool = AtomicBool::new(false);
     static TERM_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
     extern "C" fn on_sigint(_sig: libc::c_int) {
         SIGINT_RECEIVED.store(true, Ordering::Release);
     }
 
+    extern "C" fn on_sigwinch(_sig: libc::c_int) {
+        SIGWINCH_RECEIVED.store(true, Ordering::Release);
+    }
+
     extern "C" fn on_term_signal(sig: libc::c_int) {
         TERM_SIGNAL.store(sig, Ordering::Release);
     }
 
-    fn install_signal_handlers() {
+    fn install_signal_handlers(pty_mode: bool) {
         SIGINT_RECEIVED.store(false, Ordering::Relaxed);
+        SIGWINCH_RECEIVED.store(false, Ordering::Relaxed);
         TERM_SIGNAL.store(0, Ordering::Relaxed);
         unsafe {
-            let mut sa_int: libc::sigaction = std::mem::zeroed();
-            sa_int.sa_sigaction = on_sigint as *const () as usize;
-            libc::sigemptyset(&mut sa_int.sa_mask);
-            sa_int.sa_flags = 0; // Explicitly NO SA_RESTART so poll() wakes immediately!
-            let _ = libc::sigaction(libc::SIGINT, &sa_int, std::ptr::null_mut());
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            if !pty_mode {
+                let mut sa_int: libc::sigaction = std::mem::zeroed();
+                sa_int.sa_sigaction = on_sigint as *const () as usize;
+                libc::sigemptyset(&mut sa_int.sa_mask);
+                sa_int.sa_flags = 0; // Explicitly NO SA_RESTART so poll() wakes immediately!
+                let _ = libc::sigaction(libc::SIGINT, &sa_int, std::ptr::null_mut());
+            } else {
+                // In nested PTY raw mode, Ctrl+C (0x03) flows via outer_stdin -> inner master_fd.
+                // Ignoring SIGINT on the bridge process prevents raw-mode termios corruption on stray SIGINT.
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+                let mut sa_winch: libc::sigaction = std::mem::zeroed();
+                sa_winch.sa_sigaction = on_sigwinch as *const () as usize;
+                libc::sigemptyset(&mut sa_winch.sa_mask);
+                sa_winch.sa_flags = 0;
+                let _ = libc::sigaction(libc::SIGWINCH, &sa_winch, std::ptr::null_mut());
+            }
 
             let mut sa_term: libc::sigaction = std::mem::zeroed();
             sa_term.sa_sigaction = on_term_signal as *const () as usize;
@@ -272,15 +68,27 @@ mod unix_impl {
         }
     }
 
-    /// RAII termios self-healing guard: restores original stdin termios on any return path.
+    fn get_tty_winsize(fd: i32) -> (u16, u16) {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+            (ws.ws_col.clamp(10, 1000), ws.ws_row.clamp(4, 500))
+        } else {
+            (80, 24)
+        }
+    }
+
+    /// RAII termios self-healing guard: captures ONLY when running in the foreground process group
+    /// (`tcgetpgrp(0) == getpgrp()`), and restores ONLY when activated and still in foreground,
+    /// guaranteeing background jobs (`sudo cmd &`) NEVER trigger `SIGTTOU` or corrupt foreground TUIs.
     struct TermiosGuard {
         saved: Option<libc::termios>,
+        active: bool,
     }
 
     impl TermiosGuard {
-        fn capture_stdin() -> Self {
+        fn capture_stdin(activate_immediately: bool) -> Self {
             let saved = unsafe {
-                if libc::isatty(0) == 1 {
+                if libc::isatty(0) == 1 && libc::tcgetpgrp(0) == libc::getpgrp() {
                     let mut t: libc::termios = std::mem::zeroed();
                     if libc::tcgetattr(0, &mut t) == 0 {
                         Some(t)
@@ -291,15 +99,35 @@ mod unix_impl {
                     None
                 }
             };
-            Self { saved }
+            let active = saved.is_some() && activate_immediately;
+            Self { saved, active }
+        }
+
+        fn enter_raw_mode(&mut self) {
+            if let Some(saved) = self.saved {
+                let mut raw = saved;
+                unsafe {
+                    if libc::tcgetpgrp(0) == libc::getpgrp() {
+                        libc::cfmakeraw(&mut raw);
+                        // TCSANOW (never TCSAFLUSH) so queued keystrokes are preserved cleanly!
+                        if libc::tcsetattr(0, libc::TCSANOW, &raw) == 0 {
+                            self.active = true;
+                        }
+                    }
+                }
+            }
         }
     }
 
     impl Drop for TermiosGuard {
         fn drop(&mut self) {
-            if let Some(ref t) = self.saved {
-                unsafe {
-                    let _ = libc::tcsetattr(0, libc::TCSANOW, t);
+            if self.active {
+                if let Some(ref t) = self.saved {
+                    unsafe {
+                        if libc::tcgetpgrp(0) == libc::getpgrp() {
+                            let _ = libc::tcsetattr(0, libc::TCSANOW, t);
+                        }
+                    }
                 }
             }
         }
@@ -346,19 +174,36 @@ mod unix_impl {
         Ok(())
     }
 
-    fn wait_sudo_response(stream: &UnixStream) -> Result<SudoProxyResponse, String> {
+    fn wait_sudo_response_from_buf(
+        stream: &UnixStream,
+        pty_mode: bool,
+        mut buf: Vec<u8>,
+    ) -> Result<SudoProxyResponse, String> {
         let fd = stream.as_raw_fd();
-        let mut buf: Vec<u8> = Vec::with_capacity(256);
         let mut tmp = [0u8; 512];
 
         loop {
-            if SIGINT_RECEIVED.swap(false, Ordering::AcqRel) {
+            if !pty_mode && SIGINT_RECEIVED.swap(false, Ordering::AcqRel) {
                 let sig_frame = [SIGINT_WIRE_BYTE];
                 let _ = unsafe {
                     libc::send(
                         fd,
                         sig_frame.as_ptr() as *const libc::c_void,
                         sig_frame.len(),
+                        libc::MSG_NOSIGNAL,
+                    )
+                };
+            }
+            if pty_mode && SIGWINCH_RECEIVED.swap(false, Ordering::AcqRel) {
+                let (cols, rows) = get_tty_winsize(0);
+                let cb = cols.to_be_bytes();
+                let rb = rows.to_be_bytes();
+                let frame = [SUDO_PTY_RESIZE_TAG, cb[0], cb[1], rb[0], rb[1]];
+                let _ = unsafe {
+                    libc::send(
+                        fd,
+                        frame.as_ptr() as *const libc::c_void,
+                        frame.len(),
                         libc::MSG_NOSIGNAL,
                     )
                 };
@@ -370,6 +215,9 @@ mod unix_impl {
                     exit_code: 128 + term,
                     error: None,
                 });
+            }
+            if buf.contains(&b'\n') || buf.len() >= 16384 {
+                break;
             }
 
             let mut pfd = libc::pollfd {
@@ -433,7 +281,7 @@ mod unix_impl {
     ) -> Result<SudoProxyResponse, String> {
         if let Err(e) = send_fds(stream.as_raw_fd(), fds, b"S") {
             if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
-                if let Ok(resp) = wait_sudo_response(stream) {
+                if let Ok(resp) = wait_sudo_response_from_buf(stream, false, Vec::new()) {
                     return Ok(resp);
                 }
             }
@@ -441,13 +289,104 @@ mod unix_impl {
         }
         if let Err(e) = stream.write_all(req_line) {
             if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
-                if let Ok(resp) = wait_sudo_response(stream) {
+                if let Ok(resp) = wait_sudo_response_from_buf(stream, false, Vec::new()) {
                     return Ok(resp);
                 }
             }
             return Err(format!("write request failed: {e}"));
         }
-        wait_sudo_response(stream)
+        wait_sudo_response_from_buf(stream, false, Vec::new())
+    }
+
+    /// Execute the 2-step `0x06` nested-PTY handshake barrier:
+    /// - If server replies `0x06`, runs `on_pty_ready()` (print banner in cooked mode + enter raw mode),
+    ///   sends `0x06` back to server, and waits for `SudoProxyResponse` while forwarding `SIGWINCH`.
+    /// - If server replies `'{'` (early policy/argv error JSON), never enters raw mode and decodes directly!
+    pub(crate) fn perform_sudo_pty_exchange<F>(
+        stream: &mut UnixStream,
+        fds: &[i32; 3],
+        req_line: &[u8],
+        on_pty_ready: F,
+    ) -> Result<SudoProxyResponse, String>
+    where
+        F: FnOnce(),
+    {
+        if let Err(e) = send_fds(stream.as_raw_fd(), fds, b"S") {
+            if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
+                if let Ok(resp) = wait_sudo_response_from_buf(stream, false, Vec::new()) {
+                    return Ok(resp);
+                }
+            }
+            return Err(format!("fd handoff failed: sendmsg failed: {e}"));
+        }
+        if let Err(e) = stream.write_all(req_line) {
+            if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
+                if let Ok(resp) = wait_sudo_response_from_buf(stream, false, Vec::new()) {
+                    return Ok(resp);
+                }
+            }
+            return Err(format!("write request failed: {e}"));
+        }
+
+        // Wait for 1st byte from daemon: 0x06 (PTY ready) vs '{' (early JSON error response)
+        let fd = stream.as_raw_fd();
+        let mut first = [0u8; 64];
+        let n = loop {
+            if TERM_SIGNAL.load(Ordering::Acquire) != 0 {
+                return Ok(SudoProxyResponse {
+                    ok: true,
+                    exit_code: 128 + TERM_SIGNAL.load(Ordering::Acquire),
+                    error: None,
+                });
+            }
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if rc < 0 {
+                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(format!("poll handshake failed: {}", io::Error::last_os_error()));
+            }
+            if rc == 0 {
+                continue;
+            }
+            let r = unsafe {
+                libc::recv(
+                    fd,
+                    first.as_mut_ptr() as *mut libc::c_void,
+                    first.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if r < 0 {
+                let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::EINTR || err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                    continue;
+                }
+                return Err(format!("handshake recv failed: {}", io::Error::last_os_error()));
+            }
+            break r as usize;
+        };
+        if n == 0 {
+            return Err("empty response from daemon".into());
+        }
+
+        if first[0] == SUDO_PTY_ACK {
+            on_pty_ready();
+            let ack = [SUDO_PTY_ACK];
+            if stream.write_all(&ack).is_err() {
+                return Err("failed to send PTY ready ack".into());
+            }
+            let rest = first[1..n].to_vec();
+            wait_sudo_response_from_buf(stream, true, rest)
+        } else {
+            // Early JSON error response (e.g., SudoPolicy::Disabled) — stay in cooked mode!
+            wait_sudo_response_from_buf(stream, false, first[..n].to_vec())
+        }
     }
 
     pub fn run() -> i32 {
@@ -481,8 +420,10 @@ mod unix_impl {
                         | "TZ"
                         | "HTTP_PROXY"
                         | "HTTPS_PROXY"
+                        | "ALL_PROXY"
                         | "http_proxy"
                         | "https_proxy"
+                        | "all_proxy"
                         | "NO_PROXY"
                         | "no_proxy"
                         | "DEBIAN_FRONTEND"
@@ -491,11 +432,24 @@ mod unix_impl {
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
 
+        // Foreground interactive TTY check: require all 3 stdio FDs on a TTY AND foreground process group
+        // so background jobs (`sudo cmd &`) never trigger SIGTTOU or steal outer shell stdin!
+        let use_pty = unsafe {
+            libc::isatty(0) == 1
+                && libc::isatty(1) == 1
+                && libc::isatty(2) == 1
+                && libc::tcgetpgrp(0) == libc::getpgrp()
+        };
+        let (cols, rows) = if use_pty { get_tty_winsize(0) } else { (0, 0) };
+
         let req = SudoProxyRequest {
             argv: parsed.argv,
             cwd,
             env: safe_env,
             token: env::var("AEGIS_SUDO_TOKEN").ok().filter(|t| !t.is_empty()),
+            use_pty,
+            cols,
+            rows,
         };
         let mut line = match serde_json::to_string(&req) {
             Ok(s) => s,
@@ -506,27 +460,43 @@ mod unix_impl {
         };
         line.push('\n');
 
-        // Capture stdin termios BEFORE connecting so RAII Drop heals TTY on every exit path!
-        let _termios_guard = TermiosGuard::capture_stdin();
+        // Capture stdin termios ONLY when in foreground pgrp! In PTY mode, defer `active = true`
+        // until `enter_raw_mode()` succeeds so policy denials never perform redundant `tcsetattr()`.
+        let mut termios_guard = TermiosGuard::capture_stdin(!use_pty);
 
-        if parsed.interactive_root_shell && unsafe { libc::isatty(2) == 1 } {
+        if !use_pty && parsed.interactive_root_shell && unsafe { libc::isatty(2) == 1 } {
             eprintln!("[aegis] Root shell via hardened sudo (no password needed; type 'exit' to return)");
         }
 
         let mut stream = match UnixStream::connect(SUDO_SOCK_PATH) {
             Ok(s) => s,
             Err(e) => {
+                drop(termios_guard);
                 eprintln!("aegis-sudo: cannot connect to {SUDO_SOCK_PATH}: {e}");
                 return 1;
             }
         };
 
-        install_signal_handlers();
+        install_signal_handlers(use_pty);
 
         // Pass stdin/stdout/stderr over SCM_RIGHTS alongside 1-byte header, then send JSON line.
-        // If daemon rejected early (e.g. SudoPolicy::Disabled) and closed the write half, still read
-        // the structured SudoProxyResponse so the user sees the clean policy message instead of EPIPE.
-        match perform_sudo_exchange(&mut stream, &[0, 1, 2], line.as_bytes()) {
+        let exchange_res = if use_pty {
+            perform_sudo_pty_exchange(&mut stream, &[0, 1, 2], line.as_bytes(), || {
+                if parsed.interactive_root_shell {
+                    eprintln!(
+                        "[aegis] Root shell via hardened sudo (no password needed; type 'exit' to return)"
+                    );
+                }
+                termios_guard.enter_raw_mode();
+            })
+        } else {
+            perform_sudo_exchange(&mut stream, &[0, 1, 2], line.as_bytes())
+        };
+
+        // Explicitly restore cooked outer TTY BEFORE printing any error message!
+        drop(termios_guard);
+
+        match exchange_res {
             Ok(resp) => {
                 if let Some(err) = resp.error {
                     eprintln!("aegis-sudo: {err}");
@@ -567,96 +537,69 @@ mod unix_impl {
                 Some("sudo elevation disabled by instance policy")
             );
         }
-    }
-}
 
-#[cfg(test)]
-mod parse_tests {
-    use super::*;
+        #[test]
+        fn pty_exchange_skips_raw_mode_on_policy_denial_and_completes_two_step_ack() {
+            use std::io::Read;
 
-    fn vec_s(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
-    }
+            // Case 1: Server replies JSON error directly ('{') -> on_pty_ready MUST NOT be called!
+            let (mut c1, mut s1) = UnixStream::pair().unwrap();
+            let denied = SudoProxyResponse {
+                ok: false,
+                exit_code: 1,
+                error: Some("denied".into()),
+            };
+            let mut raw = serde_json::to_string(&denied).unwrap();
+            raw.push('\n');
+            s1.write_all(raw.as_bytes()).unwrap();
+            let _ = s1.shutdown(Shutdown::Both);
+            let mut entered_raw = false;
+            let got1 = perform_sudo_pty_exchange(&mut c1, &[0, 1, 2], b"{}\n", || {
+                entered_raw = true;
+            })
+            .unwrap();
+            assert!(!entered_raw);
+            assert!(!got1.ok);
+            assert_eq!(got1.error.as_deref(), Some("denied"));
 
-    #[test]
-    fn su_root_and_login_forms_work_with_bash_and_sh_fallback() {
-        for args in [
-            vec_s(&[]),
-            vec_s(&["-"]),
-            vec_s(&["-l"]),
-            vec_s(&["--login"]),
-            vec_s(&["root"]),
-            vec_s(&["-", "root"]),
-            vec_s(&["-l", "root"]),
-            vec_s(&["--login", "root"]),
-            vec_s(&["-p", "-m", "--preserve-environment", "-", "root"]),
-            vec_s(&["-lp", "root"]),
-        ] {
-            let with_bash = parse_invocation("/usr/local/bin/su", &args, true).unwrap();
-            assert_eq!(with_bash.argv, vec_s(&["/bin/bash", "-l"]));
-            assert!(with_bash.interactive_root_shell);
-
-            let no_bash = parse_invocation("su", &args, false).unwrap();
-            assert_eq!(no_bash.argv, vec_s(&["/bin/sh", "-l"]));
-            assert!(no_bash.interactive_root_shell);
+            // Case 2: Server replies 0x06 -> client calls on_pty_ready, replies 0x06 -> receives OK JSON!
+            let (mut c2, mut s2) = UnixStream::pair().unwrap();
+            let srv_t = std::thread::spawn(move || {
+                // Consume 1-byte SCM_RIGHTS boundary ('S') and 3-byte request line ("{}\n")
+                let mut hdr = [0u8; 1];
+                s2.read_exact(&mut hdr).unwrap();
+                let mut req_bytes = [0u8; 3];
+                s2.read_exact(&mut req_bytes).unwrap();
+                s2.write_all(&[SUDO_PTY_ACK]).unwrap();
+                let mut client_ack = [0u8; 1];
+                s2.read_exact(&mut client_ack).unwrap();
+                assert_eq!(client_ack[0], SUDO_PTY_ACK);
+                let ok_resp = SudoProxyResponse {
+                    ok: true,
+                    exit_code: 0,
+                    error: None,
+                };
+                let mut line = serde_json::to_string(&ok_resp).unwrap();
+                line.push('\n');
+                s2.write_all(line.as_bytes()).unwrap();
+            });
+            let mut entered_raw_2 = false;
+            let got2 = perform_sudo_pty_exchange(&mut c2, &[0, 1, 2], b"{}\n", || {
+                entered_raw_2 = true;
+            })
+            .unwrap();
+            srv_t.join().unwrap();
+            assert!(entered_raw_2);
+            assert!(got2.ok);
+            assert_eq!(got2.exit_code, 0);
         }
-    }
 
-    #[test]
-    fn su_command_and_custom_shell_forms() {
-        let r1 = parse_invocation("su", &vec_s(&["-c", "id"]), true).unwrap();
-        assert_eq!(r1.argv, vec_s(&["/bin/bash", "-c", "id"]));
-        assert!(!r1.interactive_root_shell);
-
-        let r2 = parse_invocation("su", &vec_s(&["-", "root", "-c", "whoami"]), false).unwrap();
-        assert_eq!(r2.argv, vec_s(&["/bin/sh", "-c", "whoami"]));
-        assert!(!r2.interactive_root_shell);
-
-        let r3 = parse_invocation("su", &vec_s(&["-s", "/bin/ash", "root"]), true).unwrap();
-        assert_eq!(r3.argv, vec_s(&["/bin/ash", "-l"]));
-        assert!(r3.interactive_root_shell);
-
-        let r4 = parse_invocation("su", &vec_s(&["-s", "/bin/ash", "-c", "id"]), true).unwrap();
-        assert_eq!(r4.argv, vec_s(&["/bin/ash", "-c", "id"]));
-        assert!(!r4.interactive_root_shell);
-    }
-
-    #[test]
-    fn su_refuses_non_root_usernames_hard() {
-        for (args, bad_user) in [
-            (vec_s(&["nobody"]), "nobody"),
-            (vec_s(&["www-data"]), "www-data"),
-            (vec_s(&["-", "nobody"]), "nobody"),
-            (vec_s(&["-", "www-data", "-c", "id"]), "www-data"),
-            (vec_s(&["-c", "id", "postgres"]), "postgres"),
-            (vec_s(&["--", "aegis"]), "aegis"),
-        ] {
-            let err = parse_invocation("/usr/local/bin/su", &args, true).unwrap_err();
-            assert_eq!(err.0, 1);
-            assert_eq!(
-                err.1,
-                format!(
-                    "aegis-su: switching to non-root user '{bad_user}' is not supported; use 'su' or 'sudo' for root."
-                )
-            );
+        #[test]
+        fn termios_guard_stays_inactive_when_deferred_or_non_tty() {
+            let deferred = TermiosGuard::capture_stdin(false);
+            assert!(!deferred.active);
+            drop(deferred);
         }
-    }
-
-    #[test]
-    fn sudo_interactive_and_command_forms() {
-        let i_bash = parse_invocation("sudo", &vec_s(&["-i"]), true).unwrap();
-        assert_eq!(i_bash.argv, vec_s(&["/bin/bash", "-l"]));
-        assert!(i_bash.interactive_root_shell);
-
-        let s_sh = parse_invocation("/run/aegis/bin/aegis-sudo", &vec_s(&["-s"]), false).unwrap();
-        assert_eq!(s_sh.argv, vec_s(&["/bin/sh", "-l"]));
-        assert!(s_sh.interactive_root_shell);
-
-        let cmd = parse_invocation("sudo", &vec_s(&["-E", "apt", "update"]), true).unwrap();
-        assert_eq!(cmd.argv, vec_s(&["apt", "update"]));
-        assert!(!cmd.interactive_root_shell);
-
-        assert_eq!(parse_invocation("sudo", &vec_s(&[]), true).unwrap_err().0, 2);
     }
 }
 

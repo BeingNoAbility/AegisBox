@@ -215,6 +215,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(vpnActive = vpnUp, vpnProxyPort = proxy.boundPort) }
             if (vpnUp != prevUp && _state.value.vpnProxyMode == "auto" && container.daemonGateway.isConnected) {
                 val url = effectiveProxyUrl()
+                proxy.unixBridgeEndpoint()?.let { (s, t) -> runCatching { container.daemonGateway.updateVpnProxyBridge(s, t) } }
+                _state.update { it.copy(vpnProxyPort = proxy.boundPort) }
                 for ((id, st) in _state.value.liveStatuses.entries.toList()) {
                     if (st.isOci && st.ociNetworkMode == "isolated_net_ns") continue
                     runCatching { container.daemonGateway.updateProxyUrl(id, url) }
@@ -233,13 +235,13 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             else -> false
         }
         if (!enabled) return null
-        if (proxy.boundPort <= 0) proxy.start()
+        if (proxy.boundPort <= 0 || proxy.unixBridgeEndpoint() == null) proxy.start()
         return proxy.httpProxyUrl().takeIf { it.isNotBlank() }
     }
 
     private fun ensureOciEgressProxyUrl(): String? {
         val proxy = container.vpnProxy
-        if (proxy.boundPort <= 0) proxy.start()
+        if (proxy.boundPort <= 0 || proxy.unixBridgeEndpoint() == null) proxy.start()
         return proxy.httpProxyUrl().takeIf { it.isNotBlank() }
     }
 
@@ -273,7 +275,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(vpnProxyMode = mode) }
         viewModelScope.launch(Dispatchers.IO) {
             val proxy = container.vpnProxy
-            if (mode != "off" && proxy.boundPort <= 0) proxy.start()
+            if (mode != "off" && (proxy.boundPort <= 0 || proxy.unixBridgeEndpoint() == null)) proxy.start()
+            proxy.unixBridgeEndpoint()?.let { (sockPath, tok) ->
+                runCatching { container.daemonGateway.updateVpnProxyBridge(sockPath, tok) }
+            }
             val url = effectiveProxyUrl()
             for ((id, st) in _state.value.liveStatuses.entries.toList()) {
                 if (st.isOci && st.ociNetworkMode == "isolated_net_ns") continue

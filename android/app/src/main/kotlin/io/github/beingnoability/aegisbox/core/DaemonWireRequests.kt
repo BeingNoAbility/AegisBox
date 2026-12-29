@@ -290,3 +290,10 @@ internal data class UpdateNetRelayRpc(
     @SerialName("sock_path") val sockPath: String? = null,
     val token: String? = null,
 )
+
+@Serializable
+internal data class UpdateVpnProxyBridgeRpc(
+    val op: String = "update_vpn_proxy_bridge",
+    @SerialName("sock_path") val sockPath: String? = null,
+    val token: String? = null,
+)

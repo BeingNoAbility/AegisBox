@@ -315,7 +315,17 @@ impl ContainerRuntime {
         ) {
             (_, true, _, true) => None,
             (Some(u), true, Some(eport), false) => rewrite_proxy_url_for_netns(u, eport),
-            (Some(u), false, _, _) => Some(u.to_string()),
+            (Some(u), false, _, _) => {
+                // Desktop Linux workloads (`!is_oci`) route through aegisd's kernel-UID-gated
+                // passwordless 127.0.53.1:<port> bridge (fixing Firefox/Electron 407 loops and
+                // keeping credentials out of /proc/*/environ). HostWithWarning OCI keeps 127.0.0.1
+                // auth URL since its synthetic UID 200_008_000+ is outside desktop UID allowlist.
+                if !is_oci {
+                    self.vpn_bridge_url().or_else(|| Some(u.to_string()))
+                } else {
+                    Some(u.to_string())
+                }
+            }
             _ => None,
         };
         if is_oci {

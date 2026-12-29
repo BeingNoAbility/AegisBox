@@ -47,7 +47,7 @@ impl ContainerRuntime {
         } else {
             lane_a_uid
         };
-        let (master_fd, slave_fd) = allocate_container_pty(leader_pid, pty_uid, cols, rows)?;
+        let (master_fd, slave_fd) = allocate_container_pty(leader_pid, pty_uid, 0o620, cols, rows)?;
 
         let sh = shell
             .as_deref()
@@ -95,9 +95,10 @@ impl ContainerRuntime {
 }
 
 /// Allocate a PTY pair inside container's private devpts via short-lived helper fork.
-fn allocate_container_pty(
+pub(super) fn allocate_container_pty(
     leader_pid: i32,
-    lane_a_uid: u32,
+    pty_uid: u32,
+    slave_mode: libc::mode_t,
     cols: u16,
     rows: u16,
 ) -> Result<(RawFd, RawFd), String> {
@@ -165,12 +166,12 @@ fn allocate_container_pty(
                 ));
             }
             unsafe {
-                let _ = libc::fchown(slave, lane_a_uid, lane_a_uid);
-                let _ = libc::fchmod(slave, 0o620);
+                let _ = libc::fchown(slave, pty_uid, pty_uid);
+                let _ = libc::fchmod(slave, slave_mode);
             }
             let ws = libc::winsize {
-                ws_row: rows.max(10),
-                ws_col: cols.max(20),
+                ws_row: rows.clamp(4, 500),
+                ws_col: cols.clamp(10, 1000),
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };

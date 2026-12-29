@@ -18,6 +18,8 @@ mod oci_ctl_srv;
 mod pod;
 mod pty;
 mod start_oci;
+mod storage_ops;
+mod sudo_pty;
 mod sudo_srv;
 mod teardown;
 mod volume_lock;
@@ -27,8 +29,7 @@ mod tests;
 use aegis_proto::{
     compute_safe_max_disk_gb, host_data_reserve_bytes, GpuMode, InstanceState, InstanceSummary,
     OciHealthStatus, OciNetworkMode, OciPortMapping, OciRestartPolicy, PowerProfile, ProbeReport,
-    ResizeTarget, StartInstanceParams, StorageOpResult, SudoPolicy, DISK_LINUX_MAX_GB,
-    DISK_OCI_VOLUME_MAX_GB, HOST_DATA_LOW_WARNING_BUFFER_BYTES,
+    StartInstanceParams, SudoPolicy, DISK_LINUX_MAX_GB, HOST_DATA_LOW_WARNING_BUFFER_BYTES,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -38,21 +39,17 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use crate::backup::validate_confined_vault_image_path;
 use crate::cgroup::HybridCgroupManager;
-use crate::oci::validate_confined_volume_image_path;
 use crate::oci_net::{extract_proxy_port, OciNetBridge};
 use crate::oci_tun::NetRelayConfig;
 use crate::probe::statvfs_data;
-use crate::storage::{
-    check_host_data_reserve, file_allocated_and_logical_bytes, fstrim_fd_minlen,
-    fstrim_path_minlen, offline_trim_ext4_image_minlen, resize_ext4_image_offline,
-};
+use crate::storage::{check_host_data_reserve, file_allocated_and_logical_bytes};
 use crate::trust::{
     sanitize_proxy_url, validate_helper_bin_dir, validate_presenter_bin,
     validate_trusted_helper_exe,
 };
 use crate::unix_util::zeroize_string;
+use crate::vpn_bridge::VpnProxyBridge;
 
 pub(super) const RLIMIT_NPROC_DEFAULT: u64 = 4096;
 pub(super) const MAX_CONCURRENT_SUDO: usize = 16;
@@ -320,6 +317,7 @@ pub struct ContainerRuntime {
     pub native_lib_dir: Option<PathBuf>,
     pub dns_app_port: Arc<AtomicU16>,
     pub net_relay_cfg: Arc<Mutex<Option<NetRelayConfig>>>,
+    pub vpn_bridge: Mutex<Option<Arc<VpnProxyBridge>>>,
     pub(super) next_inst_gen: AtomicU64,
     pub(super) next_pod_seq: AtomicU32,
     lifecycle_locks: Mutex<HashMap<u32, Arc<Mutex<()>>>>,
@@ -354,6 +352,7 @@ impl ContainerRuntime {
             native_lib_dir,
             dns_app_port,
             net_relay_cfg: Arc::new(Mutex::new(None)),
+            vpn_bridge: Mutex::new(None),
             next_inst_gen: AtomicU64::new(1),
             next_pod_seq: AtomicU32::new(1),
             lifecycle_locks: Mutex::new(HashMap::new()),
@@ -554,6 +553,30 @@ impl ContainerRuntime {
         Ok(())
     }
 
+    pub fn set_vpn_bridge(&self, bridge: Arc<VpnProxyBridge>) {
+        *self.vpn_bridge.lock().unwrap() = Some(bridge);
+    }
+
+    pub fn vpn_bridge_url(&self) -> Option<String> {
+        self.vpn_bridge
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|b| b.proxy_url())
+    }
+
+    pub fn update_vpn_proxy_bridge(
+        &self,
+        sock_path: Option<String>,
+        token: Option<String>,
+    ) -> Result<(), String> {
+        let bridge = self.vpn_bridge.lock().unwrap().clone();
+        let Some(b) = bridge else {
+            return Err("vpn proxy bridge is not active".into());
+        };
+        b.update_target(&self.app_data_dir, self.expected_app_uid, sock_path, token)
+    }
+
     pub fn list_instances(&self) -> Vec<InstanceSummary> {
         let mut out: Vec<InstanceSummary> = {
             let guard = self.instances.lock().unwrap();
@@ -734,156 +757,5 @@ impl ContainerRuntime {
         }
         self.wake_storage_guard();
         Ok(())
-    }
-
-    pub fn trim_instance(&self, id: u32) -> Result<StorageOpResult, String> {
-        self.trim_instance_minlen(id, 0)
-    }
-
-    pub fn trim_instance_minlen(&self, id: u32, minlen: u64) -> Result<StorageOpResult, String> {
-        let lc_mu = self.lifecycle_mutex(id);
-        let _lc_guard = lc_mu.lock().unwrap();
-        self.trim_instance_locked(id, minlen)
-    }
-
-    /// Caller MUST hold `self.lifecycle_mutex(id)` so `ov_upper_fd` and `leader_pid` cannot be torn down mid-trim.
-    /// Supports both `Running` and `Frozen` instances (enabling self-rescue reclaim after Tier-2 storage-guard freeze).
-    fn trim_instance_locked(&self, id: u32, minlen: u64) -> Result<StorageOpResult, String> {
-        let (leader_pid, ov_upper_fd, writable_img_path) = {
-            let guard = self.instances.lock().unwrap();
-            let inst = guard
-                .get(&id)
-                .ok_or_else(|| format!("instance {id} not running"))?;
-            let path = inst
-                .overlay_delta_path
-                .clone()
-                .unwrap_or_else(|| inst.image_path.clone());
-            (inst.leader_pid, inst.ov_upper_fd, path)
-        };
-        let (alloc_before, _) = file_allocated_and_logical_bytes(&writable_img_path);
-        if let Some(fd) = ov_upper_fd {
-            fstrim_fd_minlen(fd, minlen)?;
-            unsafe {
-                libc::sync();
-            }
-            let (alloc_after, logical_after) = file_allocated_and_logical_bytes(&writable_img_path);
-            return Ok(StorageOpResult {
-                logical_bytes: logical_after,
-                allocated_bytes: alloc_after,
-                reclaimed_bytes: alloc_before.saturating_sub(alloc_after),
-            });
-        }
-        let mut p = [0i32; 2];
-        if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err("pipe2 failed".into());
-        }
-        let cpid = unsafe { libc::fork() };
-        if cpid == 0 {
-            unsafe {
-                libc::close(p[0]);
-            }
-            let r = (|| -> Result<u64, String> {
-                mounts::enter_ns(leader_pid, "mnt", libc::CLONE_NEWNS)?;
-                let n = fstrim_path_minlen("/", minlen)?;
-                unsafe {
-                    libc::sync();
-                }
-                Ok(n)
-            })();
-            let out = match r {
-                Ok(n) => format!("OK:{n}"),
-                Err(e) => format!("ERR:{e}"),
-            };
-            unsafe {
-                let _ = libc::write(p[1], out.as_ptr() as *const libc::c_void, out.len());
-                libc::close(p[1]);
-                libc::_exit(0);
-            }
-        }
-        unsafe {
-            libc::close(p[1]);
-        }
-        let mut buf = [0u8; 256];
-        let n = unsafe { libc::read(p[0], buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        unsafe {
-            libc::close(p[0]);
-            let mut st: libc::c_int = 0;
-            let _ = libc::waitpid(cpid, &mut st, 0);
-        }
-        let s = String::from_utf8_lossy(&buf[..n.max(0) as usize]);
-        if s.starts_with("OK:") {
-            let (alloc_after, logical_after) = file_allocated_and_logical_bytes(&writable_img_path);
-            Ok(StorageOpResult {
-                logical_bytes: logical_after,
-                allocated_bytes: alloc_after,
-                reclaimed_bytes: alloc_before.saturating_sub(alloc_after),
-            })
-        } else {
-            Err(s.strip_prefix("ERR:").unwrap_or(&s).to_string())
-        }
-    }
-
-    /// Offline grow-only resize for a stopped instance rootfs (or base.img) or an unmounted OCI Named Volume.
-    pub fn resize_image_target(
-        &self,
-        target: &ResizeTarget,
-        new_size_gb: u32,
-    ) -> Result<StorageOpResult, String> {
-        match target {
-            ResizeTarget::InstanceRootfs { id, image_path } => {
-                let lc_mu = self.lifecycle_mutex(*id);
-                let _lc_guard = lc_mu.lock().unwrap();
-                let canon = validate_confined_vault_image_path(&self.app_data_dir, image_path)?;
-                let canon_str = canon.to_string_lossy().into_owned();
-                if self.is_running(*id) || self.is_image_in_use(&canon_str) {
-                    return Err("cannot resize an image while its instance is running".into());
-                }
-                resize_ext4_image_offline(&canon_str, new_size_gb, DISK_LINUX_MAX_GB)
-            }
-            ResizeTarget::OciVolume {
-                volume_name,
-                volume_image_path,
-            } => {
-                let canon =
-                    validate_confined_volume_image_path(&self.app_data_dir, volume_image_path)?;
-                let canon_str = canon.to_string_lossy().into_owned();
-                if self.is_volume_in_use(&canon_str) {
-                    return Err(format!(
-                        "VOLUME_BUSY: cannot resize volume '{volume_name}' while mounted"
-                    ));
-                }
-                resize_ext4_image_offline(&canon_str, new_size_gb, DISK_OCI_VOLUME_MAX_GB)
-            }
-        }
-    }
-
-    /// Full offline `FITRIM(minlen = 0)` for a stopped instance image or an unmounted OCI Named Volume.
-    pub fn trim_offline_target(&self, target: &ResizeTarget) -> Result<StorageOpResult, String> {
-        match target {
-            ResizeTarget::InstanceRootfs { id, image_path } => {
-                let lc_mu = self.lifecycle_mutex(*id);
-                let _lc_guard = lc_mu.lock().unwrap();
-                let canon = validate_confined_vault_image_path(&self.app_data_dir, image_path)?;
-                let canon_str = canon.to_string_lossy().into_owned();
-                if self.is_running(*id) || self.is_image_in_use(&canon_str) {
-                    return Err("instance is running; use trim_instance for online trim".into());
-                }
-                offline_trim_ext4_image_minlen(&canon_str, 0)
-            }
-            ResizeTarget::OciVolume {
-                volume_name,
-                volume_image_path,
-            } => {
-                let canon =
-                    validate_confined_volume_image_path(&self.app_data_dir, volume_image_path)?;
-                let canon_str = canon.to_string_lossy().into_owned();
-                if self.is_volume_in_use(&canon_str) {
-                    return Err(format!(
-                        "VOLUME_BUSY: cannot trim volume '{volume_name}' while mounted"
-                    ));
-                }
-                offline_trim_ext4_image_minlen(&canon_str, 0)
-            }
-        }
     }
 }

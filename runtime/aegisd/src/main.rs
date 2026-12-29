@@ -17,6 +17,7 @@ mod seccomp;
 mod storage;
 mod trust;
 mod unix_util;
+mod vpn_bridge;
 mod watchdog;
 
 use std::env;
@@ -31,6 +32,7 @@ use std::time::Duration;
 use crate::cgroup::HybridCgroupManager;
 use crate::container::ContainerRuntime;
 use crate::dns_fwd::DnsForwarder;
+use crate::vpn_bridge::VpnProxyBridge;
 
 /// Break out of Android Zygote's per-app `IsolateAppData` Mount Namespace into PID 1's
 /// Global Mount Namespace (equivalent to `su --mount-master` without hardcoding any root
@@ -385,6 +387,13 @@ fn main() {
         app_data_dir.clone(),
         shared_dns_port,
     ));
+
+    // 3b. Unconditionally bind kernel-UID-gated passwordless loopback proxy bridge on 127.0.53.1:0
+    //     so desktop workloads get a stable passwordless proxy URL from boot (zero race against App sync).
+    match VpnProxyBridge::start(Arc::clone(&runtime), Arc::clone(&shutdown)) {
+        Ok(bridge) => runtime.set_vpn_bridge(bridge),
+        Err(e) => eprintln!("[aegisd] warning: VPN proxy bridge bind failed: {e}"),
+    }
 
     // 4. Start Bionic __system_property_wait("sys.shutdown.requested") graceful shutdown watcher
     {

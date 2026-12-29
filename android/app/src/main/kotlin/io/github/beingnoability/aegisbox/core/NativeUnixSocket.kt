@@ -28,6 +28,9 @@ internal object NativeUnixSocket {
     external fun nativeWriteAll(fd: Int, buf: ByteArray, off: Int, len: Int)
 
     @JvmStatic
+    external fun nativeSetTimeouts(fd: Int, readTimeoutMs: Int, writeTimeoutMs: Int)
+
+    @JvmStatic
     external fun nativeShutdown(fd: Int)
 
     @JvmStatic
@@ -134,6 +137,13 @@ class UnixClientSocket(rawFd: Int) : Closeable {
             safeFd.withFd { cur ->
                 NativeUnixSocket.nativeWriteAll(cur, b, off, len)
             }
+        }
+    }
+
+    @Throws(IOException::class)
+    fun setTimeouts(readTimeoutMs: Int = -1, writeTimeoutMs: Int = -1) {
+        safeFd.withFd { cur ->
+            NativeUnixSocket.nativeSetTimeouts(cur, readTimeoutMs, writeTimeoutMs)
         }
     }
 

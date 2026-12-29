@@ -410,6 +410,9 @@ class AegisForegroundService : Service() {
             updateNotification(getString(R.string.notif_boot_failed))
             return
         }
+        proxy.unixBridgeEndpoint()?.let { (sockPath, tok) ->
+            runCatching { AegisRuntimeHolder.daemon.updateVpnProxyBridge(sockPath, tok) }
+        }
         val proxyUrl = if (proxy.isAndroidVpnActive() || android.os.Build.VERSION.SDK_INT >= 35) {
             proxy.httpProxyUrl().takeIf { it.isNotBlank() }
         } else {

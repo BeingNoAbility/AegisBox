@@ -859,6 +859,22 @@ pub fn handle_request(
                 },
             }
         }
+        ControlRequest::UpdateVpnProxyBridge {
+            sock_path,
+            mut token,
+        } => {
+            let res = runtime.update_vpn_proxy_bridge(sock_path, token.clone());
+            if let Some(ref mut t) = token {
+                zeroize_string(t);
+            }
+            match res {
+                Ok(()) => ok_msg("vpn proxy bridge updated"),
+                Err(e) => ControlResponse::Err {
+                    code: "VPN_BRIDGE_ERR".into(),
+                    message: e,
+                },
+            }
+        }
         ControlRequest::ShutdownDaemon => {
             runtime.stop_all(2500);
             runtime.cgroups.cleanup_all_root_slices();

@@ -9,18 +9,23 @@ static pthread_mutex_t g_ipc_umask_mtx = PTHREAD_MUTEX_INITIALIZER;
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #define IPC_STACK_BUF_SIZE 16384
 
-static void throw_io(JNIEnv *env, const char *msg, int err) {
-    jclass cls = (*env)->FindClass(env, "java/io/IOException");
+static void throw_io_class(JNIEnv *env, const char *cls_name, const char *msg, int err) {
+    jclass cls = (*env)->FindClass(env, cls_name);
     if (!cls) return;
     char buf[256];
     snprintf(buf, sizeof(buf), "%s (errno=%d: %s)", msg, err, strerror(err));
     (*env)->ThrowNew(env, cls, buf);
     (*env)->DeleteLocalRef(env, cls);
+}
+
+static void throw_io(JNIEnv *env, const char *msg, int err) {
+    throw_io_class(env, "java/io/IOException", msg, err);
 }
 
 /* Bind and listen on a filesystem-path AF_UNIX socket (NOT abstract @socket, compatible with
@@ -144,7 +149,12 @@ Java_io_github_beingnoability_aegisbox_core_NativeUnixSocket_nativeRead(
         n = read(fd, tmp, (size_t)want);
     } while (n < 0 && errno == EINTR);
     if (n < 0) {
-        throw_io(env, "read failed", errno);
+        int e = errno;
+        if (e == EAGAIN || e == EWOULDBLOCK) {
+            throw_io_class(env, "java/net/SocketTimeoutException", "read timed out", e);
+        } else {
+            throw_io(env, "read failed", e);
+        }
         return -1;
     }
     if (n > 0) {
@@ -193,6 +203,34 @@ Java_io_github_beingnoability_aegisbox_core_NativeUnixSocket_nativeWriteAll(
             sent += (jint)n;
         }
         written += chunk;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_beingnoability_aegisbox_core_NativeUnixSocket_nativeSetTimeouts(
+        JNIEnv *env, jclass clazz, jint fd, jint readTimeoutMs, jint writeTimeoutMs) {
+    (void)clazz;
+    if (fd < 0) {
+        throw_io(env, "invalid fd", EBADF);
+        return;
+    }
+    if (readTimeoutMs >= 0) {
+        struct timeval tv;
+        tv.tv_sec = readTimeoutMs / 1000;
+        tv.tv_usec = (readTimeoutMs % 1000) * 1000;
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+            throw_io(env, "setsockopt(SO_RCVTIMEO) failed", errno);
+            return;
+        }
+    }
+    if (writeTimeoutMs >= 0) {
+        struct timeval tv;
+        tv.tv_sec = writeTimeoutMs / 1000;
+        tv.tv_usec = (writeTimeoutMs % 1000) * 1000;
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+            throw_io(env, "setsockopt(SO_SNDTIMEO) failed", errno);
+            return;
+        }
     }
 }
 
