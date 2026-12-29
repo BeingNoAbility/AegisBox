@@ -279,6 +279,11 @@ class Phase3WorkstationUnitTest {
             ctrl.attachTerminal(101, cols = 90, rows = 30)
             assertTrue(openedLatch.await(3, TimeUnit.SECONDS))
             assertTrue(active101Latch.await(3, TimeUnit.SECONDS))
+            // Wait for openPty() return value to be stored into ptySessions map on Dispatchers.IO
+            val openDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while ((!ctrl.hasOpenSession(1) || !ctrl.hasOpenSession(101)) && System.nanoTime() < openDeadline) {
+                Thread.sleep(5)
+            }
             assertEquals(listOf(1, 101), ctrl.sessions.value)
             assertEquals(101, activeReportedRef.get())
 
@@ -291,7 +296,10 @@ class Phase3WorkstationUnitTest {
 
             // Resize routes directly to specific session handle
             ctrl.resizeTerminal(101, cols = 120, rows = 40)
-            Thread.sleep(60)
+            val resizeDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (handles[101]?.lastResize != (120 to 40) && System.nanoTime() < resizeDeadline) {
+                Thread.sleep(5)
+            }
             assertEquals(120 to 40, handles[101]?.lastResize)
 
             // Closing one session falls back cleanly to the remaining session
