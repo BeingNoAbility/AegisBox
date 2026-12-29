@@ -5,17 +5,17 @@
 use aegis_proto::{SudoPolicy, SudoProxyRequest, SudoProxyResponse};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::trust::sanitize_sudo_env;
 use crate::unix_util::{constant_time_eq, get_peer_cred, recv_3_fds};
 
-use super::{ContainerRuntime, MAX_CONCURRENT_SUDO, MAX_SUDO_REQ_BYTES};
+use super::{ContainerRuntime, SpawnHandle, MAX_CONCURRENT_SUDO, MAX_SUDO_REQ_BYTES};
 
 pub(super) struct SlotGuard(Arc<AtomicUsize>);
 impl Drop for SlotGuard {
@@ -214,7 +214,10 @@ fn handle_sudo_client(
             &SudoProxyResponse {
                 ok: false,
                 exit_code: 1,
-                error: Some("sudo elevation disabled by instance policy".into()),
+                error: Some(
+                    "sudo elevation is disabled for this host. Enable it in AegisBox -> Host Details -> Elevation (sudo)."
+                        .into(),
+                ),
             },
         );
         drain_unread_client_bytes(&stream);
@@ -276,6 +279,7 @@ fn handle_sudo_client(
         }
         Ok(_) => {}
     }
+    let buffered_sigint = reader.into_inner().buffer().contains(&0x03);
 
     let req: SudoProxyRequest = match serde_json::from_str(line.trim()) {
         Ok(r) => r,
@@ -331,7 +335,7 @@ fn handle_sudo_client(
                     ok: false,
                     exit_code: 1,
                     error: Some(
-                        "sudo elevation denied: invalid or missing authorization token (usage: AEGIS_SUDO_TOKEN=<token> sudo <cmd>)"
+                        "sudo elevation denied: invalid or missing authorization token (usage: AEGIS_SUDO_TOKEN=<token> sudo <cmd>). You can manage this policy in AegisBox -> Host Details -> Elevation (sudo)."
                             .into(),
                     ),
                 },
@@ -358,7 +362,10 @@ fn handle_sudo_client(
 
     let resp = match spawn_res {
         Ok(handle) => {
-            let code = handle.wait_exit_code();
+            if buffered_sigint {
+                send_lane_b_signal(handle.pid, libc::SIGINT);
+            }
+            let code = wait_sudo_child_with_signals(handle, &stream);
             SudoProxyResponse {
                 ok: true,
                 exit_code: code,
@@ -373,4 +380,174 @@ fn handle_sudo_client(
     };
 
     send_sudo_resp(&mut stream, &resp);
+}
+
+fn send_lane_b_signal(pid: i32, sig: libc::c_int) {
+    if pid <= 1 {
+        return;
+    }
+    unsafe {
+        if libc::kill(-pid, sig) != 0 {
+            let _ = libc::kill(pid, sig);
+        }
+    }
+}
+
+fn status_to_exit_code(status: libc::c_int) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        1
+    }
+}
+
+fn read_wait_fd_exit_code(wfd: RawFd) -> i32 {
+    let mut buf = [0u8; 4];
+    let mut off = 0usize;
+    while off < 4 {
+        let n = unsafe {
+            libc::read(
+                wfd,
+                buf[off..].as_mut_ptr() as *mut libc::c_void,
+                4 - off,
+            )
+        };
+        if n < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        off += n as usize;
+    }
+    unsafe {
+        libc::close(wfd);
+    }
+    if off == 4 {
+        i32::from_ne_bytes(buf)
+    } else {
+        1
+    }
+}
+
+fn try_reap_child(pid: i32, wait_fd: &mut Option<RawFd>) -> Option<i32> {
+    if let Some(wfd) = *wait_fd {
+        let mut pfd = libc::pollfd {
+            fd: wfd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            *wait_fd = None;
+            return Some(read_wait_fd_exit_code(wfd));
+        }
+        None
+    } else {
+        let mut st: libc::c_int = 0;
+        let wr = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
+        if wr == pid {
+            Some(status_to_exit_code(st))
+        } else if wr < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            Some(1)
+        } else {
+            None
+        }
+    }
+}
+
+fn wait_bounded_reap(pid: i32, wait_fd: &mut Option<RawFd>, max_ms: u64) -> Option<i32> {
+    let deadline = Instant::now() + Duration::from_millis(max_ms);
+    loop {
+        if let Some(code) = try_reap_child(pid, wait_fd) {
+            return Some(code);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+/// Wait for Lane B child while monitoring `stream` for client `0x03` (`Ctrl+C` -> `SIGINT`)
+/// and client disconnect (`POLLHUP`/EOF -> bounded `SIGINT` -> `SIGTERM` -> `SIGKILL` cleanup).
+/// Supports both L1/L2/PID_NS direct children (`wait_fd == None`) and L3 `aegis-anchor` (`wait_fd == Some`).
+fn wait_sudo_child_with_signals(handle: SpawnHandle, stream: &UnixStream) -> i32 {
+    let pid = handle.pid;
+    let mut wait_fd = handle.wait_fd;
+    let sfd = stream.as_raw_fd();
+    let mut client_disconnected = false;
+    let mut rx = [0u8; 64];
+
+    loop {
+        if let Some(code) = try_reap_child(pid, &mut wait_fd) {
+            return code;
+        }
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: sfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wait_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds: libc::nfds_t = if wait_fd.is_some() { 2 } else { 1 };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 30) };
+
+        if rc > 0 {
+            if wait_fd.is_some()
+                && (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+            {
+                if let Some(wfd) = wait_fd.take() {
+                    return read_wait_fd_exit_code(wfd);
+                }
+            }
+
+            let rev = pfds[0].revents;
+            if (rev & libc::POLLIN) != 0 {
+                let n = unsafe {
+                    libc::recv(
+                        sfd,
+                        rx.as_mut_ptr() as *mut libc::c_void,
+                        rx.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n > 0 {
+                    for &b in &rx[..n as usize] {
+                        if b == 0x03 {
+                            send_lane_b_signal(pid, libc::SIGINT);
+                        }
+                    }
+                } else if n == 0 {
+                    client_disconnected = true;
+                }
+            } else if (rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                client_disconnected = true;
+            }
+        }
+
+        if client_disconnected {
+            send_lane_b_signal(pid, libc::SIGINT);
+            if let Some(code) = wait_bounded_reap(pid, &mut wait_fd, 150) {
+                return code;
+            }
+            send_lane_b_signal(pid, libc::SIGTERM);
+            if let Some(code) = wait_bounded_reap(pid, &mut wait_fd, 150) {
+                return code;
+            }
+            send_lane_b_signal(pid, libc::SIGKILL);
+            return SpawnHandle { pid, wait_fd }.wait_exit_code();
+        }
+    }
 }

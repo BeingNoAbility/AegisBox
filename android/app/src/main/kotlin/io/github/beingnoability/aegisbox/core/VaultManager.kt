@@ -56,6 +56,9 @@ class VaultManager(
     override fun setScreenOffFreezeDelaySec(sec: Int) = instanceVault.setScreenOffFreezeDelaySec(sec)
     override fun getThemeMode(): String = instanceVault.getThemeMode()
     override fun setThemeMode(mode: String) = instanceVault.setThemeMode(mode)
+    override fun getVaultSettings(): VaultSettings = instanceVault.getVaultSettings()
+    override fun updateVaultSettings(transform: (VaultSettings) -> VaultSettings): VaultSettings =
+        instanceVault.updateVaultSettings(transform)
     override fun isBootAutoStartGlobalEnabled(): Boolean = instanceVault.isBootAutoStartGlobalEnabled()
     override fun setBootAutoStartGlobalEnabled(enabled: Boolean) = instanceVault.setBootAutoStartGlobalEnabled(enabled)
     override fun recordBootAttempt(): Boolean = instanceVault.recordBootAttempt()

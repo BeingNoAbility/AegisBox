@@ -86,10 +86,16 @@ else
 fi
 
 echo ">>> 5/5 Ensuring standalone headless Xlorie (libaegis_xlorie.so)..."
-if [[ ! -f "$ARM_DIR/libaegis_xlorie.so" || ! -f "$X64_DIR/libaegis_xlorie.so" ]]; then
-  bash "$ROOT/scripts/ci/build_xlorie.sh"
+XLORIE_MAIN="$CPP_DIR/aegis_xlorie_main.c"
+XLORIE_CTRL="$CPP_DIR/aegis_xlorie_ctrl.h"
+XLORIE_SCRIPT="$ROOT/scripts/ci/build_xlorie.sh"
+if [[ ! -f "$ARM_DIR/libaegis_xlorie.so" || ! -f "$X64_DIR/libaegis_xlorie.so" || \
+      "$XLORIE_MAIN" -nt "$ARM_DIR/libaegis_xlorie.so" || "$XLORIE_MAIN" -nt "$X64_DIR/libaegis_xlorie.so" || \
+      "$XLORIE_CTRL" -nt "$ARM_DIR/libaegis_xlorie.so" || "$XLORIE_CTRL" -nt "$X64_DIR/libaegis_xlorie.so" || \
+      "$XLORIE_SCRIPT" -nt "$ARM_DIR/libaegis_xlorie.so" || "$XLORIE_SCRIPT" -nt "$X64_DIR/libaegis_xlorie.so" ]]; then
+  bash "$XLORIE_SCRIPT"
 else
-  echo "  [CACHE HIT] libaegis_xlorie.so already present for arm64-v8a & x86_64"
+  echo "  [CACHE HIT] libaegis_xlorie.so already up to date for arm64-v8a & x86_64"
 fi
 
 echo ">>> All 16KB-aligned native runtime binaries are ready in android/app/src/main/jniLibs/"

@@ -244,6 +244,14 @@ class TerminalSessionController(
         resizeTerminal(targetId, cols, rows)
     }
 
+    /** Sends 1-byte `PTY_MSG_RESET_TTY (0x04)` through strict FIFO queue to restore sane termios ECHO/ICANON. */
+    fun resetTerminalTty(instanceId: Int? = activePtyInstanceId): Boolean {
+        val targetId = instanceId ?: return false
+        val handle = entries[targetId]?.handle ?: return false
+        ptyInputQueue.trySend { handle.resetTty() }
+        return true
+    }
+
     fun clearTerminal(id: Int? = activePtyInstanceId) {
         val targetId = id ?: return
         entries[targetId]?.clearReplay()

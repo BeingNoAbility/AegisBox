@@ -88,6 +88,7 @@ data class LivePodStatus(
 interface PtyHandle {
     fun sendInput(data: ByteArray)
     fun resize(cols: Int, rows: Int)
+    fun resetTty()
     fun close()
 }
 
@@ -117,6 +118,14 @@ class PtySession(
             .putShort(cols.coerceIn(10, 500).toShort())
             .putShort(rows.coerceIn(4, 200).toShort())
             .array()
+        synchronized(socket) {
+            runCatching { socket.outputStream.write(frame) }
+        }
+    }
+
+    override fun resetTty() {
+        if (closed.get()) return
+        val frame = byteArrayOf(0x04.toByte())
         synchronized(socket) {
             runCatching { socket.outputStream.write(frame) }
         }
@@ -205,6 +214,7 @@ interface DaemonGateway {
         token: String,
         testPattern: Boolean = false,
         refreshHz: Int = 60,
+        dpi: Int = 96,
     ): String
     fun stopPresenter(id: Int)
     fun stopInstance(id: Int)

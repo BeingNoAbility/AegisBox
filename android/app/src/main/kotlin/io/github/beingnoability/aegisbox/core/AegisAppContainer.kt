@@ -41,6 +41,8 @@ interface VaultStore {
     fun setScreenOffFreezeDelaySec(sec: Int)
     fun getThemeMode(): String
     fun setThemeMode(mode: String)
+    fun getVaultSettings(): VaultSettings
+    fun updateVaultSettings(transform: (VaultSettings) -> VaultSettings): VaultSettings
     fun isBootAutoStartGlobalEnabled(): Boolean
     fun setBootAutoStartGlobalEnabled(enabled: Boolean)
     fun recordBootAttempt(): Boolean

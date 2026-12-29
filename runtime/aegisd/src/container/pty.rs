@@ -1,7 +1,8 @@
 //! Interactive container PTY allocation inside private `devpts` and reverse-connected binary pump.
 
-use aegis_proto::{PTY_MSG_DATA, PTY_MSG_EXIT, PTY_MSG_RESIZE};
+use aegis_proto::{PTY_MSG_DATA, PTY_MSG_EXIT, PTY_MSG_RESET_TTY, PTY_MSG_RESIZE};
 use std::ffi::CString;
+use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -48,7 +49,12 @@ impl ContainerRuntime {
         };
         let (master_fd, slave_fd) = allocate_container_pty(leader_pid, pty_uid, cols, rows)?;
 
-        let sh = shell.unwrap_or_else(|| "/bin/sh".into());
+        let sh = shell
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| probe_default_shell(leader_pid, is_oci));
         let argv = if is_oci {
             vec![sh]
         } else {
@@ -197,6 +203,7 @@ fn allocate_container_pty(
 }
 
 fn pump_pty_session(master_fd: RawFd, sock: &mut UnixStream, child_handle: SpawnHandle) {
+    let shell_pid = child_handle.pid;
     let sock_reader = match sock.try_clone() {
         Ok(s) => s,
         Err(_) => {
@@ -249,6 +256,9 @@ fn pump_pty_session(master_fd: RawFd, sock: &mut UnixStream, child_handle: Spawn
                         let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ as _, &ws);
                     }
                 }
+                PTY_MSG_RESET_TTY => {
+                    reset_pty_termios(master_fd, shell_pid);
+                }
                 _ => break,
             }
         }
@@ -281,4 +291,191 @@ fn pump_pty_session(master_fd: RawFd, sock: &mut UnixStream, child_handle: Spawn
         libc::close(master_fd);
     }
     let _ = t_in.join();
+}
+
+/// Extract the login shell (field 7) for `username` from `/etc/passwd` content,
+/// ignoring non-absolute or nologin/false placeholders.
+fn parse_passwd_shell(passwd_content: &str, username: &str) -> Option<String> {
+    for line in passwd_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        if name != username {
+            continue;
+        }
+        let shell = fields.nth(5)?.trim();
+        if shell.starts_with('/')
+            && !shell.contains('\0')
+            && !shell.ends_with("/nologin")
+            && !shell.ends_with("/false")
+        {
+            return Some(shell.to_string());
+        }
+    }
+    None
+}
+
+fn is_executable_regular_file(path: &str) -> bool {
+    if !path.starts_with('/') || path.contains('\0') {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path) else {
+        return false;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::stat(c_path.as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && (st.st_mode & 0o111) != 0
+        && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
+/// Probe the container's default interactive login shell strictly inside its Mount NS
+/// so both relative and absolute symlinks resolve against the container rootfs.
+fn probe_default_shell(leader_pid: i32, is_oci: bool) -> String {
+    let mut p = [0i32; 2];
+    if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return "/bin/sh".into();
+    }
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        unsafe {
+            libc::close(p[0]);
+            libc::close(p[1]);
+        }
+        return "/bin/sh".into();
+    }
+    if pid == 0 {
+        unsafe {
+            libc::close(p[0]);
+        }
+        let chosen = (|| -> String {
+            if enter_ns(leader_pid, "mnt", libc::CLONE_NEWNS).is_err() {
+                return "/bin/sh".into();
+            }
+            if !is_oci {
+                if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+                    if let Some(sh) = parse_passwd_shell(&passwd, "aegis") {
+                        if is_executable_regular_file(&sh) {
+                            return sh;
+                        }
+                    }
+                }
+                for cand in ["/bin/bash", "/usr/bin/bash", "/bin/ash", "/bin/sh"] {
+                    if is_executable_regular_file(cand) {
+                        return cand.to_string();
+                    }
+                }
+            } else {
+                for cand in ["/bin/bash", "/bin/ash", "/bin/sh"] {
+                    if is_executable_regular_file(cand) {
+                        return cand.to_string();
+                    }
+                }
+            }
+            "/bin/sh".into()
+        })();
+        unsafe {
+            let _ = libc::write(p[1], chosen.as_ptr() as *const libc::c_void, chosen.len());
+            libc::close(p[1]);
+            libc::_exit(0);
+        }
+    }
+
+    unsafe {
+        libc::close(p[1]);
+    }
+    let mut buf = [0u8; 256];
+    let n = unsafe { libc::read(p[0], buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    unsafe {
+        libc::close(p[0]);
+        let mut st: libc::c_int = 0;
+        let _ = libc::waitpid(pid, &mut st, 0);
+    }
+    if n > 0 {
+        let s = String::from_utf8_lossy(&buf[..n as usize]).trim().to_string();
+        if s.starts_with('/') && !s.contains('\0') {
+            return s;
+        }
+    }
+    "/bin/sh".into()
+}
+
+fn restore_sane_termios_fd(fd: RawFd) {
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut t) == 0 {
+            t.c_lflag |= libc::ECHO
+                | libc::ECHOE
+                | libc::ECHOK
+                | libc::ICANON
+                | libc::ISIG
+                | libc::IEXTEN;
+            t.c_iflag |= libc::ICRNL;
+            t.c_iflag &= !(libc::IGNCR | libc::INLCR);
+            t.c_oflag |= libc::OPOST | libc::ONLCR;
+            let _ = libc::tcsetattr(fd, libc::TCSANOW, &t);
+        }
+    }
+}
+
+/// Kernel-level PTY termios self-healing.
+/// Always restores canonical + echo flags on the slave peer via `TIOCGPTPEER` (closed immediately so
+/// EOF detection is never disturbed) and on `master_fd`.
+/// Additionally, when the foreground process group is strictly the idle login readline shell itself
+/// (`fg_pgid == shell_pid` and `/proc/<shell_pid>/comm` is `bash`/`zsh` — never `vim`/`nano`/`python`/
+/// `su`/`ssh`), emits `\x15 stty sane\n` so GNU Readline / ZLE refreshes its cached `otio` permanently.
+fn reset_pty_termios(master_fd: RawFd, shell_pid: i32) {
+    const TIOCGPTPEER: libc::c_ulong = 0x5441;
+    let peer_fd = unsafe {
+        libc::ioctl(
+            master_fd,
+            TIOCGPTPEER as _,
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if peer_fd >= 0 {
+        restore_sane_termios_fd(peer_fd);
+        unsafe {
+            libc::close(peer_fd);
+        }
+    }
+    restore_sane_termios_fd(master_fd);
+
+    if shell_pid > 0 {
+        let fg_pgid = unsafe { libc::tcgetpgrp(master_fd) };
+        if fg_pgid == shell_pid {
+            let comm = fs::read_to_string(format!("/proc/{shell_pid}/comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if comm == "bash" || comm == "zsh" {
+                let _ = write_all_fd(master_fd, b"\x15 stty sane\n");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_passwd_shell;
+
+    #[test]
+    fn parse_passwd_shell_finds_aegis_and_skips_nologin() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\n\
+                      nobody:x:65534:65534:nobody:/:/sbin/nologin\n\
+                      aegis:x:60001:60001::/home/aegis:/bin/bash\n";
+        assert_eq!(parse_passwd_shell(passwd, "aegis").as_deref(), Some("/bin/bash"));
+        assert_eq!(parse_passwd_shell(passwd, "nobody"), None);
+        assert_eq!(parse_passwd_shell(passwd, "missing"), None);
+
+        let false_shell = "aegis:x:60001:60001::/home/aegis:/bin/false\n";
+        assert_eq!(parse_passwd_shell(false_shell, "aegis"), None);
+    }
 }

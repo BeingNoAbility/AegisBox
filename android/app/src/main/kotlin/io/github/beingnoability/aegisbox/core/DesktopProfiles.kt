@@ -318,13 +318,15 @@ object DesktopProfiles {
      * - Disables X11 screen blanking/DPMS and `xfwm4` compositing to prevent lockouts/black screens.
      * - Pre-populates clean LXQt `lxqt.conf` (detected icon theme) & `panel.conf` (quicklaunch apps).
      */
-    fun startDesktopSessionScript(profileId: String, dpi: Int = 96): String {
+    fun startDesktopSessionScript(profileId: String, dpi: Int = 96, cursorSize: Int = 24): String {
         val pid = normalizeId(profileId)
         val safeDpi = dpi.coerceIn(72, 240)
+        val safeCursor = cursorSize.coerceIn(16, 64)
         return buildString {
             appendLine("export PATH=/usr/local/bin:/usr/bin:/bin")
             appendLine("export DISPLAY=:0")
             appendLine("export HOME=/home/aegis")
+            appendLine("export XCURSOR_SIZE=$safeCursor")
             appendLine("if [ -z \"\$XDG_RUNTIME_DIR\" ]; then")
             appendLine("  export XDG_RUNTIME_DIR=\"/run/user/\$(id -u)\"")
             appendLine("fi")
@@ -366,7 +368,7 @@ object DesktopProfiles {
             appendLine("fi")
             appendLine("command -v xset >/dev/null 2>&1 && xset s off -dpms 2>/dev/null || true")
             appendLine("if command -v xrdb >/dev/null 2>&1; then")
-            appendLine("  printf 'Xft.dpi: $safeDpi\\n' | xrdb -merge 2>/dev/null || true")
+            appendLine("  printf 'Xft.dpi: $safeDpi\\nXcursor.size: $safeCursor\\n' | xrdb -merge 2>/dev/null || true")
             appendLine("fi")
 
             when (pid) {
@@ -469,6 +471,13 @@ object DesktopProfiles {
             appendLine("fi")
             appendLine("echo \"X11_DESKTOP_LAUNCHED:$pid\"")
         }
+    }
+
+    /** Lightweight non-blocking `xrdb -merge` to apply DPI & cursor size on a running X11 desktop. */
+    fun applyRuntimeDpiCursorScript(dpi: Int, cursorSize: Int): String {
+        val d = dpi.coerceIn(72, 240)
+        val c = cursorSize.coerceIn(16, 64)
+        return "export DISPLAY=:0; command -v xrdb >/dev/null 2>&1 && printf 'Xft.dpi: $d\\nXcursor.size: $c\\n' | xrdb -merge 2>/dev/null || true"
     }
 
     private val APK_PROGRESS_RE = Regex("^\\((\\d+)/(\\d+)\\)\\s+(?:Installing|Upgrading|Purging)\\s+(.+)$")

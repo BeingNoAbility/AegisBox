@@ -100,10 +100,14 @@ if (-not (Test-Path "$armDir\libaegis_virgl.so") -or -not (Test-Path "$x64Dir\li
 
 # 5. Ensure standalone headless GPLv3 Xlorie (libaegis_xlorie.so) 16KB binaries exist and are up to date
 $xlorieSrc = Join-Path $cppDir 'aegis_xlorie_main.c'
+$xlorieCtrl = Join-Path $cppDir 'aegis_xlorie_ctrl.h'
 $xlorieBuildScript = Join-Path $PSScriptRoot 'build_xlorie.ps1'
 $needXlorie = (-not (Test-Path "$armDir\libaegis_xlorie.so")) -or (-not (Test-Path "$x64Dir\libaegis_xlorie.so"))
 if (-not $needXlorie -and (Test-Path $xlorieSrc)) {
     $srcTime = (Get-Item $xlorieSrc).LastWriteTimeUtc
+    if ((Test-Path $xlorieCtrl) -and (Get-Item $xlorieCtrl).LastWriteTimeUtc -gt $srcTime) {
+        $srcTime = (Get-Item $xlorieCtrl).LastWriteTimeUtc
+    }
     if ((Test-Path $xlorieBuildScript) -and (Get-Item $xlorieBuildScript).LastWriteTimeUtc -gt $srcTime) {
         $srcTime = (Get-Item $xlorieBuildScript).LastWriteTimeUtc
     }

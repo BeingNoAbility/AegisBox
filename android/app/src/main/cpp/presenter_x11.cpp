@@ -30,10 +30,21 @@ bool X11TestClient::ensure_connected() {
 void X11TestClient::disconnect() {
     std::lock_guard<std::mutex> lk(mtx_);
     if (fd_ >= 0) {
+        for (size_t i = 0; i < unicode_scratch_count_; i++) {
+            if (unicode_scratch_keycodes_[i] != 0) {
+                bind_unicode_keycode_locked(unicode_scratch_keycodes_[i], 0u /* NoSymbol */);
+            }
+        }
         close(fd_);
         fd_ = -1;
     }
     xtest_opcode_ = 0;
+    unicode_scratch_count_ = 0;
+    unicode_scratch_cursor_ = 0;
+    unicode_ring_wrapped_ = false;
+    last_unicode_keycode_ = 0;
+    memset(unicode_scratch_keycodes_, 0, sizeof(unicode_scratch_keycodes_));
+    memset(unicode_slot_keysyms_, 0, sizeof(unicode_slot_keysyms_));
     keysym_map_.clear();
 }
 
@@ -67,12 +78,47 @@ void X11TestClient::inject_key(uint32_t code, bool pressed, bool is_keysym) {
         if (it != keysym_map_.end()) {
             keycode = it->second.first;
             need_shift = it->second.second;
-        } else if (code >= 0x01000000u && code <= 0x0110FFFFu && unicode_scratch_keycode_ != 0) {
-            /* Dynamically map Unicode KeySym (e.g. CJK / IME) onto scratch keycode via ChangeKeyboardMapping (opcode 100) */
+        } else if (code >= 0x01000000u && code <= 0x0110FFFFu && unicode_scratch_count_ > 0) {
+            /* Map Unicode KeySym (e.g. multi-char CJK IME) across an 8-slot keycode ring buffer
+             * so rapid strings like "你好世界" never clobber an in-flight keycode before GTK/Qt
+             * finishes processing MappingNotify! */
             if (pressed) {
-                bind_unicode_scratch_locked(code);
+                uint8_t reused = 0;
+                for (size_t i = 0; i < unicode_scratch_count_; i++) {
+                    if (unicode_slot_keysyms_[i] == code) {
+                        reused = unicode_scratch_keycodes_[i];
+                        break;
+                    }
+                }
+                if (reused != 0) {
+                    keycode = reused;
+                } else {
+                    size_t slot = unicode_scratch_cursor_;
+                    if (slot == 0 && unicode_ring_wrapped_) {
+                        sync_x11_locked();
+                        if (fd_ < 0) return;
+                    }
+                    uint8_t kc = unicode_scratch_keycodes_[slot];
+                    bind_unicode_keycode_locked(kc, code);
+                    unicode_slot_keysyms_[slot] = code;
+                    unicode_scratch_cursor_ = (slot + 1) % unicode_scratch_count_;
+                    if (unicode_scratch_cursor_ == 0) {
+                        unicode_ring_wrapped_ = true;
+                    }
+                    keycode = kc;
+                }
+                last_unicode_keycode_ = keycode;
+            } else {
+                for (size_t i = 0; i < unicode_scratch_count_; i++) {
+                    if (unicode_slot_keysyms_[i] == code) {
+                        keycode = unicode_scratch_keycodes_[i];
+                        break;
+                    }
+                }
+                if (keycode == 0) {
+                    keycode = last_unicode_keycode_;
+                }
             }
-            keycode = unicode_scratch_keycode_;
             need_shift = false;
         } else {
             return;
@@ -89,19 +135,61 @@ void X11TestClient::inject_key(uint32_t code, bool pressed, bool is_keysym) {
     }
 }
 
-void X11TestClient::bind_unicode_scratch_locked(uint32_t keysym) {
-    if (fd_ < 0 || unicode_scratch_keycode_ == 0) return;
-    // X11 ChangeKeyboardMapping (opcode=100, keycode_count=1, length=3 words=12 bytes, first=scratch, syms_per_kc=1)
+void X11TestClient::bind_unicode_keycode_locked(uint8_t keycode, uint32_t keysym) {
+    if (fd_ < 0 || keycode == 0) return;
+    // X11 ChangeKeyboardMapping (opcode=100, keycode_count=1, length=3 words=12 bytes, first=keycode, syms_per_kc=1)
     uint8_t req[12];
     memset(req, 0, sizeof(req));
     req[0] = 100;
     req[1] = 1;
     uint16_t len_words = 3;
     memcpy(req + 2, &len_words, 2);
-    req[4] = unicode_scratch_keycode_;
+    req[4] = keycode;
     req[5] = 1;
     memcpy(req + 8, &keysym, 4);
     (void)write_exact(fd_, req, sizeof(req));
+}
+
+void X11TestClient::sync_x11_locked() {
+    if (fd_ < 0) return;
+    // X11 GetInputFocus (opcode=43, length=1 word=4 bytes) roundtrip flushes prior ChangeKeyboardMapping/XTEST
+    uint8_t req[4] = {43, 0, 1, 0};
+    if (!write_exact(fd_, req, sizeof(req))) {
+        close(fd_);
+        fd_ = -1;
+        xtest_opcode_ = 0;
+        return;
+    }
+    // Drain any interleaved events (such as MappingNotify) until we read the Reply (1) or Error (0)
+    for (int iter = 0; iter < 128; iter++) {
+        uint8_t pkt[32];
+        if (!read_exact(fd_, pkt, sizeof(pkt))) {
+            close(fd_);
+            fd_ = -1;
+            xtest_opcode_ = 0;
+            return;
+        }
+        uint8_t kind = pkt[0] & 0x7Fu;
+        if (kind == 1 || kind == 0) {
+            if (kind == 1) {
+                uint32_t extra_words = 0;
+                memcpy(&extra_words, pkt + 4, 4);
+                if (extra_words > 0 && extra_words < 65536u) {
+                    std::vector<uint8_t> skip(extra_words * 4u);
+                    (void)read_exact(fd_, skip.data(), skip.size());
+                }
+            }
+            break;
+        }
+        if (kind == 35) { // GenericEvent with trailing data
+            uint32_t extra_words = 0;
+            memcpy(&extra_words, pkt + 4, 4);
+            if (extra_words > 0 && extra_words < 65536u) {
+                std::vector<uint8_t> skip(extra_words * 4u);
+                (void)read_exact(fd_, skip.data(), skip.size());
+            }
+        }
+    }
 }
 
 void X11TestClient::send_fake_input_locked(uint8_t ev_type, uint8_t detail, int16_t rx, int16_t ry) {
@@ -207,13 +295,24 @@ bool X11TestClient::connect_locked() {
             std::vector<uint32_t> syms(words);
             if (words > 0 && read_exact(s, syms.data(), words * 4)) {
                 keysym_map_.clear();
-                unicode_scratch_keycode_ = 0;
+                unicode_scratch_count_ = 0;
+                unicode_scratch_cursor_ = 0;
+                unicode_ring_wrapped_ = false;
+                last_unicode_keycode_ = 0;
+                memset(unicode_scratch_keycodes_, 0, sizeof(unicode_scratch_keycodes_));
+                memset(unicode_slot_keysyms_, 0, sizeof(unicode_slot_keysyms_));
+                std::vector<uint8_t> free_keycodes;
                 for (uint8_t i = 0; i < count; i++) {
                     uint8_t kc = static_cast<uint8_t>(min_keycode_ + i);
                     size_t base = static_cast<size_t>(i) * syms_per_code;
                     bool any_mapped = false;
+                    for (uint8_t col = 0; col < syms_per_code; col++) {
+                        if (base + col < syms.size() && syms[base + col] != 0) {
+                            any_mapped = true;
+                            break;
+                        }
+                    }
                     if (base < syms.size() && syms[base] != 0) {
-                        any_mapped = true;
                         uint32_t k0 = syms[base];
                         if (k0 == 0xFFE1) shift_keycode_ = kc; // XK_Shift_L
                         if (keysym_map_.find(k0) == keysym_map_.end()) {
@@ -221,18 +320,24 @@ bool X11TestClient::connect_locked() {
                         }
                     }
                     if (syms_per_code >= 2 && base + 1 < syms.size() && syms[base + 1] != 0) {
-                        any_mapped = true;
                         uint32_t k1 = syms[base + 1];
                         if (keysym_map_.find(k1) == keysym_map_.end()) {
                             keysym_map_[k1] = {kc, true};
                         }
                     }
                     if (!any_mapped && kc >= 8) {
-                        unicode_scratch_keycode_ = kc;
+                        free_keycodes.push_back(kc);
                     }
                 }
-                if (unicode_scratch_keycode_ == 0 && max_keycode_ >= 247) {
-                    unicode_scratch_keycode_ = max_keycode_;
+                // Prefer highest free keycodes (e.g. 248..255) least likely to conflict with evdev mappings
+                for (auto rit = free_keycodes.rbegin();
+                     rit != free_keycodes.rend() && unicode_scratch_count_ < kUnicodeRingSize;
+                     ++rit) {
+                    unicode_scratch_keycodes_[unicode_scratch_count_++] = *rit;
+                }
+                if (unicode_scratch_count_ == 0 && max_keycode_ >= 247) {
+                    unicode_scratch_keycodes_[0] = max_keycode_;
+                    unicode_scratch_count_ = 1;
                 }
             }
         }

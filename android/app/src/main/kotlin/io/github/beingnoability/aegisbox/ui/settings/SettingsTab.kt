@@ -76,6 +76,13 @@ fun SettingsTab(
     onOpenRegistries: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     onTracelessUninstall: () -> Unit,
+    onOpenExtraKeyEditor: (String) -> Unit = {},
+    onSetDesktopInputMode: (String) -> Unit = {},
+    onSetDesktopTouchSensitivity: (Float) -> Unit = {},
+    onSetDesktopNaturalScroll: (Boolean) -> Unit = {},
+    onSetDesktopZeroLatencyTap: (Boolean) -> Unit = {},
+    onSetDesktopThreeFingerTap: (String) -> Unit = {},
+    onSetDesktopCutoutSafeArea: (Boolean) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
@@ -275,7 +282,20 @@ fun SettingsTab(
             }
         }
 
-        // 4. Graphics & External Drivers
+        // 4. Input & Extra Keys
+        InputAndTouchSettingsCard(
+            state = state,
+            segColors = segColors,
+            onOpenExtraKeyEditor = onOpenExtraKeyEditor,
+            onSetDesktopInputMode = onSetDesktopInputMode,
+            onSetDesktopTouchSensitivity = onSetDesktopTouchSensitivity,
+            onSetDesktopNaturalScroll = onSetDesktopNaturalScroll,
+            onSetDesktopZeroLatencyTap = onSetDesktopZeroLatencyTap,
+            onSetDesktopThreeFingerTap = onSetDesktopThreeFingerTap,
+            onSetDesktopCutoutSafeArea = onSetDesktopCutoutSafeArea,
+        )
+
+        // 5. Graphics & External Drivers
         GroupedSettingsCard(title = stringResource(R.string.settings_graphics_title)) {
             Column(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),

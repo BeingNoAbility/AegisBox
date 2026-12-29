@@ -85,6 +85,7 @@ fun WorkspaceTab(
     vm: AegisViewModel,
     state: AegisUiState,
     onSelectMode: (Int) -> Unit,
+    onOpenExtraKeyEditor: (String) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val desktop by vm.desktopState.collectAsStateWithLifecycle()
@@ -147,12 +148,14 @@ fun WorkspaceTab(
                 vm = vm,
                 state = state,
                 modifier = Modifier.weight(1f),
+                onOpenExtraKeyEditor = onOpenExtraKeyEditor,
             )
         } else {
             DesktopWorkspaceView(
                 vm = vm,
                 state = state,
                 modifier = Modifier.weight(1f),
+                onOpenExtraKeyEditor = onOpenExtraKeyEditor,
             )
         }
     }

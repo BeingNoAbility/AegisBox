@@ -142,6 +142,17 @@ data class VaultSettings(
     val screenOffFreezeDelaySec: Int = 60,
     val bootAutoStartEnabled: Boolean = false,
     val themeMode: String = "system",
+    val desktopAspectMode: String = "auto",
+    val desktopDisplayScale: String = "125",
+    val desktopInputMode: String = "trackpad",
+    val desktopTouchSensitivity: Float = 1.0f,
+    val desktopNaturalScroll: Boolean = true,
+    val desktopZeroLatencyTap: Boolean = false,
+    val desktopThreeFingerTap: String = "middle_click",
+    val desktopCutoutSafeArea: Boolean = false,
+    val terminalExtraKeysJson: String = "",
+    val desktopExtraKeysJson: String = "",
+    val shareExtraKeysLayout: Boolean = false,
 )
 
 @Serializable

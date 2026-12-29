@@ -2,9 +2,10 @@ package io.github.beingnoability.aegisbox.ui.workspace
 
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
- * Discrete resolution presets for AegisBox's adaptive zero-copy desktop swapchain.
+ * Legacy discrete resolution presets kept for backward compatibility during incremental migration.
  */
 enum class DesktopResolutionPreset(
     val id: String,
@@ -24,6 +25,61 @@ enum class DesktopResolutionPreset(
     }
 }
 
+/**
+ * Orthogonal desktop aspect ratio mode.
+ *
+ * `AUTO_FIT` locks the framebuffer to the exact physical aspect ratio of the host viewport (0 black
+ * bars on 20:9 phones, tablets, and 4K external USB-C DP monitors). Fixed 16:9 modes render centered
+ * letterboxed/pillarboxed via HWC `setCrop`/`setScale`/`setPosition`.
+ */
+enum class DesktopAspectMode(
+    val id: String,
+    val fixedWidth: Int? = null,
+    val fixedHeight: Int? = null,
+) {
+    AUTO_FIT("auto"),
+    FIXED_720P("720p", 1280, 720),
+    FIXED_1080P("1080p", 1920, 1080),
+    ;
+
+    companion object {
+        fun fromId(id: String?): DesktopAspectMode =
+            entries.firstOrNull { it.id == id } ?: AUTO_FIT
+
+        fun fromLegacyPresetId(id: String?): DesktopAspectMode = when (id) {
+            "720p" -> FIXED_720P
+            "1080p" -> FIXED_1080P
+            else -> AUTO_FIT
+        }
+    }
+}
+
+/**
+ * Orthogonal display scale applied in [DesktopAspectMode.AUTO_FIT] on phones/tablets.
+ *
+ * Dividing physical viewport dimensions by [scaleFactor] preserves exact aspect ratio (0 black bars)
+ * while making every X11 app uniformly legible and reducing 3x AHardwareBuffer VRAM consumption.
+ */
+enum class DesktopDisplayScale(
+    val id: String,
+    val scaleFactor: Float,
+    val dpi: Int,
+    val cursorSize: Int,
+) {
+    NATIVE_100("100", 1.00f, 168, 48),
+    COMFORT_125("125", 1.25f, 120, 32),
+    LARGE_150("150", 1.50f, 108, 24),
+    XLARGE_200("200", 2.00f, 96, 24),
+    ;
+
+    companion object {
+        val DEFAULT: DesktopDisplayScale = COMFORT_125
+
+        fun fromId(id: String?): DesktopDisplayScale =
+            entries.firstOrNull { it.id == id } ?: DEFAULT
+    }
+}
+
 data class DesktopResolution(
     val width: Int,
     val height: Int,
@@ -31,26 +87,106 @@ data class DesktopResolution(
     val aspectRatio: Float get() = width.toFloat() / height.coerceAtLeast(1).toFloat()
 }
 
+data class DesktopRenderTarget(
+    val width: Int,
+    val height: Int,
+    val dpi: Int,
+    val cursorSize: Int,
+) {
+    val aspectRatio: Float get() = width.toFloat() / height.coerceAtLeast(1).toFloat()
+    val totalPixels: Long get() = width.toLong() * height.toLong()
+}
+
 /**
  * Pure-Kotlin adaptive desktop resolution & swapchain stability policy (100% JVM unit-testable).
  *
  * Invariants:
- * 1. Always produces even-aligned (`% 2 == 0`) dimensions clamped to `[640..1920] x [480..1200]`.
- * 2. Preserves viewport orientation/aspect ratio for `AUTO_FIT` across portrait phones, landscape
- *    phones, tablets, and external USB-C DP monitors.
- * 3. Strictly ignores transient IME height shrink/restore deltas so opening the soft keyboard
+ * 1. Always produces even-aligned (`% 2 == 0`) dimensions within `[640..3840] x [360..2560]`
+ *    and within the 4K pixel budget (`width * height <= 8_300_000`).
+ * 2. Preserves exact physical aspect ratio for [DesktopAspectMode.AUTO_FIT] across 20:9 phones,
+ *    portrait phones, tablets, and native 1:1 4K USB-C DP monitors.
+ * 3. Strictly ignores transient IME visibility height changes so opening the soft keyboard
  *    NEVER tears down or rebuilds the 3x `AHardwareBuffer` swapchain.
  */
 object DesktopResolutionPolicy {
     const val MIN_WIDTH = 640
-    const val MAX_WIDTH = 1920
-    const val MIN_HEIGHT = 480
-    const val MAX_HEIGHT = 1200
+    const val MAX_WIDTH = 3840
+    const val MIN_HEIGHT = 360
+    const val MAX_HEIGHT = 2560
+    const val MAX_TOTAL_PIXELS = 8_300_000L
     const val RECONFIGURE_DEBOUNCE_MS = 350L
 
+    private const val LEGACY_MIN_HEIGHT = 480
+    private const val LEGACY_MAX_WIDTH = 1920
+    private const val LEGACY_MAX_HEIGHT = 1200
     private const val IME_WIDTH_STABILITY_TOLERANCE_PX = 64
     private const val ASPECT_CHANGE_THRESHOLD = 0.18
+    private const val MIN_MEANINGFUL_WIDTH_DELTA_PX = 32
+    private const val MIN_FULLSCREEN_HEIGHT_DELTA_PX = 64
+    private const val STANDARD_DPI = 96
+    private const val STANDARD_CURSOR_SIZE = 24
 
+    /**
+     * Computes the exact scaled framebuffer target, Xft DPI, and Xcursor size for the given
+     * physical viewport and orthogonal [aspectMode] / [scale] policy.
+     */
+    fun computeScaledResolution(
+        viewWidthPx: Int,
+        viewHeightPx: Int,
+        aspectMode: DesktopAspectMode,
+        scale: DesktopDisplayScale = DesktopDisplayScale.DEFAULT,
+        isExternalDisplay: Boolean = false,
+    ): DesktopRenderTarget {
+        if (aspectMode.fixedWidth != null && aspectMode.fixedHeight != null) {
+            return DesktopRenderTarget(
+                width = evenFloorClamp(aspectMode.fixedWidth, MIN_WIDTH, MAX_WIDTH),
+                height = evenFloorClamp(aspectMode.fixedHeight, MIN_HEIGHT, MAX_HEIGHT),
+                dpi = STANDARD_DPI,
+                cursorSize = STANDARD_CURSOR_SIZE,
+            )
+        }
+        if (viewWidthPx <= 0 || viewHeightPx <= 0) {
+            return DesktopRenderTarget(1280, 720, STANDARD_DPI, STANDARD_CURSOR_SIZE)
+        }
+
+        val divisor = if (isExternalDisplay) 1.0 else scale.scaleFactor.toDouble().coerceAtLeast(1.0)
+        val dpi = if (isExternalDisplay) STANDARD_DPI else scale.dpi
+        val cursorSize = if (isExternalDisplay) STANDARD_CURSOR_SIZE else scale.cursorSize
+
+        var w = viewWidthPx.toDouble() / divisor
+        var h = viewHeightPx.toDouble() / divisor
+
+        val dimDown = minOf(MAX_WIDTH / w, MAX_HEIGHT / h, 1.0)
+        w *= dimDown
+        h *= dimDown
+
+        if (w * h > MAX_TOTAL_PIXELS.toDouble()) {
+            val budgetDown = sqrt(MAX_TOTAL_PIXELS.toDouble() / (w * h))
+            w *= budgetDown
+            h *= budgetDown
+        }
+
+        if (w < MIN_WIDTH || h < MIN_HEIGHT) {
+            val upScale = maxOf(MIN_WIDTH / w, MIN_HEIGHT / h)
+            w *= upScale
+            h *= upScale
+        }
+
+        var outW = evenNearestClamp(w, MIN_WIDTH, MAX_WIDTH)
+        var outH = evenNearestClamp(h, MIN_HEIGHT, MAX_HEIGHT)
+
+        if (outW.toLong() * outH.toLong() > MAX_TOTAL_PIXELS) {
+            val guard = sqrt(MAX_TOTAL_PIXELS.toDouble() / (outW.toDouble() * outH.toDouble()))
+            outW = evenFloorClamp((outW * guard).toInt(), MIN_WIDTH, MAX_WIDTH)
+            outH = evenFloorClamp((outH * guard).toInt(), MIN_HEIGHT, MAX_HEIGHT)
+        }
+
+        return DesktopRenderTarget(width = outW, height = outH, dpi = dpi, cursorSize = cursorSize)
+    }
+
+    /**
+     * Backward-compatible legacy adaptive resolution calculator (capped at 1920×1200).
+     */
     fun computeAdaptiveSize(
         viewWidthPx: Int,
         viewHeightPx: Int,
@@ -58,8 +194,8 @@ object DesktopResolutionPolicy {
     ): DesktopResolution {
         if (preset.fixedWidth != null && preset.fixedHeight != null) {
             return DesktopResolution(
-                width = evenClamp(preset.fixedWidth, MIN_WIDTH, MAX_WIDTH),
-                height = evenClamp(preset.fixedHeight, MIN_HEIGHT, MAX_HEIGHT),
+                width = evenFloorClamp(preset.fixedWidth, MIN_WIDTH, LEGACY_MAX_WIDTH),
+                height = evenFloorClamp(preset.fixedHeight, LEGACY_MIN_HEIGHT, LEGACY_MAX_HEIGHT),
             )
         }
         if (viewWidthPx <= 0 || viewHeightPx <= 0) {
@@ -68,25 +204,56 @@ object DesktopResolutionPolicy {
 
         val rawW = viewWidthPx.toDouble()
         val rawH = viewHeightPx.toDouble()
-        val downScale = minOf(MAX_WIDTH / rawW, MAX_HEIGHT / rawH, 1.0)
+        val downScale = minOf(LEGACY_MAX_WIDTH / rawW, LEGACY_MAX_HEIGHT / rawH, 1.0)
         var w = rawW * downScale
         var h = rawH * downScale
 
-        if (w < MIN_WIDTH || h < MIN_HEIGHT) {
-            val upScale = maxOf(MIN_WIDTH / w, MIN_HEIGHT / h)
+        if (w < MIN_WIDTH || h < LEGACY_MIN_HEIGHT) {
+            val upScale = maxOf(MIN_WIDTH / w, LEGACY_MIN_HEIGHT / h)
             w *= upScale
             h *= upScale
         }
 
         return DesktopResolution(
-            width = evenClamp(w.roundToInt(), MIN_WIDTH, MAX_WIDTH),
-            height = evenClamp(h.roundToInt(), MIN_HEIGHT, MAX_HEIGHT),
+            width = evenFloorClamp(w.roundToInt(), MIN_WIDTH, LEGACY_MAX_WIDTH),
+            height = evenFloorClamp(h.roundToInt(), LEGACY_MIN_HEIGHT, LEGACY_MAX_HEIGHT),
         )
     }
 
     /**
-     * Returns true ONLY when a viewport geometry change represents a genuine orientation flip
-     * or major window/split-screen width resize (NEVER a transient vertical IME shrink/expand).
+     * Returns true ONLY when a viewport change warrants reconfiguring RandR / swapchain geometry
+     * (orientation flip, cutout safe-area toggle, split-screen resize, or fullscreen toggle while
+     * the soft keyboard is closed). Never reconfigures while [imeVisible] is true.
+     */
+    fun shouldReconfigureForViewportChange(
+        prevViewW: Int,
+        prevViewH: Int,
+        newViewW: Int,
+        newViewH: Int,
+        aspectMode: DesktopAspectMode,
+        scale: DesktopDisplayScale = DesktopDisplayScale.DEFAULT,
+        isExternalDisplay: Boolean = false,
+        imeVisible: Boolean = false,
+    ): Boolean {
+        if (aspectMode != DesktopAspectMode.AUTO_FIT) return false
+        if (imeVisible) return false
+        if (newViewW <= 0 || newViewH <= 0) return false
+        if (prevViewW <= 0 || prevViewH <= 0) return true
+
+        val dw = abs(newViewW - prevViewW)
+        val dh = abs(newViewH - prevViewH)
+        if (dw < MIN_MEANINGFUL_WIDTH_DELTA_PX && dh < MIN_FULLSCREEN_HEIGHT_DELTA_PX) {
+            return false
+        }
+
+        val prevTarget = computeScaledResolution(prevViewW, prevViewH, aspectMode, scale, isExternalDisplay)
+        val newTarget = computeScaledResolution(newViewW, newViewH, aspectMode, scale, isExternalDisplay)
+        return prevTarget.width != newTarget.width || prevTarget.height != newTarget.height
+    }
+
+    /**
+     * Backward-compatible legacy viewport change check. Ignores width-stable vertical deltas
+     * (such as transient IME shrink/expand) and non-`AUTO_FIT` presets.
      */
     fun shouldReconfigureForViewportChange(
         prevViewW: Int,
@@ -94,13 +261,13 @@ object DesktopResolutionPolicy {
         newViewW: Int,
         newViewH: Int,
         preset: DesktopResolutionPreset,
+        imeVisible: Boolean = false,
     ): Boolean {
         if (preset != DesktopResolutionPreset.AUTO_FIT) return false
+        if (imeVisible) return false
         if (newViewW <= 0 || newViewH <= 0) return false
         if (prevViewW <= 0 || prevViewH <= 0) return true
 
-        // Opening/closing the Android IME or toggling system bars changes height while width stays
-        // unchanged (even if height temporarily drops below width in portrait). Never rebuild AHB!
         if (abs(newViewW - prevViewW) <= IME_WIDTH_STABILITY_TOLERANCE_PX) return false
 
         val prevLandscape = prevViewW >= prevViewH
@@ -118,6 +285,11 @@ object DesktopResolutionPolicy {
         return prevSize != newSize
     }
 
-    private fun evenClamp(value: Int, min: Int, max: Int): Int =
+    private fun evenNearestClamp(value: Double, min: Int, max: Int): Int {
+        val roundedEven = ((value / 2.0).roundToInt() * 2)
+        return roundedEven.coerceIn(min, max) and 0xFFFE
+    }
+
+    private fun evenFloorClamp(value: Int, min: Int, max: Int): Int =
         value.coerceIn(min, max) and 0xFFFE
 }

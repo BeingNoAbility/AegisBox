@@ -52,6 +52,7 @@ class TerminalSessionControllerTest {
             }
 
             override fun resize(cols: Int, rows: Int) {}
+            override fun resetTty() {}
             override fun close() {}
         }
 
@@ -160,6 +161,7 @@ class TerminalSessionControllerTest {
                 return object : PtyHandle {
                     override fun sendInput(data: ByteArray) {}
                     override fun resize(cols: Int, rows: Int) {}
+                    override fun resetTty() {}
                     override fun close() {}
                 }
             }
@@ -226,6 +228,7 @@ class TerminalSessionControllerTest {
                 return object : PtyHandle {
                     override fun sendInput(data: ByteArray) {}
                     override fun resize(cols: Int, rows: Int) {}
+                    override fun resetTty() {}
                     override fun close() {}
                 }
             }
@@ -276,6 +279,7 @@ class TerminalSessionControllerTest {
                     return object : PtyHandle {
                         override fun sendInput(data: ByteArray) {}
                         override fun resize(cols: Int, rows: Int) {}
+                        override fun resetTty() {}
                         override fun close() {}
                     }
                 }
@@ -335,6 +339,7 @@ class TerminalSessionControllerTest {
                 return object : PtyHandle {
                     override fun sendInput(data: ByteArray) {}
                     override fun resize(cols: Int, rows: Int) {}
+                    override fun resetTty() {}
                     override fun close() {}
                 }
             }
@@ -361,6 +366,62 @@ class TerminalSessionControllerTest {
             assertEquals(1, formattedCalls.size)
             assertEquals(R.string.terminal_connecting_banner, formattedCalls[0].first)
             assertEquals(listOf<Any>("ubuntu", 60005), formattedCalls[0].second)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun resetTerminalTtyExecutesInStrictFifoOrderWithInputWrites() {
+        val openedLatch = CountDownLatch(1)
+        val doneLatch = CountDownLatch(3)
+        val events = mutableListOf<String>()
+        val fakeHandle = object : PtyHandle {
+            override fun sendInput(data: ByteArray) {
+                synchronized(events) { events.add("IN:${String(data, Charsets.UTF_8)}") }
+                doneLatch.countDown()
+            }
+            override fun resize(cols: Int, rows: Int) {}
+            override fun resetTty() {
+                synchronized(events) { events.add("RESET_TTY") }
+                doneLatch.countDown()
+            }
+            override fun close() {}
+        }
+        val fakeDaemon = object : StubDaemonForPty() {
+            override fun openPty(
+                id: Int,
+                cols: Int,
+                rows: Int,
+                onOutputBytes: (ByteArray) -> Unit,
+                onExit: (Int) -> Unit,
+            ): PtyHandle {
+                openedLatch.countDown()
+                return fakeHandle
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val ctrl = TerminalSessionController(
+                scope = scope,
+                daemon = fakeDaemon,
+                liveStatusesProvider = { emptyMap() },
+                onOpenWorkspaceTerminal = {},
+                onActiveSessionChanged = {},
+            )
+            assertFalse(ctrl.resetTerminalTty(99))
+            ctrl.attachTerminal(9, cols = 80, rows = 24)
+            assertTrue(openedLatch.await(3, TimeUnit.SECONDS))
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (!ctrl.hasOpenSession(9) && System.currentTimeMillis() < deadline) Thread.sleep(5)
+            assertTrue(ctrl.hasOpenSession(9))
+
+            ctrl.sendTerminalBytes("before", instanceId = 9)
+            assertTrue(ctrl.resetTerminalTty(9))
+            ctrl.sendTerminalBytes("after", instanceId = 9)
+
+            assertTrue(doneLatch.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf("IN:before", "RESET_TTY", "IN:after"), events)
         } finally {
             scope.cancel()
         }
@@ -395,7 +456,7 @@ class TerminalSessionControllerTest {
         override fun copyExchangeFile(id: Int, hostSrcPath: String, guestFilename: String): String = ""
         override fun listExchangeFiles(id: Int): List<ExchangeFileEntry> = emptyList()
         override fun exportExchangeFileToStream(id: Int, guestFilename: String, out: OutputStream, onProgress: (Long) -> Unit): ExchangeExportResult = ExchangeExportResult(guestFilename, 0L)
-        override fun launchPresenter(id: Int, displaySockPath: String, width: Int, height: Int, token: String, testPattern: Boolean, refreshHz: Int): String = ""
+        override fun launchPresenter(id: Int, displaySockPath: String, width: Int, height: Int, token: String, testPattern: Boolean, refreshHz: Int, dpi: Int): String = ""
         override fun stopPresenter(id: Int) {}
         override fun stopInstance(id: Int) {}
         override fun freezeInstance(id: Int) {}

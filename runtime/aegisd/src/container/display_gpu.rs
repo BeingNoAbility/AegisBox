@@ -4,6 +4,7 @@
 use aegis_proto::GpuMode;
 use std::ffi::CString;
 use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
@@ -13,6 +14,43 @@ use crate::caps::{close_fds_from, set_non_dumpable};
 use crate::unix_util::terminate_pid_bounded;
 
 use super::ContainerRuntime;
+
+const MIN_DISPLAY_WIDTH: u32 = 640;
+const MAX_DISPLAY_WIDTH: u32 = 3840;
+const MIN_DISPLAY_HEIGHT: u32 = 360;
+const MAX_DISPLAY_HEIGHT: u32 = 2560;
+const MAX_DISPLAY_PIXELS: u64 = 8_300_000;
+
+fn validate_display_geometry(width: u32, height: u32) -> Result<(), String> {
+    if !(MIN_DISPLAY_WIDTH..=MAX_DISPLAY_WIDTH).contains(&width)
+        || !(MIN_DISPLAY_HEIGHT..=MAX_DISPLAY_HEIGHT).contains(&height)
+    {
+        return Err(format!(
+            "invalid display resolution {width}x{height}: width must be {MIN_DISPLAY_WIDTH}..={MAX_DISPLAY_WIDTH}, height must be {MIN_DISPLAY_HEIGHT}..={MAX_DISPLAY_HEIGHT}"
+        ));
+    }
+    let pixels = (width as u64).saturating_mul(height as u64);
+    if pixels > MAX_DISPLAY_PIXELS {
+        return Err(format!(
+            "display resolution {width}x{height} ({pixels} px) exceeds 4K pixel budget ({MAX_DISPLAY_PIXELS} px)"
+        ));
+    }
+    Ok(())
+}
+
+fn send_xlorie_ctrl_resize(host_socket_dir: &str, w: u32, h: u32, hz: u32, dpi: u32) -> bool {
+    let ctrl_path = format!("{host_socket_dir}/.xaux/ctrl.sock");
+    let Ok(mut sock) = UnixStream::connect(&ctrl_path) else {
+        return false;
+    };
+    let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
+    let mut payload = [0u8; 16];
+    payload[0..4].copy_from_slice(&w.to_le_bytes());
+    payload[4..8].copy_from_slice(&h.to_le_bytes());
+    payload[8..12].copy_from_slice(&hz.to_le_bytes());
+    payload[12..16].copy_from_slice(&dpi.to_le_bytes());
+    sock.write_all(&payload).is_ok()
+}
 
 impl ContainerRuntime {
     /// Launch crash-isolated `aegis-presenter` (`u:r:su:s0` / `u:r:ksu:s0`, `PR_SET_DUMPABLE=0`)
@@ -28,11 +66,21 @@ impl ContainerRuntime {
         token: &str,
         test_pattern: bool,
         refresh_hz: u32,
+        dpi: u32,
     ) -> Result<i32, String> {
-        let hz = refresh_hz.clamp(30, 240);
+        validate_display_geometry(width, height)?;
+        let hz = refresh_hz.clamp(30, 144);
+        let target_dpi = if dpi == 0 { 96 } else { dpi.clamp(72, 384) };
         let canon_presenter = self.validate_presenter_bin(presenter_bin)?;
 
-        let (host_socket_dir, lane_a_uid, leader_pid, existing_xlorie, old_presenter_pid) = {
+        let (
+            host_socket_dir,
+            lane_a_uid,
+            leader_pid,
+            existing_xlorie,
+            existing_xlorie_params,
+            old_presenter_pid,
+        ) = {
             let mut guard = self.instances.lock().unwrap();
             let inst = guard
                 .get_mut(&id)
@@ -43,6 +91,7 @@ impl ContainerRuntime {
                 inst.lane_a_uid,
                 inst.leader_pid,
                 inst.xlorie_pid,
+                inst.xlorie_params,
                 old_pid,
             )
         };
@@ -107,9 +156,26 @@ impl ContainerRuntime {
         let xlorie_alive = existing_xlorie
             .map(|p| p > 1 && Path::new(&format!("/proc/{p}")).exists())
             .unwrap_or(false);
-        if !xlorie_alive && !test_pattern {
-            if let Some(xlorie_bin) = self.resolve_xlorie_bin(&canon_presenter) {
-                let _ = self.spawn_xlorie_for_instance(id, &xlorie_bin, &host_socket_dir, leader_pid, width, height, hz);
+        if !test_pattern {
+            if !xlorie_alive {
+                if let Some(xlorie_bin) = self.resolve_xlorie_bin(&canon_presenter) {
+                    let _ = self.spawn_xlorie_for_instance(
+                        id,
+                        &xlorie_bin,
+                        &host_socket_dir,
+                        leader_pid,
+                        width,
+                        height,
+                        hz,
+                        target_dpi,
+                    );
+                }
+            } else if existing_xlorie_params != Some((width, height, hz, target_dpi)) {
+                if send_xlorie_ctrl_resize(&host_socket_dir, width, height, hz, target_dpi) {
+                    if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
+                        inst.xlorie_params = Some((width, height, hz, target_dpi));
+                    }
+                }
             }
         }
         Ok(ppid)
@@ -155,7 +221,9 @@ impl ContainerRuntime {
         width: u32,
         height: u32,
         hz: u32,
+        dpi: u32,
     ) -> Result<(), String> {
+        let clamped_dpi = dpi.clamp(72, 384);
         let mut xcmd = std::process::Command::new(xlorie_bin);
         xcmd.args([
             "--host-dir",
@@ -168,6 +236,8 @@ impl ContainerRuntime {
             &height.to_string(),
             "--refresh-hz",
             &hz.to_string(),
+            "--dpi",
+            &clamped_dpi.to_string(),
         ]);
         let guest_xkb = Self::find_guest_xkb_dir(leader_pid);
         let has_xkb = guest_xkb.is_some();
@@ -185,12 +255,8 @@ impl ContainerRuntime {
         if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
             inst.xlorie_pid = Some(xpid);
             inst.xlorie_has_xkb = has_xkb;
-            inst.xlorie_params = Some((
-                xlorie_bin.to_string_lossy().into_owned(),
-                width,
-                height,
-                hz,
-            ));
+            inst.xlorie_bin = Some(xlorie_bin.to_string_lossy().into_owned());
+            inst.xlorie_params = Some((width, height, hz, clamped_dpi));
         }
         let rt_x = Arc::clone(self);
         let _ = thread::Builder::new()
@@ -211,7 +277,7 @@ impl ContainerRuntime {
     /// Smoothly restart `Xlorie` with `--xkb-dir` if it initially started before guest XKB keymaps
     /// were installed (e.g. fresh container desktop installation). Returns `true` if restarted.
     pub fn refresh_xlorie_xkb(self: &Arc<Self>, id: u32) -> Result<bool, String> {
-        let (old_pid, has_xkb, leader_pid, host_socket_dir, params) = {
+        let (old_pid, has_xkb, leader_pid, host_socket_dir, stored_bin, params) = {
             let guard = self.instances.lock().unwrap();
             let inst = guard
                 .get(&id)
@@ -221,13 +287,14 @@ impl ContainerRuntime {
                 inst.xlorie_has_xkb,
                 inst.leader_pid,
                 inst.host_socket_dir.clone(),
-                inst.xlorie_params.clone(),
+                inst.xlorie_bin.clone(),
+                inst.xlorie_params,
             )
         };
         if has_xkb || Self::find_guest_xkb_dir(leader_pid).is_none() {
             return Ok(false);
         }
-        let Some((stored_bin, w, h, hz)) = params else {
+        let (Some(stored_bin), Some((w, h, hz, dpi))) = (stored_bin, params) else {
             return Ok(false);
         };
         let Some(xpid) = old_pid else {
@@ -251,7 +318,16 @@ impl ContainerRuntime {
         }
         let _ = std::fs::remove_file(format!("{host_socket_dir}/X11-unix/X0"));
         let _ = std::fs::remove_file(format!("{host_socket_dir}/.X0-lock"));
-        self.spawn_xlorie_for_instance(id, &resolved_bin, &host_socket_dir, leader_pid, w, h, hz)?;
+        self.spawn_xlorie_for_instance(
+            id,
+            &resolved_bin,
+            &host_socket_dir,
+            leader_pid,
+            w,
+            h,
+            hz,
+            dpi,
+        )?;
         // Brief poll (<= 1.2s) for new X0 socket to become ready before launching DE
         let x0 = format!("{host_socket_dir}/X11-unix/X0");
         for _ in 0..24 {

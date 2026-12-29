@@ -765,4 +765,89 @@
     <string name="compose_err_missing_image">Service \'%1$s\' requires an \'image:\' reference.</string>
     <string name="compose_err_yaml_syntax_line">YAML syntax error near line %1$d, column %2$d: %3$s</string>
     <string name="compose_err_yaml_syntax">Invalid YAML syntax: %1$s</string>
+
+    <!-- Workstation UX Upgrade: Direct IME, Extra Keys, Dual-Mode Touch & Adaptive Resolution -->
+    <string name="terminal_reset_tty">Reset TTY Echo</string>
+    <string name="terminal_tty_reset_done">Terminal TTY state and echo restored</string>
+    <string name="sudo_passwordless_usage_hint">Container root has no password — run sudo or su directly in the terminal.</string>
+
+    <string name="desktop_hud_extra_keys">Extra Keys</string>
+    <string name="desktop_gesture_guide_btn">Gesture Guide</string>
+    <string name="desktop_avoid_cutout">Avoid Cutout</string>
+    <string name="desktop_customize_keys">Customize Keys</string>
+    <string name="desktop_aspect_mode_label">Aspect Mode</string>
+    <string name="desktop_aspect_auto_fit">Auto Fit</string>
+    <string name="desktop_aspect_720p">720p (16:9)</string>
+    <string name="desktop_aspect_1080p">1080p (16:9)</string>
+    <string name="desktop_scale_label">Display Scale</string>
+    <string name="desktop_zoom_reset">Reset</string>
+    <string name="desktop_mode_hint_trackpad">Trackpad: slide to move, tap to click, double-tap &amp; drag windows, 2-finger tap right-click.</string>
+    <string name="desktop_mode_hint_direct">Direct Touch: tap to click at touch point, drag to select or move, long-press or 2-finger tap right-click.</string>
+
+    <string name="desktop_gesture_guide_title">Desktop Touch Gestures</string>
+    <string name="desktop_guide_trackpad_title">Trackpad Mode</string>
+    <string name="desktop_guide_direct_title">Direct Touch Mode</string>
+    <string name="desktop_guide_shared_title">Multi-Finger &amp; Peripherals</string>
+    <string name="desktop_guide_1f_slide">1-finger slide</string>
+    <string name="desktop_guide_1f_tap">1-finger tap</string>
+    <string name="desktop_guide_1f_drag">1-finger drag</string>
+    <string name="desktop_guide_double_tap_drag">Double-tap &amp; hold</string>
+    <string name="desktop_guide_long_press">Long-press (450ms)</string>
+    <string name="desktop_guide_2f_tap">2-finger tap</string>
+    <string name="desktop_guide_2f_slide">2-finger slide</string>
+    <string name="desktop_guide_pinch">2-finger pinch</string>
+    <string name="desktop_guide_3f_tap">3-finger tap</string>
+    <string name="desktop_guide_peripheral">Mouse / Stylus</string>
+    <string name="desktop_guide_trackpad_slide">Velocity-accelerated relative cursor move</string>
+    <string name="desktop_guide_trackpad_tap">Left-click at cursor</string>
+    <string name="desktop_guide_trackpad_drag">Left-button drag without maximizing titlebars</string>
+    <string name="desktop_guide_direct_tap">Instant left-click at touch point</string>
+    <string name="desktop_guide_direct_drag">Hold left-button drag from initial point</string>
+    <string name="desktop_guide_right_click">Right-click (Button 3)</string>
+    <string name="desktop_guide_scroll_pan">2D scroll wheel (1x) or pan viewport (zoomed)</string>
+    <string name="desktop_guide_pinch_desc">Lossless hardware HWC zoom (1.0x–4.0x)</string>
+    <string name="desktop_guide_middle_click">Middle-click paste (Button 2; stationary only)</string>
+    <string name="desktop_guide_peripheral_desc">Direct hover, 5 buttons, and scroll wheel</string>
+
+    <string name="settings_input_title">Input &amp; Extra Keys</string>
+    <string name="settings_extra_keys_title">Extra Keys Layout</string>
+    <string name="settings_extra_keys_subtitle">Customize 1–3 rows, swipe-up keys, and presets for Terminal and Desktop</string>
+    <string name="settings_input_mode_label">Default Desktop Input Mode</string>
+    <string name="settings_sensitivity_label">Trackpad Sensitivity</string>
+    <string name="settings_natural_scroll_title">Natural Scrolling</string>
+    <string name="settings_natural_scroll_desc">Content follows your two-finger swipe direction</string>
+    <string name="settings_zero_latency_tap_title">Zero-Latency Trackpad Tap</string>
+    <string name="settings_zero_latency_tap_desc">Emit click immediately without 130ms double-tap-drag buffer</string>
+    <string name="settings_three_finger_label">3-Finger Stationary Tap</string>
+    <string name="settings_three_finger_middle">Middle Click</string>
+    <string name="settings_cutout_safe_title">Avoid Display Cutout</string>
+    <string name="settings_cutout_safe_desc">Inset desktop canvas inside camera cutout safe area</string>
+
+    <string name="extra_keys_editor_title">Extra Keys Editor</string>
+    <string name="extra_keys_target_section">Workspace Layout</string>
+    <string name="extra_keys_share_title">Share layout</string>
+    <string name="extra_keys_share_desc">Use the same extra-keys layout in both Terminal and Desktop</string>
+    <string name="extra_keys_presets_title">Presets</string>
+    <string name="extra_keys_preset_compact">Compact 1-Row</string>
+    <string name="extra_keys_preset_dev">Dev 2-Row</string>
+    <string name="extra_keys_preset_desktop">Desktop 2-Row</string>
+    <string name="extra_keys_preset_full">Full 3-Row</string>
+    <string name="extra_keys_grid_title">Key Grid</string>
+    <string name="extra_keys_rows_count">%1$d row(s)</string>
+    <string name="extra_keys_grid_hint">Tap any key to change its primary action or swipe-up secondary key.</string>
+    <string name="extra_keys_reset_default">Reset Default</string>
+    <string name="extra_keys_advanced_json">Advanced: JSON Import / Export</string>
+    <string name="extra_keys_json_hint">Strict schema (1–3 rows, 1–12 keys per row, max 16 KiB).</string>
+    <string name="extra_keys_json_apply">Apply JSON</string>
+    <string name="extra_keys_json_applied">Layout updated from JSON</string>
+
+    <string name="extra_key_picker_title">Configure Key</string>
+    <string name="extra_key_picker_primary">Primary: %1$s</string>
+    <string name="extra_key_picker_swipe_up">Swipe-Up: %1$s</string>
+    <string name="extra_key_picker_none">None (disable swipe-up)</string>
+    <string name="extra_key_cat_modifiers">Modifiers</string>
+    <string name="extra_key_cat_nav">Control &amp; Navigation</string>
+    <string name="extra_key_cat_function">Function Keys</string>
+    <string name="extra_key_cat_actions">Actions &amp; Macros</string>
+    <string name="extra_key_cat_symbols">Symbols</string>
 </resources>

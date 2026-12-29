@@ -44,6 +44,7 @@ import io.github.beingnoability.aegisbox.ui.oci.ContainersTab
 import io.github.beingnoability.aegisbox.ui.oci.OciContainerDetailScreen
 import io.github.beingnoability.aegisbox.ui.oci.OciContainerFormScreen
 import io.github.beingnoability.aegisbox.ui.oci.OciLogsScreen
+import io.github.beingnoability.aegisbox.ui.settings.ExtraKeyEditorScreen
 import io.github.beingnoability.aegisbox.ui.settings.RegistrySettingsScreen
 import io.github.beingnoability.aegisbox.ui.settings.SettingsTab
 import io.github.beingnoability.aegisbox.ui.settings.SystemDiagnosticsScreen
@@ -61,6 +62,7 @@ sealed interface AegisRoute {
     data class OciLogs(val id: Int) : AegisRoute
     data object RegistrySettings : AegisRoute
     data object SystemDiagnostics : AegisRoute
+    data class ExtraKeyEditor(val initialTarget: String = "terminal") : AegisRoute
 }
 
 @Composable
@@ -381,6 +383,20 @@ fun AegisBoxRoot(
                 )
             }
 
+            is AegisRoute.ExtraKeyEditor -> {
+                ExtraKeyEditorScreen(
+                    initialTarget = active.initialTarget,
+                    terminalLayout = state.resolvedTerminalExtraKeys(),
+                    desktopLayout = state.resolvedDesktopExtraKeys(),
+                    shareLayout = state.shareExtraKeysLayout,
+                    onBack = { route = AegisRoute.Main },
+                    onSaveLayout = { t, cfg -> vm.saveExtraKeysLayout(t, cfg) },
+                    onSaveRawJson = { t, raw -> vm.saveExtraKeysRawJson(t, raw) },
+                    onSetShareLayout = { vm.setShareExtraKeysLayout(it) },
+                    onResetDefault = { vm.resetExtraKeysLayout(it) },
+                )
+            }
+
             is AegisRoute.Main -> {
                 AegisMainScaffold(
                     selectedTab = state.selectedTab,
@@ -448,6 +464,7 @@ fun AegisBoxRoot(
                             vm = vm,
                             state = state,
                             onSelectMode = { vm.selectWorkspaceMode(it) },
+                            onOpenExtraKeyEditor = { target -> route = AegisRoute.ExtraKeyEditor(target) },
                         )
                         else -> SettingsTab(
                             state = state,
@@ -466,6 +483,13 @@ fun AegisBoxRoot(
                                     context.startActivity(delIntent)
                                 }
                             },
+                            onOpenExtraKeyEditor = { target -> route = AegisRoute.ExtraKeyEditor(target) },
+                            onSetDesktopInputMode = { vm.setDesktopInputMode(it) },
+                            onSetDesktopTouchSensitivity = { vm.setDesktopTouchSensitivity(it) },
+                            onSetDesktopNaturalScroll = { vm.setDesktopNaturalScroll(it) },
+                            onSetDesktopZeroLatencyTap = { vm.setDesktopZeroLatencyTap(it) },
+                            onSetDesktopThreeFingerTap = { vm.setDesktopThreeFingerTap(it) },
+                            onSetDesktopCutoutSafeArea = { vm.setDesktopCutoutSafeArea(it) },
                         )
                     }
                 }

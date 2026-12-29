@@ -64,13 +64,15 @@ int LorieBuffer_getFd(LorieBuffer* buffer, off_t* outOffset, bool* outImported) 
     Write-Host ">>> Patched lorie/buffer.c (LorieBuffer_getFd)" -ForegroundColor Cyan
 }
 
-#    (b) Expose initial mode + vsync eventfd hook + ddxReady socket chmod hook in InitOutput.c
+#    (b) Expose initial mode + DPI + vsync/resize eventfd hooks + ddxReady hook + fix upstream mmHeight bug in InitOutput.c
 $initOutC = Join-Path $cppRoot 'lorie\xserver\InitOutput.c'
 $io = Get-Content -Raw $initOutC
 if ($io -notmatch 'aegis_xlorie_set_initial_mode') {
     $io = $io -replace '(void ddxReady\(void\) \{)', @"
 extern void aegis_xlorie_on_ready(void) __attribute__((weak));
+extern bool aegis_xlorie_take_pending_resize(uint32_t *w, uint32_t *h, uint32_t *hz, uint32_t *dpi) __attribute__((weak));
 static int g_aegis_vsync_fd = -1;
+static int g_aegis_resize_fd = -1;
 static Bool lorieRedraw(ClientPtr pClient, void *closure);
 
 void aegis_xlorie_set_initial_mode(uint32_t width, uint32_t height, uint32_t fps) {
@@ -79,8 +81,16 @@ void aegis_xlorie_set_initial_mode(uint32_t width, uint32_t height, uint32_t fps
     if (fps >= 30 && fps <= 240) lorieScreen.root.framerate = fps;
 }
 
+void aegis_xlorie_set_dpi(uint32_t dpi) {
+    if (dpi >= 72 && dpi <= 384) monitorResolution = (int)dpi;
+}
+
 void aegis_xlorie_set_vsync_fd(int fd) {
     g_aegis_vsync_fd = fd;
+}
+
+void aegis_xlorie_set_resize_fd(int fd) {
+    g_aegis_resize_fd = fd;
 }
 
 static void aegisVsyncNotifyCallback(int fd, int __unused ready, void __unused *data) {
@@ -92,12 +102,41 @@ static void aegisVsyncNotifyCallback(int fd, int __unused ready, void __unused *
     }
 }
 
+static void aegisResizeNotifyCallback(int fd, int __unused ready, void __unused *data) {
+    uint64_t dummy = 0;
+    ssize_t r = read(fd, &dummy, sizeof(dummy));
+    (void)r;
+    uint32_t w = 0, h = 0, hz = 0, dpi = 0;
+    if (!pScreenPtr || !aegis_xlorie_take_pending_resize ||
+        !aegis_xlorie_take_pending_resize(&w, &h, &hz, &dpi)) {
+        return;
+    }
+    int prev_dpi = monitorResolution;
+    if (dpi >= 72 && dpi <= 384) {
+        monitorResolution = (int)dpi;
+    }
+    if (pScreenPtr->width == (int)w && pScreenPtr->height == (int)h &&
+        pvfb->root.framerate == hz && prev_dpi != monitorResolution) {
+        CARD32 mmW = (CARD32)(((double)w) * 25.4 / monitorResolution + 0.5);
+        CARD32 mmH = (CARD32)(((double)h) * 25.4 / monitorResolution + 0.5);
+        RRScreenSizeSet(pScreenPtr, (CARD16)w, (CARD16)h, mmW, mmH);
+    } else {
+        lorieConfigureNotify((int)w, (int)h, (int)hz, 0, NULL);
+    }
+    if (pvfb && pvfb->state) {
+        pvfb->state->drawRequested = TRUE;
+        lorieWakeRenderer();
+    }
+}
+
 `$1
     if (aegis_xlorie_on_ready) aegis_xlorie_on_ready();
 "@
-    $io = $io -replace '(SetNotifyFd\(eventFd, lorieWorkingQueueCallback, X_NOTIFY_READ, NULL\);)', "`$1`n    if (g_aegis_vsync_fd >= 0) SetNotifyFd(g_aegis_vsync_fd, aegisVsyncNotifyCallback, X_NOTIFY_READ, NULL);"
+    $io = $io -replace '(SetNotifyFd\(eventFd, lorieWorkingQueueCallback, X_NOTIFY_READ, NULL\);)', "`$1`n    if (g_aegis_vsync_fd >= 0) SetNotifyFd(g_aegis_vsync_fd, aegisVsyncNotifyCallback, X_NOTIFY_READ, NULL);`n    if (g_aegis_resize_fd >= 0) SetNotifyFd(g_aegis_resize_fd, aegisResizeNotifyCallback, X_NOTIFY_READ, NULL);"
+    # Fix upstream termux-x11 bug where mmHeight mistakenly used mode->mode.width instead of mode->mode.height!
+    $io = $io -replace 'mmHeight = \(\(double\) \(mode->mode\.width\)\) \* 25\.4 / monitorResolution;', 'mmHeight = ((double) (mode->mode.height)) * 25.4 / monitorResolution;'
     Set-Content -Path $initOutC -Value $io -NoNewline
-    Write-Host ">>> Patched lorie/xserver/InitOutput.c (aegis_xlorie_set_initial_mode + vsync_fd + on_ready)" -ForegroundColor Cyan
+    Write-Host ">>> Patched lorie/xserver/InitOutput.c (initial_mode + dpi + vsync_fd + resize_fd + mmHeight fix + on_ready)" -ForegroundColor Cyan
 }
 
 #    (c) Append standalone headless PIE target `aegis_xlorie` into recipes/xserver.cmake

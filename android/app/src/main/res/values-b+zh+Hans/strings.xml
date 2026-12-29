@@ -765,4 +765,89 @@
     <string name="compose_err_missing_image">服务“%1$s”缺少必填的“image:”镜像配置。</string>
     <string name="compose_err_yaml_syntax_line">YAML 语法错误（第 %1$d 行第 %2$d 列附近）：%3$s</string>
     <string name="compose_err_yaml_syntax">YAML 语法无效：%1$s</string>
+
+    <!-- Workstation UX Upgrade: Direct IME, Extra Keys, Dual-Mode Touch & Adaptive Resolution -->
+    <string name="terminal_reset_tty">重置终端回显</string>
+    <string name="terminal_tty_reset_done">已恢复终端 TTY 状态与输入回显</string>
+    <string name="sudo_passwordless_usage_hint">容器 root 无密码，在终端直接运行 sudo 或 su 即可免密提权。</string>
+
+    <string name="desktop_hud_extra_keys">扩展键栏</string>
+    <string name="desktop_gesture_guide_btn">手势速查</string>
+    <string name="desktop_avoid_cutout">避让挖孔</string>
+    <string name="desktop_customize_keys">自定义键栏</string>
+    <string name="desktop_aspect_mode_label">画幅模式</string>
+    <string name="desktop_aspect_auto_fit">全屏自适应</string>
+    <string name="desktop_aspect_720p">720p (16:9)</string>
+    <string name="desktop_aspect_1080p">1080p (16:9)</string>
+    <string name="desktop_scale_label">显示缩放</string>
+    <string name="desktop_zoom_reset">复位</string>
+    <string name="desktop_mode_hint_trackpad">触控板：单指移动光标，轻点左键，双击按住拖动窗口，双指轻点右键。</string>
+    <string name="desktop_mode_hint_direct">直接触屏：点击即落点左键，滑动拖拽选字，长按或双指轻点右键。</string>
+
+    <string name="desktop_gesture_guide_title">桌面触控手势速查</string>
+    <string name="desktop_guide_trackpad_title">触控板模式</string>
+    <string name="desktop_guide_direct_title">直接触屏模式</string>
+    <string name="desktop_guide_shared_title">多指手势与外设</string>
+    <string name="desktop_guide_1f_slide">单指滑动</string>
+    <string name="desktop_guide_1f_tap">单指轻点</string>
+    <string name="desktop_guide_1f_drag">单指拖动</string>
+    <string name="desktop_guide_double_tap_drag">双击按住拖动</string>
+    <string name="desktop_guide_long_press">长按 (450ms)</string>
+    <string name="desktop_guide_2f_tap">双指轻点</string>
+    <string name="desktop_guide_2f_slide">双指滑动</string>
+    <string name="desktop_guide_pinch">双指捏合</string>
+    <string name="desktop_guide_3f_tap">三指静止轻点</string>
+    <string name="desktop_guide_peripheral">鼠标 / 手写笔</string>
+    <string name="desktop_guide_trackpad_slide">速度加速度曲线相对移动光标</string>
+    <string name="desktop_guide_trackpad_tap">光标处左键单击</string>
+    <string name="desktop_guide_trackpad_drag">按住左键拖窗或选字（不误触双击最大化）</string>
+    <string name="desktop_guide_direct_tap">落点零延迟左键单击</string>
+    <string name="desktop_guide_direct_drag">从初始落点按住左键拖动</string>
+    <string name="desktop_guide_right_click">右键单击（Button 3）</string>
+    <string name="desktop_guide_scroll_pan">1× 态 2D 滚轮，缩放态平移视口</string>
+    <string name="desktop_guide_pinch_desc">硬件 HWC 视口无损缩放（1.0×–4.0×）</string>
+    <string name="desktop_guide_middle_click">中键粘贴（Button 2，不滑动防误触截屏）</string>
+    <string name="desktop_guide_peripheral_desc">真悬停移动、5 键与滚轮直通</string>
+
+    <string name="settings_input_title">输入与扩展键</string>
+    <string name="settings_extra_keys_title">扩展键布局</string>
+    <string name="settings_extra_keys_subtitle">为终端与桌面定制 1–3 排按键、上滑副键与预设</string>
+    <string name="settings_input_mode_label">默认桌面触控模式</string>
+    <string name="settings_sensitivity_label">触控板灵敏度</string>
+    <string name="settings_natural_scroll_title">自然滚动</string>
+    <string name="settings_natural_scroll_desc">画面跟随双指滑动方向滚动</string>
+    <string name="settings_zero_latency_tap_title">触控板零延迟点击</string>
+    <string name="settings_zero_latency_tap_desc">立即触发左键，不等待 130ms 双击拖窗缓冲</string>
+    <string name="settings_three_finger_label">三指静止轻点</string>
+    <string name="settings_three_finger_middle">鼠标中键</string>
+    <string name="settings_cutout_safe_title">画布避让挖孔安全区</string>
+    <string name="settings_cutout_safe_desc">将桌面画布缩进至屏幕挖孔内侧显示</string>
+
+    <string name="extra_keys_editor_title">自定义扩展键栏</string>
+    <string name="extra_keys_target_section">工作区布局</string>
+    <string name="extra_keys_share_title">共享布局</string>
+    <string name="extra_keys_share_desc">在终端与桌面中共用同一套扩展键布局</string>
+    <string name="extra_keys_presets_title">预设方案</string>
+    <string name="extra_keys_preset_compact">精简 1 排</string>
+    <string name="extra_keys_preset_dev">开发 2 排</string>
+    <string name="extra_keys_preset_desktop">桌面 2 排</string>
+    <string name="extra_keys_preset_full">全功能 3 排</string>
+    <string name="extra_keys_grid_title">按键网格</string>
+    <string name="extra_keys_rows_count">%1$d 排</string>
+    <string name="extra_keys_grid_hint">点击任意按键格可修改主键与上滑副键。</string>
+    <string name="extra_keys_reset_default">恢复默认</string>
+    <string name="extra_keys_advanced_json">高级：JSON 导入 / 导出</string>
+    <string name="extra_keys_json_hint">严格校验（1–3 排，每排 1–12 键，上限 16 KiB）。</string>
+    <string name="extra_keys_json_apply">应用 JSON</string>
+    <string name="extra_keys_json_applied">已从 JSON 应用新布局</string>
+
+    <string name="extra_key_picker_title">配置按键</string>
+    <string name="extra_key_picker_primary">主键：%1$s</string>
+    <string name="extra_key_picker_swipe_up">上滑副键：%1$s</string>
+    <string name="extra_key_picker_none">无（关闭上滑副键）</string>
+    <string name="extra_key_cat_modifiers">修饰键</string>
+    <string name="extra_key_cat_nav">控制与导航</string>
+    <string name="extra_key_cat_function">功能键</string>
+    <string name="extra_key_cat_actions">动作与组合宏</string>
+    <string name="extra_key_cat_symbols">常用符号</string>
 </resources>

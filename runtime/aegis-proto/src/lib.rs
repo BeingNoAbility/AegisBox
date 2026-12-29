@@ -454,6 +454,10 @@ fn default_reserved_blocks_pct() -> u8 {
     1
 }
 
+fn default_display_dpi() -> u32 {
+    96
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SudoPolicy {
@@ -644,6 +648,8 @@ pub enum ControlRequest {
         test_pattern: bool,
         #[serde(default)]
         refresh_hz: Option<u32>,
+        #[serde(default = "default_display_dpi")]
+        dpi: u32,
     },
     /// Stop attached `aegis-presenter` for instance `id` (keeps headless `Xlorie` alive across SurfaceView detach/rotation)
     StopPresenter {
@@ -801,9 +807,11 @@ pub struct OciCtlResponse {
 ///   0x01 + u32_be(len) + raw terminal bytes (bidirectional)
 ///   0x02 + u16_be(cols) + u16_be(rows)      (App -> aegisd resize)
 ///   0x03 + i32_be(exit_code)                (aegisd -> App exited)
+///   0x04                                    (App -> aegisd kernel termios reset)
 pub const PTY_MSG_DATA: u8 = 0x01;
 pub const PTY_MSG_RESIZE: u8 = 0x02;
 pub const PTY_MSG_EXIT: u8 = 0x03;
+pub const PTY_MSG_RESET_TTY: u8 = 0x04;
 
 /// Binary framing for reverse-connected `ExecStream` socket (aegisd -> App):
 ///   0x01 + u32_be(len) + stdout chunk bytes

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -53,7 +55,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -98,6 +99,7 @@ internal fun TermlibTerminalPane(
     vm: AegisViewModel,
     state: AegisUiState,
     modifier: Modifier = Modifier,
+    onOpenExtraKeyEditor: (String) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -106,12 +108,14 @@ internal fun TermlibTerminalPane(
     val activeId = state.activePtyInstanceId
     var fontSizeSp by rememberSaveable { mutableIntStateOf(13) }
     var showSoftKeyboard by remember { mutableStateOf(false) }
-    var modifiers by remember { mutableStateOf(TerminalModifierState()) }
+    var modifiers by remember { mutableStateOf(ExtraKeyModifiers()) }
     var lastCols by remember(activeId) { mutableIntStateOf(80) }
     var lastRows by remember(activeId) { mutableIntStateOf(24) }
     val focusRequester = remember { FocusRequester() }
     val modifiersRef = remember { mutableStateOf(modifiers) }
     modifiersRef.value = modifiers
+
+    val terminalExtraKeys = remember(state.terminalExtraKeysJson) { state.resolvedTerminalExtraKeys() }
 
     val sessionTargets = remember(state.liveStatuses, state.configs, state.ociContainers, openSessions) {
         val linuxNames = state.configs.associate { it.id to it.name }
@@ -134,10 +138,10 @@ internal fun TermlibTerminalPane(
                     defaultForeground = semantic.terminalInk,
                     defaultBackground = semantic.terminalCanvas,
                     onKeyboardInput = { rawBytes ->
-                        val encoded = TerminalKeyEncoder.encodeInputBytes(rawBytes, modifiersRef.value)
-                        modifiers = encoded.nextModifiers
-                        modifiersRef.value = encoded.nextModifiers
-                        vm.sendRawTerminalBytes(encoded.bytes, activeId)
+                        val (encoded, nextMods) = encodeTerminalInputBytes(rawBytes, modifiersRef.value)
+                        modifiers = nextMods
+                        modifiersRef.value = nextMods
+                        vm.sendRawTerminalBytes(encoded, activeId)
                     },
                     onResize = { dims ->
                         lastCols = dims.columns
@@ -190,120 +194,48 @@ internal fun TermlibTerminalPane(
             }
     }
 
-    fun sendExtraKey(key: TerminalExtraKey) {
+    fun handleExtraKey(keyId: ExtraKeyId) {
         val targetId = activeId ?: return
-        val encoded = TerminalKeyEncoder.encodeExtraKey(key, modifiers)
-        modifiers = encoded.nextModifiers
-        modifiersRef.value = encoded.nextModifiers
-        vm.sendRawTerminalBytes(encoded.bytes, targetId)
-    }
-
-    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        // Multi-session tabs & monochrome terminal controls (primary reserved for active session only)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (sessionTargets.isEmpty()) {
-                Text(
-                    modifier = Modifier.weight(1f),
-                    text = stringResource(R.string.terminal_no_session_short),
-                    color = cs.onSurfaceVariant,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            } else {
-                Row(
-                    modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    sessionTargets.forEach { (id, label) ->
-                        val selected = activeId == id
-                        FilterChip(
-                            modifier = Modifier.testTag("pty_tab_$id"),
-                            selected = selected,
-                            onClick = { vm.attachTerminal(id, lastCols, lastRows) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = cs.surfaceContainerLow,
-                                labelColor = cs.onSurface,
-                                iconColor = cs.onSurfaceVariant,
-                                selectedContainerColor = cs.primary,
-                                selectedLabelColor = cs.onPrimary,
-                                selectedLeadingIconColor = cs.onPrimary,
-                            ),
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = selected,
-                                borderColor = cs.outlineVariant,
-                                selectedBorderColor = cs.primary,
-                                borderWidth = 0.75.dp,
-                            ),
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Terminal,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                            },
-                            label = {
-                                Text(
-                                    text = label,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            },
-                        )
-                    }
+        when (keyId) {
+            ExtraKeyId.PASTE -> {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                if (!clip.isNullOrEmpty()) {
+                    if (emulator != null) emulator.pasteText(clip) else vm.sendTerminalBytes(clip)
                 }
             }
-            OutlinedButton(
-                onClick = { fontSizeSp = (fontSizeSp - 1).coerceAtLeast(MIN_TERM_FONT_SP) },
-                enabled = fontSizeSp > MIN_TERM_FONT_SP,
-                border = BorderStroke(0.75.dp, cs.outlineVariant),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
-                contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp),
-            ) { Text("A-", fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
-            OutlinedButton(
-                onClick = { fontSizeSp = (fontSizeSp + 1).coerceAtMost(MAX_TERM_FONT_SP) },
-                enabled = fontSizeSp < MAX_TERM_FONT_SP,
-                border = BorderStroke(0.75.dp, cs.outlineVariant),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
-                contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp),
-            ) { Text("A+", fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
-            Spacer(Modifier.width(6.dp))
-            IconButton(
-                onClick = {
-                    showSoftKeyboard = !showSoftKeyboard
-                    if (showSoftKeyboard) runCatching { focusRequester.requestFocus() }
-                },
-                enabled = activeId != null,
-                modifier = Modifier.size(32.dp),
-            ) {
-                Icon(
-                    Icons.Rounded.Keyboard,
-                    contentDescription = stringResource(R.string.workspace_keyboard),
-                    tint = if (showSoftKeyboard) cs.onSurface else cs.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp),
-                )
+            ExtraKeyId.KEYBOARD -> {
+                showSoftKeyboard = !showSoftKeyboard
+                if (showSoftKeyboard) runCatching { focusRequester.requestFocus() }
             }
-            if (activeId != null) {
-                IconButton(
-                    onClick = { vm.attachTerminal(activeId, lastCols, lastRows, forceReconnect = true) },
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Icon(Icons.Rounded.Refresh, stringResource(R.string.action_reconnect), tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
-                }
-                IconButton(onClick = { vm.closePty(activeId) }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Rounded.Close, stringResource(R.string.workspace_close_session), tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
+            else -> {
+                encodeTerminalExtraKey(keyId, modifiers)?.let { bytes ->
+                    vm.sendRawTerminalBytes(bytes, targetId)
+                    modifiers = modifiers.consumeLatched()
+                    modifiersRef.value = modifiers
                 }
             }
         }
+    }
 
-        // Real VT100/xterm Canvas (or graceful JVM fallback during host Robolectric tests)
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        TerminalSessionToolbar(
+            sessionTargets = sessionTargets,
+            activeId = activeId,
+            fontSizeSp = fontSizeSp,
+            showSoftKeyboard = showSoftKeyboard,
+            onSelectSession = { vm.attachTerminal(it, lastCols, lastRows) },
+            onDecreaseFont = { fontSizeSp = (fontSizeSp - 1).coerceAtLeast(MIN_TERM_FONT_SP) },
+            onIncreaseFont = { fontSizeSp = (fontSizeSp + 1).coerceAtMost(MAX_TERM_FONT_SP) },
+            onToggleKeyboard = {
+                showSoftKeyboard = !showSoftKeyboard
+                if (showSoftKeyboard) runCatching { focusRequester.requestFocus() }
+            },
+            onResetTty = { activeId?.let { vm.resetTerminalTty(it) } },
+            onReconnect = { activeId?.let { vm.attachTerminal(it, lastCols, lastRows, forceReconnect = true) } },
+            onCloseSession = { activeId?.let { vm.closePty(it) } },
+        )
+
         val terminalShape = RoundedCornerShape(12.dp)
         Box(
             modifier = Modifier
@@ -383,55 +315,135 @@ internal fun TermlibTerminalPane(
             }
         }
 
-        // Mobile extra-keys bar: strictly monochrome neutral except sticky CTRL / ALT in primary
-        val attached = activeId != null
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("terminal_extra_keys_bar")
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            ExtraKeyChip("ESC", enabled = attached) { sendExtraKey(TerminalExtraKey.ESC) }
-            ExtraKeyChip("TAB", enabled = attached) { sendExtraKey(TerminalExtraKey.TAB) }
-            ExtraKeyChip("CTRL", active = modifiers.ctrl, enabled = attached) { modifiers = modifiers.toggleCtrl() }
-            ExtraKeyChip("ALT", active = modifiers.alt, enabled = attached) { modifiers = modifiers.toggleAlt() }
-            listOf(
-                TerminalExtraKey.UP, TerminalExtraKey.DOWN, TerminalExtraKey.LEFT, TerminalExtraKey.RIGHT,
-                TerminalExtraKey.HOME, TerminalExtraKey.END, TerminalExtraKey.PGUP, TerminalExtraKey.PGDN,
-                TerminalExtraKey.SLASH, TerminalExtraKey.MINUS, TerminalExtraKey.PIPE, TerminalExtraKey.TILDE,
-            ).forEach { key ->
-                ExtraKeyChip(key.label, enabled = attached) { sendExtraKey(key) }
-            }
-        }
+        AegisExtraKeysBar(
+            layout = terminalExtraKeys,
+            modifiers = modifiers,
+            onModifiersChange = {
+                modifiers = it
+                modifiersRef.value = it
+            },
+            onKeyTriggered = ::handleExtraKey,
+            enabled = activeId != null,
+            respectCutout = true,
+            onOpenCustomize = { onOpenExtraKeyEditor("terminal") },
+            modifier = Modifier.testTag("terminal_extra_keys_bar"),
+        )
     }
 }
 
 @Composable
-private fun ExtraKeyChip(
-    label: String,
-    active: Boolean = false,
-    enabled: Boolean,
-    onClick: () -> Unit,
+internal fun TerminalSessionToolbar(
+    sessionTargets: List<Pair<Int, String>>,
+    activeId: Int?,
+    fontSizeSp: Int,
+    showSoftKeyboard: Boolean,
+    onSelectSession: (Int) -> Unit,
+    onDecreaseFont: () -> Unit,
+    onIncreaseFont: () -> Unit,
+    onToggleKeyboard: () -> Unit,
+    onResetTty: () -> Unit,
+    onReconnect: () -> Unit,
+    onCloseSession: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
-    OutlinedButton(
-        onClick = onClick,
-        enabled = enabled,
-        border = BorderStroke(0.75.dp, if (active) cs.primary else cs.outlineVariant),
-        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
-        colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = if (active) cs.primary else cs.surfaceContainerLow,
-            contentColor = if (active) cs.onPrimary else cs.onSurface,
-            disabledContainerColor = cs.surfaceContainerLow.copy(alpha = 0.78f),
-            disabledContentColor = cs.onSurface.copy(alpha = 0.58f),
-        ),
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = label,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 11.sp,
-            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-        )
+        if (sessionTargets.isEmpty()) {
+            Text(
+                modifier = Modifier.weight(1f),
+                text = stringResource(R.string.terminal_no_session_short),
+                color = cs.onSurfaceVariant,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            Row(
+                modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                sessionTargets.forEach { (id, label) ->
+                    val selected = activeId == id
+                    FilterChip(
+                        modifier = Modifier.testTag("pty_tab_$id"),
+                        selected = selected,
+                        onClick = { onSelectSession(id) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = cs.surfaceContainerLow,
+                            labelColor = cs.onSurface,
+                            iconColor = cs.onSurfaceVariant,
+                            selectedContainerColor = cs.primary,
+                            selectedLabelColor = cs.onPrimary,
+                            selectedLeadingIconColor = cs.onPrimary,
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = selected,
+                            borderColor = cs.outlineVariant,
+                            selectedBorderColor = cs.primary,
+                            borderWidth = 0.75.dp,
+                        ),
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(14.dp))
+                        },
+                        label = {
+                            Text(text = label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        },
+                    )
+                }
+            }
+        }
+        OutlinedButton(
+            onClick = onDecreaseFont,
+            enabled = fontSizeSp > MIN_TERM_FONT_SP,
+            modifier = Modifier.defaultMinSize(minWidth = 34.dp, minHeight = 30.dp),
+            border = BorderStroke(0.75.dp, cs.outlineVariant),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+        ) { Text("A-", fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
+        OutlinedButton(
+            onClick = onIncreaseFont,
+            enabled = fontSizeSp < MAX_TERM_FONT_SP,
+            modifier = Modifier.defaultMinSize(minWidth = 34.dp, minHeight = 30.dp),
+            border = BorderStroke(0.75.dp, cs.outlineVariant),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+        ) { Text("A+", fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
+        Spacer(Modifier.width(4.dp))
+        IconButton(
+            onClick = onToggleKeyboard,
+            enabled = activeId != null,
+            modifier = Modifier.size(32.dp),
+        ) {
+            Icon(
+                Icons.Rounded.Keyboard,
+                contentDescription = stringResource(R.string.workspace_keyboard),
+                tint = if (showSoftKeyboard) cs.onSurface else cs.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        if (activeId != null) {
+            IconButton(
+                onClick = onResetTty,
+                modifier = Modifier.size(32.dp).testTag("terminal_reset_tty_btn"),
+            ) {
+                Icon(
+                    Icons.Rounded.RestartAlt,
+                    contentDescription = stringResource(R.string.terminal_reset_tty),
+                    tint = cs.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            IconButton(onClick = onReconnect, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Rounded.Refresh, stringResource(R.string.action_reconnect), tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
+            }
+            IconButton(onClick = onCloseSession, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Rounded.Close, stringResource(R.string.workspace_close_session), tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
+            }
+        }
     }
 }

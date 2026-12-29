@@ -405,6 +405,41 @@ pub(super) fn run_container_leader_child(
         } else {
             let _ = fs::remove_file(oci_link);
         }
+
+        // Zero-SUID `/usr/local/bin/su -> /run/aegis/bin/aegis-sudo` symlink strictly AFTER pivot_root.
+        // Never follow symlinks on `/usr/local/bin` and never overwrite a non-symlink binary!
+        let local_bin = Path::new("/usr/local/bin");
+        let local_bin_dir = match fs::symlink_metadata(local_bin) {
+            Ok(m) => !m.file_type().is_symlink() && m.is_dir(),
+            Err(_) => {
+                let parent_ok = fs::symlink_metadata("/usr/local")
+                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .unwrap_or(true);
+                parent_ok
+                    && fs::create_dir_all(local_bin).is_ok()
+                    && fs::symlink_metadata(local_bin)
+                        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                        .unwrap_or(false)
+            }
+        };
+        if local_bin_dir {
+            let su_link = Path::new("/usr/local/bin/su");
+            match fs::symlink_metadata(su_link) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = std::os::unix::fs::symlink("/run/aegis/bin/aegis-sudo", su_link);
+                }
+                Ok(m) if m.file_type().is_symlink() => {
+                    if fs::read_link(su_link)
+                        .map(|t| t == Path::new("/run/aegis/bin/aegis-sudo"))
+                        .unwrap_or(false)
+                    {
+                        let _ = fs::remove_file(su_link);
+                        let _ = std::os::unix::fs::symlink("/run/aegis/bin/aegis-sudo", su_link);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     // Resolve & validate OCI Config.User BEFORE signalling "OK" to parent

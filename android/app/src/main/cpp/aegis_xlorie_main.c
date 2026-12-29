@@ -70,7 +70,9 @@ extern int dix_main(int argc, char *argv[], char *envp[]);
 extern const char *XkbBaseDirectory;
 extern int LorieBuffer_getFd(LorieBuffer *buffer, off_t *outOffset, bool *outImported);
 extern void aegis_xlorie_set_initial_mode(uint32_t width, uint32_t height, uint32_t fps);
+extern void aegis_xlorie_set_dpi(uint32_t dpi);
 extern void aegis_xlorie_set_vsync_fd(int fd);
+extern void aegis_xlorie_set_resize_fd(int fd);
 
 char *xtrans_unix_path_x11 = NULL;
 char *xtrans_unix_dir_x11 = NULL;
@@ -86,10 +88,13 @@ volatile int conn_fd = 1;
 static atomic_int g_stop = 0;
 static char g_host_dir[512] = {0};
 static char g_display_num[16] = "0";
-static uint32_t g_width = 1280;
-static uint32_t g_height = 720;
-static uint32_t g_refresh_hz = 60;
+static _Atomic uint32_t g_width = 1280;
+static _Atomic uint32_t g_height = 720;
+static _Atomic uint32_t g_refresh_hz = 60;
+static _Atomic uint32_t g_dpi = 96;
 static int g_vsync_efd = -1;
+
+#include "aegis_xlorie_ctrl.h"
 
 /* Thread-safe registry of active LorieBuffers */
 #define MAX_REG_BUFFERS 64
@@ -275,15 +280,15 @@ static void composite_cursor_rgba(uint32_t *dst, uint32_t dst_w, uint32_t dst_h,
 
 static void *vsync_thread_fn(void *arg) {
     (void)arg;
-    uint32_t hz = g_refresh_hz;
-    if (hz < 30) hz = 60;
-    if (hz > 240) hz = 240;
-    const int64_t period_ns = 1000000000LL / (int64_t)hz;
-
     struct timespec next_tick;
     clock_gettime(CLOCK_MONOTONIC, &next_tick);
 
     while (!atomic_load(&g_stop)) {
+        uint32_t hz = atomic_load(&g_refresh_hz);
+        if (hz < 30u) hz = 60u;
+        if (hz > 144u) hz = 144u;
+        const int64_t period_ns = 1000000000LL / (int64_t)hz;
+
         next_tick.tv_nsec += period_ns;
         while (next_tick.tv_nsec >= 1000000000LL) {
             next_tick.tv_sec += 1;
@@ -360,7 +365,9 @@ static void *bridge_thread_fn(void *arg) {
             }
             /* Force immediate full-frame push to freshly attached presenter! */
             __atomic_store_n(&g_rstate.drawRequested, 1, __ATOMIC_RELEASE);
-            ALOGI("Connected to aegis-presenter dmabuf.sock (%ux%u @ %uHz)", g_width, g_height, g_refresh_hz);
+            ALOGI("Connected to aegis-presenter dmabuf.sock (%ux%u @ %uHz, %u DPI)",
+                  atomic_load(&g_width), atomic_load(&g_height),
+                  atomic_load(&g_refresh_hz), atomic_load(&g_dpi));
         }
 
         bool need_draw = __atomic_load_n(&g_rstate.drawRequested, __ATOMIC_ACQUIRE) != 0;
@@ -729,8 +736,15 @@ void aegis_xlorie_on_ready(void) {
         pthread_create(&g_vsync_thread, NULL, vsync_thread_fn, NULL);
         lorieWakeRenderer();
     }
-    ALOGI("Xlorie ready on %s (%ux%u @ %uHz, DRI3+Present+XShm+XTEST+GLX, cursor=visible)",
-          sock_path, g_width, g_height, g_refresh_hz);
+    if (g_ctrl_sock_fd >= 0) {
+        int ctrl_expected = 0;
+        if (atomic_compare_exchange_strong(&g_ctrl_started, &ctrl_expected, 1)) {
+            pthread_create(&g_ctrl_thread, NULL, aegis_ctrl_thread_fn, NULL);
+        }
+    }
+    ALOGI("Xlorie ready on %s (%ux%u @ %uHz, %u DPI, DRI3+Present+XShm+XTEST+GLX, cursor=visible)",
+          sock_path, atomic_load(&g_width), atomic_load(&g_height),
+          atomic_load(&g_refresh_hz), atomic_load(&g_dpi));
 }
 
 int main(int argc, char **argv) {
@@ -765,20 +779,25 @@ int main(int argc, char **argv) {
             snprintf(g_display_num, sizeof(g_display_num), "%s", d);
         } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
-            if (v >= 320 && v <= 4096) g_width = (uint32_t)v;
+            if (v >= 640 && v <= 3840) atomic_store(&g_width, (uint32_t)v);
         } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
-            if (v >= 240 && v <= 4096) g_height = (uint32_t)v;
+            if (v >= 360 && v <= 2560) atomic_store(&g_height, (uint32_t)v);
         } else if (strcmp(argv[i], "--refresh-hz") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
-            if (v >= 30 && v <= 240) g_refresh_hz = (uint32_t)v;
+            if (v >= 30 && v <= 144) atomic_store(&g_refresh_hz, (uint32_t)v);
+        } else if (strcmp(argv[i], "--dpi") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v < 72) v = 72;
+            if (v > 384) v = 384;
+            atomic_store(&g_dpi, (uint32_t)v);
         } else if (strcmp(argv[i], "--xkb-dir") == 0 && i + 1 < argc) {
             xkb_dir = argv[++i];
         }
     }
 
     if (g_host_dir[0] == '\0' || strlen(g_host_dir) >= 180) {
-        fprintf(stderr, "Usage: aegis-xlorie --host-dir <dir(<180B)> [--display :0] [--width 1280] [--height 720] [--refresh-hz 120] [--xkb-dir <dir>]\n");
+        fprintf(stderr, "Usage: aegis-xlorie --host-dir <dir(<180B)> [--display :0] [--width 1280] [--height 720] [--refresh-hz 120] [--dpi 96] [--xkb-dir <dir>]\n");
         return 2;
     }
 
@@ -827,8 +846,12 @@ int main(int argc, char **argv) {
     }
 
     g_vsync_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    g_resize_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    g_ctrl_sock_fd = aegis_ctrl_bind_socket(aux_dir);
     aegis_xlorie_set_vsync_fd(g_vsync_efd);
-    aegis_xlorie_set_initial_mode(g_width, g_height, g_refresh_hz);
+    aegis_xlorie_set_resize_fd(g_resize_efd);
+    aegis_xlorie_set_dpi(atomic_load(&g_dpi));
+    aegis_xlorie_set_initial_mode(atomic_load(&g_width), atomic_load(&g_height), atomic_load(&g_refresh_hz));
 
     char disp_arg[24];
     snprintf(disp_arg, sizeof(disp_arg), ":%s", g_display_num);
@@ -849,10 +872,15 @@ int main(int argc, char **argv) {
 
     atomic_store(&g_stop, 1);
     lorieWakeRenderer();
+    if (atomic_load(&g_ctrl_started)) {
+        pthread_join(g_ctrl_thread, NULL);
+    }
     if (atomic_load(&g_bridge_started)) {
         pthread_join(g_vsync_thread, NULL);
         pthread_join(g_bridge_thread, NULL);
     }
+    if (g_ctrl_sock_fd >= 0) close(g_ctrl_sock_fd);
+    if (g_resize_efd >= 0) close(g_resize_efd);
     if (g_vsync_efd >= 0) close(g_vsync_efd);
     return rc;
 }

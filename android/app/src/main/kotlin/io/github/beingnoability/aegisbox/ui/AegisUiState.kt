@@ -17,6 +17,15 @@ import io.github.beingnoability.aegisbox.core.OciPodRecord
 import io.github.beingnoability.aegisbox.core.OciVolumeConfig
 import io.github.beingnoability.aegisbox.core.RegistryCredSummary
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopAspectMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopDisplayScale
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopGestureConfig
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopInputMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopViewportState
+import io.github.beingnoability.aegisbox.ui.workspace.ExtraKeyDefaults
+import io.github.beingnoability.aegisbox.ui.workspace.ExtraKeyLayoutConfig
+import io.github.beingnoability.aegisbox.ui.workspace.ThreeFingerTapAction
+import io.github.beingnoability.aegisbox.ui.workspace.parseExtraKeyLayoutJson
 import org.json.JSONObject
 
 /** Deterministic 4-stage graphical desktop pre-warm lifecycle. */
@@ -38,6 +47,10 @@ data class DesktopUiState(
     val desktopInstanceId: Int? = null,
     val desktopWidth: Int = 1280,
     val desktopHeight: Int = 720,
+    val desktopDpi: Int = DesktopDisplayScale.DEFAULT.dpi,
+    val desktopCursorSize: Int = DesktopDisplayScale.DEFAULT.cursorSize,
+    val surfaceViewWidth: Int = 0,
+    val surfaceViewHeight: Int = 0,
     val desktopConnected: Boolean = false,
     val desktopFullscreen: Boolean = false,
     val manualLandscapeLocked: Boolean = false,
@@ -45,7 +58,12 @@ data class DesktopUiState(
     val orientationRestoreNeedsPortrait: Boolean = false,
     val orientationRestoreToken: Long = 0L,
     val showFpsOverlay: Boolean = false,
-    val resolutionPreset: String = "auto", // "auto", "720p", "900p", "1080p"
+    val resolutionPreset: String = "auto", // Legacy alias kept in sync with aspectMode
+    val aspectMode: String = DesktopAspectMode.AUTO_FIT.id,
+    val displayScale: String = DesktopDisplayScale.DEFAULT.id,
+    val inputMode: String = DesktopInputMode.TRACKPAD.id,
+    val cutoutSafeArea: Boolean = false,
+    val viewportState: DesktopViewportState = DesktopViewportState(),
     val gpuTrackLabel: UiText = UiText.Res(R.string.desktop_gpu_standby),
     val gpuName: String = "",
     val desktopFps: Int = 0,
@@ -68,7 +86,7 @@ data class DesktopUiState(
     val installedDesktopProfilesByInstance: Map<Int, Set<String>> = emptyMap(),
     val guestFreeMbByInstance: Map<Int, Long> = emptyMap(),
     val guestPackageManagerByInstance: Map<Int, String> = emptyMap(),
-    val touchpadMode: Boolean = false,
+    val touchpadMode: Boolean = true,
     val pointerX: Int = 640,
     val pointerY: Int = 360,
     val x11Booting: Boolean = false,
@@ -136,6 +154,18 @@ data class AegisUiState(
     val screenOffFreezeDelaySec: Int = 60,
     val bootAutoStartEnabled: Boolean = false,
     val bootCircuitTripped: Boolean = false,
+    // Workstation input, resolution & customizable extra-keys preferences
+    val desktopAspectMode: String = DesktopAspectMode.AUTO_FIT.id,
+    val desktopDisplayScale: String = DesktopDisplayScale.DEFAULT.id,
+    val desktopInputMode: String = DesktopInputMode.TRACKPAD.id,
+    val desktopTouchSensitivity: Float = 1.0f,
+    val desktopNaturalScroll: Boolean = true,
+    val desktopZeroLatencyTap: Boolean = false,
+    val desktopThreeFingerTap: String = ThreeFingerTapAction.MIDDLE_CLICK.id,
+    val desktopCutoutSafeArea: Boolean = false,
+    val terminalExtraKeysJson: String = "",
+    val desktopExtraKeysJson: String = "",
+    val shareExtraKeysLayout: Boolean = false,
     val probeJson: JSONObject? = null,
     val hostStorage: HostStorageSnapshot = HostStorageSnapshot(),
     val instanceDiskUsage: Map<Int, DiskUsageInfo> = emptyMap(),
@@ -193,4 +223,25 @@ data class AegisUiState(
 
     fun consumeStatusBanner(eventId: Long): AegisUiState =
         if (statusEventId == eventId) copy(statusBanner = null) else this
+
+    fun resolvedTerminalExtraKeys(): ExtraKeyLayoutConfig =
+        terminalExtraKeysJson.takeIf { it.isNotBlank() }
+            ?.let { parseExtraKeyLayoutJson(it).getOrNull() }
+            ?: ExtraKeyDefaults.PRESET_COMPACT_1ROW
+
+    fun resolvedDesktopExtraKeys(): ExtraKeyLayoutConfig {
+        val raw = if (shareExtraKeysLayout) terminalExtraKeysJson else desktopExtraKeysJson
+        val fallback = if (shareExtraKeysLayout) ExtraKeyDefaults.PRESET_COMPACT_1ROW else ExtraKeyDefaults.PRESET_DESKTOP_2ROW
+        return raw.takeIf { it.isNotBlank() }
+            ?.let { parseExtraKeyLayoutJson(it).getOrNull() }
+            ?: fallback
+    }
+
+    fun toDesktopGestureConfig(): DesktopGestureConfig = DesktopGestureConfig(
+        mode = DesktopInputMode.fromId(desktopInputMode),
+        sensitivity = desktopTouchSensitivity.coerceIn(0.4f, 2.5f),
+        naturalScroll = desktopNaturalScroll,
+        trackpadZeroLatencyTap = desktopZeroLatencyTap,
+        threeFingerTapAction = ThreeFingerTapAction.fromId(desktopThreeFingerTap),
+    )
 }

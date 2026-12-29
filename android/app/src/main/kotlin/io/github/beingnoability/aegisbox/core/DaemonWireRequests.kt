@@ -206,6 +206,7 @@ internal data class LaunchPresenterRpc(
     val token: String,
     @SerialName("test_pattern") val testPattern: Boolean = false,
     @SerialName("refresh_hz") val refreshHz: Int? = null,
+    val dpi: Int = 96,
 )
 
 @Serializable

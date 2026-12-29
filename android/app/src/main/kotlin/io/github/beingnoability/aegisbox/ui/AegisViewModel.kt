@@ -29,6 +29,9 @@ import io.github.beingnoability.aegisbox.core.OciPortConfig
 import io.github.beingnoability.aegisbox.core.OciVolumeConfig
 import io.github.beingnoability.aegisbox.core.OciVolumeMountConfig
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopInputMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopViewportState
+import io.github.beingnoability.aegisbox.ui.workspace.ExtraKeyLayoutConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -89,6 +92,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         pageSizeProvider = ::hostPageSizeBytes,
         stringResolver = { resId -> getApplication<Application>().getString(resId) },
         formatStringResolver = { resId, args -> getApplication<Application>().getString(resId, *args) },
+    )
+
+    private val workstationPrefs: WorkstationPrefsController = WorkstationPrefsController(
+        vault = container.vaultStore,
+        stateFlow = _state,
+        desktopController = desktopController,
     )
 
     private val telemetryController: AegisTelemetryController = AegisTelemetryController(
@@ -315,7 +324,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         desktopController.openDesktopTab(targetId)
     }
 
-    fun refreshConfigs() = telemetryController.refreshConfigs()
+    fun refreshConfigs() {
+        telemetryController.refreshConfigs()
+        workstationPrefs.syncFromVault()
+    }
     fun refreshDaemonState() = telemetryController.refreshDaemonState(userInitiated = false)
     fun refreshHostOverview() = telemetryController.refreshDaemonState(userInitiated = true)
     fun refreshLiveTelemetry() = telemetryController.refreshLiveTelemetry()
@@ -404,40 +416,47 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         ociController.cancelComposeDeploy()
     }
 
-    // Desktop & Audio delegates
+    // Desktop, Workstation Prefs & Audio delegates
+    fun setDesktopAspectMode(modeId: String) = workstationPrefs.setDesktopAspectMode(modeId)
+    fun setDesktopDisplayScale(scaleId: String) = workstationPrefs.setDesktopDisplayScale(scaleId)
+    fun setDesktopInputMode(modeId: String) = workstationPrefs.setDesktopInputMode(modeId)
+    fun toggleDesktopInputMode(): DesktopInputMode = workstationPrefs.toggleDesktopInputMode()
+    fun setDesktopTouchSensitivity(sensitivity: Float) = workstationPrefs.setDesktopTouchSensitivity(sensitivity)
+    fun setDesktopNaturalScroll(enabled: Boolean) = workstationPrefs.setDesktopNaturalScroll(enabled)
+    fun setDesktopZeroLatencyTap(enabled: Boolean) = workstationPrefs.setDesktopZeroLatencyTap(enabled)
+    fun setDesktopThreeFingerTap(actionId: String) = workstationPrefs.setDesktopThreeFingerTap(actionId)
+    fun setDesktopCutoutSafeArea(enabled: Boolean) = workstationPrefs.setDesktopCutoutSafeArea(enabled)
+    fun saveExtraKeysLayout(target: String, layout: ExtraKeyLayoutConfig) = workstationPrefs.saveExtraKeysLayout(target, layout)
+    fun saveExtraKeysRawJson(target: String, rawJson: String): Result<ExtraKeyLayoutConfig> = workstationPrefs.saveExtraKeysRawJson(target, rawJson)
+    fun setShareExtraKeysLayout(shared: Boolean) = workstationPrefs.setShareExtraKeysLayout(shared)
+    fun resetExtraKeysLayout(target: String) = workstationPrefs.resetExtraKeysLayout(target)
     fun openDesktopTab(instId: Int) = desktopController.openDesktopTab(instId)
     fun setDesktopFullscreen(enabled: Boolean) = desktopController.setDesktopFullscreen(enabled)
     fun setManualLandscapeLocked(locked: Boolean) = desktopController.setManualLandscapeLocked(locked)
     fun consumeOrientationRestore(token: Long) = desktopController.consumeOrientationRestore(token)
     fun requestOrientationRestore() = desktopController.requestOrientationRestore()
     fun toggleFpsOverlay() = desktopController.toggleFpsOverlay()
-    fun setDesktopResolutionPreset(presetId: String) = desktopController.setDesktopResolutionPreset(presetId)
-    fun attachDesktopSurfaceAdaptive(
-        instId: Int,
-        surface: Surface,
-        viewWidth: Int,
-        viewHeight: Int,
-        displayId: Int = Display.DEFAULT_DISPLAY,
-    ) = desktopController.attachDesktopSurfaceAdaptive(instId, surface, viewWidth, viewHeight, displayId)
+    fun setDesktopResolutionPreset(presetId: String) = workstationPrefs.setDesktopAspectMode(presetId)
+    fun updateDesktopViewport(viewport: DesktopViewportState) = desktopController.updateDesktopViewport(viewport)
+    fun attachDesktopSurfaceAdaptive(instId: Int, surface: Surface, viewWidth: Int, viewHeight: Int, displayId: Int = Display.DEFAULT_DISPLAY) =
+        desktopController.attachDesktopSurfaceAdaptive(instId, surface, viewWidth, viewHeight, displayId)
     fun attachDesktopSurface(
-        instId: Int,
-        surface: Surface,
-        width: Int,
-        height: Int,
-        viewWidth: Int = width,
-        viewHeight: Int = height,
-        testPattern: Boolean = false,
-        allowCpuFallback: Boolean = false,
-        displayId: Int = Display.DEFAULT_DISPLAY,
+        instId: Int, surface: Surface, width: Int, height: Int, viewWidth: Int = width, viewHeight: Int = height,
+        testPattern: Boolean = false, allowCpuFallback: Boolean = false, displayId: Int = Display.DEFAULT_DISPLAY,
     ) = desktopController.attachDesktopSurface(instId, surface, width, height, viewWidth, viewHeight, testPattern, allowCpuFallback, displayId)
-    fun updateDesktopSurfaceSize(viewWidth: Int, viewHeight: Int) = desktopController.updateDesktopSurfaceSize(viewWidth, viewHeight)
+    fun updateDesktopSurfaceSize(viewWidth: Int, viewHeight: Int, imeVisible: Boolean = false) =
+        desktopController.updateDesktopSurfaceSize(viewWidth, viewHeight, imeVisible)
     fun reconnectDesktopPresenter() = desktopController.reconnectDesktopPresenter()
     fun detachDesktopSurface(expectedSurface: Surface? = null) = desktopController.detachDesktopSurface(expectedSurface)
-    fun toggleTouchpadMode() = desktopController.toggleTouchpadMode()
+    fun toggleTouchpadMode() { workstationPrefs.toggleDesktopInputMode() }
     fun sendPointerAbsolute(x: Int, y: Int) = desktopController.sendPointerAbsolute(x, y)
     fun sendPointerRelative(dx: Float, dy: Float) = desktopController.sendPointerRelative(dx, dy)
+    fun sendPointerMoveExact(dx: Float, dy: Float) = desktopController.sendPointerMoveExact(dx, dy)
     fun sendPointerButton(button: Int, pressed: Boolean) = desktopController.sendPointerButton(button, pressed)
     fun sendPointerClick(button: Int) = desktopController.sendPointerClick(button)
+    fun sendAtomicChord(modifierKeySyms: List<Int>, mainKeySym: Int) = desktopController.sendAtomicChord(modifierKeySyms, mainKeySym)
+    fun sendAtomicPointerClick(modifierKeySyms: List<Int>, button: Int) = desktopController.sendAtomicPointerClick(modifierKeySyms, button)
+    fun sendAtomicScroll(modifierKeySyms: List<Int>, button: Int) = desktopController.sendAtomicScroll(modifierKeySyms, button)
     fun sendX11KeySym(keysym: Int, pressed: Boolean) = desktopController.sendX11KeySym(keysym, pressed)
     fun tapX11KeySym(keysym: Int) = desktopController.tapX11KeySym(keysym)
     fun tapX11Chord(modifierKeySym: Int, keySym: Int) = desktopController.tapX11Chord(modifierKeySym, keySym)
@@ -446,20 +465,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun pasteClipboardToDesktop(text: String) = desktopController.pasteClipboardToDesktop(text)
     fun launchRealX11Desktop(instId: Int) = desktopController.launchRealX11Desktop(instId)
     fun probeDesktopEnvironments(instId: Int) = desktopController.probeDesktopEnvironments(instId)
-    fun setDefaultDesktopProfileOnly(cfg: InstanceConfig, profileId: String) =
-        desktopController.setDefaultDesktopProfileOnly(cfg, profileId)
-    fun installOrSwitchDesktopProfile(
-        cfg: InstanceConfig,
-        profileId: String,
-        openDesktopAfter: Boolean,
-        onDesktopOpened: () -> Unit = {},
-    ) = desktopController.installOrSwitchDesktopProfile(
-        cfg = cfg,
-        profileId = profileId,
-        openDesktopAfter = openDesktopAfter,
-        startInstanceSync = { instancesController.startInstanceSync(it) },
-        onDesktopOpened = onDesktopOpened,
-    )
+    fun setDefaultDesktopProfileOnly(cfg: InstanceConfig, profileId: String) = desktopController.setDefaultDesktopProfileOnly(cfg, profileId)
+    fun installOrSwitchDesktopProfile(cfg: InstanceConfig, profileId: String, openDesktopAfter: Boolean, onDesktopOpened: () -> Unit = {}) =
+        desktopController.installOrSwitchDesktopProfile(cfg, profileId, openDesktopAfter, { instancesController.startInstanceSync(it) }, onDesktopOpened)
     fun cancelDesktopInstall(instId: Int) = desktopController.cancelDesktopInstall(instId)
     fun fallbackDesktopToOpenbox(instId: Int) = desktopController.fallbackDesktopToOpenbox(instId)
     fun launch3dGpuDemo(instId: Int) = desktopController.launch3dGpuDemo(instId)
@@ -476,6 +484,11 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         terminalController.sendRawTerminalBytes(bytes, instanceId ?: terminalController.activePtyInstanceId)
     fun resizeTerminal(id: Int, cols: Int, rows: Int) = terminalController.resizeTerminal(id, cols, rows)
     fun resizeTerminal(cols: Int, rows: Int) = terminalController.resizeTerminal(cols, rows)
+    fun resetTerminalTty(id: Int? = null) {
+        if (terminalController.resetTerminalTty(id ?: terminalController.activePtyInstanceId)) {
+            _state.update { it.withBanner(UiText.Res(R.string.terminal_tty_reset_done)) }
+        }
+    }
     fun clearTerminal() = terminalController.clearTerminal()
     fun closePty(id: Int) = terminalController.closePty(id)
     fun closePty() = terminalController.closePty()

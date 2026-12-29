@@ -38,6 +38,19 @@ object NativeDisplayBridge {
     external fun nativeUpdateSurfaceSize(handle: Long, viewWidth: Int, viewHeight: Int)
 
     @JvmStatic
+    external fun nativeUpdateViewport(
+        handle: Long,
+        cropL: Int,
+        cropT: Int,
+        cropR: Int,
+        cropB: Int,
+        scaleX: Float,
+        scaleY: Float,
+        posX: Int,
+        posY: Int,
+    )
+
+    @JvmStatic
     external fun nativeSendPointerMove(handle: Long, x: Int, y: Int)
 
     @JvmStatic
@@ -69,6 +82,7 @@ object NativeDisplayBridge {
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0xFF0D
             KeyEvent.KEYCODE_DEL -> 0xFF08
             KeyEvent.KEYCODE_FORWARD_DEL -> 0xFFFF
+            KeyEvent.KEYCODE_INSERT -> 0xFF63
             KeyEvent.KEYCODE_TAB -> 0xFF09
             KeyEvent.KEYCODE_ESCAPE -> 0xFF1B
             KeyEvent.KEYCODE_DPAD_LEFT -> 0xFF51
@@ -86,6 +100,7 @@ object NativeDisplayBridge {
             KeyEvent.KEYCODE_SHIFT_LEFT -> 0xFFE1
             KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xFFE2
             KeyEvent.KEYCODE_META_LEFT -> 0xFFEB
+            KeyEvent.KEYCODE_META_RIGHT -> 0xFFEC
             KeyEvent.KEYCODE_F1 -> 0xFFBE
             KeyEvent.KEYCODE_F2 -> 0xFFBF
             KeyEvent.KEYCODE_F3 -> 0xFFC0

@@ -461,7 +461,7 @@ class DesktopProfilesTest {
         override fun copyExchangeFile(id: Int, hostSrcPath: String, guestFilename: String): String = ""
         override fun listExchangeFiles(id: Int): List<ExchangeFileEntry> = emptyList()
         override fun exportExchangeFileToStream(id: Int, guestFilename: String, out: OutputStream, onProgress: (Long) -> Unit): ExchangeExportResult = ExchangeExportResult(guestFilename, 0L)
-        override fun launchPresenter(id: Int, displaySockPath: String, width: Int, height: Int, token: String, testPattern: Boolean, refreshHz: Int): String = ""
+        override fun launchPresenter(id: Int, displaySockPath: String, width: Int, height: Int, token: String, testPattern: Boolean, refreshHz: Int, dpi: Int): String = ""
         override fun stopPresenter(id: Int) {}
         override fun stopInstance(id: Int) {}
         override fun freezeInstance(id: Int) {}

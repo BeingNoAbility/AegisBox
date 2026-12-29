@@ -13,6 +13,44 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+static inline void convert_bgra_to_rgba_row(uint8_t *dst, const uint8_t *src, uint32_t width) {
+    uint32_t x = 0;
+#if defined(__aarch64__)
+    const uint8x16_t opaque_a = vdupq_n_u8(0xFFu);
+    for (; x + 16u <= width; x += 16u) {
+        uint8x16x4_t px = vld4q_u8(src + static_cast<size_t>(x) * 4u);
+        uint8x16x4_t out;
+        out.val[0] = px.val[2];
+        out.val[1] = px.val[1];
+        out.val[2] = px.val[0];
+        out.val[3] = opaque_a;
+        vst4q_u8(dst + static_cast<size_t>(x) * 4u, out);
+    }
+#else
+    const uint32_t *s32 = reinterpret_cast<const uint32_t *>(src);
+    uint32_t *d32 = reinterpret_cast<uint32_t *>(dst);
+    for (; x + 4u <= width; x += 4u) {
+        uint32_t p0 = s32[x + 0];
+        uint32_t p1 = s32[x + 1];
+        uint32_t p2 = s32[x + 2];
+        uint32_t p3 = s32[x + 3];
+        d32[x + 0] = 0xFF000000u | ((p0 & 0x000000FFu) << 16) | (p0 & 0x0000FF00u) | ((p0 & 0x00FF0000u) >> 16);
+        d32[x + 1] = 0xFF000000u | ((p1 & 0x000000FFu) << 16) | (p1 & 0x0000FF00u) | ((p1 & 0x00FF0000u) >> 16);
+        d32[x + 2] = 0xFF000000u | ((p2 & 0x000000FFu) << 16) | (p2 & 0x0000FF00u) | ((p2 & 0x00FF0000u) >> 16);
+        d32[x + 3] = 0xFF000000u | ((p3 & 0x000000FFu) << 16) | (p3 & 0x0000FF00u) | ((p3 & 0x00FF0000u) >> 16);
+    }
+#endif
+    const uint32_t *tail_s = reinterpret_cast<const uint32_t *>(src);
+    uint32_t *tail_d = reinterpret_cast<uint32_t *>(dst);
+    for (; x < width; x++) {
+        uint32_t px = tail_s[x];
+        tail_d[x] = 0xFF000000u | ((px & 0x000000FFu) << 16) | (px & 0x0000FF00u) | ((px & 0x00FF0000u) >> 16);
+    }
+}
 
 AegisVulkanPresenter::~AegisVulkanPresenter() {
     cleanup();
@@ -280,12 +318,7 @@ bool AegisVulkanPresenter::present_memfd_fd(uint32_t idx, int mem_fd, uint32_t k
         if (src_w == width_ && src_format == 0u) {
             memcpy(drow, srow, static_cast<size_t>(width_) * 4u);
         } else if (src_w == width_ && src_format == 1u) {
-            const uint32_t *srow32 = reinterpret_cast<const uint32_t *>(srow);
-            uint32_t *drow32 = reinterpret_cast<uint32_t *>(drow);
-            for (uint32_t x = 0; x < width_; x++) {
-                uint32_t px = srow32[x];
-                drow32[x] = 0xFF000000u | ((px & 0x000000FFu) << 16) | (px & 0x0000FF00u) | ((px & 0x00FF0000u) >> 16);
-            }
+            convert_bgra_to_rgba_row(drow, srow, width_);
         } else {
             for (uint32_t x = 0; x < width_; x++) {
                 uint32_t sx = (src_w == width_) ? x : static_cast<uint32_t>((static_cast<uint64_t>(x) * src_w) / width_);

@@ -31,7 +31,7 @@ internal class DesktopAudioExternalBridge(
     private val liveStatusesProvider: () -> Map<Int, LiveInstanceStatus>,
     private val updateDesktop: ((DesktopUiState) -> DesktopUiState) -> Unit,
     private val onAttachExternalSurface: (instId: Int, surface: Surface, w: Int, h: Int, displayId: Int) -> Unit,
-    private val onUpdateSurfaceSize: (w: Int, h: Int) -> Unit,
+    private val onUpdateSurfaceSize: (w: Int, h: Int, imeVisible: Boolean) -> Unit,
     private val onDetachSurface: (expectedSurface: Surface?) -> Unit,
 ) {
     private val externalDisplayMgr = ExternalDisplayManager(app)
@@ -84,7 +84,7 @@ internal class DesktopAudioExternalBridge(
                     activeExternalSurface = surface
                     onAttachExternalSurface(instId, surface, w, h, displayId)
                 },
-                onSurfaceSizeChanged = { w, h -> onUpdateSurfaceSize(w, h) },
+                onSurfaceSizeChanged = { w, h -> onUpdateSurfaceSize(w, h, false) },
                 onSurfaceDestroyed = {
                     val s = activeExternalSurface
                     activeExternalSurface = null

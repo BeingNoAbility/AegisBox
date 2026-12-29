@@ -289,6 +289,7 @@ fn control_rpc_backup_presenter_checkpoint_and_oci_variants_roundtrip() {
             token: "e".repeat(64),
             test_pattern: true,
             refresh_hz: Some(120),
+            dpi: 144,
         },
         ControlRequest::StopPresenter { id: 1 },
         ControlRequest::UpdateProxyUrl {
@@ -831,6 +832,42 @@ fn pty_framing_constants_match_wire_protocol() {
     assert_eq!(PTY_MSG_DATA, 0x01);
     assert_eq!(PTY_MSG_RESIZE, 0x02);
     assert_eq!(PTY_MSG_EXIT, 0x03);
+    assert_eq!(PTY_MSG_RESET_TTY, 0x04);
+}
+
+#[test]
+fn launch_presenter_dpi_defaults_to_96_and_roundtrips() {
+    let legacy_json = r#"{"op":"launch_presenter","id":1,"display_sock_path":"/d.sock","presenter_bin":"/p.so","width":1920,"height":1080,"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+    let decoded: ControlRequest = serde_json::from_str(legacy_json).unwrap();
+    match decoded {
+        ControlRequest::LaunchPresenter { dpi, refresh_hz, test_pattern, .. } => {
+            assert_eq!(dpi, 96);
+            assert_eq!(refresh_hz, None);
+            assert!(!test_pattern);
+        }
+        _ => panic!("expected LaunchPresenter"),
+    }
+
+    let custom = ControlRequest::LaunchPresenter {
+        id: 2,
+        display_sock_path: "/d2.sock".into(),
+        presenter_bin: "/p.so".into(),
+        width: 2480,
+        height: 1116,
+        token: "b".repeat(64),
+        test_pattern: false,
+        refresh_hz: Some(120),
+        dpi: 192,
+    };
+    let encoded = serde_json::to_string(&custom).unwrap();
+    assert!(encoded.contains("\"dpi\":192"));
+    let roundtrip: ControlRequest = serde_json::from_str(&encoded).unwrap();
+    match roundtrip {
+        ControlRequest::LaunchPresenter { width, height, dpi, refresh_hz, .. } => {
+            assert_eq!((width, height, dpi, refresh_hz), (2480, 1116, 192, Some(120)));
+        }
+        _ => panic!("expected LaunchPresenter"),
+    }
 }
 
 #[test]

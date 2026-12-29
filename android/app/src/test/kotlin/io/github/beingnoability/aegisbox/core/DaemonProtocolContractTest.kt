@@ -595,4 +595,41 @@ class DaemonProtocolContractTest {
         assertEquals("Asia/Shanghai", startReq["timezone"]?.jsonPrimitive?.content)
         assertEquals("<+08>-8", startReq["tz_posix"]?.jsonPrimitive?.content)
     }
+
+    @Test
+    fun serializesLaunchPresenterDpiAndOpenPtyAutoShellMatchingAegisProto() {
+        val lpDefault = parse(
+            DaemonWireBuilder.launchPresenter(
+                id = 1,
+                displaySockPath = "/cache/run/ct_1/display.sock",
+                presenterBin = "/lib/arm64/libaegis_presenter.so",
+                width = 1984,
+                height = 892,
+                token = "disp_tok",
+            ),
+        )
+        assertEquals(96, lpDefault["dpi"]?.jsonPrimitive?.int)
+
+        val lpNative = parse(
+            DaemonWireBuilder.launchPresenter(
+                id = 1,
+                displaySockPath = "/cache/run/ct_1/display.sock",
+                presenterBin = "/lib/arm64/libaegis_presenter.so",
+                width = 2480,
+                height = 1116,
+                token = "disp_tok",
+                testPattern = false,
+                refreshHz = 120,
+                dpi = 168,
+            ),
+        )
+        assertEquals(2480, lpNative["width"]?.jsonPrimitive?.int)
+        assertEquals(1116, lpNative["height"]?.jsonPrimitive?.int)
+        assertEquals(120, lpNative["refresh_hz"]?.jsonPrimitive?.int)
+        assertEquals(168, lpNative["dpi"]?.jsonPrimitive?.int)
+
+        val ptyAuto = parse(DaemonWireBuilder.openPty(1, "/cache/pty_1.sock", 100, 30))
+        assertEquals("open_pty", ptyAuto["op"]?.jsonPrimitive?.content)
+        assertFalse("Default openPty must omit shell so pty.rs auto-detects /etc/passwd", ptyAuto.containsKey("shell"))
+    }
 }

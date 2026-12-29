@@ -2,6 +2,7 @@ package io.github.beingnoability.aegisbox.ui
 
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.NativeDisplayBridge
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -12,8 +13,9 @@ import kotlinx.coroutines.launch
 
 /**
  * Serialized single-threaded FIFO input & clipboard bridge for [DesktopSessionController].
- * Guarantees pointer clicks, key taps, modifier chords, IME text, and clipboard+Shift+Insert
- * paste operations execute strictly in FIFO enqueue order without interleaving or blocking Main.
+ * Guarantees pointer clicks, key taps, atomic modifier chords/clicks/scrolls, IME text, and
+ * clipboard+Shift+Insert paste operations execute strictly in FIFO enqueue order without
+ * interleaving, stuck X11 modifiers, or blocking the Main thread.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class DesktopInputController(
@@ -23,45 +25,86 @@ internal class DesktopInputController(
     private val updateDesktop: ((DesktopUiState) -> DesktopUiState) -> Unit,
     private val onStatusBanner: (UiText) -> Unit,
     private val desktopInputDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
+    private val sendPointerMoveFn: (Long, Int, Int) -> Unit = { h, x, y -> NativeDisplayBridge.nativeSendPointerMove(h, x, y) },
+    private val sendPointerButtonFn: (Long, Int, Boolean) -> Unit = { h, b, p -> NativeDisplayBridge.nativeSendPointerButton(h, b, p) },
+    private val sendKeyEventFn: (Long, Int, Boolean, Boolean) -> Unit = { h, c, p, k -> NativeDisplayBridge.nativeSendKeyEvent(h, c, p, k) },
+    private val setClipboardFn: (Long, String) -> Boolean = { h, t -> NativeDisplayBridge.setClipboardText(h, t) },
 ) {
     companion object {
         private const val XK_SHIFT_L = 0xFFE1
         private const val XK_INSERT = 0xFF63
+        private const val MOD_SETTLE_DELAY_MS = 12L
+        private const val KEY_HOLD_DELAY_MS = 20L
+        private const val CLICK_HOLD_DELAY_MS = 25L
+        private const val SCROLL_HOLD_DELAY_MS = 15L
     }
 
     private val inputQueue = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    private val fracLock = Any()
+    private var fracX: Float = 0f
+    private var fracY: Float = 0f
 
     init {
         scope.launch(desktopInputDispatcher) {
             for (op in inputQueue) {
-                runCatching { op() }
+                try {
+                    op()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                }
             }
         }
     }
 
     fun sendPointerAbsolute(x: Int, y: Int) {
+        synchronized(fracLock) {
+            fracX = 0f
+            fracY = 0f
+        }
+        dispatchPointerAbsolute(x, y)
+    }
+
+    private fun dispatchPointerAbsolute(x: Int, y: Int) {
         val st = desktopStateProvider()
         val cx = x.coerceIn(0, (st.desktopWidth - 1).coerceAtLeast(0))
         val cy = y.coerceIn(0, (st.desktopHeight - 1).coerceAtLeast(0))
         updateDesktop { it.copy(pointerX = cx, pointerY = cy) }
         val h = displayHandleProvider()
         if (h != 0L) {
-            inputQueue.trySend { NativeDisplayBridge.nativeSendPointerMove(h, cx, cy) }
+            inputQueue.trySend { sendPointerMoveFn(h, cx, cy) }
         }
     }
 
+    /** Legacy trackpad relative movement with fixed 1.4x gain (used by external monitor pad). */
     fun sendPointerRelative(dx: Float, dy: Float) {
+        sendPointerMoveExact(dx * 1.4f, dy * 1.4f)
+    }
+
+    /**
+     * Exact pre-accelerated relative pointer movement from [DesktopGestureEngine] with sub-pixel
+     * remainder accumulation so slow `0.6x` pixel-accurate aiming never stalls on integer truncation.
+     */
+    fun sendPointerMoveExact(dx: Float, dy: Float) {
+        if (!dx.isFinite() || !dy.isFinite()) return
+        val (stepX, stepY) = synchronized(fracLock) {
+            fracX += dx
+            fracY += dy
+            val ix = fracX.toInt()
+            val iy = fracY.toInt()
+            fracX -= ix
+            fracY -= iy
+            ix to iy
+        }
+        if (stepX == 0 && stepY == 0) return
         val st = desktopStateProvider()
-        sendPointerAbsolute(
-            (st.pointerX + (dx * 1.4f).toInt()).coerceIn(0, (st.desktopWidth - 1).coerceAtLeast(0)),
-            (st.pointerY + (dy * 1.4f).toInt()).coerceIn(0, (st.desktopHeight - 1).coerceAtLeast(0)),
-        )
+        dispatchPointerAbsolute(st.pointerX + stepX, st.pointerY + stepY)
     }
 
     fun sendPointerButton(button: Int, pressed: Boolean) {
         val h = displayHandleProvider()
         if (h != 0L) {
-            inputQueue.trySend { NativeDisplayBridge.nativeSendPointerButton(h, button, pressed) }
+            inputQueue.trySend { sendPointerButtonFn(h, button, pressed) }
         }
     }
 
@@ -69,42 +112,89 @@ internal class DesktopInputController(
         inputQueue.trySend {
             val h = displayHandleProvider()
             if (h == 0L) return@trySend
-            NativeDisplayBridge.nativeSendPointerButton(h, button, true)
-            delay(25L)
-            NativeDisplayBridge.nativeSendPointerButton(h, button, false)
+            sendPointerButtonFn(h, button, true)
+            delay(CLICK_HOLD_DELAY_MS)
+            sendPointerButtonFn(h, button, false)
+        }
+    }
+
+    /**
+     * Atomically executes `Mods DOWN (12ms each) -> Main DOWN (20ms) -> Main UP -> Mods UP (reverse)`
+     * inside the single-threaded FIFO queue so X11 modifiers can NEVER get stuck.
+     */
+    fun sendAtomicChord(modifierKeySyms: List<Int>, mainKeySym: Int) {
+        val mods = modifierKeySyms.distinct()
+        inputQueue.trySend {
+            val h = displayHandleProvider()
+            if (h == 0L) return@trySend
+            for (mod in mods) {
+                sendKeyEventFn(h, mod, true, true)
+                delay(MOD_SETTLE_DELAY_MS)
+            }
+            sendKeyEventFn(h, mainKeySym, true, true)
+            delay(KEY_HOLD_DELAY_MS)
+            sendKeyEventFn(h, mainKeySym, false, true)
+            for (mod in mods.asReversed()) {
+                delay(MOD_SETTLE_DELAY_MS)
+                sendKeyEventFn(h, mod, false, true)
+            }
+        }
+    }
+
+    /** Atomically executes `Mods DOWN -> Pointer Click -> Mods UP` (e.g. `Ctrl+Click` / `Shift+Click`). */
+    fun sendAtomicPointerClick(modifierKeySyms: List<Int>, button: Int) {
+        val mods = modifierKeySyms.distinct()
+        if (mods.isEmpty()) {
+            sendPointerClick(button)
+            return
+        }
+        inputQueue.trySend {
+            val h = displayHandleProvider()
+            if (h == 0L) return@trySend
+            for (mod in mods) {
+                sendKeyEventFn(h, mod, true, true)
+                delay(MOD_SETTLE_DELAY_MS)
+            }
+            sendPointerButtonFn(h, button, true)
+            delay(CLICK_HOLD_DELAY_MS)
+            sendPointerButtonFn(h, button, false)
+            for (mod in mods.asReversed()) {
+                delay(MOD_SETTLE_DELAY_MS)
+                sendKeyEventFn(h, mod, false, true)
+            }
+        }
+    }
+
+    /** Atomically executes `Mods DOWN -> Scroll Wheel -> Mods UP` (e.g. `Ctrl+Scroll` browser zoom). */
+    fun sendAtomicScroll(modifierKeySyms: List<Int>, button: Int) {
+        val mods = modifierKeySyms.distinct()
+        inputQueue.trySend {
+            val h = displayHandleProvider()
+            if (h == 0L) return@trySend
+            for (mod in mods) {
+                sendKeyEventFn(h, mod, true, true)
+                delay(MOD_SETTLE_DELAY_MS)
+            }
+            sendPointerButtonFn(h, button, true)
+            delay(SCROLL_HOLD_DELAY_MS)
+            sendPointerButtonFn(h, button, false)
+            for (mod in mods.asReversed()) {
+                delay(MOD_SETTLE_DELAY_MS)
+                sendKeyEventFn(h, mod, false, true)
+            }
         }
     }
 
     fun sendX11KeySym(keysym: Int, pressed: Boolean) {
         val h = displayHandleProvider()
         if (h != 0L) {
-            inputQueue.trySend { NativeDisplayBridge.nativeSendKeyEvent(h, keysym, pressed, true) }
+            inputQueue.trySend { sendKeyEventFn(h, keysym, pressed, true) }
         }
     }
 
-    fun tapX11KeySym(keysym: Int) {
-        inputQueue.trySend {
-            val h = displayHandleProvider()
-            if (h == 0L) return@trySend
-            NativeDisplayBridge.nativeSendKeyEvent(h, keysym, true, true)
-            delay(20L)
-            NativeDisplayBridge.nativeSendKeyEvent(h, keysym, false, true)
-        }
-    }
+    fun tapX11KeySym(keysym: Int) = sendAtomicChord(emptyList(), keysym)
 
-    fun tapX11Chord(modifierKeySym: Int, keySym: Int) {
-        inputQueue.trySend {
-            val h = displayHandleProvider()
-            if (h == 0L) return@trySend
-            NativeDisplayBridge.nativeSendKeyEvent(h, modifierKeySym, true, true)
-            delay(20L)
-            NativeDisplayBridge.nativeSendKeyEvent(h, keySym, true, true)
-            delay(25L)
-            NativeDisplayBridge.nativeSendKeyEvent(h, keySym, false, true)
-            delay(20L)
-            NativeDisplayBridge.nativeSendKeyEvent(h, modifierKeySym, false, true)
-        }
-    }
+    fun tapX11Chord(modifierKeySym: Int, keySym: Int) = sendAtomicChord(listOf(modifierKeySym), keySym)
 
     fun sendDesktopText(text: String) {
         if (text.isEmpty()) return
@@ -114,9 +204,9 @@ internal class DesktopInputController(
             if (h == 0L) return@trySend
             for (cp in codePoints) {
                 val sym = NativeDisplayBridge.codePointToX11KeySym(cp) ?: continue
-                NativeDisplayBridge.nativeSendKeyEvent(h, sym, true, true)
+                sendKeyEventFn(h, sym, true, true)
                 delay(10L)
-                NativeDisplayBridge.nativeSendKeyEvent(h, sym, false, true)
+                sendKeyEventFn(h, sym, false, true)
                 delay(10L)
             }
         }
@@ -133,7 +223,8 @@ internal class DesktopInputController(
         inputQueue.trySend {
             val activeHandle = displayHandleProvider()
             if (activeHandle != 0L) {
-                NativeDisplayBridge.setClipboardText(activeHandle, text)
+                val ignored = setClipboardFn(activeHandle, text)
+                if (ignored) Unit
             }
         }
         return true
@@ -158,19 +249,19 @@ internal class DesktopInputController(
                 onStatusBanner(UiText.Res(R.string.desktop_clipboard_failed))
                 return@trySend
             }
-            val synced = NativeDisplayBridge.setClipboardText(h, text)
+            val synced = setClipboardFn(h, text)
             if (!synced) {
                 onStatusBanner(UiText.Res(R.string.desktop_clipboard_failed))
                 return@trySend
             }
             delay(80L)
-            NativeDisplayBridge.nativeSendKeyEvent(h, XK_SHIFT_L, true, true)
-            delay(20L)
-            NativeDisplayBridge.nativeSendKeyEvent(h, XK_INSERT, true, true)
-            delay(25L)
-            NativeDisplayBridge.nativeSendKeyEvent(h, XK_INSERT, false, true)
-            delay(20L)
-            NativeDisplayBridge.nativeSendKeyEvent(h, XK_SHIFT_L, false, true)
+            sendKeyEventFn(h, XK_SHIFT_L, true, true)
+            delay(MOD_SETTLE_DELAY_MS)
+            sendKeyEventFn(h, XK_INSERT, true, true)
+            delay(KEY_HOLD_DELAY_MS)
+            sendKeyEventFn(h, XK_INSERT, false, true)
+            delay(MOD_SETTLE_DELAY_MS)
+            sendKeyEventFn(h, XK_SHIFT_L, false, true)
             onStatusBanner(UiText.Res(R.string.desktop_clipboard_pasted))
         }
     }

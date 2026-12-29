@@ -179,8 +179,14 @@ internal class DesktopBootController(
                     )
                 }
                 val stNow = desktopStateProvider()
-                val dpi = DesktopProfiles.recommendedDpiForResolution(stNow.desktopWidth, stNow.desktopHeight)
-                val res = daemon.execCommand(instId, false, listOf("/bin/sh", "-c", DesktopProfiles.startDesktopSessionScript(profileId, dpi)))
+                val dpi = stNow.desktopDpi.takeIf { it > 0 }
+                    ?: DesktopProfiles.recommendedDpiForResolution(stNow.desktopWidth, stNow.desktopHeight)
+                val cursorSize = stNow.desktopCursorSize.takeIf { it > 0 } ?: 24
+                val res = daemon.execCommand(
+                    instId,
+                    false,
+                    listOf("/bin/sh", "-c", DesktopProfiles.startDesktopSessionScript(profileId, dpi, cursorSize)),
+                )
                 if (res.exitCode == 0 && res.stdout.contains("X11_DESKTOP_LAUNCHED")) {
                     bootedDesktopInstances[instId] = profileId
                     updateDesktop {

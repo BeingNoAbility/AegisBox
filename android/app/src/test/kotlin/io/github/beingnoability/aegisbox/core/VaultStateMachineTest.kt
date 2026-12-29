@@ -152,6 +152,61 @@ class VaultStateMachineTest {
     }
 
     @Test
+    fun roundtripsWorkstationVaultSettingsAndClampsSensitivity() {
+        val paths = newPaths()
+        val vault1 = InstanceVault(paths)
+        val defaults = vault1.getVaultSettings()
+        assertEquals("auto", defaults.desktopAspectMode)
+        assertEquals("125", defaults.desktopDisplayScale)
+        assertEquals("trackpad", defaults.desktopInputMode)
+        assertEquals(1.0f, defaults.desktopTouchSensitivity, 0.001f)
+        assertTrue(defaults.desktopNaturalScroll)
+        assertFalse(defaults.desktopZeroLatencyTap)
+        assertEquals("middle_click", defaults.desktopThreeFingerTap)
+        assertFalse(defaults.desktopCutoutSafeArea)
+        assertEquals("", defaults.terminalExtraKeysJson)
+        assertEquals("", defaults.desktopExtraKeysJson)
+        assertFalse(defaults.shareExtraKeysLayout)
+
+        vault1.updateVaultSettings {
+            it.copy(
+                desktopAspectMode = "1080p",
+                desktopDisplayScale = "100",
+                desktopInputMode = "direct",
+                desktopTouchSensitivity = 9.5f, // clamped to 2.5f
+                desktopNaturalScroll = false,
+                desktopZeroLatencyTap = true,
+                desktopThreeFingerTap = "disabled",
+                desktopCutoutSafeArea = true,
+                terminalExtraKeysJson = """{"rows":[[{"primary":"ESC"}]]}""",
+                desktopExtraKeysJson = """{"rows":[[{"primary":"TAB"}]]}""",
+                shareExtraKeysLayout = true,
+            )
+        }
+
+        val reloaded = InstanceVault(paths).getVaultSettings()
+        assertEquals("1080p", reloaded.desktopAspectMode)
+        assertEquals("100", reloaded.desktopDisplayScale)
+        assertEquals("direct", reloaded.desktopInputMode)
+        assertEquals(2.5f, reloaded.desktopTouchSensitivity, 0.001f)
+        assertFalse(reloaded.desktopNaturalScroll)
+        assertTrue(reloaded.desktopZeroLatencyTap)
+        assertEquals("disabled", reloaded.desktopThreeFingerTap)
+        assertTrue(reloaded.desktopCutoutSafeArea)
+        assertEquals("""{"rows":[[{"primary":"ESC"}]]}""", reloaded.terminalExtraKeysJson)
+        assertEquals("""{"rows":[[{"primary":"TAB"}]]}""", reloaded.desktopExtraKeysJson)
+        assertTrue(reloaded.shareExtraKeysLayout)
+
+        // Old settings.json lacking workstation keys decodes safely to defaults
+        paths.settingsFile.writeText("""{"screenOffFreezeDelaySec":15,"bootAutoStartEnabled":false,"themeMode":"dark"}""")
+        val migrated = InstanceVault(paths).getVaultSettings()
+        assertEquals(15, migrated.screenOffFreezeDelaySec)
+        assertEquals("dark", migrated.themeMode)
+        assertEquals("125", migrated.desktopDisplayScale)
+        assertEquals("trackpad", migrated.desktopInputMode)
+    }
+
+    @Test
     fun allocatesNonOverlappingNetdExemptOciUidBlocks() {
         val seen = HashSet<Int>()
         var prev = -1

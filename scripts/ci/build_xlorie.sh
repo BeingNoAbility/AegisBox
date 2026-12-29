@@ -59,14 +59,16 @@ int LorieBuffer_getFd(LorieBuffer* buffer, off_t* outOffset, bool* outImported) 
 """
     open(buf_c, "w", encoding="utf-8").write(txt)
 
-# (b) lorie/xserver/InitOutput.c: initial mode + vsync eventfd + ddxReady hook
+# (b) lorie/xserver/InitOutput.c: initial mode + dpi + vsync/resize eventfd + ddxReady + upstream mmHeight bugfix
 init_out = os.path.join(cpp_root, "lorie", "xserver", "InitOutput.c")
 txt = open(init_out, "r", encoding="utf-8").read()
 if "aegis_xlorie_set_initial_mode" not in txt:
     txt = txt.replace(
         "void ddxReady(void) {",
         """extern void aegis_xlorie_on_ready(void) __attribute__((weak));
+extern bool aegis_xlorie_take_pending_resize(uint32_t *w, uint32_t *h, uint32_t *hz, uint32_t *dpi) __attribute__((weak));
 static int g_aegis_vsync_fd = -1;
+static int g_aegis_resize_fd = -1;
 static Bool lorieRedraw(ClientPtr pClient, void *closure);
 
 void aegis_xlorie_set_initial_mode(uint32_t width, uint32_t height, uint32_t fps) {
@@ -75,8 +77,16 @@ void aegis_xlorie_set_initial_mode(uint32_t width, uint32_t height, uint32_t fps
     if (fps >= 30 && fps <= 240) lorieScreen.root.framerate = fps;
 }
 
+void aegis_xlorie_set_dpi(uint32_t dpi) {
+    if (dpi >= 72 && dpi <= 384) monitorResolution = (int)dpi;
+}
+
 void aegis_xlorie_set_vsync_fd(int fd) {
     g_aegis_vsync_fd = fd;
+}
+
+void aegis_xlorie_set_resize_fd(int fd) {
+    g_aegis_resize_fd = fd;
 }
 
 static void aegisVsyncNotifyCallback(int fd, int __unused ready, void __unused *data) {
@@ -88,13 +98,45 @@ static void aegisVsyncNotifyCallback(int fd, int __unused ready, void __unused *
     }
 }
 
+static void aegisResizeNotifyCallback(int fd, int __unused ready, void __unused *data) {
+    uint64_t dummy = 0;
+    ssize_t r = read(fd, &dummy, sizeof(dummy));
+    (void)r;
+    uint32_t w = 0, h = 0, hz = 0, dpi = 0;
+    if (!pScreenPtr || !aegis_xlorie_take_pending_resize ||
+        !aegis_xlorie_take_pending_resize(&w, &h, &hz, &dpi)) {
+        return;
+    }
+    int prev_dpi = monitorResolution;
+    if (dpi >= 72 && dpi <= 384) {
+        monitorResolution = (int)dpi;
+    }
+    if (pScreenPtr->width == (int)w && pScreenPtr->height == (int)h &&
+        pvfb->root.framerate == hz && prev_dpi != monitorResolution) {
+        CARD32 mmW = (CARD32)(((double)w) * 25.4 / monitorResolution + 0.5);
+        CARD32 mmH = (CARD32)(((double)h) * 25.4 / monitorResolution + 0.5);
+        RRScreenSizeSet(pScreenPtr, (CARD16)w, (CARD16)h, mmW, mmH);
+    } else {
+        lorieConfigureNotify((int)w, (int)h, (int)hz, 0, NULL);
+    }
+    if (pvfb && pvfb->state) {
+        pvfb->state->drawRequested = TRUE;
+        lorieWakeRenderer();
+    }
+}
+
 void ddxReady(void) {
     if (aegis_xlorie_on_ready) aegis_xlorie_on_ready();""",
         1,
     )
     txt = txt.replace(
         "SetNotifyFd(eventFd, lorieWorkingQueueCallback, X_NOTIFY_READ, NULL);",
-        "SetNotifyFd(eventFd, lorieWorkingQueueCallback, X_NOTIFY_READ, NULL);\n    if (g_aegis_vsync_fd >= 0) SetNotifyFd(g_aegis_vsync_fd, aegisVsyncNotifyCallback, X_NOTIFY_READ, NULL);",
+        "SetNotifyFd(eventFd, lorieWorkingQueueCallback, X_NOTIFY_READ, NULL);\n    if (g_aegis_vsync_fd >= 0) SetNotifyFd(g_aegis_vsync_fd, aegisVsyncNotifyCallback, X_NOTIFY_READ, NULL);\n    if (g_aegis_resize_fd >= 0) SetNotifyFd(g_aegis_resize_fd, aegisResizeNotifyCallback, X_NOTIFY_READ, NULL);",
+        1,
+    )
+    txt = txt.replace(
+        "mmHeight = ((double) (mode->mode.width)) * 25.4 / monitorResolution;",
+        "mmHeight = ((double) (mode->mode.height)) * 25.4 / monitorResolution;",
         1,
     )
     open(init_out, "w", encoding="utf-8").write(txt)

@@ -89,6 +89,7 @@ pub fn run(ctx: &mut RedTeamCtx) {
             token: ctx.token.clone(),
             test_pattern: false,
             refresh_hz: Some(60),
+            dpi: 96,
         })
         .expect("launch_presenter symlink test");
     thread::sleep(Duration::from_millis(600));

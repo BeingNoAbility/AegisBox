@@ -236,7 +236,7 @@ class DaemonStreams(
         }
 
         val client = try {
-            val resp = transport.sendRpc(DaemonWireBuilder.openPty(id, sockPath, cols, rows, "/bin/sh"))
+            val resp = transport.sendRpc(DaemonWireBuilder.openPty(id, sockPath, cols, rows, shell = null))
             if (resp.status != "ok") {
                 throw IOException(resp.message.ifBlank { "open_pty failed" })
             }

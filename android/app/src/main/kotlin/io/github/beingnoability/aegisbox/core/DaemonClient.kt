@@ -284,6 +284,7 @@ class DaemonClient(
         token: String,
         testPattern: Boolean,
         refreshHz: Int,
+        dpi: Int,
     ): String {
         val presenterBin = File(context.applicationInfo.nativeLibraryDir, "libaegis_presenter.so").absolutePath
         val resp = requireOk(
@@ -297,6 +298,7 @@ class DaemonClient(
                     token = token,
                     testPattern = testPattern,
                     refreshHz = refreshHz,
+                    dpi = dpi,
                 )
             ),
             "launch_presenter failed",

@@ -575,6 +575,7 @@ pub fn handle_request(
             token,
             test_pattern,
             refresh_hz,
+            dpi,
         } => {
             let canon_presenter = match runtime.validate_presenter_bin(&presenter_bin) {
                 Ok(p) => p,
@@ -594,6 +595,7 @@ pub fn handle_request(
                 &token,
                 test_pattern,
                 refresh_hz.unwrap_or(60),
+                dpi,
             ) {
                 Ok(pid) => ok_msg(format!("presenter started (pid={pid})")),
                 Err(e) => ControlResponse::Err {

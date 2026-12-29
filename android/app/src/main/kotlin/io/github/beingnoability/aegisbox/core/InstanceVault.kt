@@ -60,6 +60,20 @@ class InstanceVault(private val paths: VaultPaths) {
         saveSettings(loadSettings().copy(themeMode = safe))
     }
 
+    fun getVaultSettings(): VaultSettings = loadSettings()
+
+    @Synchronized
+    fun updateVaultSettings(transform: (VaultSettings) -> VaultSettings): VaultSettings {
+        val updated = transform(loadSettings())
+        val sanitized = updated.copy(
+            themeMode = updated.themeMode.takeIf { it in ALLOWED_THEME_MODES } ?: "system",
+            desktopTouchSensitivity = updated.desktopTouchSensitivity
+                .takeIf { it.isFinite() }?.coerceIn(0.4f, 2.5f) ?: 1.0f,
+        )
+        saveSettings(sanitized)
+        return sanitized
+    }
+
     @Synchronized
     private fun loadBootGuard(): BootGuardState {
         if (!paths.bootGuardFile.exists()) return BootGuardState()

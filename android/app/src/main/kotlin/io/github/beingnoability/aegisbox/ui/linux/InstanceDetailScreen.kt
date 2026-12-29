@@ -309,6 +309,14 @@ fun InstanceDetailScreen(
                         enabled = !running && !busy,
                         onSelect = onSetSudoPolicy,
                     )
+                    if (cfg.sudoPolicy == "passwordless") {
+                        Text(
+                            text = stringResource(R.string.sudo_passwordless_usage_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                            modifier = Modifier.testTag("detail_sudo_passwordless_hint"),
+                        )
+                    }
                     if (cfg.sudoPolicy == "require_token") {
                         Text(
                             text = stringResource(R.string.sudo_token_usage_hint),

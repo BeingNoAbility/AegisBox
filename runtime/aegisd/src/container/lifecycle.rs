@@ -698,6 +698,7 @@ impl ContainerRuntime {
             presenter_pid: None,
             xlorie_pid: None,
             xlorie_has_xkb: false,
+            xlorie_bin: None,
             xlorie_params: None,
             gpu_mode_active: effective_gpu_mode,
             virgl_pid,

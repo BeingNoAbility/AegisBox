@@ -3,7 +3,7 @@
  * - Global mutex + refcounted handle table eliminates cross-thread raw-pointer UAF.
  * - Allocates 3x AHardwareBuffer inside unprivileged untrusted_app process (GPU-only by default to
  *   preserve Adreno UBWC / Mali AFBC, with optional CPU_WRITE_OFTEN fallback mode).
- * - Scales framebuffer cleanly to actual SurfaceView pixel dimensions via ASurfaceTransaction_setGeometry().
+ * - Applies HWC transforms cleanly via API 31+ ASurfaceTransaction_setCrop/setScale/setPosition.
  * - Implements true triple-buffer backpressure via ASurfaceTransaction_setOnComplete() + previousReleaseFenceFd.
  * - Reports real measured FPS and immediately notifies Kotlin when aegis-presenter disconnects unexpectedly.
  */
@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -61,6 +62,16 @@ typedef struct {
 
     pthread_t worker;
     pthread_mutex_t write_mtx;
+    pthread_mutex_t viewport_mtx;
+    int32_t vp_crop_l;
+    int32_t vp_crop_t;
+    int32_t vp_crop_r;
+    int32_t vp_crop_b;
+    float vp_scale_x;
+    float vp_scale_y;
+    int32_t vp_pos_x;
+    int32_t vp_pos_y;
+    int vp_has_custom;
     atomic_int running;
 } AegisDisplaySession;
 
@@ -221,6 +232,56 @@ static void notify_error(JNIEnv *env, AegisDisplaySession *s, const char *msg) {
     }
 }
 
+static void apply_viewport_to_tx(ASurfaceTransaction *tx, AegisDisplaySession *s) {
+    if (!tx || !s || !s->surface_ctrl) return;
+    ARect crop;
+    float sx;
+    float sy;
+    int32_t px;
+    int32_t py;
+
+    pthread_mutex_lock(&s->viewport_mtx);
+    if (s->vp_has_custom) {
+        crop.left = s->vp_crop_l;
+        crop.top = s->vp_crop_t;
+        crop.right = s->vp_crop_r;
+        crop.bottom = s->vp_crop_b;
+        sx = s->vp_scale_x;
+        sy = s->vp_scale_y;
+        px = s->vp_pos_x;
+        py = s->vp_pos_y;
+    } else {
+        uint32_t vw = atomic_load(&s->view_width);
+        uint32_t vh = atomic_load(&s->view_height);
+        if (vw == 0 || vh == 0) {
+            vw = s->width;
+            vh = s->height;
+        }
+        crop.left = 0;
+        crop.top = 0;
+        crop.right = (int32_t)s->width;
+        crop.bottom = (int32_t)s->height;
+        sx = (s->width > 0) ? ((float)vw / (float)s->width) : 1.0f;
+        sy = (s->height > 0) ? ((float)vh / (float)s->height) : 1.0f;
+        px = 0;
+        py = 0;
+    }
+    pthread_mutex_unlock(&s->viewport_mtx);
+
+    if (crop.right <= crop.left || crop.bottom <= crop.top) {
+        crop.left = 0;
+        crop.top = 0;
+        crop.right = (int32_t)s->width;
+        crop.bottom = (int32_t)s->height;
+    }
+    if (!isfinite(sx) || sx <= 0.0f) sx = 1.0f;
+    if (!isfinite(sy) || sy <= 0.0f) sy = 1.0f;
+
+    ASurfaceTransaction_setCrop(tx, s->surface_ctrl, &crop);
+    ASurfaceTransaction_setScale(tx, s->surface_ctrl, sx, sy);
+    ASurfaceTransaction_setPosition(tx, s->surface_ctrl, px, py);
+}
+
 typedef struct {
     uint64_t handle_id;
     int32_t prev_buf_idx;
@@ -338,27 +399,18 @@ static void *display_worker_thread(void *arg) {
                 break;
             }
             if (tok.buffer_idx < s->buf_count && s->surface_ctrl) {
-                uint32_t vw = atomic_load(&s->view_width);
-                uint32_t vh = atomic_load(&s->view_height);
-                if (vw == 0 || vh == 0) {
-                    vw = s->width;
-                    vh = s->height;
-                }
-                ARect src_rect = {0, 0, (int32_t)s->width, (int32_t)s->height};
-                ARect dst_rect = {0, 0, (int32_t)vw, (int32_t)vh};
-
                 int32_t prev_idx = s->presented_buf_idx;
                 s->presented_buf_idx = (int32_t)tok.buffer_idx;
 
                 /* ZERO-COPY HWC PRESENTATION: App owns buffers[idx], acquireFenceFd = -1!
-                 * ASurfaceTransaction_setGeometry scales buffer cleanly to SurfaceView (eliminates portrait crop).
+                 * API 31+ setCrop/setScale/setPosition applies exact HWC viewport transform atomically.
                  * ASurfaceTransaction_setOnComplete releases previous buffer ONLY after HWC finishes scanning it out! */
                 ASurfaceTransaction *tx = ASurfaceTransaction_create();
                 if (tx) {
                     ASurfaceTransaction_setVisibility(tx, s->surface_ctrl, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
                     ASurfaceTransaction_setBufferTransparency(tx, s->surface_ctrl, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
                     ASurfaceTransaction_setBuffer(tx, s->surface_ctrl, s->buffers[tok.buffer_idx], -1);
-                    ASurfaceTransaction_setGeometry(tx, s->surface_ctrl, &src_rect, &dst_rect, 0);
+                    apply_viewport_to_tx(tx, s);
                     if (prev_idx >= 0) {
                         TxCompleteCtx *cctx = (TxCompleteCtx *)malloc(sizeof(TxCompleteCtx));
                         if (cctx) {
@@ -441,13 +493,19 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeCreateSess
     s->width = (uint32_t)width;
     s->height = (uint32_t)height;
     s->buf_count = AEGIS_SWAPCHAIN_MAX_BUFFERS;
+    s->vp_crop_r = (int32_t)width;
+    s->vp_crop_b = (int32_t)height;
+    s->vp_scale_x = 1.0f;
+    s->vp_scale_y = 1.0f;
     pthread_mutex_init(&s->write_mtx, NULL);
+    pthread_mutex_init(&s->viewport_mtx, NULL);
     atomic_init(&s->running, 1);
     (*env)->GetJavaVM(env, &s->jvm);
 
     const char *sock_c = (*env)->GetStringUTFChars(env, jsockPath, NULL);
     if (!sock_c) {
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        pthread_mutex_destroy(&s->viewport_mtx);
         pthread_mutex_destroy(&s->write_mtx);
         free(s);
         return 0;
@@ -457,6 +515,7 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeCreateSess
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         (*env)->ReleaseStringUTFChars(env, jsockPath, sock_c);
         if (tok_c) (*env)->ReleaseStringUTFChars(env, jtoken, tok_c);
+        pthread_mutex_destroy(&s->viewport_mtx);
         pthread_mutex_destroy(&s->write_mtx);
         free(s);
         return 0;
@@ -579,6 +638,7 @@ fail:
     if (s->surface_ctrl) ASurfaceControl_release(s->surface_ctrl);
     if (s->window) ANativeWindow_release(s->window);
     if (s->callback_ref) (*env)->DeleteGlobalRef(env, s->callback_ref);
+    pthread_mutex_destroy(&s->viewport_mtx);
     pthread_mutex_destroy(&s->write_mtx);
     free(s);
     return 0;
@@ -596,11 +656,51 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeUpdateSurf
     atomic_store(&s->view_width, (uint32_t)viewWidth);
     atomic_store(&s->view_height, (uint32_t)viewHeight);
     if (s->surface_ctrl) {
-        ARect src = {0, 0, (int32_t)s->width, (int32_t)s->height};
-        ARect dst = {0, 0, viewWidth, viewHeight};
         ASurfaceTransaction *tx = ASurfaceTransaction_create();
         if (tx) {
-            ASurfaceTransaction_setGeometry(tx, s->surface_ctrl, &src, &dst, 0);
+            apply_viewport_to_tx(tx, s);
+            ASurfaceTransaction_apply(tx);
+            ASurfaceTransaction_delete(tx);
+        }
+    }
+    release_display_session(slot);
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeUpdateViewport(
+        JNIEnv *env, jclass clazz, jlong handle,
+        jint cropL, jint cropT, jint cropR, jint cropB,
+        jfloat scaleX, jfloat scaleY, jint posX, jint posY) {
+    (void)env;
+    (void)clazz;
+    if (!isfinite(scaleX) || scaleX <= 0.0f || !isfinite(scaleY) || scaleY <= 0.0f) return;
+    int slot = -1;
+    AegisDisplaySession *s = acquire_display_session((uint64_t)handle, &slot);
+    if (!s) return;
+
+    pthread_mutex_lock(&s->viewport_mtx);
+    if (cropR > cropL && cropB > cropT) {
+        s->vp_crop_l = (int32_t)cropL;
+        s->vp_crop_t = (int32_t)cropT;
+        s->vp_crop_r = (int32_t)cropR;
+        s->vp_crop_b = (int32_t)cropB;
+    } else {
+        s->vp_crop_l = 0;
+        s->vp_crop_t = 0;
+        s->vp_crop_r = (int32_t)s->width;
+        s->vp_crop_b = (int32_t)s->height;
+    }
+    s->vp_scale_x = (float)scaleX;
+    s->vp_scale_y = (float)scaleY;
+    s->vp_pos_x = (int32_t)posX;
+    s->vp_pos_y = (int32_t)posY;
+    s->vp_has_custom = 1;
+    pthread_mutex_unlock(&s->viewport_mtx);
+
+    if (s->surface_ctrl) {
+        ASurfaceTransaction *tx = ASurfaceTransaction_create();
+        if (tx) {
+            apply_viewport_to_tx(tx, s);
             ASurfaceTransaction_apply(tx);
             ASurfaceTransaction_delete(tx);
         }
@@ -761,6 +861,7 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeDestroySes
     }
     if (s->window) ANativeWindow_release(s->window);
     if (s->callback_ref) (*env)->DeleteGlobalRef(env, s->callback_ref);
+    pthread_mutex_destroy(&s->viewport_mtx);
     pthread_mutex_destroy(&s->write_mtx);
     free(s);
 }

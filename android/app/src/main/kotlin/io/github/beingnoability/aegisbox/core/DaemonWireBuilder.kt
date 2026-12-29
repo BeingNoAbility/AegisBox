@@ -248,7 +248,7 @@ object DaemonWireBuilder {
     fun refreshXlorieXkb(id: Int): String =
         DaemonJson.encodeToString(InstanceIdRpc("refresh_xlorie_xkb", id))
 
-    fun openPty(id: Int, ptySocketPath: String, cols: Int, rows: Int, shell: String? = "/bin/sh"): String =
+    fun openPty(id: Int, ptySocketPath: String, cols: Int, rows: Int, shell: String? = null): String =
         DaemonJson.encodeToString(OpenPtyRpc(id = id, ptySocketPath = ptySocketPath, cols = cols, rows = rows, shell = shell))
 
     fun createCheckpoint(deltaPath: String, label: String): String =
@@ -286,6 +286,7 @@ object DaemonWireBuilder {
         token: String,
         testPattern: Boolean = false,
         refreshHz: Int? = 60,
+        dpi: Int = 96,
     ): String = DaemonJson.encodeToString(
         LaunchPresenterRpc(
             id = id,
@@ -296,6 +297,7 @@ object DaemonWireBuilder {
             token = token,
             testPattern = testPattern,
             refreshHz = refreshHz,
+            dpi = dpi,
         )
     )
 
