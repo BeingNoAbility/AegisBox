@@ -622,7 +622,7 @@
     <string name="disk_resize_max_hint">手机可用 %1$s · 安全上限 %2$d GB</string>
     <string name="disk_resize_lossless_hint">无损只扩不缩，不清除现有文件，仍按实际写入占用手机空间。</string>
     <string name="disk_resize_action">确认扩容</string>
-    <string name="disk_guard_low_banner">手机可用空间偏低，系统已自动清理闲置块。</string>
+    <string name="disk_guard_low_banner">手机可用空间偏低，系统已自动回收闲置空间。</string>
     <string name="disk_guard_paused_badge">因存储保护已暂停</string>
     <string name="msg_storage_guard_resume_blocked">手机可用空间低于安全预留，请先清理手机空间后再恢复。</string>
     <string name="msg_resize_running">正在校验文件系统并将“%1$s”扩容至 %2$d GB…</string>
@@ -633,6 +633,7 @@
     <string name="oci_vol_resize_btn">扩容</string>
     <string name="oci_vol_trim_btn">回收</string>
     <string name="oci_vol_usage_meta">已占 %1$s / %2$d GB</string>
+    <string name="oci_vol_stop_to_manage_hint">停用挂载此卷的容器后可扩容或回收空间。</string>
     <string name="diag_cap_storage_guard">存储预留与扩容</string>
     <string name="diag_val_storage_guard">预留 %1$s · 扩容%2$s</string>
 </resources>

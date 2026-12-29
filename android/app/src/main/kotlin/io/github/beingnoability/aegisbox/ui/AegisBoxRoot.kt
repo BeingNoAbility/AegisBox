@@ -101,6 +101,7 @@ fun AegisBoxRoot(
 
     val isTelemetryVisibleRoute = (route is AegisRoute.Main && state.selectedTab in 0..1) ||
         route is AegisRoute.InstanceDetail ||
+        route is AegisRoute.OciContainerDetail ||
         route is AegisRoute.SystemDiagnostics
     val hasActiveInstance = state.liveStatuses.values.any { it.state != "Stopped" }
     LaunchedEffect(route, state.daemonConnected) {

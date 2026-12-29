@@ -95,19 +95,21 @@ object DiskStorageStats {
         hostLowStorageOverride: Boolean? = null,
     ): HostStorageSnapshot {
         val reserve = reserveBytesOverride.takeIf { it > 0L } ?: hostReserveBytes(totalBytes)
-        val safeLinux = safeMaxDiskGbOverride.takeIf { it >= 0 }
-            ?: safeMaxDiskGb(totalBytes, availBytes, LINUX_MAX_GB)
-        val safeVol = safeMaxDiskGb(totalBytes, availBytes, OCI_VOLUME_MAX_GB)
-        val safeOci = safeMaxDiskGb(totalBytes, availBytes, OCI_ROOTFS_MAX_GB)
+        val safeBase = safeMaxDiskGbOverride.takeIf { it >= 0 }
+            ?: if (totalBytes <= 0L) {
+                LINUX_MAX_GB
+            } else {
+                ((availBytes - reserve).coerceAtLeast(0L) / GIB).coerceAtMost(LINUX_MAX_GB.toLong()).toInt()
+            }
         val lowStorage = hostLowStorageOverride
             ?: (totalBytes > 0L && availBytes < reserve + HOST_LOW_WARN_BUFFER_BYTES)
         return HostStorageSnapshot(
             totalBytes = totalBytes,
             availBytes = availBytes,
             reserveBytes = reserve,
-            safeMaxLinuxGb = safeLinux.coerceAtMost(LINUX_MAX_GB),
-            safeMaxVolumeGb = safeVol.coerceAtMost(OCI_VOLUME_MAX_GB),
-            safeMaxOciRootfsGb = safeOci.coerceAtMost(OCI_ROOTFS_MAX_GB),
+            safeMaxLinuxGb = safeBase.coerceAtMost(LINUX_MAX_GB),
+            safeMaxVolumeGb = safeBase.coerceAtMost(OCI_VOLUME_MAX_GB),
+            safeMaxOciRootfsGb = safeBase.coerceAtMost(OCI_ROOTFS_MAX_GB),
             hasResize2fs = hasResize2fs,
             hostLowStorage = lowStorage,
         )

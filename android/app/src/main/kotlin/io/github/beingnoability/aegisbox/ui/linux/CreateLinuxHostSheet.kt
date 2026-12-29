@@ -31,6 +31,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,6 +67,7 @@ internal fun CreateLinuxHostSheet(
     var customName by remember(selectedDistroId) { mutableStateOf(selectedSpec.defaultInstanceName) }
     var tarName by remember { mutableStateOf("custom-linux") }
     var sizeGb by remember(hostStorage.defaultLinuxDiskGb) { mutableIntStateOf(hostStorage.defaultLinuxDiskGb) }
+    var diskSizeValid by remember(mode) { mutableStateOf(true) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -163,11 +165,12 @@ internal fun CreateLinuxHostSheet(
                         presets = listOf(16, 32, 64),
                         onSelectGb = { sizeGb = it },
                         testTagPrefix = "linux_disk",
+                        onValidityChanged = { diskSizeValid = it },
                     )
                     Button(
                         onClick = { onDeployDistro(selectedDistroId, customName, sizeGb) },
-                        enabled = daemonConnected && !busy,
-                        modifier = Modifier.fillMaxWidth(),
+                        enabled = daemonConnected && !busy && diskSizeValid,
+                        modifier = Modifier.fillMaxWidth().testTag("linux_deploy_submit"),
                         shape = RoundedCornerShape(AegisRadius.control),
                     ) { Text(stringResource(R.string.linux_deploy_btn), fontWeight = FontWeight.SemiBold) }
                 }
@@ -199,11 +202,12 @@ internal fun CreateLinuxHostSheet(
                         presets = listOf(16, 32, 64),
                         onSelectGb = { sizeGb = it },
                         testTagPrefix = "tar_disk",
+                        onValidityChanged = { diskSizeValid = it },
                     )
                     Button(
                         onClick = { onPickTarball(tarName, sizeGb) },
-                        enabled = daemonConnected && !busy,
-                        modifier = Modifier.fillMaxWidth(),
+                        enabled = daemonConnected && !busy && diskSizeValid,
+                        modifier = Modifier.fillMaxWidth().testTag("linux_tarball_submit"),
                         shape = RoundedCornerShape(AegisRadius.control),
                     ) { Text(stringResource(R.string.linux_tarball_btn), fontWeight = FontWeight.SemiBold) }
                 }

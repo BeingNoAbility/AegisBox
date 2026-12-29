@@ -78,7 +78,10 @@ fun PullOciImageDialog(
         containerColor = cs.surfaceContainerLow,
         title = { Text(stringResource(R.string.oci_pull_title), style = MaterialTheme.typography.titleMedium, color = cs.onSurface) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Text(stringResource(R.string.oci_pull_desc), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -129,6 +132,7 @@ fun CreateVolumeDialog(
     val cs = MaterialTheme.colorScheme
     var name by remember { mutableStateOf("data_vol") }
     var sizeGb by remember(hostStorage.defaultVolumeDiskGb) { mutableIntStateOf(hostStorage.defaultVolumeDiskGb) }
+    var diskSizeValid by remember { mutableStateOf(true) }
     val trimmed = name.trim()
     val validName = isValidOciVolumeName(trimmed)
     AlertDialog(
@@ -137,7 +141,10 @@ fun CreateVolumeDialog(
         containerColor = cs.surfaceContainerLow,
         title = { Text(stringResource(R.string.oci_volume_title), style = MaterialTheme.typography.titleMedium, color = cs.onSurface) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Text(stringResource(R.string.oci_volume_desc), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                 OutlinedTextField(
                     value = name,
@@ -166,14 +173,15 @@ fun CreateVolumeDialog(
                     onSelectGb = { sizeGb = it },
                     showReassurance = true,
                     testTagPrefix = "vol_disk",
+                    onValidityChanged = { diskSizeValid = it },
                 )
             }
         },
         confirmButton = {
             Button(
                 modifier = Modifier.testTag("create_volume_confirm_btn"),
-                onClick = { if (validName) onCreate(trimmed, sizeGb) },
-                enabled = validName,
+                onClick = { if (validName && diskSizeValid) onCreate(trimmed, sizeGb) },
+                enabled = validName && diskSizeValid,
                 shape = RoundedCornerShape(AegisRadius.control),
             ) { Text(stringResource(R.string.oci_action_create_volume), fontWeight = FontWeight.SemiBold) }
         },

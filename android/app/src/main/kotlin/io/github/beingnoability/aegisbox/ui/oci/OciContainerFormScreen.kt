@@ -121,6 +121,7 @@ fun OciContainerFormScreen(
     var sizeGb by remember(existing?.sizeGb, hostStorage.defaultOciRootfsGb) {
         mutableIntStateOf(existing?.sizeGb ?: hostStorage.defaultOciRootfsGb)
     }
+    var diskSizeValid by remember { mutableStateOf(true) }
     var memoryLimitMb by remember { mutableIntStateOf(existing?.memoryLimitMb ?: 512) }
     var powerProfile by remember { mutableStateOf(existing?.powerProfile ?: "server") }
     var restartPolicy by remember { mutableStateOf(existing?.restartPolicy ?: "no") }
@@ -215,7 +216,7 @@ fun OciContainerFormScreen(
                 if (existing == null) {
                     Button(
                         modifier = Modifier.fillMaxWidth().testTag("oci_form_submit_primary"),
-                        enabled = daemonConnected && secretsLoadError == null && lanGateSatisfied,
+                        enabled = daemonConnected && secretsLoadError == null && lanGateSatisfied && diskSizeValid,
                         shape = btnShape,
                         onClick = { buildValidated()?.let(onCreateAndRun) },
                     ) { Text(stringResource(R.string.oci_form_create_run), fontWeight = FontWeight.SemiBold) }
@@ -351,6 +352,7 @@ fun OciContainerFormScreen(
                         onSelectGb = { sizeGb = it },
                         showReassurance = false,
                         testTagPrefix = "oci_ct_disk",
+                        onValidityChanged = { diskSizeValid = it },
                     )
                 }
                 val autoMemLabel = stringResource(R.string.oci_mem_auto)

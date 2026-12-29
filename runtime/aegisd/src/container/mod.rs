@@ -382,16 +382,18 @@ impl ContainerRuntime {
         let mut p = self.probe.clone();
         let (total, avail) = statvfs_data();
         let reserve = host_data_reserve_bytes(total);
+        let low = total > 0 && avail < reserve.saturating_add(HOST_DATA_LOW_WARNING_BUFFER_BYTES);
+        self.host_low_storage.store(low, Ordering::Relaxed);
         p.data_total_bytes = total;
         p.data_avail_bytes = avail;
         p.data_reserve_bytes = reserve;
         p.safe_max_disk_gb = compute_safe_max_disk_gb(total, avail, DISK_LINUX_MAX_GB);
-        p.host_low_storage = self.host_low_storage.load(Ordering::Relaxed)
-            || (total > 0 && avail < reserve.saturating_add(HOST_DATA_LOW_WARNING_BUFFER_BYTES));
+        p.host_low_storage = low;
         p
     }
 
     /// Tier-2 storage guard: atomically `cgroup.freeze` all currently Running instances (< 1ms).
+    /// Acquires per-instance `lifecycle_mutex` with `try_lock()` so concurrent Stop/Restart is never corrupted.
     pub fn freeze_running_for_storage_guard(&self) -> usize {
         let ids: Vec<u32> = {
             let guard = self.instances.lock().unwrap();
@@ -403,6 +405,20 @@ impl ContainerRuntime {
         };
         let mut frozen = 0usize;
         for id in ids {
+            let lc_mu = self.lifecycle_mutex(id);
+            let Ok(_lc_guard) = lc_mu.try_lock() else {
+                continue;
+            };
+            let still_running = self
+                .instances
+                .lock()
+                .unwrap()
+                .get(&id)
+                .map(|i| i.state == InstanceState::Running)
+                .unwrap_or(false);
+            if !still_running {
+                continue;
+            }
             if self.cgroups.freeze(id).is_ok() {
                 if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
                     inst.state = InstanceState::Frozen;
@@ -415,6 +431,7 @@ impl ContainerRuntime {
     }
 
     /// Tier-1 storage guard: trigger online `FITRIM(minlen)` on all currently Running instances.
+    /// Uses non-blocking `lifecycle_mutex.try_lock()` so slow teardowns never stall the storage guard.
     pub fn auto_trim_running_instances(&self, minlen: u64) -> u64 {
         let ids: Vec<u32> = {
             let guard = self.instances.lock().unwrap();
@@ -426,7 +443,11 @@ impl ContainerRuntime {
         };
         let mut total_reclaimed = 0u64;
         for id in ids {
-            if let Ok(r) = self.trim_instance_minlen(id, minlen) {
+            let lc_mu = self.lifecycle_mutex(id);
+            let Ok(_lc_guard) = lc_mu.try_lock() else {
+                continue;
+            };
+            if let Ok(r) = self.trim_instance_locked(id, minlen) {
                 total_reclaimed = total_reclaimed.saturating_add(r.reclaimed_bytes);
             }
         }
@@ -662,6 +683,8 @@ impl ContainerRuntime {
     }
 
     pub fn freeze_instance(&self, id: u32) -> Result<(), String> {
+        let lc_mu = self.lifecycle_mutex(id);
+        let _lc_guard = lc_mu.lock().unwrap();
         self.cgroups.freeze(id)?;
         if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
             inst.state = InstanceState::Frozen;
@@ -670,18 +693,14 @@ impl ContainerRuntime {
     }
 
     pub fn thaw_instance(&self, id: u32) -> Result<(), String> {
-        let was_guard_frozen = self
-            .instances
-            .lock()
-            .unwrap()
-            .get(&id)
-            .map(|i| i.storage_guard_frozen)
-            .unwrap_or(false);
+        let lc_mu = self.lifecycle_mutex(id);
+        let _lc_guard = lc_mu.lock().unwrap();
         if let Err(e) = check_host_data_reserve() {
-            if was_guard_frozen {
-                return Err(format!("STORAGE_GUARD_LOW_SPACE: {e}"));
+            if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
+                inst.storage_guard_frozen = true;
             }
-            return Err(e);
+            self.host_low_storage.store(true, Ordering::Relaxed);
+            return Err(format!("STORAGE_GUARD_LOW_SPACE: {e}"));
         }
         self.cgroups.thaw(id)?;
         if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
@@ -697,11 +716,21 @@ impl ContainerRuntime {
     }
 
     pub fn trim_instance_minlen(&self, id: u32, minlen: u64) -> Result<StorageOpResult, String> {
+        let lc_mu = self.lifecycle_mutex(id);
+        let _lc_guard = lc_mu.lock().unwrap();
+        self.trim_instance_locked(id, minlen)
+    }
+
+    /// Caller MUST hold `self.lifecycle_mutex(id)` so `ov_upper_fd` and `leader_pid` cannot be torn down mid-trim.
+    fn trim_instance_locked(&self, id: u32, minlen: u64) -> Result<StorageOpResult, String> {
         let (leader_pid, ov_upper_fd, writable_img_path) = {
             let guard = self.instances.lock().unwrap();
             let inst = guard
                 .get(&id)
                 .ok_or_else(|| format!("instance {id} not running"))?;
+            if inst.state != InstanceState::Running {
+                return Err(format!("instance {id} is not in Running state"));
+            }
             let path = inst
                 .overlay_delta_path
                 .clone()

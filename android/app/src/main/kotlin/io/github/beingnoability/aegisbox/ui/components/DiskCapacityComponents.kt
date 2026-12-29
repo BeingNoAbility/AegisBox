@@ -18,6 +18,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -59,6 +60,7 @@ fun DiskCapacitySelector(
     title: String = stringResource(R.string.disk_capacity_limit_label),
     showReassurance: Boolean = true,
     testTagPrefix: String = "disk_cap",
+    onValidityChanged: (Boolean) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val effectiveMax = safeMaxGb.coerceAtLeast(minGb)
@@ -67,18 +69,24 @@ fun DiskCapacitySelector(
         presets.filter { it in minGb..effectiveMax }.distinct()
     }
     var customExpanded by remember { mutableStateOf(false) }
-    var customText by remember(clampedSize) { mutableStateOf(clampedSize.toString()) }
+    var customText by remember { mutableStateOf(clampedSize.toString()) }
     val parsedCustom = customText.trim().toIntOrNull()
     val customValid = parsedCustom != null && parsedCustom in minGb..effectiveMax
+    val selectorValid = !customExpanded || customValid
+
+    LaunchedEffect(selectorValid) {
+        onValidityChanged(selectorValid)
+    }
 
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = title,
+                modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.labelMedium,
                 color = cs.onSurfaceVariant,
                 maxLines = 1,
@@ -105,6 +113,7 @@ fun DiskCapacitySelector(
                     selected = selected,
                     onClick = {
                         customExpanded = false
+                        customText = gb.toString()
                         onSelectGb(gb)
                     },
                     label = { Text("$gb GB", style = MaterialTheme.typography.labelMedium.tabular()) },
@@ -117,6 +126,7 @@ fun DiskCapacitySelector(
                     selected = selected,
                     onClick = {
                         customExpanded = false
+                        customText = effectiveMax.toString()
                         onSelectGb(effectiveMax)
                     },
                     label = {

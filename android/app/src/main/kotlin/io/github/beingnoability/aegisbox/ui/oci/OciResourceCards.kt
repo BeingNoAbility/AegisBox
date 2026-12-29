@@ -194,6 +194,13 @@ fun OciVolumeCard(
                 )
             }
         }
+        if (mountedByRunning) {
+            Text(
+                text = stringResource(R.string.oci_vol_stop_to_manage_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.onSurfaceVariant,
+            )
+        }
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),

@@ -56,7 +56,11 @@ pub fn resize_ext4_image_offline(
         ));
     }
 
-    wait_loop_detached(image_path);
+    if !wait_loop_detached(image_path) {
+        return Err(format!(
+            "LOOP_STILL_ATTACHED: backing file {image_path} did not detach before resize"
+        ));
+    }
 
     let cpath = CString::new(Path::new(image_path).as_os_str().as_bytes())
         .map_err(|_| "invalid NUL byte in image_path".to_string())?;
@@ -127,10 +131,9 @@ pub fn resize_ext4_image_offline(
         ));
     }
 
-    drop(img_file);
-
-    // Post-resize consistency verification.
+    // Post-resize consistency verification while advisory flock is STILL held on `img_file`.
     run_e2fsck(image_path)?;
+    drop(img_file);
 
     let (allocated_bytes, logical_bytes) = file_allocated_and_logical_bytes(image_path);
     Ok(StorageOpResult {

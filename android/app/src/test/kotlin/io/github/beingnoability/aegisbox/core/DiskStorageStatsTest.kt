@@ -60,7 +60,7 @@ class DiskStorageStatsTest {
             hostLowStorageOverride = false,
         )
         assertEquals(95, snap.safeMaxLinuxGb)
-        assertEquals(94, snap.safeMaxVolumeGb)
+        assertEquals(95, snap.safeMaxVolumeGb)
         assertEquals(64, snap.safeMaxOciRootfsGb)
         assertEquals(32, snap.defaultLinuxDiskGb)
         assertTrue(snap.hasResize2fs)

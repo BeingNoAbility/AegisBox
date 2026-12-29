@@ -3,8 +3,9 @@
 
 use aegis_proto::StorageOpResult;
 use std::ffi::CString;
-use std::fs::{self, OpenOptions};
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::Path;
 use std::process::Command;
 
@@ -172,10 +173,11 @@ fn set_loop_selinux_context(image_path: &str) {
 }
 
 /// Wait deterministically for the Linux kernel's async `delayed_fput` / `LO_FLAGS_AUTOCLEAR`
-/// loop teardown to detach `image_path` BEFORE restoring `app_data_file` MCS context or resizing.
-pub(crate) fn wait_loop_detached(image_path: &str) {
+/// loop teardown to detach `image_path` BEFORE restoring `app_data_file` MCS context, trimming, or resizing.
+/// Returns `true` once fully detached, or `false` if still attached after ~4 seconds.
+pub(crate) fn wait_loop_detached(image_path: &str) -> bool {
     if !image_path.ends_with(".img") {
-        return;
+        return true;
     }
     use std::os::unix::fs::MetadataExt;
     let canon = fs::canonicalize(image_path)
@@ -185,7 +187,7 @@ pub(crate) fn wait_loop_detached(image_path: &str) {
         .ok()
         .map(|m| (m.dev(), m.ino()));
 
-    for _ in 0..60 {
+    for _ in 0..160 {
         let mut still_attached = false;
         if let Ok(entries) = fs::read_dir("/sys/block") {
             for ent in entries.flatten() {
@@ -220,15 +222,16 @@ pub(crate) fn wait_loop_detached(image_path: &str) {
             }
         }
         if !still_attached {
-            return;
+            return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
+    false
 }
 
 /// Restore `image_path`'s SELinux label back to its parent directory's native `app_data_file` MCS context.
 pub fn restore_parent_selinux_context(image_path: &str) {
-    wait_loop_detached(image_path);
+    let _ = wait_loop_detached(image_path);
 
     let parent = match Path::new(image_path).parent().and_then(|p| p.to_str()) {
         Some(s) => s,
@@ -477,10 +480,42 @@ pub fn fstrim_path_minlen(mount_path: &str, minlen: u64) -> Result<u64, String> 
 /// Offline `FITRIM` of an unmounted ext4 image inside a private Mount NS, measuring TRUTHFUL
 /// physical host storage reclaimed (`before_st_blocks*512 - after_st_blocks*512`) rather than
 /// `FITRIM`'s virtual `range.len` (which over-counts already-sparse holes!).
+/// Holds an exclusive non-blocking `flock` across the entire loop attach/FITRIM/restore cycle
+/// so concurrent OCI restart backoff (`reap-oci`) or `aegis-oci` cannot double-mount the image.
 pub fn offline_trim_ext4_image_minlen(
     image_path: &str,
     minlen: u64,
 ) -> Result<StorageOpResult, String> {
+    if !wait_loop_detached(image_path) {
+        return Err(format!(
+            "LOOP_STILL_ATTACHED: backing file {image_path} did not detach before offline trim"
+        ));
+    }
+    let cpath = CString::new(Path::new(image_path).as_os_str().as_bytes())
+        .map_err(|_| "invalid NUL byte in image_path".to_string())?;
+    let lock_fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if lock_fd < 0 {
+        return Err(format!(
+            "open {image_path} for offline trim failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let lock_file = unsafe { File::from_raw_fd(lock_fd) };
+    let meta = lock_file
+        .metadata()
+        .map_err(|e| format!("fstat {image_path} failed: {e}"))?;
+    if !meta.is_file() {
+        return Err("offline trim target is not a regular file".into());
+    }
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err("VOLUME_BUSY: image is locked by another active operation".into());
+    }
+
     let (alloc_before, _) = file_allocated_and_logical_bytes(image_path);
     let mut pipe_fds = [0i32; 2];
     if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -496,6 +531,7 @@ pub fn offline_trim_ext4_image_minlen(
     }
     if pid == 0 {
         unsafe {
+            libc::close(lock_fd);
             libc::close(pipe_fds[0]);
         }
         let res = (|| -> Result<u64, String> {
@@ -507,13 +543,13 @@ pub fn offline_trim_ext4_image_minlen(
             unsafe {
                 libc::close(loop_fd);
             }
-            let trimmed = fstrim_path_minlen(mnt, minlen).unwrap_or(0);
+            let trim_res = fstrim_path_minlen(mnt, minlen);
             unsafe {
                 libc::sync();
             }
             let mnt_c = CString::new(mnt).unwrap();
             let _ = unsafe { libc::umount2(mnt_c.as_ptr(), 0) };
-            Ok(trimmed)
+            trim_res
         })();
         let msg = match res {
             Ok(n) => format!("OK:{n}"),
@@ -566,6 +602,7 @@ pub fn offline_trim_ext4_image_minlen(
             Err(s.strip_prefix("ERR:").unwrap_or(&s).to_string())
         }
     };
+    drop(lock_file);
     trim_ok?;
     let (alloc_after, logical_after) = file_allocated_and_logical_bytes(image_path);
     Ok(StorageOpResult {

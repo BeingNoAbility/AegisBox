@@ -482,11 +482,15 @@ class OciController(
             stateFlow.update { it.withBusy(UiText.Res(R.string.msg_oci_ct_provisioning, image.reference)) }
             var createdId: Int? = null
             try {
+                val safeSizeGb = sizeGb.coerceIn(
+                    DiskStorageStats.OCI_ROOTFS_MIN_GB,
+                    stateFlow.value.hostStorage.safeMaxOciRootfsGb.coerceAtLeast(DiskStorageStats.OCI_ROOTFS_MIN_GB),
+                )
                 val safePlainEnv = plainEnv.filterNot { it.substringBefore('=') in secretEnv.keys }
                 val cfg = vault.allocateOciContainer(
                     name = name,
                     image = image,
-                    sizeGb = sizeGb,
+                    sizeGb = safeSizeGb,
                     networkMode = networkMode,
                     ports = ports,
                     volumes = volumes,

@@ -230,18 +230,27 @@ class AegisForegroundService : Service() {
             val toThaw = autoFrozenIds.toList()
             autoFrozenIds.clear()
             var thawed = 0
+            var storageGuardSkipped = false
             for (id in toThaw) {
                 // Never auto-thaw an instance paused by Tier-2 Storage Guard on screen-on!
-                if (liveById[id]?.storageGuardFrozen == true) continue
+                if (liveById[id]?.storageGuardFrozen == true) {
+                    storageGuardSkipped = true
+                    continue
+                }
                 runCatching {
                     AegisRuntimeHolder.daemon.thawInstance(id)
                     thawed++
                 }
             }
-            if (thawed > 0) {
-                hasFrozenInstances = false
-                hasRunningInstances = true
-                updateNotification(getString(R.string.notif_resumed_count, thawed))
+            if (thawed > 0 || storageGuardSkipped) {
+                hasFrozenInstances = storageGuardSkipped || liveById.values.any { it.storageGuardFrozen }
+                hasRunningInstances = thawed > 0 || hasRunningInstances
+                val summary = if (hasFrozenInstances && thawed == 0) {
+                    getString(R.string.notif_summary_storage_guard)
+                } else {
+                    getString(R.string.notif_resumed_count, thawed)
+                }
+                updateNotification(summary)
                 AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
             }
         }
@@ -271,17 +280,24 @@ class AegisForegroundService : Service() {
         runCatching {
             autoFrozenIds.clear()
             var count = 0
+            var failedFrozen = 0
             for (inst in AegisRuntimeHolder.daemon.listInstances()) {
                 if (inst.state == "Frozen") {
-                    runCatching {
+                    val ok = runCatching {
                         AegisRuntimeHolder.daemon.thawInstance(inst.id)
-                        count++
-                    }
+                        true
+                    }.getOrDefault(false)
+                    if (ok) count++ else failedFrozen++
                 }
             }
-            hasFrozenInstances = false
+            hasFrozenInstances = failedFrozen > 0
             if (count > 0) hasRunningInstances = true
-            updateNotification(getString(R.string.notif_resumed_count, count))
+            val summary = if (count == 0 && failedFrozen > 0) {
+                getString(R.string.notif_summary_storage_guard)
+            } else {
+                getString(R.string.notif_resumed_count, count)
+            }
+            updateNotification(summary)
             AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = false)
         }
     }
