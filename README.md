@@ -14,6 +14,7 @@
     <img src="https://img.shields.io/badge/16KB%20Page%20Size-Ready-2E7D5B" alt="16KB Ready" />
     <img src="https://img.shields.io/badge/SELinux-Enforcing-2E7D5B" alt="SELinux Enforcing" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-2C5B8A" alt="License: GPLv3" /></a>
+    <a href="#support"><img src="https://img.shields.io/badge/Sponsor-Ko--fi%20%7C%20Afdian-2C5B8A" alt="Sponsor" /></a>
   </p>
 </div>
 
@@ -215,6 +216,15 @@ Release builds read signing credentials from environment variables (`ANDROID_KEY
 - **[`smoltcp`](https://github.com/smoltcp-rs/smoltcp)** — 0BSD, pure-Rust userspace TCP/IP stack for isolated OCI TUN networking.
 
 </details>
+
+---
+
+## Support
+
+AegisBox is free and open-source software built independently with zero telemetry, ads, or paywalled features. If it saves you time or turns your phone into a handy Linux workstation, optional sponsorship is warmly appreciated:
+
+- **Ko-fi**: [ko-fi.com/beingnoability](https://ko-fi.com/beingnoability)
+- **Afdian (爱发电)**: [afdian.com/a/BeingNoAbility](https://afdian.com/a/BeingNoAbility)
 
 ---
 

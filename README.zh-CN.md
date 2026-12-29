@@ -14,6 +14,7 @@
     <img src="https://img.shields.io/badge/16KB%20Page%20Size-Ready-2E7D5B" alt="16KB Ready" />
     <img src="https://img.shields.io/badge/SELinux-Enforcing-2E7D5B" alt="SELinux Enforcing" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-2C5B8A" alt="License: GPLv3" /></a>
+    <a href="#赞助支持"><img src="https://img.shields.io/badge/赞助支持-Ko--fi%20%7C%20爱发电-2C5B8A" alt="赞助支持" /></a>
   </p>
 </div>
 
@@ -214,6 +215,15 @@ Release 构建通过环境变量按需读取签名配置（`ANDROID_KEYSTORE_PAT
 - **[`smoltcp`](https://github.com/smoltcp-rs/smoltcp)** — 0BSD，用于隔离 OCI TUN 联网的纯 Rust 用户态 TCP/IP 协议栈。
 
 </details>
+
+---
+
+## 赞助支持
+
+AegisBox 是一款完全免费、无广告、无遥测、无付费墙的独立开源项目。如果它能帮到你，欢迎随心请作者喝杯咖啡：
+
+- **爱发电（Afdian）**：[afdian.com/a/BeingNoAbility](https://afdian.com/a/BeingNoAbility)
+- **Ko-fi**：[ko-fi.com/beingnoability](https://ko-fi.com/beingnoability)
 
 ---
 
