@@ -34,7 +34,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -60,6 +62,7 @@ import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
 import io.github.beingnoability.aegisbox.ui.theme.AegisSpacing
 import io.github.beingnoability.aegisbox.ui.theme.AegisTheme
 import io.github.beingnoability.aegisbox.ui.theme.tabular
+import kotlinx.coroutines.delay
 import org.json.JSONObject
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -70,6 +73,7 @@ fun SystemDiagnosticsScreen(
     onRunSelfTest: (Int) -> Unit,
     onLaunch3dGpuDemo: (Int) -> Unit,
     onTestAudioBridge: (Int) -> Unit,
+    onShowMessage: (String) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -81,6 +85,15 @@ fun SystemDiagnosticsScreen(
     }
     var showDevSmoke by remember { mutableStateOf(false) }
     var showRawJson by remember { mutableStateOf(false) }
+    var rawJsonCopySignal by remember { mutableIntStateOf(0) }
+    var rawJsonCopied by remember { mutableStateOf(false) }
+    LaunchedEffect(rawJsonCopySignal) {
+        if (rawJsonCopySignal > 0) {
+            rawJsonCopied = true
+            delay(2_000L)
+            rawJsonCopied = false
+        }
+    }
     val btnShape = RoundedCornerShape(AegisRadius.control)
     val tonalColors = ButtonDefaults.filledTonalButtonColors(
         containerColor = cs.secondaryContainer,
@@ -206,15 +219,24 @@ fun SystemDiagnosticsScreen(
                     Text(stringResource(R.string.diag_raw_json_title), style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (state.probeJson != null) {
+                            val copiedNotice = stringResource(R.string.diag_raw_json_copied)
                             FilledTonalButton(
+                                modifier = Modifier.testTag("diag_copy_raw_json_btn"),
                                 onClick = {
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                     cm?.setPrimaryClip(ClipData.newPlainText("Kernel Probe", state.probeJson.toString(2)))
+                                    rawJsonCopySignal++
+                                    onShowMessage(copiedNotice)
                                 },
                                 shape = btnShape,
                                 colors = tonalColors,
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                            ) { Text(stringResource(R.string.action_copy), fontSize = 11.sp) }
+                            ) {
+                                Text(
+                                    text = stringResource(if (rawJsonCopied) R.string.action_copied else R.string.action_copy),
+                                    fontSize = 11.sp,
+                                )
+                            }
                         }
                         FilledTonalButton(
                             onClick = { showRawJson = !showRawJson },

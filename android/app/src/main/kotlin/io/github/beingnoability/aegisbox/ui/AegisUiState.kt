@@ -54,6 +54,7 @@ data class DesktopUiState(
     val desktopInstallProfileId: String? = null,
     val desktopInstallStage: DesktopInstallStage? = null,
     val desktopInstallProgress: Float = 0f,
+    val desktopInstallPkgCount: Int = 0,
     val desktopInstallDetail: String = "",
     val desktopInstallLogs: List<String> = emptyList(),
     val desktopInstallLogsByInstance: Map<Int, List<String>> = emptyMap(),

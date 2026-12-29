@@ -1,6 +1,7 @@
 package io.github.beingnoability.aegisbox.ui
 
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DesktopInstallStage
 import io.github.beingnoability.aegisbox.core.OciComposeParser
 import io.github.beingnoability.aegisbox.core.ProgressEvent
 import org.junit.Assert.assertEquals
@@ -154,5 +155,66 @@ class UiMessageMapperTest {
         val zh = parseStrings(File(resDir, "values-b+zh+Hans/strings.xml"))
         assertTrue(en.getValue("compose_err_forbidden_directive").contains("blocked by AegisBox security policy"))
         assertTrue(zh.getValue("compose_err_forbidden_directive").contains("AegisBox 安全策略"))
+    }
+
+    @Test
+    fun wave3ResourcesEnforceNbspMbLocalizedExchangeBannerLxqtEstimateAndStageCounters() {
+        val resDir = locateResDir()
+        val en = parseStrings(File(resDir, "values/strings.xml"))
+        val zh = parseStrings(File(resDir, "values-b+zh+Hans/strings.xml"))
+
+        for (key in listOf(
+            "prog_downloading_distro_pct",
+            "prog_downloading_distro_mb",
+            "prog_downloading_config_pct",
+            "prog_downloading_config_mb",
+            "prog_downloading_layer_pct",
+            "prog_downloading_layer_mb",
+            "prog_pulled_image",
+            "msg_backup_exporting",
+            "msg_backup_restoring",
+        )) {
+            assertTrue("EN $key must use non-breaking space before MB", en.getValue(key).contains("\u00A0MB"))
+            assertTrue("ZH $key must use non-breaking space before MB", zh.getValue(key).contains("\u00A0MB"))
+        }
+
+        assertTrue("EN de_desc_lxqt should reflect ~350 MB", en.getValue("de_desc_lxqt").contains("~350 MB"))
+        assertTrue("ZH de_desc_lxqt should reflect 约 350 MB", zh.getValue("de_desc_lxqt").contains("约 350 MB"))
+
+        val enExchange = String.format(
+            en.getValue("msg_exchange_copied").replace("\\\"", "\""),
+            "notes.txt",
+            "1.5 KB",
+            "ubuntu-dev",
+        )
+        val zhExchange = String.format(zh.getValue("msg_exchange_copied"), "notes.txt", "1.5 KB", "ubuntu-dev")
+        assertEquals("Sent \"notes.txt\" (1.5 KB) to \"ubuntu-dev\" ~/Exchange", enExchange)
+        assertEquals("已将“notes.txt”（1.5 KB）发送至“ubuntu-dev”~/Exchange", zhExchange)
+
+        assertEquals(
+            "[ubuntu-dev] UID 60001",
+            String.format(en.getValue("terminal_connecting_banner"), "ubuntu-dev", 60001),
+        )
+        assertEquals(
+            "已连接 ubuntu-dev (UID 60001)",
+            String.format(zh.getValue("terminal_connecting_banner"), "ubuntu-dev", 60001),
+        )
+
+        assertEquals(
+            UiText.Res(R.string.de_stage_downloading),
+            UiMessageMapper.desktopInstallStageLabel(DesktopInstallStage.DOWNLOADING, 0),
+        )
+        assertEquals(
+            UiText.Res(R.string.de_stage_downloading_count, 142),
+            UiMessageMapper.desktopInstallStageLabel(DesktopInstallStage.DOWNLOADING, 142),
+        )
+        assertEquals(
+            UiText.Res(R.string.de_stage_installing_count, 88),
+            UiMessageMapper.desktopInstallStageLabel(DesktopInstallStage.INSTALLING, 88),
+        )
+        assertEquals(
+            UiText.Res(R.string.de_stage_configuring_count, 12),
+            UiMessageMapper.desktopInstallStageLabel(DesktopInstallStage.CONFIGURING, 12),
+        )
     }
 }

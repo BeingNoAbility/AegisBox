@@ -114,6 +114,47 @@ class DesktopProfilesTest {
     }
 
     @Test
+    fun lxqtAptProfileAvoidsUpstreamDevBloatAndGatesQt6SvgByLdd() {
+        assertEquals(350, DesktopProfiles.specFor(DesktopProfiles.ID_LXQT).approxDownloadMb)
+        val script = DesktopProfiles.installProfileScript(DesktopProfiles.ID_LXQT)
+        val aptMainLine = script.lines().first {
+            it.trim().startsWith("apt-get") && it.contains("install -y --no-install-recommends ca-certificates")
+        }
+        assertFalse("LXQt apt line must NOT pull lxqt-core meta-package: $aptMainLine", aptMainLine.contains("lxqt-core"))
+        assertFalse("LXQt apt line must NOT pull xdg-desktop-portal-lxqt: $aptMainLine", script.contains("xdg-desktop-portal-lxqt"))
+        for (pkg in listOf(
+            "lxqt-session", "lxqt-panel", "lxqt-config", "lxqt-qtplugin", "lxqt-runner",
+            "lxqt-themes", "lxqt-notificationd", "lxqt-globalkeys", "openbox", "qterminal", "pcmanfm-qt",
+        )) {
+            assertTrue("LXQt apt main line missing required pkg $pkg", aptMainLine.contains(pkg))
+        }
+        val qt6GateIdx = script.indexOf("if ldd \"\$(command -v lxqt-panel)\" 2>/dev/null | grep -qi libQt6; then")
+        val qt6PkgIdx = script.indexOf("qt6-svg-plugins libqt6svg6")
+        val elseIdx = script.indexOf("  else\n    apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends libqt5svg5")
+        assertTrue("Missing ldd libQt6 runtime gate in LXQt apt script", qt6GateIdx >= 0)
+        assertTrue("libqt6svg6 must appear strictly after libQt6 ldd gate", qt6PkgIdx > qt6GateIdx)
+        assertTrue("libqt5svg5 fallback must sit in the else branch after libqt6svg6", elseIdx > qt6PkgIdx)
+    }
+
+    @Test
+    fun apt300GetLinesAdvanceSmoothlyPast140WithoutFlatlining() {
+        var prog = DesktopInstallProgress(DesktopInstallStage.UPDATING_INDEX, 0.20f, "")
+        prog = DesktopProfiles.parseProgressLine("AEGIS_STAGE:DOWNLOADING", prog)
+        var p140 = 0f
+        for (i in 1..300) {
+            val next = DesktopProfiles.parseProgressLine("Get:$i http://archive.ubuntu.com/ubuntu noble/universe pkg-$i", prog)
+            assertEquals(DesktopInstallStage.DOWNLOADING, next.stage)
+            assertEquals(i, next.pkgCount)
+            assertTrue("Get:$i must strictly advance progress (${next.progress} <= ${prog.progress})", next.progress > prog.progress)
+            if (i == 140) p140 = next.progress
+            prog = next
+        }
+        assertTrue("At #140 progress ($p140) should not already be flatlined near 0.68", p140 in 0.45f..0.60f)
+        assertTrue("Progress from #140 ($p140) to #300 (${prog.progress}) should visibly advance", (prog.progress - p140) >= 0.08f)
+        assertEquals(300, prog.pkgCount)
+    }
+
+    @Test
     fun asymptoticProgressLogsAcross250LinesStayStrictlyMonotonicWithNoStall() {
         fun verifyLog(label: String, lines: List<String>) {
             var prog = DesktopInstallProgress(DesktopInstallStage.PREPARING, 0.06f, "")
@@ -200,8 +241,12 @@ class DesktopProfilesTest {
 
         // APT & Pacman parsing (and CONFIGURING never dips progress below 0.95)
         var aptProg = DesktopInstallProgress(DesktopInstallStage.UPDATING_INDEX, 0.20f, "")
+        aptProg = DesktopProfiles.parseProgressLine("Get:1 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages [1597 kB]", aptProg)
+        assertEquals(DesktopInstallStage.UPDATING_INDEX, aptProg.stage)
+        assertEquals(0, aptProg.pkgCount)
         aptProg = DesktopProfiles.parseProgressLine("Get:12 http://archive.ubuntu.com/ubuntu noble/universe xfwm4", aptProg)
         assertEquals(DesktopInstallStage.DOWNLOADING, aptProg.stage)
+        assertEquals(1, aptProg.pkgCount)
         aptProg = DesktopProfiles.parseProgressLine("Unpacking xfwm4 (4.18.0) ...", aptProg)
         assertEquals(DesktopInstallStage.INSTALLING, aptProg.stage)
         aptProg = DesktopProfiles.parseProgressLine("Setting up xfwm4 (4.18.0) ...", aptProg)

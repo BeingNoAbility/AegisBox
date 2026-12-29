@@ -88,6 +88,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         },
         pageSizeProvider = ::hostPageSizeBytes,
         stringResolver = { resId -> getApplication<Application>().getString(resId) },
+        formatStringResolver = { resId, args -> getApplication<Application>().getString(resId, *args) },
     )
 
     private val telemetryController: AegisTelemetryController = AegisTelemetryController(

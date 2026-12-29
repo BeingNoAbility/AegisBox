@@ -100,9 +100,12 @@ class TerminalSessionControllerTest {
             }
             assertTrue(controller.hasOpenSession(1))
 
-            // Verify terminal banner uses host display name (not raw #1)
+            // Verify concise non-clipped terminal banner uses host display name (not raw #1)
             val bannerText = String(controller.replayBytesFor(1), Charsets.UTF_8)
-            assertTrue("Banner should display host name 'ubuntu-dev': $bannerText", bannerText.contains("ubuntu-dev"))
+            val visibleBanner = bannerText.replace(Regex("\u001B\\[[0-9;]*m"), "").trim()
+            assertEquals("[AegisBox] ubuntu-dev (UID 60001)", visibleBanner)
+            assertTrue("Banner should fit comfortably within 36 columns (was ${visibleBanner.length})", visibleBanner.length <= 36)
+            assertFalse("Banner must not include verbose Connecting PTY session prefix", visibleBanner.contains("Connecting PTY session"))
             assertFalse("Banner must not leak raw #1: $bannerText", bannerText.contains("#1"))
 
             // Rapidly enqueue 200 distinct ordered tokens
@@ -299,6 +302,65 @@ class TerminalSessionControllerTest {
             val zeroOut = String(zeroController.replayBytesFor(4), Charsets.UTF_8)
             assertTrue("Exit 0 banner missing: $zeroOut", zeroOut.contains("exited (code 0)"))
             assertTrue("Exit 0 must not request exit-139 hint string", requestedResIds.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun terminalConnectBannerUsesLocalizedFormatStringResolver() {
+        val openedLatch = CountDownLatch(1)
+        val formattedCalls = mutableListOf<Pair<Int, List<Any>>>()
+        val liveMap = mapOf(
+            5 to LiveInstanceStatus(
+                id = 5,
+                name = "ubuntu",
+                state = "Running",
+                laneAUid = 60005,
+                securityTier = "L2",
+                leaderPid = 5555,
+                taskCount = 2,
+                memoryBytes = 32L * 1024 * 1024,
+            )
+        )
+        val fakeDaemon = object : StubDaemonForPty() {
+            override fun openPty(
+                id: Int,
+                cols: Int,
+                rows: Int,
+                onOutputBytes: (ByteArray) -> Unit,
+                onExit: (Int) -> Unit,
+            ): PtyHandle {
+                openedLatch.countDown()
+                return object : PtyHandle {
+                    override fun sendInput(data: ByteArray) {}
+                    override fun resize(cols: Int, rows: Int) {}
+                    override fun close() {}
+                }
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val controller = TerminalSessionController(
+                scope = scope,
+                daemon = fakeDaemon,
+                liveStatusesProvider = { liveMap },
+                onOpenWorkspaceTerminal = {},
+                onActiveSessionChanged = {},
+                formatStringResolver = { resId, args ->
+                    formattedCalls.add(resId to args.toList())
+                    if (resId == R.string.terminal_connecting_banner) {
+                        "已连接 ${args[0]} (UID ${args[1]})"
+                    } else ""
+                },
+            )
+            controller.attachTerminal(5, cols = 36, rows = 20)
+            assertTrue("PTY should open promptly", openedLatch.await(3, TimeUnit.SECONDS))
+            val out = String(controller.replayBytesFor(5), Charsets.UTF_8)
+            assertTrue("Localized ZH banner missing: $out", out.contains("已连接 ubuntu (UID 60005)"))
+            assertEquals(1, formattedCalls.size)
+            assertEquals(R.string.terminal_connecting_banner, formattedCalls[0].first)
+            assertEquals(listOf<Any>("ubuntu", 60005), formattedCalls[0].second)
         } finally {
             scope.cancel()
         }

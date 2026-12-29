@@ -131,18 +131,20 @@ class DesktopEnvironmentSheetUiTest {
         rule.waitForIdle()
         assertEquals("xfce" to true, selectedAction)
 
-        // Transition into active ExecStream install -> progress card & Cancel button appear
+        // Transition into active ExecStream install -> progress card, live pkg count & Cancel button appear
         stateInstalling.value = stateInstalling.value.copy(
             desktopInstallInstanceId = 1,
             desktopInstallProfileId = "xfce",
             desktopInstallStage = DesktopInstallStage.DOWNLOADING,
             desktopInstallProgress = 0.48f,
-            desktopInstallDetail = "Get:12 xfwm4",
-            desktopInstallLogs = listOf("Get:12 xfwm4"),
+            desktopInstallPkgCount = 142,
+            desktopInstallDetail = "[#142] Get:142 xfwm4",
+            desktopInstallLogs = listOf("Get:142 xfwm4"),
             desktopInstallCancellable = true,
         )
         rule.waitForIdle()
         rule.onNodeWithTag("de_sheet_progress_card").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("Downloading desktop packages (#142)…").assertIsDisplayed()
         rule.onNodeWithTag("de_sheet_cancel_btn").performScrollTo().performClick()
         rule.waitForIdle()
         assertTrue(cancelCalled)
@@ -214,7 +216,8 @@ class DesktopEnvironmentSheetUiTest {
                 desktopBootPhase = DesktopBootPhase.INSTALLING_DESKTOP,
                 desktopInstallStage = DesktopInstallStage.INSTALLING,
                 desktopInstallProgress = 0.65f,
-                desktopInstallDetail = "Unpacking xfce4-panel",
+                desktopInstallPkgCount = 142,
+                desktopInstallDetail = "[#142] Unpacking xfce4-panel",
                 desktopInstallLogs = listOf("Unpacking xfce4-panel", "Setting up xfwm4"),
                 desktopInstallLogsByInstance = mapOf(1 to listOf("Unpacking xfce4-panel", "Setting up xfwm4")),
                 desktopInstallCancellable = true,
@@ -238,6 +241,7 @@ class DesktopEnvironmentSheetUiTest {
             }
         }
 
+        rule.onNodeWithText("Installing desktop components (#142)…").assertIsDisplayed()
         rule.onNodeWithTag("desktop_boot_cancel_btn").assertIsDisplayed().performClick()
         assertTrue(cancelled)
 

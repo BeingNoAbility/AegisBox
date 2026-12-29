@@ -135,6 +135,7 @@ internal class DesktopBootController(
                         it.copy(
                             desktopBootPhase = DesktopBootPhase.INSTALLING_DESKTOP,
                             desktopInstallProgress = 0f,
+                            desktopInstallPkgCount = 0,
                             desktopInstallStage = DesktopInstallStage.PREPARING,
                             desktopInstallDetail = "",
                             desktopStatus = UiText.Res(R.string.desktop_boot_installing),

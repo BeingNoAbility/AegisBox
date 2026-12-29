@@ -207,7 +207,7 @@ fun ComposeEditorScreen(
                 onValueChange = { yamlText = it },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 280.dp)
+                    .heightIn(min = 160.dp, max = 260.dp)
                     .testTag("compose_yaml_input"),
                 shape = btnShape,
                 label = { Text("compose.yaml") },

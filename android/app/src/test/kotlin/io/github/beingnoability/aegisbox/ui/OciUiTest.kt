@@ -1,21 +1,36 @@
 package io.github.beingnoability.aegisbox.ui
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.DeviceConfigurationOverride
+import androidx.compose.ui.test.FontScale
+import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.then
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.dp
+import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.AppLanguageMode
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
+import io.github.beingnoability.aegisbox.core.InstanceConfig
+import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciImageRecord
 import io.github.beingnoability.aegisbox.core.OciPortConfig
@@ -26,10 +41,18 @@ import io.github.beingnoability.aegisbox.ui.oci.OciContainerFormScreen
 import io.github.beingnoability.aegisbox.ui.oci.OciImageCard
 import io.github.beingnoability.aegisbox.ui.oci.OciPortsSection
 import io.github.beingnoability.aegisbox.ui.oci.PortRowDraft
+import io.github.beingnoability.aegisbox.ui.oci.PullOciImageDialog
 import io.github.beingnoability.aegisbox.ui.settings.SettingsTab
+import io.github.beingnoability.aegisbox.ui.settings.SystemDiagnosticsScreen
 import io.github.beingnoability.aegisbox.ui.theme.AegisBoxTheme
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
+import io.github.beingnoability.aegisbox.ui.workspace.SingleRunningTerminalAutoAttachEffect
+import io.github.beingnoability.aegisbox.ui.workspace.resolveSingleRunningLinuxHostId
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -291,5 +314,220 @@ class OciUiTest {
         rule.onNodeWithTag("oci_form_host_port_0").performScrollTo().performTextReplacement("18080")
         rule.waitForIdle()
         rule.onNodeWithTag("oci_form_validation_error").assertDoesNotExist()
+    }
+
+    @Test
+    fun composeEditorKeepsPreviewSummaryVisibleAboveFoldFor25LineYaml() {
+        val longYaml = """
+            name: multi-tier-stack
+            services:
+              db:
+                image: postgres:16-alpine
+                environment:
+                  POSTGRES_USER: aegis
+                  POSTGRES_DB: appdb
+                  POSTGRES_PASSWORD: secret-password
+                volumes:
+                  - pg_data:/var/lib/postgresql/data
+                healthcheck:
+                  tcp_port: 5432
+                  interval: 5s
+                  timeout: 2s
+                  retries: 3
+              cache:
+                image: redis:7-alpine
+                healthcheck:
+                  tcp_port: 6379
+                  interval: 5s
+                  timeout: 2s
+                  retries: 3
+              web:
+                image: nginx:alpine
+                ports:
+                  - "18080:80"
+                depends_on:
+                  - db
+                  - cache
+            volumes:
+              pg_data: {}
+        """.trimIndent()
+        assertTrue("Expected >= 25 lines in test YAML", longYaml.lines().size >= 25)
+
+        rule.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 640.dp))) {
+                AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
+                    ComposeEditorScreen(
+                        initialYaml = longYaml,
+                        daemonConnected = true,
+                        deployInProgress = false,
+                        onBack = {},
+                        onReadYamlUri = { _, _ -> },
+                        onDeploy = {},
+                        onCancelDeploy = {},
+                    )
+                }
+            }
+        }
+
+        // Preview summary MUST be visible above the fold WITHOUT scrolling!
+        val summaryBounds = rule.onNodeWithTag("compose_preview_summary")
+            .assertIsDisplayed()
+            .assertTextContains("3 services", substring = true)
+            .getUnclippedBoundsInRoot()
+        val deployBounds = rule.onNodeWithTag("compose_deploy_btn")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+        assertTrue(
+            "Preview summary top (${summaryBounds.top}) must sit above bottom Deploy bar (${deployBounds.top})",
+            summaryBounds.top < deployBounds.top,
+        )
+    }
+
+    @Test
+    fun systemDiagnosticsCopyTogglesCopiedFeedbackEmitsSnackbarAndReverts() {
+        val messages = mutableListOf<String>()
+        val probe = JSONObject()
+            .put("selinux_enforcing", true)
+            .put("page_size", 4096L)
+            .put("security_tier", "L2")
+            .put("kernel_release", "6.6.66-android15")
+
+        rule.setContent {
+            AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
+                SystemDiagnosticsScreen(
+                    state = AegisUiState(daemonConnected = true, probeJson = probe),
+                    onBack = {},
+                    onRunSelfTest = {},
+                    onLaunch3dGpuDemo = {},
+                    onTestAudioBridge = {},
+                    onShowMessage = { messages.add(it) },
+                )
+            }
+        }
+
+        rule.onNodeWithTag("diag_copy_raw_json_btn")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assertTextContains("Copy")
+            .performClick()
+        rule.waitForIdle()
+
+        rule.onNodeWithTag("diag_copy_raw_json_btn").assertTextContains("Copied")
+        assertEquals(listOf("Copied kernel diagnostics JSON"), messages)
+
+        rule.mainClock.advanceTimeBy(2_100L)
+        rule.waitForIdle()
+        rule.onNodeWithTag("diag_copy_raw_json_btn").assertTextContains("Copy")
+    }
+
+    @Test
+    fun pullOciImageDialogSubmitsAsciiRefAndNbspMbNeverWrapsAloneAt130Font() {
+        var pulledRef: String? = null
+        rule.setContent {
+            DeviceConfigurationOverride(
+                DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 640.dp)) then
+                    DeviceConfigurationOverride.FontScale(1.3f),
+            ) {
+                AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
+                    Box(Modifier.fillMaxSize()) {
+                        AegisMainScaffold(
+                            selectedTab = 0,
+                            daemonConnected = true,
+                            busy = true,
+                            busyProgress = 0.64f,
+                            busyLabel = UiText.Res(R.string.prog_downloading_distro_pct, "Ubuntu 24.04", 18.2, 28.4),
+                            canCancelBusy = true,
+                            onSelectTab = {},
+                            onConnect = {},
+                            onOpenHostOverview = {},
+                            onCancelBusy = {},
+                        ) {}
+                        PullOciImageDialog(onDismiss = {}, onPull = { pulledRef = it })
+                    }
+                }
+            }
+        }
+
+        val labelNode = rule.onNodeWithTag("busy_progress_label").fetchSemanticsNode()
+        val layouts = mutableListOf<TextLayoutResult>()
+        val ok = labelNode.config[SemanticsActions.GetTextLayoutResult].action?.invoke(layouts) == true
+        assertTrue("Expected TextLayoutResult for busy_progress_label", ok && layouts.isNotEmpty())
+        val layout = layouts.first()
+        val fullText = layout.layoutInput.text.text
+        val lastLineStart = layout.getLineStart(layout.lineCount - 1)
+        val lastLineEnd = layout.getLineEnd(layout.lineCount - 1, visibleEnd = true)
+        val lastLineText = fullText.substring(lastLineStart, lastLineEnd).trim()
+        assertFalse("MB) must never orphan alone on final line (got '$lastLineText')", lastLineText == "MB)")
+
+        rule.onNodeWithTag("oci_pull_ref_input").assertIsDisplayed().performTextReplacement("alpine:3.21")
+        rule.onNodeWithText("Pull Image").performClick()
+        assertEquals("alpine:3.21", pulledRef)
+
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        assertEquals(
+            "Sent \"notes.txt\" (1.5 KB) to \"ubuntu-dev\" ~/Exchange",
+            ctx.getString(R.string.msg_exchange_copied, "notes.txt", "1.5 KB", "ubuntu-dev"),
+        )
+    }
+
+    @Test
+    fun singleRunningLinuxHostAutoAttachesTerminalAndRespectsManualClose() {
+        fun live(id: Int, state: String, isOci: Boolean = false) = LiveInstanceStatus(
+            id = id,
+            name = "host-$id",
+            state = state,
+            laneAUid = if (isOci) 200_008_000 else 60000 + id,
+            securityTier = "L2",
+            leaderPid = 100 + id,
+            taskCount = 1,
+            memoryBytes = 64L * 1024 * 1024,
+            isOci = isOci,
+        )
+        val cfg1 = InstanceConfig(id = 1, name = "ubuntu", distro = "Ubuntu 24.04", sizeGb = 16)
+        assertEquals(
+            1,
+            resolveSingleRunningLinuxHostId(
+                mapOf(1 to live(1, "Running"), 2 to live(2, "Frozen"), 101 to live(101, "Running", isOci = true)),
+                listOf(cfg1),
+            ),
+        )
+        assertNull(resolveSingleRunningLinuxHostId(mapOf(1 to live(1, "Stopped"))))
+        assertNull(resolveSingleRunningLinuxHostId(mapOf(1 to live(1, "Running"), 2 to live(2, "Running"))))
+
+        val workspaceMode = mutableStateOf(1) // Start on Desktop
+        val activePtyId = mutableStateOf<Int?>(null)
+        val attachedIds = mutableListOf<Int>()
+
+        rule.setContent {
+            SingleRunningTerminalAutoAttachEffect(
+                daemonConnected = true,
+                workspaceMode = workspaceMode.value,
+                activePtyInstanceId = activePtyId.value,
+                singleRunningLinuxId = 1,
+                onAutoAttach = { id ->
+                    attachedIds.add(id)
+                    activePtyId.value = id
+                },
+            )
+        }
+        rule.waitForIdle()
+        assertEquals(emptyList<Int>(), attachedIds)
+
+        // Switching Desktop (1) -> Terminal (0) attaches single running host in 0 extra taps!
+        rule.runOnIdle { workspaceMode.value = 0 }
+        rule.waitForIdle()
+        assertEquals(listOf(1), attachedIds)
+
+        // Manually closing tab (activePtyId -> null) while still in Terminal MUST NOT re-attach!
+        rule.runOnIdle { activePtyId.value = null }
+        rule.waitForIdle()
+        assertEquals(listOf(1), attachedIds)
+
+        // Switching back to Desktop (1) then Terminal (0) auto-attaches again cleanly!
+        rule.runOnIdle { workspaceMode.value = 1 }
+        rule.waitForIdle()
+        rule.runOnIdle { workspaceMode.value = 0 }
+        rule.waitForIdle()
+        assertEquals(listOf(1, 1), attachedIds)
     }
 }

@@ -58,6 +58,12 @@ class TerminalSessionController(
     private val ptyInputDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
     private val pageSizeProvider: () -> Long = { 4096L },
     private val stringResolver: (Int) -> String = { "" },
+    private val formatStringResolver: (Int, Array<out Any>) -> String = { resId, args ->
+        when (resId) {
+            R.string.terminal_connecting_banner -> "[AegisBox] ${args.getOrNull(0)} (UID ${args.getOrNull(1)})"
+            else -> ""
+        }
+    },
 ) {
     companion object {
         private const val REPLAY_CAPACITY_BYTES = 32 * 1024
@@ -155,7 +161,11 @@ class TerminalSessionController(
             setActiveSession(id)
             onOpenWorkspaceTerminal()
 
-            val banner = "\u001B[36m[AegisBox] Connecting PTY session '$hostLabel' (UID $uidLabel)...\u001B[0m\r\n"
+            val bannerText = formatStringResolver(
+                R.string.terminal_connecting_banner,
+                arrayOf<Any>(hostLabel, uidLabel),
+            ).trim().ifBlank { "[$hostLabel] UID $uidLabel" }
+            val banner = "\u001B[36m$bannerText\u001B[0m\r\n"
                 .toByteArray(Charsets.UTF_8)
             emitOutput(entry, banner)
 

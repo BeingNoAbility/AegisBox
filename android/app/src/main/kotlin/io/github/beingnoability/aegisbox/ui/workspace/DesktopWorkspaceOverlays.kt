@@ -99,7 +99,10 @@ internal fun BoxScope.DesktopPreWarmOverlay(
         val headline = when (phase) {
             DesktopBootPhase.CONNECTING_DISPLAY -> stringResource(R.string.desktop_boot_connecting_display)
             DesktopBootPhase.CHECKING_ENV -> stringResource(R.string.desktop_boot_checking_env)
-            DesktopBootPhase.INSTALLING_DESKTOP -> UiMessageMapper.desktopInstallStageLabel(desktop.desktopInstallStage).asString()
+            DesktopBootPhase.INSTALLING_DESKTOP -> UiMessageMapper.desktopInstallStageLabel(
+                desktop.desktopInstallStage,
+                desktop.desktopInstallPkgCount,
+            ).asString()
             DesktopBootPhase.STARTING_DESKTOP -> stringResource(R.string.desktop_boot_starting)
             DesktopBootPhase.FAILED -> stringResource(R.string.desktop_boot_failed)
             else -> ""
@@ -120,16 +123,16 @@ internal fun BoxScope.DesktopPreWarmOverlay(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = headline,
                         style = MaterialTheme.typography.titleSmall,
                         color = semantic.terminalInk,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).testTag("desktop_boot_headline"),
                     )
                     if (phase != DesktopBootPhase.FAILED) {
                         Text(

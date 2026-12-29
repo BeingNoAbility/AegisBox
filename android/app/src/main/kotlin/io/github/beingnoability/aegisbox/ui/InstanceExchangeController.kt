@@ -112,9 +112,21 @@ internal class InstanceExchangeController(
                 val displayName = resolveSafDisplayName(uri, "shared_${System.currentTimeMillis()}.bin")
                 val inp = cr.openInputStream(uri) ?: throw IllegalStateException("Cannot open SAF URI")
                 val staged = vault.copySafTarballToCache(inp, "xchg_$displayName")
+                val stagedSize = staged.length()
+                val hostName = resolveHostName(instId)
                 try {
-                    val msg = daemon.copyExchangeFile(instId, staged.absolutePath, displayName)
-                    stateFlow.update { it.withBanner(UiText.Res(R.string.msg_exchange_copied, msg), busy = false) }
+                    daemon.copyExchangeFile(instId, staged.absolutePath, displayName)
+                    stateFlow.update {
+                        it.withBanner(
+                            UiText.Res(
+                                R.string.msg_exchange_copied,
+                                displayName,
+                                DiskStorageStats.formatFileSize(stagedSize),
+                                hostName,
+                            ),
+                            busy = false,
+                        )
+                    }
                 } finally {
                     staged.delete()
                 }

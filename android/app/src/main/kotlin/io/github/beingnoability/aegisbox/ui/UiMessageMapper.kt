@@ -195,13 +195,25 @@ object UiMessageMapper {
         else -> R.string.de_desc_openbox
     }
 
-    fun desktopInstallStageLabel(stage: DesktopInstallStage?): UiText = when (stage) {
-        DesktopInstallStage.PREPARING -> UiText.Res(R.string.de_stage_preparing)
-        DesktopInstallStage.UPDATING_INDEX -> UiText.Res(R.string.de_stage_updating_index)
-        DesktopInstallStage.DOWNLOADING -> UiText.Res(R.string.de_stage_downloading)
-        DesktopInstallStage.INSTALLING -> UiText.Res(R.string.de_stage_installing)
-        DesktopInstallStage.CONFIGURING -> UiText.Res(R.string.de_stage_configuring)
-        null -> UiText.Res(R.string.desktop_boot_installing)
+    fun desktopInstallStageLabel(stage: DesktopInstallStage?, pkgCount: Int = 0): UiText {
+        if (pkgCount > 0) {
+            return when (stage) {
+                DesktopInstallStage.DOWNLOADING -> UiText.Res(R.string.de_stage_downloading_count, pkgCount)
+                DesktopInstallStage.INSTALLING -> UiText.Res(R.string.de_stage_installing_count, pkgCount)
+                DesktopInstallStage.CONFIGURING -> UiText.Res(R.string.de_stage_configuring_count, pkgCount)
+                DesktopInstallStage.PREPARING -> UiText.Res(R.string.de_stage_preparing)
+                DesktopInstallStage.UPDATING_INDEX -> UiText.Res(R.string.de_stage_updating_index)
+                null -> UiText.Res(R.string.de_stage_installing_count, pkgCount)
+            }
+        }
+        return when (stage) {
+            DesktopInstallStage.PREPARING -> UiText.Res(R.string.de_stage_preparing)
+            DesktopInstallStage.UPDATING_INDEX -> UiText.Res(R.string.de_stage_updating_index)
+            DesktopInstallStage.DOWNLOADING -> UiText.Res(R.string.de_stage_downloading)
+            DesktopInstallStage.INSTALLING -> UiText.Res(R.string.de_stage_installing)
+            DesktopInstallStage.CONFIGURING -> UiText.Res(R.string.de_stage_configuring)
+            null -> UiText.Res(R.string.desktop_boot_installing)
+        }
     }
 
     fun appLanguageLabel(mode: AppLanguageMode): UiText = when (mode) {

@@ -13,7 +13,11 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -22,8 +26,58 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.InstanceConfig
+import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.ui.AegisUiState
 import io.github.beingnoability.aegisbox.ui.AegisViewModel
+
+/**
+ * Returns the single actively running (non-Stopped, non-Frozen) non-OCI Linux host ID,
+ * or `null` when zero or multiple Linux hosts are running.
+ */
+internal fun resolveSingleRunningLinuxHostId(
+    liveStatuses: Map<Int, LiveInstanceStatus>,
+    configs: List<InstanceConfig> = emptyList(),
+): Int? {
+    val configIds = configs.mapTo(HashSet()) { it.id }
+    val runningLinux = liveStatuses.values.filter { live ->
+        val isLinuxHost = !live.isOci && (live.id < 100 || live.id in configIds)
+        val isRunning = !live.state.equals("Stopped", ignoreCase = true) &&
+            !live.state.equals("Frozen", ignoreCase = true)
+        isLinuxHost && isRunning
+    }
+    return runningLinux.singleOrNull()?.id
+}
+
+@Composable
+internal fun SingleRunningTerminalAutoAttachEffect(
+    daemonConnected: Boolean,
+    workspaceMode: Int,
+    activePtyInstanceId: Int?,
+    singleRunningLinuxId: Int?,
+    onAutoAttach: (Int) -> Unit,
+) {
+    var autoAttachConsumedInVisit by remember { mutableStateOf(false) }
+
+    LaunchedEffect(workspaceMode) {
+        if (workspaceMode != 0) {
+            autoAttachConsumedInVisit = false
+        }
+    }
+
+    LaunchedEffect(daemonConnected, workspaceMode, activePtyInstanceId, singleRunningLinuxId) {
+        if (workspaceMode != 0) return@LaunchedEffect
+        if (activePtyInstanceId != null) {
+            // Do not immediately re-attach if the user manually closes this session in the same visit.
+            autoAttachConsumedInVisit = true
+            return@LaunchedEffect
+        }
+        if (daemonConnected && singleRunningLinuxId != null && !autoAttachConsumedInVisit) {
+            autoAttachConsumedInVisit = true
+            onAutoAttach(singleRunningLinuxId)
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -35,6 +89,17 @@ fun WorkspaceTab(
     val cs = MaterialTheme.colorScheme
     val desktop by vm.desktopState.collectAsStateWithLifecycle()
     val immersiveDesktop = state.workspaceMode == 1 && desktop.desktopFullscreen
+    val singleRunningLinuxId = remember(state.liveStatuses, state.configs) {
+        resolveSingleRunningLinuxHostId(state.liveStatuses, state.configs)
+    }
+
+    SingleRunningTerminalAutoAttachEffect(
+        daemonConnected = state.daemonConnected,
+        workspaceMode = state.workspaceMode,
+        activePtyInstanceId = state.activePtyInstanceId,
+        singleRunningLinuxId = singleRunningLinuxId,
+        onAutoAttach = { vm.attachTerminal(it) },
+    )
 
     Column(
         modifier = Modifier

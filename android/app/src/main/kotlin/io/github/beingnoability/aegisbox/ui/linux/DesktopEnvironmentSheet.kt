@@ -288,16 +288,19 @@ fun DesktopEnvironmentSheet(
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = UiMessageMapper.desktopInstallStageLabel(desktop.desktopInstallStage).asString(),
+                            text = UiMessageMapper.desktopInstallStageLabel(
+                                desktop.desktopInstallStage,
+                                desktop.desktopInstallPkgCount,
+                            ).asString(),
                             style = MaterialTheme.typography.titleSmall,
                             color = cs.onSurface,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).testTag("de_sheet_stage_title"),
                         )
                         Text(
                             text = "${(desktop.desktopInstallProgress.coerceIn(0f, 1f) * 100).toInt()}%",

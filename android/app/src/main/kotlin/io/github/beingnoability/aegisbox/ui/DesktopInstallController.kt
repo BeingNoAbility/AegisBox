@@ -119,6 +119,7 @@ class DesktopInstallController(
                     desktopInstallProfileId = null,
                     desktopInstallStage = null,
                     desktopInstallProgress = 0f,
+                    desktopInstallPkgCount = 0,
                     desktopInstallDetail = "",
                     desktopInstallCancellable = false,
                     desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance - instId,
@@ -174,6 +175,7 @@ class DesktopInstallController(
         updateDesktop { cur ->
             cur.copy(
                 desktopInstallProgress = 0f,
+                desktopInstallPkgCount = 0,
                 desktopInstallStage = DesktopInstallStage.PREPARING,
                 desktopInstallDetail = "",
             )
@@ -218,6 +220,7 @@ class DesktopInstallController(
                     desktopInstallProfileId = pid,
                     desktopInstallStage = DesktopInstallStage.PREPARING,
                     desktopInstallProgress = 0.06f,
+                    desktopInstallPkgCount = 0,
                     desktopInstallDetail = "",
                     desktopInstallLogs = emptyList(),
                     desktopInstallLogsByInstance = cur.desktopInstallLogsByInstance - instId,
@@ -252,6 +255,7 @@ class DesktopInstallController(
                                 cur.copy(
                                     desktopInstallStage = next.stage,
                                     desktopInstallProgress = next.progress,
+                                    desktopInstallPkgCount = next.pkgCount,
                                     desktopInstallDetail = next.detailLine,
                                     desktopInstallLogs = snapshotLogs,
                                     desktopInstallLogsByInstance = cur.desktopInstallLogsByInstance + (instId to snapshotLogs),
@@ -347,6 +351,7 @@ class DesktopInstallController(
                         desktopInstallInstanceId = null,
                         desktopInstallProfileId = null,
                         desktopInstallStage = null,
+                        desktopInstallPkgCount = 0,
                         desktopInstallCancellable = false,
                     )
                 } else {

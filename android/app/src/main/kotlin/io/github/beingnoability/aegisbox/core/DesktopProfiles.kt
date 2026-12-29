@@ -74,7 +74,7 @@ object DesktopProfiles {
         ),
         DesktopProfileSpec(
             id = ID_LXQT,
-            approxDownloadMb = 280,
+            approxDownloadMb = 350,
             minGuestFreeMb = 600,
             minHostHeadroomMb = 768,
             approxRamMb = 200,
@@ -193,7 +193,7 @@ object DesktopProfiles {
         }
         val aptPkgs = when (pid) {
             ID_XFCE -> "ca-certificates xfwm4 xfce4-session xfce4-panel xfdesktop4 xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus-daemon dbus-x11 x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
-            ID_LXQT -> "ca-certificates lxqt-core openbox qterminal pcmanfm-qt adwaita-icon-theme dbus-daemon dbus-x11 x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
+            ID_LXQT -> "ca-certificates lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner lxqt-themes lxqt-notificationd lxqt-globalkeys openbox qterminal pcmanfm-qt adwaita-icon-theme dbus-daemon dbus-x11 x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
             else -> "ca-certificates openbox xterm x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core psmisc libgl1-mesa-dri libglx-mesa0"
         }
         val pacmanPkgs = when (pid) {
@@ -268,9 +268,16 @@ object DesktopProfiles {
             appendLine("  echo 'AEGIS_STAGE:DOWNLOADING'")
             appendLine("  apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends $aptPkgs")
             if (pid == ID_LXQT) {
-                appendLine("  for opt_pkg in tango-icon-theme adwaita-icon-theme-legacy qt6-svg-plugins libqt6svg6 libqt5svg5; do")
+                appendLine("  for opt_pkg in tango-icon-theme adwaita-icon-theme-legacy; do")
                 appendLine("    apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends \"\$opt_pkg\" 2>/dev/null || true")
                 appendLine("  done")
+                appendLine("  if ldd \"\$(command -v lxqt-panel)\" 2>/dev/null | grep -qi libQt6; then")
+                appendLine("    for opt_pkg in qt6-svg-plugins libqt6svg6; do")
+                appendLine("      apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends \"\$opt_pkg\" 2>/dev/null || true")
+                appendLine("    done")
+                appendLine("  else")
+                appendLine("    apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends libqt5svg5 2>/dev/null || true")
+                appendLine("  fi")
             }
             appendLine("  echo 'AEGIS_STAGE:CONFIGURING'")
             appendLine("  apt-get clean && rm -rf /var/lib/apt/lists/*")
@@ -525,9 +532,17 @@ object DesktopProfiles {
                 advance(DesktopInstallStage.UPDATING_INDEX, frac, line)
             }
             line.startsWith("Get:") -> {
-                val nextCount = previous.pkgCount + 1
-                val frac = asymptoticStep(previous.progress, 0.26f, 0.68f, 0.018f)
-                advance(DesktopInstallStage.DOWNLOADING, frac, "[#$nextCount] $line", nextCount)
+                val isAptIndexFetch = previous.stage == DesktopInstallStage.UPDATING_INDEX &&
+                    (line.contains(" InRelease") || line.contains(" Release") ||
+                        line.contains(" Packages") || line.contains(" Translation-"))
+                if (isAptIndexFetch) {
+                    val frac = asymptoticStep(previous.progress, 0.20f, 0.255f, 0.08f)
+                    advance(DesktopInstallStage.UPDATING_INDEX, frac, line)
+                } else {
+                    val nextCount = previous.pkgCount + 1
+                    val frac = asymptoticStep(previous.progress, 0.26f, 0.68f, 0.008f)
+                    advance(DesktopInstallStage.DOWNLOADING, frac, "[#$nextCount] $line", nextCount)
+                }
             }
             line.startsWith("downloading ") -> {
                 val nextCount = previous.pkgCount + 1

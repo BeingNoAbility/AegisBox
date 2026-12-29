@@ -20,6 +20,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,6 +34,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.ui.components.HostOverviewSheet
 import io.github.beingnoability.aegisbox.ui.linux.InstanceDetailScreen
@@ -71,6 +73,7 @@ fun AegisBoxRoot(
     val desktopState by vm.desktopState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
+    val rootScope = rememberCoroutineScope()
     var route by remember { mutableStateOf<AegisRoute>(AegisRoute.Main) }
     var showHostOverview by remember { mutableStateOf(false) }
     var composeDraft by remember { mutableStateOf("") }
@@ -362,6 +365,12 @@ fun AegisBoxRoot(
                     onRunSelfTest = { vm.runIsolationSelfCheck(it) },
                     onLaunch3dGpuDemo = { vm.launch3dGpuDemo(it) },
                     onTestAudioBridge = { vm.testContainerAudio(it) },
+                    onShowMessage = { msg ->
+                        rootScope.launch {
+                            snackbarHostState.currentSnackbarData?.dismiss()
+                            snackbarHostState.showSnackbar(msg)
+                        }
+                    },
                 )
             }
 
