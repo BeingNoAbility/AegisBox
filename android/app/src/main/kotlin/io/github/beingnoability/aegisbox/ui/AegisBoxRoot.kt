@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,7 +21,11 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.ui.components.HostOverviewSheet
 import io.github.beingnoability.aegisbox.ui.linux.InstanceDetailScreen
@@ -76,6 +81,38 @@ fun AegisBoxRoot(
     LaunchedEffect(autoConnect) {
         if (autoConnect && !state.daemonConnected && !state.busy) {
             connectWithPermission()
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isResumed by remember { mutableStateOf(true) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isResumed = true
+                vm.refreshLiveTelemetry()
+            } else if (event == Lifecycle.Event.ON_PAUSE) {
+                isResumed = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val isTelemetryVisibleRoute = (route is AegisRoute.Main && state.selectedTab in 0..1) ||
+        route is AegisRoute.InstanceDetail ||
+        route is AegisRoute.SystemDiagnostics
+    val hasActiveInstance = state.liveStatuses.values.any { it.state != "Stopped" }
+    LaunchedEffect(route, state.daemonConnected) {
+        if (state.daemonConnected && isTelemetryVisibleRoute) {
+            vm.refreshLiveTelemetry()
+        }
+    }
+    LaunchedEffect(isResumed, state.daemonConnected, hasActiveInstance, isTelemetryVisibleRoute) {
+        if (!isResumed || !state.daemonConnected || !hasActiveInstance || !isTelemetryVisibleRoute) return@LaunchedEffect
+        while (true) {
+            delay(5_000L)
+            vm.refreshLiveTelemetry()
         }
     }
 

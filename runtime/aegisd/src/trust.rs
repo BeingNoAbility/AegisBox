@@ -6,7 +6,17 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-/// Verify a directory (non-symlink) is owned by root (0) or system (1000) and not group/world writable.
+/// Pure mode/ownership predicate: true iff owned by `root(0)` or `system(1000)`, never world-writable,
+/// and group-writable ONLY when group is also `root(0)` or `system(1000)`.
+/// Android's PackageManager creates `/data/app`, `/data/app/~~<rand>`, and `/data/app/~~<rand>/<pkg>-<rand>`
+/// with `0771`/`0775 system:system`, which unprivileged apps (`uid/gid >= 10000`) cannot write.
+pub fn is_trusted_root_or_system_owner_mode(uid: u32, gid: u32, mode: u32) -> bool {
+    (uid == 0 || uid == 1000)
+        && (mode & 0o002) == 0
+        && ((mode & 0o020) == 0 || gid == 0 || gid == 1000)
+}
+
+/// Verify a directory (non-symlink) is owned by root (0) or system (1000) and unwritable by unprivileged UIDs/GIDs.
 pub fn is_root_or_system_unwritable_dir(dir: &Path) -> bool {
     let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
         return false;
@@ -16,11 +26,10 @@ pub fn is_root_or_system_unwritable_dir(dir: &Path) -> bool {
         return false;
     }
     (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
-        && (st.st_uid == 0 || st.st_uid == 1000)
-        && (st.st_mode & 0o022) == 0
+        && is_trusted_root_or_system_owner_mode(st.st_uid, st.st_gid, st.st_mode as u32)
 }
 
-/// Verify a regular file (non-symlink) is owned by root (0) or system (1000) and not group/world writable.
+/// Verify a regular file (non-symlink) is owned by root (0) or system (1000) and unwritable by unprivileged UIDs/GIDs.
 pub fn is_root_or_system_unwritable_reg(file: &Path) -> bool {
     let Ok(cpath) = CString::new(file.as_os_str().as_bytes()) else {
         return false;
@@ -30,8 +39,7 @@ pub fn is_root_or_system_unwritable_reg(file: &Path) -> bool {
         return false;
     }
     (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-        && (st.st_uid == 0 || st.st_uid == 1000)
-        && (st.st_mode & 0o022) == 0
+        && is_trusted_root_or_system_owner_mode(st.st_uid, st.st_gid, st.st_mode as u32)
 }
 
 /// Verify that a canonicalized directory is either `aegisd`'s own startup `nativeLibraryDir`
@@ -457,5 +465,22 @@ mod tests {
         assert!(validate_helper_bin_dir(None, "/data/user/0/io.github.beingnoability.aegisbox", "/tmp").is_err());
         assert!(validate_presenter_bin(None, "/data/user/0/io.github.beingnoability.aegisbox", "/tmp/libaegis_presenter.so").is_err());
         assert!(validate_helper_bin_dir(None, "/data/user/0/io.github.beingnoability.aegisbox.github.debug", "/tmp").is_err());
+    }
+
+    #[test]
+    fn trusted_owner_mode_accepts_android_data_app_system_g_w_and_rejects_unprivileged() {
+        // Real Android /data/app (0771 system:system), /data/app/~~rand/<pkg>-rand (0775 system:system), lib/arm64 (0755)
+        assert!(is_trusted_root_or_system_owner_mode(1000, 1000, 0o771));
+        assert!(is_trusted_root_or_system_owner_mode(1000, 1000, 0o775));
+        assert!(is_trusted_root_or_system_owner_mode(1000, 1000, 0o755));
+        assert!(is_trusted_root_or_system_owner_mode(0, 0, 0o775));
+        // Must reject world-writable, unprivileged group-writable, or unprivileged owner
+        assert!(!is_trusted_root_or_system_owner_mode(0, 0, 0o777));
+        assert!(!is_trusted_root_or_system_owner_mode(1000, 1000, 0o777));
+        assert!(!is_trusted_root_or_system_owner_mode(1000, 10459, 0o775));
+        assert!(!is_trusted_root_or_system_owner_mode(0, 10459, 0o770));
+        assert!(!is_trusted_root_or_system_owner_mode(10459, 10459, 0o755));
+        // Non-group-writable with system owner is fine even if gid is non-system
+        assert!(is_trusted_root_or_system_owner_mode(1000, 10459, 0o755));
     }
 }

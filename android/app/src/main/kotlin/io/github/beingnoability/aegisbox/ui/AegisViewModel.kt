@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Thin AndroidViewModel facade wiring [AegisAppContainer] and domain controllers
@@ -116,6 +117,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var daemonStatusCallback: ((Boolean, String) -> Unit)? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val liveTelemetryInFlight = AtomicBoolean(false)
+    @Volatile
+    private var lastNotifStateKey: String = ""
 
     private val runtimeEventListener: (Boolean) -> Unit = { stoppedAll ->
         if (stoppedAll) {
@@ -244,6 +248,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(selectedTab = clamped) }
         if (clamped == 2 && _state.value.workspaceMode == 1) {
             ensureDesktopBootIfRunning()
+        } else if (clamped == 0 || clamped == 1) {
+            refreshLiveTelemetry()
         }
     }
 
@@ -419,6 +425,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                     else ->
                         ctx.getString(R.string.notif_summary_idle)
                 }
+                val notifKey = "$storageGuardPaused:$runningCount:$frozenCount"
+                lastNotifStateKey = notifKey
                 runCatching {
                     AegisForegroundService.start(
                         context = ctx,
@@ -463,6 +471,67 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }.onFailure { err ->
                 _state.update { it.withBanner(UiText.Res(R.string.msg_refresh_failed, err.message.orEmpty()), busy = false) }
+            }
+        }
+    }
+
+    /**
+     * Lightweight, single-flight live telemetry refresh for foreground visibility
+     * (tab switches, Activity resume, and 5s ticks while a host/container is active).
+     * Never mutates proxy/relay state and only updates the foreground notification on transition.
+     */
+    fun refreshLiveTelemetry() {
+        if (!container.daemonGateway.isConnected || _state.value.busy) return
+        if (!liveTelemetryInFlight.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val probe = JSONObject(container.daemonGateway.probeRawJson())
+                val live = container.daemonGateway.listInstances().associateBy { it.id }
+                val cur = _state.value
+                val (instDisk, volAlloc) = computeDualTrackStorageMaps(
+                    cur.configs,
+                    cur.ociContainers,
+                    cur.ociVolumes,
+                    live,
+                )
+                val hostStorage = DiskStorageStats.fromProbeOrFallback(probe, container.vaultStore.vaultRoot)
+                val runningCount = live.values.count { it.state == "Running" }
+                val frozenCount = live.values.count { it.state == "Frozen" }
+                val storageGuardPaused = live.values.any { it.storageGuardFrozen }
+                val notifKey = "$storageGuardPaused:$runningCount:$frozenCount"
+                if (notifKey != lastNotifStateKey) {
+                    lastNotifStateKey = notifKey
+                    val ctx = getApplication<Application>()
+                    val notifSummary = when {
+                        storageGuardPaused -> ctx.getString(R.string.notif_summary_storage_guard)
+                        runningCount > 0 && frozenCount > 0 ->
+                            ctx.getString(R.string.notif_summary_running_paused, runningCount, frozenCount)
+                        runningCount > 0 -> ctx.getString(R.string.notif_summary_running, runningCount)
+                        frozenCount > 0 -> ctx.getString(R.string.notif_summary_paused, frozenCount)
+                        else -> ctx.getString(R.string.notif_summary_idle)
+                    }
+                    runCatching {
+                        AegisForegroundService.start(
+                            context = ctx,
+                            statusText = notifSummary,
+                            hasFrozen = frozenCount > 0,
+                            hasRunning = runningCount > 0,
+                        )
+                    }
+                }
+                _state.update {
+                    it.copy(
+                        probeJson = probe,
+                        hostStorage = hostStorage,
+                        instanceDiskUsage = instDisk,
+                        volumeAllocatedBytes = volAlloc,
+                        liveStatuses = live,
+                    )
+                }
+            } catch (_: Throwable) {
+                // Silent best-effort telemetry poll; explicit user actions surface errors via refreshDaemonState().
+            } finally {
+                liveTelemetryInFlight.set(false)
             }
         }
     }
