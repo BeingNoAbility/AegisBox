@@ -689,6 +689,8 @@ impl ContainerRuntime {
             audio_token: params.audio_token.clone(),
             presenter_pid: None,
             xlorie_pid: None,
+            xlorie_has_xkb: false,
+            xlorie_params: None,
             gpu_mode_active: effective_gpu_mode,
             virgl_pid,
             driver_icd_in_container,

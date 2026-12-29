@@ -208,6 +208,22 @@ fn control_rpc_core_variants_roundtrip() {
             "\"op\":\"exec_command\"",
         ),
         (
+            ControlRequest::ExecStream {
+                id: 1,
+                lane_b: true,
+                argv: vec!["/bin/sh".into(), "-c".into(), "apk add xfce4".into()],
+                cwd: Some("/".into()),
+                stream_socket_path: "/data/user/0/pkg/cache/run/exec_1.sock".into(),
+                token: "a".repeat(64),
+                exclusive: true,
+            },
+            "\"op\":\"exec_stream\"",
+        ),
+        (
+            ControlRequest::RefreshXlorieXkb { id: 1 },
+            "\"op\":\"refresh_xlorie_xkb\"",
+        ),
+        (
             ControlRequest::OpenPty {
                 id: 1,
                 pty_socket_path: "/run/pty.sock".into(),

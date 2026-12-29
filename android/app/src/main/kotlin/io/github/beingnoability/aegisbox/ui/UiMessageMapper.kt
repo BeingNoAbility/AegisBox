@@ -2,6 +2,8 @@ package io.github.beingnoability.aegisbox.ui
 
 import androidx.annotation.StringRes
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DesktopInstallStage
+import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.ProgressEvent
 
 /**
@@ -172,6 +174,34 @@ object UiMessageMapper {
         "on" -> UiText.Res(R.string.settings_vpn_on)
         "off" -> UiText.Res(R.string.settings_vpn_off)
         else -> UiText.Res(R.string.settings_vpn_auto)
+    }
+
+    fun desktopProfileName(profileId: String): UiText = when (DesktopProfiles.normalizeId(profileId)) {
+        DesktopProfiles.ID_XFCE -> UiText.Res(R.string.de_name_xfce)
+        DesktopProfiles.ID_LXQT -> UiText.Res(R.string.de_name_lxqt)
+        else -> UiText.Res(R.string.de_name_openbox)
+    }
+
+    fun desktopProfileShortName(profileId: String): UiText = when (DesktopProfiles.normalizeId(profileId)) {
+        DesktopProfiles.ID_XFCE -> UiText.Res(R.string.de_short_xfce)
+        DesktopProfiles.ID_LXQT -> UiText.Res(R.string.de_short_lxqt)
+        else -> UiText.Res(R.string.de_short_openbox)
+    }
+
+    @StringRes
+    fun desktopProfileDescRes(profileId: String): Int = when (DesktopProfiles.normalizeId(profileId)) {
+        DesktopProfiles.ID_XFCE -> R.string.de_desc_xfce
+        DesktopProfiles.ID_LXQT -> R.string.de_desc_lxqt
+        else -> R.string.de_desc_openbox
+    }
+
+    fun desktopInstallStageLabel(stage: DesktopInstallStage?): UiText = when (stage) {
+        DesktopInstallStage.PREPARING -> UiText.Res(R.string.de_stage_preparing)
+        DesktopInstallStage.UPDATING_INDEX -> UiText.Res(R.string.de_stage_updating_index)
+        DesktopInstallStage.DOWNLOADING -> UiText.Res(R.string.de_stage_downloading)
+        DesktopInstallStage.INSTALLING -> UiText.Res(R.string.de_stage_installing)
+        DesktopInstallStage.CONFIGURING -> UiText.Res(R.string.de_stage_configuring)
+        null -> UiText.Res(R.string.desktop_boot_installing)
     }
 
     @StringRes

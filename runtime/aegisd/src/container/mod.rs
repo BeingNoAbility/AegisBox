@@ -9,6 +9,7 @@ mod bootstrap;
 mod display_gpu;
 mod exec;
 mod exec_child;
+mod exec_stream;
 mod health;
 mod lifecycle;
 mod mounts;
@@ -174,6 +175,8 @@ pub struct RunningInstance {
     pub audio_token: Option<String>,
     pub presenter_pid: Option<i32>,
     pub xlorie_pid: Option<i32>,
+    pub xlorie_has_xkb: bool,
+    pub xlorie_params: Option<(String, u32, u32, u32)>,
     pub gpu_mode_active: GpuMode,
     pub virgl_pid: Option<i32>,
     pub driver_icd_in_container: Option<String>,
@@ -325,6 +328,7 @@ pub struct ContainerRuntime {
     pub mounted_volumes: Mutex<HashMap<PathBuf, (u32, u64, fs::File)>>,
     pub storage_guard_wake: Arc<(Mutex<bool>, Condvar)>,
     pub host_low_storage: Arc<AtomicBool>,
+    pub(super) active_exclusive_tasks: Arc<Mutex<HashSet<u32>>>,
 }
 
 impl ContainerRuntime {
@@ -358,6 +362,7 @@ impl ContainerRuntime {
             mounted_volumes: Mutex::new(HashMap::new()),
             storage_guard_wake: Arc::new((Mutex::new(false), Condvar::new())),
             host_low_storage: Arc::new(AtomicBool::new(false)),
+            active_exclusive_tasks: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 

@@ -23,6 +23,7 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -38,6 +39,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.VaultManager
@@ -56,9 +58,9 @@ internal fun CreateLinuxHostSheet(
     busy: Boolean,
     hostStorage: HostStorageSnapshot = HostStorageSnapshot(),
     onDismiss: () -> Unit,
-    onDeployDistro: (distroId: String, name: String, sizeGb: Int) -> Unit,
+    onDeployDistro: (distroId: String, name: String, sizeGb: Int, desktopProfile: String) -> Unit,
     onPickBackup: () -> Unit,
-    onPickTarball: (name: String, sizeGb: Int) -> Unit,
+    onPickTarball: (name: String, sizeGb: Int, desktopProfile: String) -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     var mode by remember { mutableIntStateOf(0) } // 0=Distro, 1=Backup, 2=Tarball
@@ -66,11 +68,13 @@ internal fun CreateLinuxHostSheet(
     val selectedSpec = VaultManager.DISTRO_CATALOG.first { it.id == selectedDistroId }
     var customName by remember(selectedDistroId) { mutableStateOf(selectedSpec.defaultInstanceName) }
     var tarName by remember { mutableStateOf("custom-linux") }
+    var selectedDesktopProfile by remember { mutableStateOf(DesktopProfiles.DEFAULT_ID) }
     var sizeGb by remember(hostStorage.defaultLinuxDiskGb) { mutableIntStateOf(hostStorage.defaultLinuxDiskGb) }
     var diskSizeValid by remember(mode) { mutableStateOf(true) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         shape = RoundedCornerShape(topStart = AegisRadius.sheet, topEnd = AegisRadius.sheet),
         containerColor = cs.surfaceContainerLow,
     ) {
@@ -157,6 +161,11 @@ internal fun CreateLinuxHostSheet(
                         label = { Text(stringResource(R.string.linux_instance_name)) },
                         colors = aegisTextFieldColors(),
                     )
+                    DesktopProfileSegmentedPicker(
+                        selectedProfile = selectedDesktopProfile,
+                        onSelect = { selectedDesktopProfile = it },
+                        testTagPrefix = "linux_de",
+                    )
                     DiskCapacitySelector(
                         sizeGb = sizeGb,
                         minGb = DiskStorageStats.LINUX_MIN_GB,
@@ -168,7 +177,7 @@ internal fun CreateLinuxHostSheet(
                         onValidityChanged = { diskSizeValid = it },
                     )
                     Button(
-                        onClick = { onDeployDistro(selectedDistroId, customName, sizeGb) },
+                        onClick = { onDeployDistro(selectedDistroId, customName, sizeGb, selectedDesktopProfile) },
                         enabled = daemonConnected && !busy && diskSizeValid,
                         modifier = Modifier.fillMaxWidth().testTag("linux_deploy_submit"),
                         shape = RoundedCornerShape(AegisRadius.control),
@@ -194,6 +203,11 @@ internal fun CreateLinuxHostSheet(
                         label = { Text(stringResource(R.string.linux_instance_name)) },
                         colors = aegisTextFieldColors(),
                     )
+                    DesktopProfileSegmentedPicker(
+                        selectedProfile = selectedDesktopProfile,
+                        onSelect = { selectedDesktopProfile = it },
+                        testTagPrefix = "tar_de",
+                    )
                     DiskCapacitySelector(
                         sizeGb = sizeGb,
                         minGb = DiskStorageStats.LINUX_MIN_GB,
@@ -205,7 +219,7 @@ internal fun CreateLinuxHostSheet(
                         onValidityChanged = { diskSizeValid = it },
                     )
                     Button(
-                        onClick = { onPickTarball(tarName, sizeGb) },
+                        onClick = { onPickTarball(tarName, sizeGb, selectedDesktopProfile) },
                         enabled = daemonConnected && !busy && diskSizeValid,
                         modifier = Modifier.fillMaxWidth().testTag("linux_tarball_submit"),
                         shape = RoundedCornerShape(AegisRadius.control),

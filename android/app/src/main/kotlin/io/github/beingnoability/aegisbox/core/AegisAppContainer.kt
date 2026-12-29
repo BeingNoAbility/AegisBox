@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import java.io.File
 import java.io.InputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -22,6 +23,7 @@ interface VaultStore {
     fun controlSocketPath(): String
     fun instanceSocketDir(id: Int): File
     fun newPtySocketPath(seq: Int): String
+    fun newExecStreamSocketPath(seq: Int): String
     fun newBackupSocketPath(seq: Int): String
     fun displaySocketPath(id: Int): String
     fun audioSocketPath(id: Int): String
@@ -52,11 +54,17 @@ interface VaultStore {
     fun updateInstanceAutoStart(id: Int, autoStart: Boolean)
     fun updateInstanceOciCtl(id: Int, enableOciCtl: Boolean)
     fun updateInstanceSizeGb(id: Int, newSizeGb: Int)
+    fun updateInstanceDesktopProfile(id: Int, desktopProfile: String)
     fun listDriverProfiles(): List<String>
     fun driverProfileDir(profile: String): File?
     fun importDriverProfile(fileName: String, input: InputStream): String
     fun deleteDriverProfile(profile: String)
-    fun allocateSparseInstance(name: String, distro: String, sizeGb: Int): InstanceConfig
+    fun allocateSparseInstance(
+        name: String,
+        distro: String,
+        sizeGb: Int,
+        desktopProfile: String = DesktopProfiles.DEFAULT_ID,
+    ): InstanceConfig
     fun prepareRestoreSlot(): Pair<Int, File>
     fun commitRestoredSlot(id: Int, manifest: BackupManifestDto): InstanceConfig
     fun discardRestoreSlot(id: Int)
@@ -130,6 +138,8 @@ interface SecretVault {
 class AegisAppContainer(appContext: Context) {
     private val context: Context = appContext.applicationContext
     private val runtimeListeners = CopyOnWriteArrayList<(Boolean) -> Unit>()
+    /** Instance IDs currently running a long maintenance task (e.g. desktop install) exempt from screen-off freeze. */
+    val activeMaintenanceIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
 
     val vault: VaultManager = VaultManager(context)
     val tokenManager: KeystoreTokenManager = KeystoreTokenManager(context)
@@ -225,6 +235,7 @@ object AegisRuntimeHolder {
     val vpnProxy: AegisVpnProxy get() = container.vpnProxy
     val netRelay: AegisNetRelay get() = container.netRelay
     val daemon: DaemonClient get() = container.daemon
+    val activeMaintenanceIds: MutableSet<Int> get() = container.activeMaintenanceIds
 
     fun addRuntimeListener(listener: (stoppedAll: Boolean) -> Unit) = container.addRuntimeListener(listener)
     fun removeRuntimeListener(listener: (stoppedAll: Boolean) -> Unit) = container.removeRuntimeListener(listener)

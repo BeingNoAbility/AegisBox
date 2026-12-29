@@ -683,6 +683,108 @@ fn provision_extracted_rootfs(uid: u32, user: &str, host_page_size: u64) -> Resu
             Path::new("/etc/apt/apt.conf.d/99aegisbox"),
             b"APT::Sandbox::User \"root\";\n",
         );
+        // Prevent dpkg postinst scripts from attempting to start systemd/init services in container
+        let policy_rc = Path::new("/usr/sbin/policy-rc.d");
+        if fs::symlink_metadata(policy_rc).is_err() {
+            let _ = ensure_real_dir(Path::new("/usr/sbin"));
+            if write_file_no_symlink(policy_rc, b"#!/bin/sh\nexit 101\n").is_ok() {
+                if let Ok(pc) = CString::new("/usr/sbin/policy-rc.d") {
+                    unsafe {
+                        let _ = libc::chmod(pc.as_ptr(), 0o755);
+                    }
+                }
+            }
+        }
+    }
+
+    // Alpine minirootfs ships with only `main` enabled; enable matching `community` repo idempotently.
+    let apk_repos = Path::new("/etc/apk/repositories");
+    if fs::symlink_metadata(apk_repos)
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+    {
+        if let Ok(content) = fs::read_to_string(apk_repos) {
+            let has_active_community = content.lines().any(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with('#') && t.ends_with("/community")
+            });
+            if !has_active_community {
+                let mut updated = String::new();
+                let mut added_community = false;
+                for line in content.lines() {
+                    let t = line.trim();
+                    if t.starts_with('#') && t.ends_with("/community") {
+                        updated.push_str(t.trim_start_matches('#').trim());
+                        updated.push('\n');
+                        added_community = true;
+                    } else {
+                        updated.push_str(line);
+                        updated.push('\n');
+                        if !added_community && !t.starts_with('#') && t.ends_with("/main") {
+                            let comm = format!("{}/community", t.trim_end_matches("/main"));
+                            updated.push_str(&comm);
+                            updated.push('\n');
+                            added_community = true;
+                        }
+                    }
+                }
+                if added_community {
+                    let _ = write_file_no_symlink(apk_repos, updated.as_bytes());
+                }
+            }
+        }
+    }
+
+    // Ensure valid non-zero 32-hex /etc/machine-id (+ /var/lib/dbus/machine-id) for D-Bus / xfconfd / Qt.
+    // Note: runs inside chroot where /dev/urandom does not exist yet, so use Linux getrandom(2) directly!
+    let mid_path = Path::new("/etc/machine-id");
+    let mid_valid = fs::read_to_string(mid_path)
+        .map(|s| {
+            let t = s.trim();
+            t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()) && t.bytes().any(|b| b != b'0')
+        })
+        .unwrap_or(false);
+    if !mid_valid {
+        let mut raw = [0u8; 16];
+        let mut filled = 0usize;
+        while filled < raw.len() {
+            let r = unsafe {
+                libc::syscall(
+                    libc::SYS_getrandom,
+                    raw[filled..].as_mut_ptr(),
+                    raw.len() - filled,
+                    0usize,
+                )
+            };
+            if r > 0 {
+                filled += r as usize;
+            } else if r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        if raw.iter().all(|&b| b == 0) {
+            let pid = unsafe { libc::getpid() } as u64;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1);
+            let mix = (now ^ ((pid as u128) << 64) ^ 0x6165_6769_7362_6f78u128).to_le_bytes();
+            raw.copy_from_slice(&mix);
+        }
+        let mut hex = String::with_capacity(33);
+        for b in raw {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        hex.push('\n');
+        let _ = write_file_no_symlink(mid_path, hex.as_bytes());
+        if fs::symlink_metadata("/var/lib/dbus")
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+        {
+            let _ = write_file_no_symlink(Path::new("/var/lib/dbus/machine-id"), hex.as_bytes());
+        }
     }
 
     let pacman_conf = Path::new("/etc/pacman.conf");

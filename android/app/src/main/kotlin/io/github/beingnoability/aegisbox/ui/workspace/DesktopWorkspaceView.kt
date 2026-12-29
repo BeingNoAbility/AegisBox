@@ -143,6 +143,8 @@ internal fun DesktopWorkspaceView(
                 visible = showPreWarm,
                 desktop = desktop,
                 onRetry = { vm.launchRealX11Desktop(instId) },
+                onCancelInstall = { vm.cancelDesktopInstall(instId) },
+                onFallbackOpenbox = { vm.fallbackDesktopToOpenbox(instId) },
             )
         }
 
@@ -209,7 +211,7 @@ internal fun DesktopWorkspaceView(
             }
         }
 
-        if (instId != null) {
+        if (instId != null && !showPreWarm) {
             DesktopFpsOverlayPill(desktop = desktop)
 
             DesktopFloatingControlBall(

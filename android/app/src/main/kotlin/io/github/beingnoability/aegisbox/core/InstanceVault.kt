@@ -184,6 +184,14 @@ class InstanceVault(private val paths: VaultPaths) {
         saveConfigs(updated)
     }
 
+    fun updateInstanceDesktopProfile(id: Int, desktopProfile: String) {
+        val safe = DesktopProfiles.normalizeId(desktopProfile)
+        val updated = listConfigs().map { cfg ->
+            if (cfg.id == id) cfg.copy(desktopProfile = safe) else cfg
+        }
+        saveConfigs(updated)
+    }
+
     /* ==================== External GPU Driver Profiles ==================== */
 
     fun listDriverProfiles(): List<String> =
@@ -320,7 +328,12 @@ class InstanceVault(private val paths: VaultPaths) {
      * Create a new instance entry and sparsely pre-size `rootfs.img` from the unprivileged App process!
      */
     @Synchronized
-    fun allocateSparseInstance(name: String, distro: String, sizeGb: Int): InstanceConfig {
+    fun allocateSparseInstance(
+        name: String,
+        distro: String,
+        sizeGb: Int,
+        desktopProfile: String = DesktopProfiles.DEFAULT_ID,
+    ): InstanceConfig {
         val existing = listConfigs()
         val nextId = (existing.maxOfOrNull { it.id } ?: 0) + 1
         val instDir = File(paths.instancesRoot, "inst_$nextId").apply { mkdirs() }
@@ -341,6 +354,7 @@ class InstanceVault(private val paths: VaultPaths) {
             deltaImagePath = paths.deltaImageFile(nextId).absolutePath,
             hasCheckpoint = false,
             hostSocketDir = paths.instanceSocketDir(nextId).absolutePath,
+            desktopProfile = DesktopProfiles.normalizeId(desktopProfile),
         )
         saveConfigs(existing + cfg)
         return cfg

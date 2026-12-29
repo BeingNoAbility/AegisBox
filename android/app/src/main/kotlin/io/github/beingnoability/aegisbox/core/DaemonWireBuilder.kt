@@ -135,6 +135,18 @@ internal data class ExecCommandRpc(
 )
 
 @Serializable
+internal data class ExecStreamRpc(
+    val op: String = "exec_stream",
+    val id: Int,
+    @SerialName("lane_b") val laneB: Boolean,
+    val argv: List<String>,
+    val cwd: String? = null,
+    @SerialName("stream_socket_path") val streamSocketPath: String,
+    val token: String,
+    val exclusive: Boolean = true,
+)
+
+@Serializable
 internal data class OpenPtyRpc(
     val op: String = "open_pty",
     val id: Int,
@@ -470,6 +482,29 @@ object DaemonWireBuilder {
 
     fun execCommand(id: Int, laneB: Boolean, argv: List<String>, cwd: String? = "/"): String =
         DaemonJson.encodeToString(ExecCommandRpc(id = id, laneB = laneB, argv = argv, cwd = cwd))
+
+    fun execStream(
+        id: Int,
+        laneB: Boolean,
+        argv: List<String>,
+        cwd: String? = "/",
+        streamSocketPath: String,
+        token: String,
+        exclusive: Boolean = true,
+    ): String = DaemonJson.encodeToString(
+        ExecStreamRpc(
+            id = id,
+            laneB = laneB,
+            argv = argv,
+            cwd = cwd,
+            streamSocketPath = streamSocketPath,
+            token = token,
+            exclusive = exclusive,
+        )
+    )
+
+    fun refreshXlorieXkb(id: Int): String =
+        DaemonJson.encodeToString(InstanceIdRpc("refresh_xlorie_xkb", id))
 
     fun openPty(id: Int, ptySocketPath: String, cols: Int, rows: Int, shell: String? = "/bin/sh"): String =
         DaemonJson.encodeToString(OpenPtyRpc(id = id, ptySocketPath = ptySocketPath, cols = cols, rows = rows, shell = shell))

@@ -270,6 +270,7 @@ pub(super) fn exec_child_in_container(
                     let target = PIDNS_GP.load(Ordering::SeqCst);
                     if target > 0 {
                         unsafe {
+                            let _ = libc::kill(-target, sig);
                             let _ = libc::kill(target, sig);
                         }
                     }

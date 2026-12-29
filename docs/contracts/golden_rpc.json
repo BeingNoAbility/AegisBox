@@ -13,6 +13,20 @@
     "list_pods": {
       "op": "list_pods"
     },
+    "exec_stream": {
+      "op": "exec_stream",
+      "id": 1,
+      "lane_b": true,
+      "argv": ["/bin/sh", "-c", "echo installing"],
+      "cwd": "/",
+      "stream_socket_path": "/data/user/0/io.github.beingnoability.aegisbox/cache/run/exec_1.sock",
+      "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "exclusive": true
+    },
+    "refresh_xlorie_xkb": {
+      "op": "refresh_xlorie_xkb",
+      "id": 1
+    },
     "resize_instance": {
       "op": "resize_image",
       "target": {

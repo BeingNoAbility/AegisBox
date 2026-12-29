@@ -16,6 +16,7 @@ import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.AegisAppContainer
 import io.github.beingnoability.aegisbox.core.AegisForegroundService
 import io.github.beingnoability.aegisbox.core.AegisRuntimeHolder
+import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.DiskUsageInfo
 import io.github.beingnoability.aegisbox.core.InstanceConfig
@@ -63,8 +64,13 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         daemon = container.daemonGateway,
         vault = container.vaultStore,
         tokenManager = container.tokenManager,
+        activeMaintenanceIds = container.activeMaintenanceIds,
+        hostStorageProvider = { _state.value.hostStorage },
         liveStatusesProvider = { _state.value.liveStatuses },
         onOpenWorkspaceDesktop = { _state.update { it.copy(selectedTab = 2, workspaceMode = 1) } },
+        onConfigsMutated = { refreshConfigs() },
+        onRefreshTelemetry = { refreshLiveTelemetry() },
+        onStatusBanner = { msg -> _state.update { it.withBanner(msg) } },
     )
 
     private val terminalController: TerminalSessionController = TerminalSessionController(
@@ -537,10 +543,18 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Instances & System delegates
-    fun deployDistro(distroId: String, name: String, sizeGb: Int = 32) =
-        instancesController.deployDistro(distroId, name, sizeGb)
-    fun importSafTarball(uri: Uri, name: String = "custom-linux", sizeGb: Int = 32) =
-        instancesController.importSafTarball(uri, name, sizeGb)
+    fun deployDistro(
+        distroId: String,
+        name: String,
+        sizeGb: Int = 32,
+        desktopProfile: String = DesktopProfiles.DEFAULT_ID,
+    ) = instancesController.deployDistro(distroId, name, sizeGb, desktopProfile)
+    fun importSafTarball(
+        uri: Uri,
+        name: String = "custom-linux",
+        sizeGb: Int = 32,
+        desktopProfile: String = DesktopProfiles.DEFAULT_ID,
+    ) = instancesController.importSafTarball(uri, name, sizeGb, desktopProfile)
     fun startInstance(cfg: InstanceConfig) = instancesController.startInstance(cfg)
     fun stopInstance(id: Int) = instancesController.stopInstance(id)
     fun deleteInstance(id: Int) = instancesController.deleteInstance(id)
@@ -615,6 +629,23 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun tapX11Chord(modifierKeySym: Int, keySym: Int) = desktopController.tapX11Chord(modifierKeySym, keySym)
     fun sendDesktopText(text: String) = desktopController.sendDesktopText(text)
     fun launchRealX11Desktop(instId: Int) = desktopController.launchRealX11Desktop(instId)
+    fun probeDesktopEnvironments(instId: Int) = desktopController.probeDesktopEnvironments(instId)
+    fun setDefaultDesktopProfileOnly(cfg: InstanceConfig, profileId: String) =
+        desktopController.setDefaultDesktopProfileOnly(cfg, profileId)
+    fun installOrSwitchDesktopProfile(
+        cfg: InstanceConfig,
+        profileId: String,
+        openDesktopAfter: Boolean,
+        onDesktopOpened: () -> Unit = {},
+    ) = desktopController.installOrSwitchDesktopProfile(
+        cfg = cfg,
+        profileId = profileId,
+        openDesktopAfter = openDesktopAfter,
+        startInstanceSync = { instancesController.startInstanceSync(it) },
+        onDesktopOpened = onDesktopOpened,
+    )
+    fun cancelDesktopInstall(instId: Int) = desktopController.cancelDesktopInstall(instId)
+    fun fallbackDesktopToOpenbox(instId: Int) = desktopController.fallbackDesktopToOpenbox(instId)
     fun launch3dGpuDemo(instId: Int) = desktopController.launch3dGpuDemo(instId)
     fun toggleExternalMonitor(activityContext: Context, displayId: Int) = desktopController.toggleExternalMonitor(activityContext, displayId)
     fun testContainerAudio(instId: Int) = desktopController.testContainerAudio(instId)

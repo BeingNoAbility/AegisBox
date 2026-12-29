@@ -274,14 +274,25 @@ pub(super) fn run_container_leader_child(
     let _ = fs::create_dir_all(&sys_dir);
     mount_hardened_sys(&sys_dir)?;
 
-    // 7. Mount RAM /run + bind-mount RO helper binaries & single empty instance socket dir
+    // 7. Mount RAM /run (128M) + bind-mount RO helper binaries, socket dir, and Lane A XDG_RUNTIME_DIR
     let run_dir = format!("{newroot}/run");
     let _ = fs::create_dir_all(&run_dir);
-    mount_tmpfs(&run_dir, "mode=755,size=64M", false, false)?;
+    mount_tmpfs(&run_dir, "mode=755,size=128M", false, false)?;
     let bin_dst = format!("{run_dir}/aegis/bin");
     let host_dst = format!("{run_dir}/aegis/host");
     fs::create_dir_all(&bin_dst).map_err(|e| format!("mkdir /run/aegis/bin: {e}"))?;
     fs::create_dir_all(&host_dst).map_err(|e| format!("mkdir /run/aegis/host: {e}"))?;
+    if oci_spec.is_none() {
+        let user_run = format!("{run_dir}/user/{lane_a_uid}");
+        if fs::create_dir_all(&user_run).is_ok() {
+            if let Ok(uc) = CString::new(user_run.as_str()) {
+                unsafe {
+                    let _ = libc::chown(uc.as_ptr(), lane_a_uid, lane_a_uid);
+                    let _ = libc::chmod(uc.as_ptr(), 0o700);
+                }
+            }
+        }
+    }
 
     let ready_file = format!("{run_dir}/aegis/init.ready");
     if fs::write(&ready_file, b"").is_ok() {

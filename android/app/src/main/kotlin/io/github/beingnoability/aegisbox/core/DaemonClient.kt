@@ -308,6 +308,24 @@ class DaemonClient(
         return resp.exec?.toDomain() ?: throw IOException("exec_command missing exec payload")
     }
 
+    override fun openExecStream(
+        id: Int,
+        laneB: Boolean,
+        argv: List<String>,
+        cwd: String,
+        exclusive: Boolean,
+        onLine: (line: String, isStderr: Boolean) -> Unit,
+        onExit: (exitCode: Int) -> Unit,
+    ): ExecStreamHandle = streams.openExecStream(id, laneB, argv, cwd, exclusive, onLine, onExit)
+
+    override fun refreshXlorieXkb(id: Int): Boolean {
+        val resp = requireOk(
+            transport.sendRpc(DaemonWireBuilder.refreshXlorieXkb(id)),
+            "refresh_xlorie_xkb failed",
+        )
+        return resp.message == "xlorie_xkb_restarted"
+    }
+
     override fun openPty(
         id: Int,
         cols: Int,

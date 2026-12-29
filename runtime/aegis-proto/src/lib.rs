@@ -559,6 +559,24 @@ pub enum ControlRequest {
         argv: Vec<String>,
         cwd: Option<String>,
     },
+    /// Non-blocking reverse-connected streaming command execution (e.g. desktop package installation).
+    /// Daemon connects inward to App's `0600` `stream_socket_path`, performs mutual `SO_PEERCRED` +
+    /// 256-bit token auth, streams framed stdout/stderr + exit code, and terminates `-pgid` (4s grace)
+    /// if App closes the stream early.
+    ExecStream {
+        id: u32,
+        lane_b: bool,
+        argv: Vec<String>,
+        cwd: Option<String>,
+        stream_socket_path: String,
+        token: String,
+        #[serde(default)]
+        exclusive: bool,
+    },
+    /// Smoothly restart headless `Xlorie` with `--xkb-dir` if XKB keymaps just became available.
+    RefreshXlorieXkb {
+        id: u32,
+    },
     /// Attach an interactive PTY session; daemon connects back to App's PTY socket path
     OpenPty {
         id: u32,
@@ -752,6 +770,15 @@ pub struct OciCtlResponse {
 pub const PTY_MSG_DATA: u8 = 0x01;
 pub const PTY_MSG_RESIZE: u8 = 0x02;
 pub const PTY_MSG_EXIT: u8 = 0x03;
+
+/// Binary framing for reverse-connected `ExecStream` socket (aegisd -> App):
+///   0x01 + u32_be(len) + stdout chunk bytes
+///   0x02 + u32_be(len) + stderr chunk bytes
+///   0x03 + u32_be(4)   + i32_be(exit_code)
+/// Closing the socket from App cancels the running guest process group (`SIGTERM`, 4s grace, `SIGKILL`).
+pub const EXEC_STREAM_MSG_STDOUT: u8 = 0x01;
+pub const EXEC_STREAM_MSG_STDERR: u8 = 0x02;
+pub const EXEC_STREAM_MSG_EXIT: u8 = 0x03;
 
 #[cfg(test)]
 mod tests;

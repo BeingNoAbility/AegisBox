@@ -51,6 +51,7 @@ data class InstanceConfig(
     val powerProfile: String = "balanced",
     val autoStart: Boolean = false,
     val enableOciCtl: Boolean = false,
+    val desktopProfile: String = "openbox",
 )
 
 @Serializable

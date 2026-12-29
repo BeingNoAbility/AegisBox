@@ -195,6 +195,7 @@ class AegisForegroundService : Service() {
                 for (inst in live) {
                     if (!isScreenOff.get()) break
                     if (inst.isOci) continue // Never auto-freeze background OCI service containers on screen-off
+                    if (inst.id in AegisRuntimeHolder.activeMaintenanceIds) continue // Exempt active desktop/package installs
                     val profile = configsById[inst.id]?.powerProfile ?: inst.powerProfile
                     if (inst.state == "Running" && profile == "balanced") {
                         runCatching {

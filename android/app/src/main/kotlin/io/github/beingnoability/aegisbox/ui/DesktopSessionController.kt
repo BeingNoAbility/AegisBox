@@ -7,8 +7,11 @@ import android.view.Display
 import android.view.Surface
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DaemonGateway
+import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DisplaySessionCallback
 import io.github.beingnoability.aegisbox.core.GuestScripts
+import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
+import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.KeystoreTokenManager
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.NativeDisplayBridge
@@ -25,6 +28,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
@@ -40,14 +44,19 @@ class DesktopSessionController(
     private val daemon: DaemonGateway,
     private val vault: VaultStore,
     private val tokenManager: KeystoreTokenManager,
+    private val activeMaintenanceIds: MutableSet<Int>,
+    private val hostStorageProvider: () -> HostStorageSnapshot,
     private val liveStatusesProvider: () -> Map<Int, LiveInstanceStatus>,
     private val onOpenWorkspaceDesktop: () -> Unit,
+    private val onConfigsMutated: () -> Unit,
+    private val onRefreshTelemetry: () -> Unit,
+    private val onStatusBanner: (UiText) -> Unit,
 ) {
     private val _desktopState = MutableStateFlow(DesktopUiState(displayRefreshHz = detectDeviceRefreshHz()))
     val desktopState: StateFlow<DesktopUiState> = _desktopState.asStateFlow()
 
     private val displayOpLock = Any()
-    private val bootedDesktopInstances = ConcurrentHashMap.newKeySet<Int>()
+    private val bootedDesktopInstances = ConcurrentHashMap<Int, String>()
     private val attachGeneration = AtomicLong(0L)
 
     @Volatile private var displayHandle: Long = 0L
@@ -60,8 +69,19 @@ class DesktopSessionController(
     @Volatile private var autoFullscreenAppliedForSession: Boolean = false
     @Volatile private var reconfigureJob: Job? = null
     @Volatile private var x11BootJob: Job? = null
+    @Volatile private var sheetInstallJob: Job? = null
     @Volatile private var desktopTestPattern: Boolean = false
     @Volatile private var presenterReconnectAttempts: Int = 0
+
+    private val installController = DesktopInstallController(
+        daemon = daemon,
+        vault = vault,
+        activeMaintenanceIds = activeMaintenanceIds,
+        hostStorageProvider = hostStorageProvider,
+        updateDesktop = ::updateDesktop,
+        onConfigsMutated = onConfigsMutated,
+        onRefreshTelemetry = onRefreshTelemetry,
+    )
 
     private val audioExternalBridge = DesktopAudioExternalBridge(
         app = app,
@@ -137,14 +157,18 @@ class DesktopSessionController(
         onOpenWorkspaceDesktop()
         val live = liveStatusesProvider()[instId]
         val cur = _desktopState.value
+        val desiredProfile = DesktopProfiles.normalizeId(
+            vault.listConfigs().firstOrNull { it.id == instId }?.desktopProfile,
+        )
         val sameInstance = cur.desktopInstanceId == instId
-        val alreadyBooting = sameInstance && cur.x11Booting
-        val alreadyReady = (live?.xloriePid != null && bootedDesktopInstances.contains(instId)) ||
-            (sameInstance && cur.desktopConnected && cur.desktopBootPhase == DesktopBootPhase.READY)
+        val alreadyBooting = sameInstance && cur.x11Booting && cur.activeDesktopProfile == desiredProfile
+        val alreadyReady = (live?.xloriePid != null && bootedDesktopInstances[instId] == desiredProfile) ||
+            (sameInstance && cur.desktopConnected && cur.desktopBootPhase == DesktopBootPhase.READY && cur.activeDesktopProfile == desiredProfile)
         if (!sameInstance) autoFullscreenAppliedForSession = false
         updateDesktop {
             it.copy(
                 desktopInstanceId = instId,
+                activeDesktopProfile = desiredProfile,
                 desktopBootPhase = when {
                     alreadyBooting -> it.desktopBootPhase
                     alreadyReady -> DesktopBootPhase.READY
@@ -158,7 +182,7 @@ class DesktopSessionController(
         if (alreadyReady) {
             maybeAutoEnterFullscreen()
         } else if (!alreadyBooting && daemon.isConnected) {
-            launchRealX11Desktop(instId)
+            launchRealX11Desktop(instId, desiredProfile)
         }
     }
 
@@ -450,15 +474,20 @@ class DesktopSessionController(
         it.copy(x11Booting = false, desktopBootPhase = DesktopBootPhase.FAILED, desktopBootError = err, desktopStatus = err)
     }
 
-    fun launchRealX11Desktop(instId: Int) {
+    fun launchRealX11Desktop(instId: Int, overrideProfileId: String? = null) {
+        val profileId = DesktopProfiles.normalizeId(
+            overrideProfileId ?: vault.listConfigs().firstOrNull { it.id == instId }?.desktopProfile,
+        )
         x11BootJob?.cancel()
         x11BootJob = scope.launch(Dispatchers.IO) {
             updateDesktop {
                 it.copy(
                     desktopInstanceId = instId,
+                    activeDesktopProfile = profileId,
                     x11Booting = true,
                     desktopBootPhase = DesktopBootPhase.CONNECTING_DISPLAY,
                     desktopBootError = null,
+                    desktopInstallError = null,
                     desktopStatus = UiText.Res(R.string.desktop_boot_connecting_display),
                 )
             }
@@ -470,16 +499,17 @@ class DesktopSessionController(
                     waitedMs += 100L
                 }
 
-                // Stage 2: fast environment check
+                // Stage 2: fast environment check for selected desktop profile
                 updateDesktop {
                     it.copy(
                         desktopBootPhase = DesktopBootPhase.CHECKING_ENV,
                         desktopStatus = UiText.Res(R.string.desktop_boot_checking_env),
                     )
                 }
-                val check = daemon.execCommand(instId, false, listOf("/bin/sh", "-c", GuestScripts.checkX11DesktopInstalledScript()))
+                val check = daemon.execCommand(instId, false, listOf("/bin/sh", "-c", DesktopProfiles.checkProfileInstalledScript(profileId)))
 
-                // Stage 3: first-time package setup (skipped on subsequent launches)
+                // Stage 3: first-time streaming ExecStream setup (skipped on subsequent launches)
+                var xlorieRestarted = false
                 if (check.exitCode != 0) {
                     updateDesktop {
                         it.copy(
@@ -487,28 +517,58 @@ class DesktopSessionController(
                             desktopStatus = UiText.Res(R.string.desktop_boot_installing),
                         )
                     }
-                    val ins = daemon.execCommand(instId, true, listOf("/bin/sh", "-c", GuestScripts.installX11DesktopScript()))
-                    if (ins.exitCode != 0) {
-                        failDesktopBoot(UiText.Res(R.string.desktop_status_x11_install_failed, ins.exitCode, (ins.stderr + ins.stdout).trim().take(140)))
-                        return@launch
+                    when (val outcome = installController.installProfileSuspend(instId, profileId)) {
+                        is DesktopInstallOutcome.Installed -> {
+                            xlorieRestarted = outcome.xlorieRestarted
+                        }
+                        DesktopInstallOutcome.Cancelled -> {
+                            updateDesktop {
+                                it.copy(
+                                    x11Booting = false,
+                                    desktopBootPhase = DesktopBootPhase.IDLE,
+                                    desktopBootError = null,
+                                    desktopStatus = UiText.Res(R.string.de_install_cancelled),
+                                )
+                            }
+                            return@launch
+                        }
+                        DesktopInstallOutcome.Busy -> {
+                            failDesktopBoot(UiText.Res(R.string.de_install_busy))
+                            return@launch
+                        }
+                        is DesktopInstallOutcome.Failed -> {
+                            failDesktopBoot(outcome.reason)
+                            return@launch
+                        }
                     }
+                } else {
+                    xlorieRestarted = runCatching { daemon.refreshXlorieXkb(instId) }.getOrDefault(false)
                 }
 
-                // Stage 4: start calm matte-graphite openbox + xterm workspace
+                if (xlorieRestarted) {
+                    reconnectDesktopPresenter()
+                    delay(300L)
+                }
+
+                // Stage 4: launch chosen desktop session (PGID-isolated with path-based D-Bus)
                 updateDesktop {
                     it.copy(
                         desktopBootPhase = DesktopBootPhase.STARTING_DESKTOP,
                         desktopStatus = UiText.Res(R.string.desktop_boot_starting),
                     )
                 }
-                val res = daemon.execCommand(instId, false, listOf("/bin/sh", "-c", GuestScripts.startX11DesktopScript()))
+                val stNow = _desktopState.value
+                val dpi = DesktopProfiles.recommendedDpiForResolution(stNow.desktopWidth, stNow.desktopHeight)
+                val res = daemon.execCommand(instId, false, listOf("/bin/sh", "-c", DesktopProfiles.startDesktopSessionScript(profileId, dpi)))
                 if (res.exitCode == 0 && res.stdout.contains("X11_DESKTOP_LAUNCHED")) {
-                    bootedDesktopInstances.add(instId)
+                    bootedDesktopInstances[instId] = profileId
                     updateDesktop {
                         it.copy(
                             x11Booting = false,
+                            activeDesktopProfile = profileId,
                             desktopBootPhase = DesktopBootPhase.READY,
                             desktopBootError = null,
+                            desktopInstallError = null,
                             desktopStatus = UiText.Res(R.string.desktop_status_live, it.desktopWidth, it.desktopHeight, it.displayRefreshHz, it.gpuTrackLabel),
                         )
                     }
@@ -522,6 +582,93 @@ class DesktopSessionController(
                 failDesktopBoot(UiText.Res(R.string.desktop_status_x11_error, e.message.orEmpty()))
             }
         }
+    }
+
+    fun probeDesktopEnvironments(instId: Int) {
+        scope.launch(Dispatchers.IO) { installController.probeGuestDesktopEnvSync(instId) }
+    }
+
+    fun setDefaultDesktopProfileOnly(cfg: InstanceConfig, profileId: String) {
+        val pid = DesktopProfiles.normalizeId(profileId)
+        vault.updateInstanceDesktopProfile(cfg.id, pid)
+        onConfigsMutated()
+        onStatusBanner(UiText.Res(R.string.de_msg_default_saved, cfg.name, UiMessageMapper.desktopProfileName(pid)))
+    }
+
+    fun installOrSwitchDesktopProfile(
+        cfg: InstanceConfig,
+        profileId: String,
+        openDesktopAfter: Boolean,
+        startInstanceSync: suspend (InstanceConfig) -> Boolean,
+        onDesktopOpened: () -> Unit = {},
+    ) {
+        val pid = DesktopProfiles.normalizeId(profileId)
+        if (!daemon.isConnected) {
+            onStatusBanner(UiText.Res(R.string.msg_connect_first))
+            return
+        }
+        sheetInstallJob?.cancel()
+        sheetInstallJob = scope.launch(Dispatchers.IO) {
+            val running = liveStatusesProvider()[cfg.id]?.state?.let { it != "Stopped" } == true
+            if (!running) {
+                if (!startInstanceSync(cfg)) return@launch
+            }
+            val check = runCatching {
+                daemon.execCommand(cfg.id, false, listOf("/bin/sh", "-c", DesktopProfiles.checkProfileInstalledScript(pid)))
+            }.getOrNull()
+            if (check == null || check.exitCode != 0) {
+                when (val outcome = installController.installProfileSuspend(cfg.id, pid)) {
+                    is DesktopInstallOutcome.Installed -> {
+                        onStatusBanner(UiText.Res(R.string.de_msg_installed, UiMessageMapper.desktopProfileName(pid), cfg.name))
+                    }
+                    DesktopInstallOutcome.Cancelled -> {
+                        onStatusBanner(UiText.Res(R.string.de_install_cancelled))
+                        return@launch
+                    }
+                    DesktopInstallOutcome.Busy -> {
+                        onStatusBanner(UiText.Res(R.string.de_install_busy))
+                        return@launch
+                    }
+                    is DesktopInstallOutcome.Failed -> {
+                        onStatusBanner(outcome.reason)
+                        return@launch
+                    }
+                }
+            } else {
+                vault.updateInstanceDesktopProfile(cfg.id, pid)
+                onConfigsMutated()
+                onStatusBanner(UiText.Res(R.string.de_msg_switched, cfg.name, UiMessageMapper.desktopProfileName(pid)))
+            }
+            bootedDesktopInstances.remove(cfg.id)
+            if (openDesktopAfter) {
+                withContext(Dispatchers.Main) { onDesktopOpened() }
+                openDesktopTab(cfg.id)
+            } else if (liveStatusesProvider()[cfg.id]?.xloriePid != null) {
+                launchRealX11Desktop(cfg.id, pid)
+            }
+        }
+    }
+
+    fun cancelDesktopInstall(instId: Int) {
+        installController.cancelInstall(instId)
+        if (_desktopState.value.desktopInstanceId == instId && _desktopState.value.desktopBootPhase == DesktopBootPhase.INSTALLING_DESKTOP) {
+            x11BootJob?.cancel()
+            updateDesktop {
+                it.copy(
+                    x11Booting = false,
+                    desktopBootPhase = DesktopBootPhase.IDLE,
+                    desktopBootError = null,
+                    desktopStatus = UiText.Res(R.string.de_install_cancelled),
+                )
+            }
+        }
+    }
+
+    fun fallbackDesktopToOpenbox(instId: Int) {
+        vault.updateInstanceDesktopProfile(instId, DesktopProfiles.ID_OPENBOX)
+        onConfigsMutated()
+        bootedDesktopInstances.remove(instId)
+        launchRealX11Desktop(instId, DesktopProfiles.ID_OPENBOX)
     }
 
     fun launch3dGpuDemo(instId: Int) = scope.launch(Dispatchers.IO) {
@@ -546,7 +693,12 @@ class DesktopSessionController(
     fun toggleExternalMonitor(activityContext: Context, displayId: Int) = audioExternalBridge.toggleExternalMonitor(activityContext, displayId)
     fun ensureAudioBridgeForInstance(instId: Int): String = audioExternalBridge.ensureAudioBridgeForInstance(instId)
     fun startAudioBridgeForInstance(instId: Int): String = audioExternalBridge.startAudioBridgeForInstance(instId)
-    fun stopAudioBridgeForInstance(instId: Int) { bootedDesktopInstances.remove(instId); audioExternalBridge.stopAudioBridgeForInstance(instId) }
+    fun stopAudioBridgeForInstance(instId: Int) {
+        installController.cancelInstall(instId)
+        installController.clearInstanceProbeCache(instId)
+        bootedDesktopInstances.remove(instId)
+        audioExternalBridge.stopAudioBridgeForInstance(instId)
+    }
     fun stopAllAudioBridges() { bootedDesktopInstances.clear(); audioExternalBridge.stopAllAudioBridges() }
     fun stopWatchingExternalDisplays() = audioExternalBridge.stopWatchingExternalDisplays()
     fun clearActiveSurfaceRef() { activeSurface = null }

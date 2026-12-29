@@ -14,6 +14,7 @@ import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.AegisAppContainer
 import io.github.beingnoability.aegisbox.core.AegisForegroundService
 import io.github.beingnoability.aegisbox.core.DaemonGateway
+import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.GuestScripts
 import io.github.beingnoability.aegisbox.core.InstanceConfig
@@ -59,7 +60,12 @@ class InstancesController(
         activeDeployJob?.cancel(CancellationException("Deployment cancelled by user"))
     }
 
-    fun deployDistro(distroId: String, name: String, sizeGb: Int = 32) {
+    fun deployDistro(
+        distroId: String,
+        name: String,
+        sizeGb: Int = 32,
+        desktopProfile: String = DesktopProfiles.DEFAULT_ID,
+    ) {
         if (!daemon.isConnected) {
             stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
             return
@@ -88,7 +94,7 @@ class InstancesController(
                 stateFlow.update {
                     it.withBusy(UiText.Res(R.string.msg_deploy_allocating, safeSizeGb, instName), progress = 0.84f)
                 }
-                val cfg = vault.allocateSparseInstance(instName, spec.displayName, safeSizeGb)
+                val cfg = vault.allocateSparseInstance(instName, spec.displayName, safeSizeGb, desktopProfile)
                 createdId = cfg.id
                 stateFlow.update {
                     it.withBusy(UiText.Res(R.string.msg_deploy_formatting, cfg.name), progress = 0.90f)
@@ -118,7 +124,12 @@ class InstancesController(
         }
     }
 
-    fun importSafTarball(uri: Uri, name: String = "custom-linux", sizeGb: Int = 32) {
+    fun importSafTarball(
+        uri: Uri,
+        name: String = "custom-linux",
+        sizeGb: Int = 32,
+        desktopProfile: String = DesktopProfiles.DEFAULT_ID,
+    ) {
         if (!daemon.isConnected) {
             stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
             return
@@ -133,7 +144,7 @@ class InstancesController(
                 tarFile = vault.copySafTarballToCache(inp, "saf_${System.currentTimeMillis()}.tar.gz")
                 val safeCap = stateFlow.value.hostStorage.safeMaxLinuxGb.coerceAtLeast(DiskStorageStats.LINUX_MIN_GB)
                 val safeSizeGb = sizeGb.coerceIn(DiskStorageStats.LINUX_MIN_GB, safeCap)
-                val cfg = vault.allocateSparseInstance(name, "SAF Custom Rootfs", safeSizeGb)
+                val cfg = vault.allocateSparseInstance(name, "SAF Custom Rootfs", safeSizeGb, desktopProfile)
                 createdId = cfg.id
                 stateFlow.update { it.withBusy(UiText.Res(R.string.msg_deploy_formatting, cfg.name)) }
                 daemon.formatExt4(cfg.imagePath, cfg.name)
@@ -152,28 +163,32 @@ class InstancesController(
     }
 
     fun startInstance(cfg: InstanceConfig) {
-        scope.launch(Dispatchers.IO) {
-            stateFlow.update { it.withBusy(UiText.Res(R.string.msg_instance_starting, cfg.name)) }
-            try {
-                val audioToken = desktopController.startAudioBridgeForInstance(cfg.id)
-                val drvDir = vault.driverProfileDir(cfg.driverProfile)?.absolutePath
-                val master = tokenManager.getOrCreateToken()
-                val sudoTok = if (cfg.sudoPolicy == "require_token") TokenDeriver.deriveSudoToken(master, cfg.id) else null
-                val ociCtlTok = if (cfg.enableOciCtl) TokenDeriver.deriveOciCtlToken(master, cfg.id) else null
-                daemon.startInstance(
-                    cfg = cfg,
-                    dnsPort = container.dnsServer.boundPort,
-                    audioToken = audioToken,
-                    driverOverlayDir = drvDir,
-                    sudoToken = sudoTok,
-                    proxyUrl = effectiveProxyUrlProvider(),
-                    ociCtlToken = ociCtlTok,
-                )
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_instance_running, cfg.name), busy = false) }
-                refreshDaemonState()
-            } catch (e: Exception) {
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_instance_start_failed, e.message.orEmpty()), busy = false) }
-            }
+        scope.launch(Dispatchers.IO) { startInstanceSync(cfg) }
+    }
+
+    suspend fun startInstanceSync(cfg: InstanceConfig): Boolean = withContext(Dispatchers.IO) {
+        stateFlow.update { it.withBusy(UiText.Res(R.string.msg_instance_starting, cfg.name)) }
+        try {
+            val audioToken = desktopController.startAudioBridgeForInstance(cfg.id)
+            val drvDir = vault.driverProfileDir(cfg.driverProfile)?.absolutePath
+            val master = tokenManager.getOrCreateToken()
+            val sudoTok = if (cfg.sudoPolicy == "require_token") TokenDeriver.deriveSudoToken(master, cfg.id) else null
+            val ociCtlTok = if (cfg.enableOciCtl) TokenDeriver.deriveOciCtlToken(master, cfg.id) else null
+            daemon.startInstance(
+                cfg = cfg,
+                dnsPort = container.dnsServer.boundPort,
+                audioToken = audioToken,
+                driverOverlayDir = drvDir,
+                sudoToken = sudoTok,
+                proxyUrl = effectiveProxyUrlProvider(),
+                ociCtlToken = ociCtlTok,
+            )
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_instance_running, cfg.name), busy = false) }
+            refreshDaemonState()
+            true
+        } catch (e: Exception) {
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_instance_start_failed, e.message.orEmpty()), busy = false) }
+            false
         }
     }
 

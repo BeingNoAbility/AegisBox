@@ -1,0 +1,446 @@
+package io.github.beingnoability.aegisbox.core
+
+import java.util.Locale
+
+/**
+ * Pure, data-driven Desktop Environment (DE) registry, package-manager progress parser,
+ * and hardened X11 (`Xlorie`) + path-based D-Bus session scripts across all 5 official distros
+ * (Alpine 3.21, Ubuntu 24.04, Debian 12/13, Arch Linux) plus custom imported tarballs.
+ *
+ * Security & Reliability Invariants:
+ * - Zero Display Managers (`lightdm`/`sddm`/`gdm`) and zero screen lockers (`xfce4-screensaver`,
+ *   `light-locker`, `xscreensaver`) because container user `aegis` is passwordless (`shadow:*`).
+ * - Disables `xfwm4` compositing on first launch (prevents black screens across Turnip/VirGL/CPU).
+ * - Uses RAM `/run/user/$AEGIS_UID/bus` path-based D-Bus inside the desktop's own `setsid()` PGID
+ *   (immune to L3/Tier-2 `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` and atomically reaped on switch).
+ * - Includes lightweight WenQuanYi CJK fonts (~5–16 MB) on XFCE/LXQt without bloating rootfs.
+ */
+data class DesktopProfileSpec(
+    val id: String,
+    val approxDownloadMb: Int,
+    val minGuestFreeMb: Int,
+    val minHostHeadroomMb: Int,
+    val approxRamMb: Int,
+    val needsDbus: Boolean,
+)
+
+enum class DesktopInstallStage(val baseProgress: Float) {
+    PREPARING(0.08f),
+    UPDATING_INDEX(0.20f),
+    DOWNLOADING(0.45f),
+    INSTALLING(0.75f),
+    CONFIGURING(0.92f),
+}
+
+data class DesktopInstallProgress(
+    val stage: DesktopInstallStage,
+    val progress: Float,
+    val detailLine: String,
+)
+
+data class GuestDesktopProbe(
+    val installedProfiles: Set<String>,
+    val freeMb: Long,
+    val packageManager: String, // "apk" | "apt" | "pacman" | "unknown"
+)
+
+object DesktopProfiles {
+    const val ID_OPENBOX = "openbox"
+    const val ID_XFCE = "xfce"
+    const val ID_LXQT = "lxqt"
+    const val DEFAULT_ID = ID_OPENBOX
+
+    val ALL: List<DesktopProfileSpec> = listOf(
+        DesktopProfileSpec(
+            id = ID_OPENBOX,
+            approxDownloadMb = 60,
+            minGuestFreeMb = 160,
+            minHostHeadroomMb = 256,
+            approxRamMb = 50,
+            needsDbus = false,
+        ),
+        DesktopProfileSpec(
+            id = ID_XFCE,
+            approxDownloadMb = 400,
+            minGuestFreeMb = 800,
+            minHostHeadroomMb = 1024,
+            approxRamMb = 300,
+            needsDbus = true,
+        ),
+        DesktopProfileSpec(
+            id = ID_LXQT,
+            approxDownloadMb = 280,
+            minGuestFreeMb = 600,
+            minHostHeadroomMb = 768,
+            approxRamMb = 200,
+            needsDbus = true,
+        ),
+    )
+
+    private val BY_ID = ALL.associateBy { it.id }
+
+    fun normalizeId(raw: String?): String {
+        val key = raw?.trim()?.lowercase(Locale.US).orEmpty()
+        return if (key in BY_ID) key else DEFAULT_ID
+    }
+
+    fun specFor(id: String?): DesktopProfileSpec = BY_ID[normalizeId(id)] ?: ALL.first()
+
+    /** Compute touch-friendly X11 DPI from logical desktop resolution. */
+    fun recommendedDpiForResolution(width: Int, height: Int): Int = when {
+        width >= 1800 || height >= 1000 -> 120
+        width >= 1400 || height >= 850 -> 108
+        else -> 96
+    }
+
+    /** Fast Lane A probe reporting installed profiles, guest `/` free MiB, and package manager. */
+    fun probeGuestDesktopEnvScript(): String = """
+        export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        inst=""
+        has_xkb=0
+        if [ -d /usr/share/X11/xkb ] || [ -d /usr/share/xkeyboard-config-2 ]; then has_xkb=1; fi
+        if [ "${'$'}has_xkb" -eq 1 ] && command -v openbox >/dev/null 2>&1 && (command -v xterm >/dev/null 2>&1 || command -v xfce4-terminal >/dev/null 2>&1 || command -v qterminal >/dev/null 2>&1) && command -v xsetroot >/dev/null 2>&1; then
+          inst="${'$'}{inst}openbox,"
+        fi
+        if [ "${'$'}has_xkb" -eq 1 ] && command -v startxfce4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1 && command -v xfce4-panel >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1; then
+          inst="${'$'}{inst}xfce,"
+        fi
+        if [ "${'$'}has_xkb" -eq 1 ] && command -v startlxqt >/dev/null 2>&1 && command -v openbox >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1; then
+          inst="${'$'}{inst}lxqt,"
+        fi
+        free_mb=${'$'}(df -Pk / 2>/dev/null | awk 'NR==2{print int(${'$'}4/1024)}' || echo 0)
+        pm="unknown"
+        if command -v apk >/dev/null 2>&1; then pm="apk"
+        elif command -v apt-get >/dev/null 2>&1; then pm="apt"
+        elif command -v pacman >/dev/null 2>&1; then pm="pacman"
+        fi
+        echo "INSTALLED=${'$'}inst"
+        echo "FREE_MB=${'$'}{free_mb:-0}"
+        echo "PM=${'$'}pm"
+    """.trimIndent()
+
+    fun parseGuestProbeOutput(stdout: String): GuestDesktopProbe {
+        var installed = emptySet<String>()
+        var freeMb = 0L
+        var pm = "unknown"
+        for (rawLine in stdout.lineSequence()) {
+            val line = rawLine.trim()
+            when {
+                line.startsWith("INSTALLED=") -> {
+                    installed = line.removePrefix("INSTALLED=")
+                        .split(',')
+                        .map { it.trim() }
+                        .filter { it in BY_ID }
+                        .toSet()
+                }
+                line.startsWith("FREE_MB=") -> {
+                    freeMb = line.removePrefix("FREE_MB=").trim().toLongOrNull() ?: 0L
+                }
+                line.startsWith("PM=") -> {
+                    pm = line.removePrefix("PM=").trim().ifBlank { "unknown" }
+                }
+            }
+        }
+        return GuestDesktopProbe(installed, freeMb, pm)
+    }
+
+    private fun checkExprFor(pid: String): String {
+        val xkbCheck = "([ -d /usr/share/X11/xkb ] || [ -d /usr/share/xkeyboard-config-2 ])"
+        return when (pid) {
+            ID_XFCE -> "command -v startxfce4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1 && command -v xfce4-panel >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1 && command -v xsetroot >/dev/null 2>&1 && $xkbCheck"
+            ID_LXQT -> "command -v startlxqt >/dev/null 2>&1 && command -v openbox >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1 && command -v xsetroot >/dev/null 2>&1 && $xkbCheck"
+            else -> "command -v openbox >/dev/null 2>&1 && (command -v xterm >/dev/null 2>&1 || command -v xfce4-terminal >/dev/null 2>&1 || command -v qterminal >/dev/null 2>&1) && command -v xsetroot >/dev/null 2>&1 && $xkbCheck"
+        }
+    }
+
+    /** Fast check for whether the chosen profile's required binaries & XKB data exist. */
+    fun checkProfileInstalledScript(profileId: String): String {
+        val pid = normalizeId(profileId)
+        val checkExpr = checkExprFor(pid)
+        return """
+            export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            $checkExpr
+        """.trimIndent()
+    }
+
+    /**
+     * Multi-distro idempotent Lane B installation script for [profileId] with:
+     * - Repo enablement (Alpine `community`, Ubuntu DEB822 `universe`, Deb/Ubu `policy-rc.d`)
+     * - Interrupted package-manager recovery (`dpkg --configure -a`, `apk fix`, stale `pacman` `db.lck`)
+     * - Strictly zero Display Managers (`lightdm`/`sddm`/`gdm`) and zero screen lockers
+     * - Lightweight WenQuanYi CJK fonts on XFCE/LXQt + post-install package cache cleanup
+     */
+    fun installProfileScript(profileId: String): String {
+        val pid = normalizeId(profileId)
+        val apkPkgs = when (pid) {
+            ID_XFCE -> "xfce4 xfce4-terminal thunar adwaita-icon-theme dbus xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles"
+            ID_LXQT -> "lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner lxqt-themes pcmanfm-qt qterminal openbox adwaita-icon-theme dbus xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles"
+            else -> "openbox xterm xsetroot font-misc-misc xkeyboard-config mesa-dri-gallium mesa-gl mesa-gles"
+        }
+        val aptPkgs = when (pid) {
+            ID_XFCE -> "xfwm4 xfce4-session xfce4-panel xfdesktop4 xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus-daemon dbus-x11 x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
+            ID_LXQT -> "lxqt-core openbox qterminal pcmanfm-qt adwaita-icon-theme dbus-daemon dbus-x11 x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
+            else -> "openbox xterm x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core psmisc libgl1-mesa-dri libglx-mesa0"
+        }
+        val pacmanPkgs = when (pid) {
+            ID_XFCE -> "xfwm4 xfce4-session xfce4-panel xfdesktop xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus xorg-xsetroot xorg-xset xorg-xrdb xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa"
+            ID_LXQT -> "lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner lxqt-themes pcmanfm-qt qterminal openbox adwaita-icon-theme dbus xorg-xsetroot xorg-xset xorg-xrdb xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa"
+            else -> "openbox xterm xorg-xsetroot xkeyboard-config ttf-dejavu psmisc mesa"
+        }
+        val needCjkAlpine = pid != ID_OPENBOX
+
+        return buildString {
+            appendLine("set -e")
+            appendLine("export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+            appendLine("echo 'AEGIS_STAGE:PREPARING'")
+            appendLine("if command -v apk >/dev/null 2>&1; then")
+            appendLine("  if [ -f /etc/apk/repositories ] && ! grep -qE '^[^#].*/community$' /etc/apk/repositories; then")
+            appendLine("    if grep -qE '^#.*(/community)$' /etc/apk/repositories; then")
+            appendLine("      sed -i 's|^#\\s*\\(.*community\\)$|\\1|' /etc/apk/repositories")
+            appendLine("    else")
+            appendLine("      main_line=\$(grep -m1 -E '^[^#].*/main$' /etc/apk/repositories || true)")
+            appendLine("      [ -n \"\$main_line\" ] && echo \"\${main_line%/main}/community\" >> /etc/apk/repositories")
+            appendLine("    fi")
+            appendLine("  fi")
+            appendLine("  apk fix >/dev/null 2>&1 || true")
+            appendLine("  echo 'AEGIS_STAGE:UPDATING_INDEX'")
+            appendLine("  apk update")
+            appendLine("  echo 'AEGIS_STAGE:INSTALLING'")
+            appendLine("  apk_rc=0")
+            appendLine("  apk add --no-cache $apkPkgs || apk_rc=\$?")
+            appendLine("  if [ \"\$apk_rc\" -ne 0 ]; then")
+            appendLine("    if ! (${checkExprFor(pid)}); then exit \"\$apk_rc\"; fi")
+            appendLine("  fi")
+            appendLine("  apk add --no-cache font-dejavu 2>/dev/null || apk add --no-cache ttf-dejavu 2>/dev/null || true")
+            if (needCjkAlpine) {
+                appendLine("  apk add --no-cache font-wqy-zenhei 2>/dev/null || apk add --no-cache font-noto-cjk 2>/dev/null || true")
+            }
+            appendLine("elif command -v apt-get >/dev/null 2>&1; then")
+            appendLine("  export DEBIAN_FRONTEND=noninteractive")
+            appendLine("  if [ ! -x /usr/sbin/policy-rc.d ]; then")
+            appendLine("    mkdir -p /usr/sbin && printf '#!/bin/sh\\nexit 101\\n' > /usr/sbin/policy-rc.d && chmod 755 /usr/sbin/policy-rc.d")
+            appendLine("  fi")
+            appendLine("  if [ -f /etc/apt/sources.list.d/ubuntu.sources ] && ! grep -q 'universe' /etc/apt/sources.list.d/ubuntu.sources; then")
+            appendLine("    sed -i 's/^Components: main\$/Components: main restricted universe/' /etc/apt/sources.list.d/ubuntu.sources")
+            appendLine("    sed -i 's/^Components: main restricted\$/Components: main restricted universe/' /etc/apt/sources.list.d/ubuntu.sources")
+            appendLine("  fi")
+            appendLine("  if ! pgrep -x dpkg >/dev/null 2>&1 && ! pgrep -x apt-get >/dev/null 2>&1; then")
+            appendLine("    dpkg --configure -a || true")
+            appendLine("    apt-get install -f -y || true")
+            appendLine("  fi")
+            appendLine("  echo 'AEGIS_STAGE:UPDATING_INDEX'")
+            appendLine("  apt-get update")
+            appendLine("  echo 'AEGIS_STAGE:DOWNLOADING'")
+            appendLine("  apt-get install -y --no-install-recommends $aptPkgs")
+            appendLine("  echo 'AEGIS_STAGE:CONFIGURING'")
+            appendLine("  apt-get clean && rm -rf /var/lib/apt/lists/*")
+            appendLine("elif command -v pacman >/dev/null 2>&1; then")
+            appendLine("  [ -d /etc/pacman.d/gnupg ] || (pacman-key --init && pacman-key --populate)")
+            appendLine("  if [ -f /var/lib/pacman/db.lck ] && ! pgrep -x pacman >/dev/null 2>&1; then")
+            appendLine("    rm -f /var/lib/pacman/db.lck")
+            appendLine("  fi")
+            appendLine("  echo 'AEGIS_STAGE:UPDATING_INDEX'")
+            appendLine("  pacman -Syu --noconfirm")
+            appendLine("  echo 'AEGIS_STAGE:DOWNLOADING'")
+            appendLine("  pacman -S --noconfirm --needed $pacmanPkgs")
+            appendLine("  echo 'AEGIS_STAGE:CONFIGURING'")
+            appendLine("  command -v locale-gen >/dev/null 2>&1 && locale-gen >/dev/null 2>&1 || true")
+            appendLine("  rm -rf /var/cache/pacman/pkg/*")
+            appendLine("else")
+            appendLine("  echo 'UNSUPPORTED_PACKAGE_MANAGER' >&2")
+            appendLine("  exit 2")
+            appendLine("fi")
+            appendLine("echo 'AEGIS_STAGE:CONFIGURING'")
+            appendLine("if command -v dbus-uuidgen >/dev/null 2>&1; then")
+            appendLine("  if [ ! -s /etc/machine-id ] || grep -qx '00000000000000000000000000000000' /etc/machine-id 2>/dev/null; then")
+            appendLine("    dbus-uuidgen > /etc/machine-id 2>/dev/null || true")
+            appendLine("  fi")
+            appendLine("  if [ -d /var/lib/dbus ] && [ -s /etc/machine-id ]; then")
+            appendLine("    cp -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true")
+            appendLine("  fi")
+            appendLine("fi")
+            appendLine("echo 'AEGIS_DESKTOP_INSTALL_OK:$pid'")
+        }
+    }
+
+    /**
+     * Launch the chosen desktop session inside Lane A against headless Xlorie `:0`.
+     * - Terminates ONLY the previous desktop PGID (`$XDG_RUNTIME_DIR/aegis-de.pgid`) cleanly.
+     * - Starts a path-based D-Bus daemon (`unix:path=$XDG_RUNTIME_DIR/bus`) inside the SAME
+     *   `setsid()` session PGID so switching desktops atomically reaps DE + `dbus-daemon`.
+     * - Disables X11 screen blanking/DPMS and `xfwm4` compositing to prevent lockouts/black screens.
+     */
+    fun startDesktopSessionScript(profileId: String, dpi: Int = 96): String {
+        val pid = normalizeId(profileId)
+        val safeDpi = dpi.coerceIn(72, 240)
+        return buildString {
+            appendLine("export PATH=/usr/local/bin:/usr/bin:/bin")
+            appendLine("export DISPLAY=:0")
+            appendLine("export HOME=/home/aegis")
+            appendLine("if [ -z \"\$XDG_RUNTIME_DIR\" ]; then")
+            appendLine("  export XDG_RUNTIME_DIR=\"/run/user/\$(id -u)\"")
+            appendLine("fi")
+            appendLine("mkdir -p \"\$XDG_RUNTIME_DIR\" 2>/dev/null || true")
+            appendLine("chmod 700 \"\$XDG_RUNTIME_DIR\" 2>/dev/null || true")
+            appendLine("export BUS_SOCK=\"\$XDG_RUNTIME_DIR/bus\"")
+            appendLine("export DBUS_SESSION_BUS_ADDRESS=\"unix:path=\$BUS_SOCK\"")
+            appendLine("export GDK_BACKEND=x11")
+            appendLine("export QT_QPA_PLATFORM=xcb")
+            appendLine("if [ -f /run/aegis/bin/libaegis-sysvshm.so ]; then")
+            appendLine("  export LD_PRELOAD=/run/aegis/bin/libaegis-sysvshm.so")
+            appendLine("fi")
+            appendLine("PGID_FILE=\"\$XDG_RUNTIME_DIR/aegis-de.pgid\"")
+            appendLine("if [ -f \"\$PGID_FILE\" ]; then")
+            appendLine("  old_pgid=\$(cat \"\$PGID_FILE\" 2>/dev/null || true)")
+            appendLine("  if [ -n \"\$old_pgid\" ] && [ \"\$old_pgid\" -gt 1 ] 2>/dev/null; then")
+            appendLine("    kill -TERM -\"\$old_pgid\" 2>/dev/null || kill -TERM \"\$old_pgid\" 2>/dev/null || true")
+            appendLine("    for _k in 1 2 3 4 5 6; do")
+            appendLine("      kill -0 -\"\$old_pgid\" 2>/dev/null || break")
+            appendLine("      sleep 0.2")
+            appendLine("    done")
+            appendLine("    kill -KILL -\"\$old_pgid\" 2>/dev/null || kill -KILL \"\$old_pgid\" 2>/dev/null || true")
+            appendLine("  fi")
+            appendLine("  rm -f \"\$PGID_FILE\" \"\$BUS_SOCK\"")
+            appendLine("else")
+            appendLine("  killall openbox xfwm4 xfce4-session lxqt-session 2>/dev/null || true")
+            appendLine("fi")
+            appendLine("ready=0")
+            appendLine("for _i in 1 2 3 4 5 6 7 8 9 10 11 12; do")
+            appendLine("  if xsetroot -solid \"#1A1D21\" 2>/dev/null; then")
+            appendLine("    ready=1")
+            appendLine("    break")
+            appendLine("  fi")
+            appendLine("  sleep 0.25")
+            appendLine("done")
+            appendLine("if [ \"\$ready\" -ne 1 ]; then")
+            appendLine("  echo \"Xlorie :0 display socket not ready\"")
+            appendLine("  exit 1")
+            appendLine("fi")
+            appendLine("command -v xset >/dev/null 2>&1 && xset s off -dpms 2>/dev/null || true")
+            appendLine("if command -v xrdb >/dev/null 2>&1; then")
+            appendLine("  printf 'Xft.dpi: $safeDpi\\n' | xrdb -merge 2>/dev/null || true")
+            appendLine("fi")
+
+            when (pid) {
+                ID_XFCE -> {
+                    appendLine("mkdir -p \"\$HOME/.config/xfce4/xfconf/xfce-perchannel-xml\" \"\$HOME/.config/autostart\"")
+                    appendLine("if [ ! -f \"\$HOME/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml\" ]; then")
+                    appendLine("cat > \"\$HOME/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml\" <<'XMLEOF'")
+                    appendLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+                    appendLine("<channel name=\"xfwm4\" version=\"1.0\">")
+                    appendLine("  <property name=\"general\" type=\"empty\">")
+                    appendLine("    <property name=\"use_compositing\" type=\"bool\" value=\"false\"/>")
+                    appendLine("  </property>")
+                    appendLine("</channel>")
+                    appendLine("XMLEOF")
+                    appendLine("fi")
+                    appendLine("for lck in xfce4-screensaver light-locker xscreensaver xfce4-power-manager; do")
+                    appendLine("  printf '[Desktop Entry]\\nHidden=true\\n' > \"\$HOME/.config/autostart/\$lck.desktop\"")
+                    appendLine("done")
+                }
+                ID_LXQT -> {
+                    appendLine("mkdir -p \"\$HOME/.config/lxqt\"")
+                    appendLine("if [ ! -f \"\$HOME/.config/lxqt/session.conf\" ]; then")
+                    appendLine("  printf '[General]\\nwindow_manager=openbox\\n' > \"\$HOME/.config/lxqt/session.conf\"")
+                    appendLine("fi")
+                }
+            }
+
+            appendLine("cat > \"\$XDG_RUNTIME_DIR/aegis-launch-de.sh\" <<'AELAUNCHEOF'")
+            appendLine("#!/bin/sh")
+            appendLine("echo \"\$\$\" > \"\$XDG_RUNTIME_DIR/aegis-de.pgid\"")
+            when (pid) {
+                ID_XFCE -> {
+                    appendLine("export XDG_CURRENT_DESKTOP=XFCE")
+                    appendLine("export DESKTOP_SESSION=xfce")
+                    appendLine("rm -f \"\$BUS_SOCK\"")
+                    appendLine("dbus-daemon --session --address=\"unix:path=\$BUS_SOCK\" --nofork >/tmp/aegis-dbus.log 2>&1 &")
+                    appendLine("for _w in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do")
+                    appendLine("  [ -S \"\$BUS_SOCK\" ] && break")
+                    appendLine("  sleep 0.1")
+                    appendLine("done")
+                    appendLine("exec startxfce4")
+                }
+                ID_LXQT -> {
+                    appendLine("export XDG_CURRENT_DESKTOP=LXQt")
+                    appendLine("export DESKTOP_SESSION=lxqt")
+                    appendLine("rm -f \"\$BUS_SOCK\"")
+                    appendLine("dbus-daemon --session --address=\"unix:path=\$BUS_SOCK\" --nofork >/tmp/aegis-dbus.log 2>&1 &")
+                    appendLine("for _w in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do")
+                    appendLine("  [ -S \"\$BUS_SOCK\" ] && break")
+                    appendLine("  sleep 0.1")
+                    appendLine("done")
+                    appendLine("exec startlxqt")
+                }
+                else -> {
+                    appendLine("openbox >/tmp/openbox.log 2>&1 &")
+                    appendLine("OB_PID=\$!")
+                    appendLine("sleep 0.4")
+                    appendLine("if command -v xterm >/dev/null 2>&1; then")
+                    appendLine("  xterm -geometry 80x24+40+40 -bg \"#121417\" -fg \"#E5E7EB\" -cr \"#7FA7D6\" -fa Monospace -fs 11 -title \"AegisBox Terminal\" -e /bin/sh -c 'uname -sr; id; exec /bin/sh' >/dev/null 2>&1 &")
+                    appendLine("elif command -v xfce4-terminal >/dev/null 2>&1; then")
+                    appendLine("  xfce4-terminal >/dev/null 2>&1 &")
+                    appendLine("elif command -v qterminal >/dev/null 2>&1; then")
+                    appendLine("  qterminal >/dev/null 2>&1 &")
+                    appendLine("fi")
+                    appendLine("wait \"\$OB_PID\"")
+                }
+            }
+            appendLine("AELAUNCHEOF")
+            appendLine("chmod 700 \"\$XDG_RUNTIME_DIR/aegis-launch-de.sh\"")
+            appendLine("if command -v setsid >/dev/null 2>&1; then")
+            appendLine("  nohup setsid \"\$XDG_RUNTIME_DIR/aegis-launch-de.sh\" </dev/null >/tmp/aegis-desktop.log 2>&1 &")
+            appendLine("else")
+            appendLine("  nohup \"\$XDG_RUNTIME_DIR/aegis-launch-de.sh\" </dev/null >/tmp/aegis-desktop.log 2>&1 &")
+            appendLine("fi")
+            appendLine("sleep 0.5")
+            appendLine("echo \"X11_DESKTOP_LAUNCHED:$pid\"")
+        }
+    }
+
+    private val APK_PROGRESS_RE = Regex("^\\((\\d+)/(\\d+)\\)\\s+(?:Installing|Upgrading|Purging)\\s+(.+)$")
+    private val PACMAN_PROGRESS_RE = Regex("^\\(\\s*(\\d+)/(\\d+)\\)\\s+(?:installing|upgrading|checking)\\s+(.+)$", RegexOption.IGNORE_CASE)
+
+    /** Parse a single package-manager stdout/stderr line into a calm stage + bounded fractional progress. */
+    fun parseProgressLine(
+        rawLine: String,
+        previous: DesktopInstallProgress,
+    ): DesktopInstallProgress {
+        val line = rawLine.trim()
+        if (line.isEmpty()) return previous
+        when (line) {
+            "AEGIS_STAGE:PREPARING" -> return DesktopInstallProgress(DesktopInstallStage.PREPARING, 0.08f, "")
+            "AEGIS_STAGE:UPDATING_INDEX" -> return DesktopInstallProgress(DesktopInstallStage.UPDATING_INDEX, 0.20f, "")
+            "AEGIS_STAGE:DOWNLOADING" -> return DesktopInstallProgress(DesktopInstallStage.DOWNLOADING, 0.35f, "")
+            "AEGIS_STAGE:INSTALLING" -> return DesktopInstallProgress(DesktopInstallStage.INSTALLING, 0.58f, "")
+            "AEGIS_STAGE:CONFIGURING" -> return DesktopInstallProgress(DesktopInstallStage.CONFIGURING, 0.92f, "")
+        }
+        fun advance(cand: DesktopInstallStage, frac: Float): DesktopInstallProgress {
+            val stage = if (cand.ordinal >= previous.stage.ordinal) cand else previous.stage
+            return DesktopInstallProgress(stage, maxOf(previous.progress, frac), line)
+        }
+        APK_PROGRESS_RE.matchEntire(line)?.let { m ->
+            val cur = m.groupValues[1].toFloatOrNull() ?: 1f
+            val tot = (m.groupValues[2].toFloatOrNull() ?: 1f).coerceAtLeast(1f)
+            val frac = (0.30f + 0.62f * (cur / tot)).coerceIn(0.30f, 0.92f)
+            return advance(DesktopInstallStage.INSTALLING, frac)
+        }
+        PACMAN_PROGRESS_RE.matchEntire(line)?.let { m ->
+            val cur = m.groupValues[1].toFloatOrNull() ?: 1f
+            val tot = (m.groupValues[2].toFloatOrNull() ?: 1f).coerceAtLeast(1f)
+            val frac = (0.45f + 0.47f * (cur / tot)).coerceIn(0.45f, 0.92f)
+            return advance(DesktopInstallStage.INSTALLING, frac)
+        }
+        return when {
+            line.startsWith("Hit:") || line.startsWith("Ign:") || line.startsWith("fetch ") || line.startsWith(":: Synchronizing") ->
+                advance(DesktopInstallStage.UPDATING_INDEX, 0.22f)
+            line.startsWith("Get:") || line.startsWith("downloading ") ->
+                advance(DesktopInstallStage.DOWNLOADING, (previous.progress + 0.008f).coerceIn(0.35f, 0.62f))
+            line.startsWith("Unpacking ") ->
+                advance(DesktopInstallStage.INSTALLING, (previous.progress + 0.006f).coerceIn(0.62f, 0.84f))
+            line.startsWith("Setting up ") || line.startsWith("Processing triggers ") ->
+                advance(DesktopInstallStage.CONFIGURING, (previous.progress + 0.005f).coerceIn(0.84f, 0.95f))
+            else -> previous.copy(detailLine = line)
+        }
+    }
+}

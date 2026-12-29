@@ -5,8 +5,10 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -20,6 +22,7 @@ class DaemonStreams(
     private val executor: ExecutorService,
 ) {
     private val ptySeq = AtomicInteger(1)
+    private val execStreamSeq = AtomicInteger(1)
     private val backupSeq = AtomicInteger(1)
 
     /**
@@ -208,5 +211,143 @@ class DaemonStreams(
             }
         }
         return session
+    }
+
+    /**
+     * Start a non-blocking reverse-connected streaming guest command (`ControlRequest::ExecStream`).
+     * Uses mutual `SO_PEERCRED` + 256-bit token authentication on an App-owned `0600` socket.
+     * Calling [ExecStreamHandle.cancel] closes the socket and signals `aegisd` to terminate `-pgid`.
+     */
+    fun openExecStream(
+        id: Int,
+        laneB: Boolean,
+        argv: List<String>,
+        cwd: String = "/",
+        exclusive: Boolean = true,
+        onLine: (line: String, isStderr: Boolean) -> Unit,
+        onExit: (exitCode: Int) -> Unit = {},
+    ): ExecStreamHandle {
+        val sockPath = vault.newExecStreamSocketPath(execStreamSeq.getAndIncrement())
+        val token = vault.newSessionToken64()
+        val tokenBytes = token.toByteArray(Charsets.UTF_8)
+        val srv = UnixServerSocket(sockPath, 0b110_000_000 /* 0600 */)
+        val acceptFuture = executor.submit<UnixClientSocket> {
+            val c = srv.accept(expectedPeerUid = 0)
+            try {
+                val peerLine = ByteArray(65)
+                c.readExact(peerLine)
+                val peerTok = peerLine.copyOfRange(0, 64)
+                if (peerLine[64] != '\n'.code.toByte() || !TokenDeriver.constantTimeEquals(peerTok, tokenBytes)) {
+                    throw IOException("exec_stream mutual token mismatch")
+                }
+                c.outputStream.write("OK\n".toByteArray(Charsets.US_ASCII))
+                c.outputStream.flush()
+                c
+            } catch (e: Exception) {
+                runCatching { c.close() }
+                throw e
+            }
+        }
+
+        val client = try {
+            val resp = transport.sendRpc(
+                DaemonWireBuilder.execStream(
+                    id = id,
+                    laneB = laneB,
+                    argv = argv,
+                    cwd = cwd,
+                    streamSocketPath = sockPath,
+                    token = token,
+                    exclusive = exclusive,
+                )
+            )
+            if (resp.status != "ok") {
+                val codePrefix = resp.code?.takeIf { it.isNotBlank() }?.let { "$it: " }.orEmpty()
+                throw IOException("$codePrefix${resp.message.ifBlank { "exec_stream failed" }}")
+            }
+            acceptFuture.get(8, TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            acceptFuture.cancel(true)
+            runCatching { srv.close() }
+            runCatching { File(sockPath).delete() }
+            throw if (e is IOException) e else IOException("exec_stream accept timeout/error: ${e.message}", e)
+        }
+
+        val exitLatch = CountDownLatch(1)
+        val exitCodeRef = AtomicInteger(-1)
+        val closed = AtomicBoolean(false)
+        val sockFile = File(sockPath)
+        val closeAll = {
+            if (closed.compareAndSet(false, true)) {
+                runCatching { client.close() }
+                runCatching { srv.close() }
+                runCatching { sockFile.delete() }
+            }
+        }
+
+        val handle = object : ExecStreamHandle {
+            override fun cancel() {
+                closeAll()
+            }
+
+            override fun awaitExit(timeoutMs: Long): Int {
+                exitLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+                return exitCodeRef.get()
+            }
+
+            override fun close() = cancel()
+        }
+
+        executor.execute {
+            val hdr = ByteArray(1)
+            val four = ByteArray(4)
+            val stdoutCarry = StringBuilder()
+            val stderrCarry = StringBuilder()
+            fun flushChunk(carry: StringBuilder, text: String, isStderr: Boolean) {
+                carry.append(text.replace('\r', '\n'))
+                while (true) {
+                    val idx = carry.indexOf('\n')
+                    if (idx < 0) break
+                    val line = carry.substring(0, idx)
+                    carry.delete(0, idx + 1)
+                    if (line.isNotBlank()) onLine(line, isStderr)
+                }
+            }
+            var finalCode = -1
+            try {
+                while (true) {
+                    client.readExact(hdr)
+                    client.readExact(four)
+                    val len = ByteBuffer.wrap(four).int
+                    when (hdr[0].toInt() and 0xFF) {
+                        0x01, 0x02 -> {
+                            if (len < 0 || len > 1024 * 1024) break
+                            val data = ByteArray(len)
+                            if (len > 0) client.readExact(data)
+                            val isErr = (hdr[0].toInt() and 0xFF) == 0x02
+                            flushChunk(if (isErr) stderrCarry else stdoutCarry, String(data, Charsets.UTF_8), isErr)
+                        }
+                        0x03 -> {
+                            if (len == 4) {
+                                client.readExact(four)
+                                finalCode = ByteBuffer.wrap(four).int
+                            }
+                            break
+                        }
+                        else -> break
+                    }
+                }
+            } catch (_: Exception) {
+                // Stream closed by cancel() or disconnect
+            } finally {
+                if (stdoutCarry.isNotBlank()) onLine(stdoutCarry.toString(), false)
+                if (stderrCarry.isNotBlank()) onLine(stderrCarry.toString(), true)
+                exitCodeRef.set(finalCode)
+                closeAll()
+                exitLatch.countDown()
+                runCatching { onExit(finalCode) }
+            }
+        }
+        return handle
     }
 }

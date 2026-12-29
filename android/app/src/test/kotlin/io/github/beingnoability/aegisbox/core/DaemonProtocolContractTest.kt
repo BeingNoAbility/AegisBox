@@ -488,6 +488,24 @@ class DaemonProtocolContractTest {
                 )
             )
         )
+        assertEquals(
+            reqs["exec_stream"]!!.jsonObject,
+            parse(
+                DaemonWireBuilder.execStream(
+                    id = 1,
+                    laneB = true,
+                    argv = listOf("/bin/sh", "-c", "echo installing"),
+                    cwd = "/",
+                    streamSocketPath = "/data/user/0/io.github.beingnoability.aegisbox/cache/run/exec_1.sock",
+                    token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    exclusive = true,
+                )
+            )
+        )
+        assertEquals(
+            reqs["refresh_xlorie_xkb"]!!.jsonObject,
+            parse(DaemonWireBuilder.refreshXlorieXkb(1))
+        )
 
         val resps = root["responses"]!!.jsonObject
         val okResp = DaemonWireBuilder.decodeResponse(resps["ok_full"]!!.toString())

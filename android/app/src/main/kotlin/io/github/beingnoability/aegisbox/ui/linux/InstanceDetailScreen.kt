@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -55,6 +56,9 @@ import io.github.beingnoability.aegisbox.core.DiskUsageInfo
 import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
+import io.github.beingnoability.aegisbox.ui.DesktopUiState
+import io.github.beingnoability.aegisbox.ui.UiMessageMapper
+import io.github.beingnoability.aegisbox.ui.asString
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
 import io.github.beingnoability.aegisbox.ui.components.DiskUsageMeter
 import io.github.beingnoability.aegisbox.ui.components.GroupedSettingsCard
@@ -94,6 +98,11 @@ fun InstanceDetailScreen(
     hostStorage: HostStorageSnapshot = HostStorageSnapshot(),
     commitNeedsBaseExpand: Boolean = false,
     onResizeDisk: (Int) -> Unit = {},
+    desktopState: DesktopUiState = DesktopUiState(),
+    onProbeDesktops: () -> Unit = {},
+    onSaveDefaultDesktop: (String) -> Unit = {},
+    onInstallOrSwitchDesktop: (String, Boolean) -> Unit = { _, _ -> },
+    onCancelDesktopInstall: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -103,6 +112,7 @@ fun InstanceDetailScreen(
     var showCommitConfirm by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showResizeDialog by remember { mutableStateOf(false) }
+    var showDesktopEnvSheet by remember { mutableStateOf(false) }
 
     val safExchangePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onSendSafFile(uri)
@@ -167,6 +177,20 @@ fun InstanceDetailScreen(
                 onResizeDisk(newGb)
             },
             testTagPrefix = "detail_resize",
+        )
+    }
+    if (showDesktopEnvSheet) {
+        DesktopEnvironmentSheet(
+            cfg = cfg,
+            running = running,
+            daemonConnected = daemonConnected,
+            busy = busy,
+            desktop = desktopState,
+            onProbe = onProbeDesktops,
+            onSaveDefaultOnly = onSaveDefaultDesktop,
+            onInstallOrSwitch = onInstallOrSwitchDesktop,
+            onCancelInstall = onCancelDesktopInstall,
+            onDismiss = { showDesktopEnvSheet = false },
         )
     }
 
@@ -234,6 +258,35 @@ fun InstanceDetailScreen(
             }
 
             GroupedSettingsCard(title = stringResource(R.string.detail_section_config)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("detail_desktop_env_row")
+                        .clickable { showDesktopEnvSheet = true }
+                        .padding(horizontal = AegisSpacing.lg, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            stringResource(R.string.detail_desktop_row_title),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = cs.onSurface,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            UiMessageMapper.desktopProfileName(cfg.desktopProfile).asString(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = cs.onSurfaceVariant,
+                    )
+                }
+                SettingsHairlineDivider()
                 Column(
                     modifier = Modifier.padding(AegisSpacing.lg),
                     verticalArrangement = Arrangement.spacedBy(12.dp),

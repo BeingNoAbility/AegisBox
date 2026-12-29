@@ -98,6 +98,8 @@ class VaultPaths(
 
     fun newPtySocketPath(seq: Int): String = File(runRoot, "pty_$seq.sock").absolutePath
 
+    fun newExecStreamSocketPath(seq: Int): String = File(runRoot, "exec_$seq.sock").absolutePath
+
     fun newBackupSocketPath(seq: Int): String = File(runRoot, "backup_$seq.sock").absolutePath
 
     fun displaySocketPath(id: Int): String = File(instanceSocketDir(id), "display.sock").absolutePath

@@ -178,6 +178,15 @@ fun AegisBoxRoot(
                         hostStorage = state.hostStorage,
                         commitNeedsBaseExpand = cfg.id in state.commitNeedsBaseExpandIds,
                         onResizeDisk = { newGb -> vm.resizeInstanceDisk(cfg, newGb) },
+                        desktopState = desktopState,
+                        onProbeDesktops = { vm.probeDesktopEnvironments(cfg.id) },
+                        onSaveDefaultDesktop = { vm.setDefaultDesktopProfileOnly(cfg, it) },
+                        onInstallOrSwitchDesktop = { profileId, openAfter ->
+                            vm.installOrSwitchDesktopProfile(cfg, profileId, openAfter) {
+                                route = AegisRoute.Main
+                            }
+                        },
+                        onCancelDesktopInstall = { vm.cancelDesktopInstall(cfg.id) },
                     )
                 }
             }
@@ -357,8 +366,8 @@ fun AegisBoxRoot(
                             state = state,
                             onConnect = { connectWithPermission() },
                             onRefresh = { vm.refreshDaemonState() },
-                            onDeployDistro = { d, n, gb -> vm.deployDistro(d, n, gb) },
-                            onImportTarball = { uri, n, gb -> vm.importSafTarball(uri, n, gb) },
+                            onDeployDistro = { d, n, gb, de -> vm.deployDistro(d, n, gb, de) },
+                            onImportTarball = { uri, n, gb, de -> vm.importSafTarball(uri, n, gb, de) },
                             onImportBackup = { uri -> vm.importBackupViaSaf(uri) },
                             onStart = { vm.startInstance(it) },
                             onStop = { vm.stopInstance(it) },

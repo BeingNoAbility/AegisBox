@@ -377,6 +377,44 @@ pub fn handle_request(
                 message: e,
             },
         },
+        ControlRequest::ExecStream {
+            id,
+            lane_b,
+            argv,
+            cwd,
+            stream_socket_path,
+            token,
+            exclusive,
+        } => match runtime.exec_stream(
+            id,
+            lane_b,
+            argv,
+            cwd,
+            stream_socket_path,
+            token,
+            exclusive,
+        ) {
+            Ok(()) => ok_msg("exec stream started"),
+            Err(e) => ControlResponse::Err {
+                code: if e.starts_with("TASK_BUSY") {
+                    "TASK_BUSY".into()
+                } else {
+                    "EXEC_STREAM_ERR".into()
+                },
+                message: e,
+            },
+        },
+        ControlRequest::RefreshXlorieXkb { id } => match runtime.refresh_xlorie_xkb(id) {
+            Ok(restarted) => ok_msg(if restarted {
+                "xlorie_xkb_restarted"
+            } else {
+                "xlorie_xkb_unchanged"
+            }),
+            Err(e) => ControlResponse::Err {
+                code: "XLORIE_XKB_ERR".into(),
+                message: e,
+            },
+        },
         ControlRequest::OpenPty {
             id,
             pty_socket_path,

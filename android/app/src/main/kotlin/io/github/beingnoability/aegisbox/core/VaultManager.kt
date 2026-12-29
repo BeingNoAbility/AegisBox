@@ -37,6 +37,7 @@ class VaultManager(
     override fun controlSocketPath(): String = paths.controlSocketPath()
     override fun instanceSocketDir(id: Int): File = paths.instanceSocketDir(id)
     override fun newPtySocketPath(seq: Int): String = paths.newPtySocketPath(seq)
+    override fun newExecStreamSocketPath(seq: Int): String = paths.newExecStreamSocketPath(seq)
     override fun newBackupSocketPath(seq: Int): String = paths.newBackupSocketPath(seq)
     override fun displaySocketPath(id: Int): String = paths.displaySocketPath(id)
     override fun audioSocketPath(id: Int): String = paths.audioSocketPath(id)
@@ -75,13 +76,19 @@ class VaultManager(
         instanceVault.updateInstanceOciCtl(id, enableOciCtl)
     override fun updateInstanceSizeGb(id: Int, newSizeGb: Int) =
         instanceVault.updateInstanceSizeGb(id, newSizeGb)
+    override fun updateInstanceDesktopProfile(id: Int, desktopProfile: String) =
+        instanceVault.updateInstanceDesktopProfile(id, desktopProfile)
     override fun listDriverProfiles(): List<String> = instanceVault.listDriverProfiles()
     override fun driverProfileDir(profile: String): File? = instanceVault.driverProfileDir(profile)
     override fun importDriverProfile(fileName: String, input: InputStream): String =
         instanceVault.importDriverProfile(fileName, input)
     override fun deleteDriverProfile(profile: String) = instanceVault.deleteDriverProfile(profile)
-    override fun allocateSparseInstance(name: String, distro: String, sizeGb: Int): InstanceConfig =
-        instanceVault.allocateSparseInstance(name, distro, sizeGb)
+    override fun allocateSparseInstance(
+        name: String,
+        distro: String,
+        sizeGb: Int,
+        desktopProfile: String,
+    ): InstanceConfig = instanceVault.allocateSparseInstance(name, distro, sizeGb, desktopProfile)
     override fun prepareRestoreSlot(): Pair<Int, File> = instanceVault.prepareRestoreSlot()
     override fun commitRestoredSlot(id: Int, manifest: BackupManifestDto): InstanceConfig =
         instanceVault.commitRestoredSlot(id, manifest)

@@ -1,6 +1,8 @@
 package io.github.beingnoability.aegisbox.ui
 
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DesktopInstallStage
+import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DiskUsageInfo
 import io.github.beingnoability.aegisbox.core.ExternalMonitorInfo
 import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
@@ -45,6 +47,19 @@ data class DesktopUiState(
     val desktopStatus: UiText = UiText.Res(R.string.desktop_status_idle),
     val desktopBootPhase: DesktopBootPhase = DesktopBootPhase.IDLE,
     val desktopBootError: UiText? = null,
+    val activeDesktopProfile: String = DesktopProfiles.DEFAULT_ID,
+    val desktopInstallInstanceId: Int? = null,
+    val desktopInstallProfileId: String? = null,
+    val desktopInstallStage: DesktopInstallStage? = null,
+    val desktopInstallProgress: Float = 0f,
+    val desktopInstallDetail: String = "",
+    val desktopInstallLogs: List<String> = emptyList(),
+    val desktopInstallCancellable: Boolean = false,
+    val desktopInstallError: UiText? = null,
+    val probingDesktopInstanceId: Int? = null,
+    val installedDesktopProfilesByInstance: Map<Int, Set<String>> = emptyMap(),
+    val guestFreeMbByInstance: Map<Int, Long> = emptyMap(),
+    val guestPackageManagerByInstance: Map<Int, String> = emptyMap(),
     val touchpadMode: Boolean = false,
     val pointerX: Int = 640,
     val pointerY: Int = 360,

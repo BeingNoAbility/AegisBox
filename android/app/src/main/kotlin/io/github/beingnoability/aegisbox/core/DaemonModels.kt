@@ -15,6 +15,14 @@ data class DaemonExecResult(
     val stderr: String,
 )
 
+/** Handle to an active reverse-connected `ExecStream` guest maintenance task. */
+interface ExecStreamHandle : java.io.Closeable {
+    /** Cancel the running guest process group (closes reverse socket -> SIGTERM 4s -> SIGKILL). */
+    fun cancel()
+    /** Block until the guest command finishes or is cancelled, returning its exit code. */
+    fun awaitExit(timeoutMs: Long = 1_200_000L): Int
+}
+
 data class StorageOpResultDto(
     val logicalBytes: Long = 0L,
     val allocatedBytes: Long = 0L,
@@ -180,6 +188,16 @@ interface DaemonGateway {
     fun thawInstance(id: Int)
     fun trimInstance(id: Int): StorageOpResultDto
     fun execCommand(id: Int, laneB: Boolean, argv: List<String>, cwd: String = "/"): DaemonExecResult
+    fun openExecStream(
+        id: Int,
+        laneB: Boolean,
+        argv: List<String>,
+        cwd: String = "/",
+        exclusive: Boolean = true,
+        onLine: (line: String, isStderr: Boolean) -> Unit,
+        onExit: (exitCode: Int) -> Unit = {},
+    ): ExecStreamHandle
+    fun refreshXlorieXkb(id: Int): Boolean
     fun openPty(
         id: Int,
         cols: Int,

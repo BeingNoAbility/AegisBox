@@ -108,75 +108,146 @@ impl ContainerRuntime {
             .map(|p| p > 1 && Path::new(&format!("/proc/{p}")).exists())
             .unwrap_or(false);
         if !xlorie_alive && !test_pattern {
-            let xlorie_bin_opt = canon_presenter
-                .parent()
-                .and_then(|d| {
+            if let Some(xlorie_bin) = self.resolve_xlorie_bin(&canon_presenter) {
+                self.spawn_xlorie_for_instance(id, &xlorie_bin, &host_socket_dir, leader_pid, width, height, hz);
+            }
+        }
+        Ok(ppid)
+    }
+
+    fn resolve_xlorie_bin(&self, canon_presenter: &Path) -> Option<std::path::PathBuf> {
+        canon_presenter
+            .parent()
+            .and_then(|d| {
+                self.validate_trusted_helper_exe(
+                    &d.join("libaegis_xlorie.so"),
+                    "libaegis_xlorie.so",
+                )
+                .ok()
+            })
+            .or_else(|| {
+                self.native_lib_dir.as_ref().and_then(|d| {
                     self.validate_trusted_helper_exe(
                         &d.join("libaegis_xlorie.so"),
                         "libaegis_xlorie.so",
                     )
                     .ok()
                 })
-                .or_else(|| {
-                    self.native_lib_dir.as_ref().and_then(|d| {
-                        self.validate_trusted_helper_exe(
-                            &d.join("libaegis_xlorie.so"),
-                            "libaegis_xlorie.so",
-                        )
-                        .ok()
-                    })
-                });
-            if let Some(xlorie_bin) = xlorie_bin_opt {
-                let mut xcmd = std::process::Command::new(&xlorie_bin);
-                xcmd.args([
-                    "--host-dir",
-                    &host_socket_dir,
-                    "--display",
-                    ":0",
-                    "--width",
-                    &width.to_string(),
-                    "--height",
-                    &height.to_string(),
-                    "--refresh-hz",
-                    &hz.to_string(),
-                ]);
-                let guest_xkb = [
-                    format!("/proc/{leader_pid}/root/usr/share/X11/xkb"),
-                    format!("/proc/{leader_pid}/root/usr/share/xkeyboard-config-2"),
-                ]
-                .into_iter()
-                .find(|p| Path::new(p).is_dir());
-                if let Some(ref xkb) = guest_xkb {
-                    xcmd.args(["--xkb-dir", xkb]);
-                }
-                if let Ok(mut xchild) = xcmd
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::inherit())
-                    .spawn()
-                {
-                    let xpid = xchild.id() as i32;
-                    let _ = self.cgroups.attach_helper_pid(id, xpid);
-                    if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
-                        inst.xlorie_pid = Some(xpid);
-                    }
-                    let rt_x = Arc::clone(self);
-                    let _ = thread::Builder::new()
-                        .name(format!("reap-xlorie-{id}"))
-                        .spawn(move || {
-                            let _ = xchild.wait();
-                            if let Ok(mut guard) = rt_x.instances.lock() {
-                                if let Some(inst) = guard.get_mut(&id) {
-                                    if inst.xlorie_pid == Some(xpid) {
-                                        inst.xlorie_pid = None;
-                                    }
-                                }
-                            }
-                        });
-                }
-            }
+            })
+    }
+
+    fn find_guest_xkb_dir(leader_pid: i32) -> Option<String> {
+        [
+            format!("/proc/{leader_pid}/root/usr/share/X11/xkb"),
+            format!("/proc/{leader_pid}/root/usr/share/xkeyboard-config-2"),
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).is_dir())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_xlorie_for_instance(
+        self: &Arc<Self>,
+        id: u32,
+        xlorie_bin: &Path,
+        host_socket_dir: &str,
+        leader_pid: i32,
+        width: u32,
+        height: u32,
+        hz: u32,
+    ) {
+        let mut xcmd = std::process::Command::new(xlorie_bin);
+        xcmd.args([
+            "--host-dir",
+            host_socket_dir,
+            "--display",
+            ":0",
+            "--width",
+            &width.to_string(),
+            "--height",
+            &height.to_string(),
+            "--refresh-hz",
+            &hz.to_string(),
+        ]);
+        let guest_xkb = Self::find_guest_xkb_dir(leader_pid);
+        let has_xkb = guest_xkb.is_some();
+        if let Some(ref xkb) = guest_xkb {
+            xcmd.args(["--xkb-dir", xkb]);
         }
-        Ok(ppid)
+        if let Ok(mut xchild) = xcmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+        {
+            let xpid = xchild.id() as i32;
+            let _ = self.cgroups.attach_helper_pid(id, xpid);
+            if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
+                inst.xlorie_pid = Some(xpid);
+                inst.xlorie_has_xkb = has_xkb;
+                inst.xlorie_params = Some((
+                    xlorie_bin.to_string_lossy().into_owned(),
+                    width,
+                    height,
+                    hz,
+                ));
+            }
+            let rt_x = Arc::clone(self);
+            let _ = thread::Builder::new()
+                .name(format!("reap-xlorie-{id}"))
+                .spawn(move || {
+                    let _ = xchild.wait();
+                    if let Ok(mut guard) = rt_x.instances.lock() {
+                        if let Some(inst) = guard.get_mut(&id) {
+                            if inst.xlorie_pid == Some(xpid) {
+                                inst.xlorie_pid = None;
+                            }
+                        }
+                    }
+                });
+        }
+    }
+
+    /// Smoothly restart `Xlorie` with `--xkb-dir` if it initially started before guest XKB keymaps
+    /// were installed (e.g. fresh container desktop installation). Returns `true` if restarted.
+    pub fn refresh_xlorie_xkb(self: &Arc<Self>, id: u32) -> Result<bool, String> {
+        let (old_pid, has_xkb, leader_pid, host_socket_dir, params) = {
+            let guard = self.instances.lock().unwrap();
+            let inst = guard
+                .get(&id)
+                .ok_or_else(|| format!("instance {id} is not running"))?;
+            (
+                inst.xlorie_pid,
+                inst.xlorie_has_xkb,
+                inst.leader_pid,
+                inst.host_socket_dir.clone(),
+                inst.xlorie_params.clone(),
+            )
+        };
+        if has_xkb || Self::find_guest_xkb_dir(leader_pid).is_none() {
+            return Ok(false);
+        }
+        let Some((xlorie_bin, w, h, hz)) = params else {
+            return Ok(false);
+        };
+        let Some(xpid) = old_pid else {
+            return Ok(false);
+        };
+        if xpid > 1 {
+            terminate_pid_bounded(xpid, 500);
+        }
+        let _ = std::fs::remove_file(format!("{host_socket_dir}/X11-unix/X0"));
+        let _ = std::fs::remove_file(format!("{host_socket_dir}/.X0-lock"));
+        self.spawn_xlorie_for_instance(id, Path::new(&xlorie_bin), &host_socket_dir, leader_pid, w, h, hz);
+        // Brief poll (<= 1.2s) for new X0 socket to become ready before launching DE
+        let x0 = format!("{host_socket_dir}/X11-unix/X0");
+        for _ in 0..24 {
+            if Path::new(&x0).exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(true)
     }
 
     pub fn stop_presenter(&self, id: u32) -> Result<(), String> {

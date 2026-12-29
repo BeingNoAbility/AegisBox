@@ -59,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.DiskUsageInfo
 import io.github.beingnoability.aegisbox.core.InstanceConfig
@@ -80,8 +81,8 @@ fun LinuxTab(
     state: AegisUiState,
     onConnect: () -> Unit,
     onRefresh: () -> Unit,
-    onDeployDistro: (distroId: String, name: String, sizeGb: Int) -> Unit,
-    onImportTarball: (uri: Uri, name: String, sizeGb: Int) -> Unit,
+    onDeployDistro: (distroId: String, name: String, sizeGb: Int, desktopProfile: String) -> Unit,
+    onImportTarball: (uri: Uri, name: String, sizeGb: Int, desktopProfile: String) -> Unit,
     onImportBackup: (uri: Uri) -> Unit,
     onStart: (InstanceConfig) -> Unit,
     onStop: (Int) -> Unit,
@@ -97,10 +98,11 @@ fun LinuxTab(
     var showCreateSheet by remember { mutableStateOf(false) }
     var pendingTarName by remember { mutableStateOf("custom-linux") }
     var pendingTarSizeGb by remember { mutableIntStateOf(8) }
+    var pendingTarDesktopProfile by remember { mutableStateOf(DesktopProfiles.DEFAULT_ID) }
     var exchangeTargetId by remember { mutableStateOf<Int?>(null) }
 
     val safTarPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) onImportTarball(uri, pendingTarName, pendingTarSizeGb)
+        if (uri != null) onImportTarball(uri, pendingTarName, pendingTarSizeGb, pendingTarDesktopProfile)
     }
     val safBackupPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onImportBackup(uri)
@@ -116,17 +118,18 @@ fun LinuxTab(
             busy = state.busy,
             hostStorage = state.hostStorage,
             onDismiss = { showCreateSheet = false },
-            onDeployDistro = { distroId, name, sizeGb ->
+            onDeployDistro = { distroId, name, sizeGb, deProfile ->
                 showCreateSheet = false
-                onDeployDistro(distroId, name, sizeGb)
+                onDeployDistro(distroId, name, sizeGb, deProfile)
             },
             onPickBackup = {
                 showCreateSheet = false
                 safBackupPicker.launch(arrayOf("*/*"))
             },
-            onPickTarball = { name, sizeGb ->
+            onPickTarball = { name, sizeGb, deProfile ->
                 pendingTarName = name.ifBlank { "custom-linux" }
                 pendingTarSizeGb = sizeGb
+                pendingTarDesktopProfile = deProfile
                 showCreateSheet = false
                 safTarPicker.launch(arrayOf("*/*"))
             },

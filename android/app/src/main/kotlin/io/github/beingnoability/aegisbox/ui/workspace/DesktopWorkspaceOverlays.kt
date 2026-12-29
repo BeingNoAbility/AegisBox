@@ -19,17 +19,25 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,8 +50,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.ui.DesktopBootPhase
 import io.github.beingnoability.aegisbox.ui.DesktopUiState
+import io.github.beingnoability.aegisbox.ui.UiMessageMapper
 import io.github.beingnoability.aegisbox.ui.asString
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
 import io.github.beingnoability.aegisbox.ui.theme.AegisTheme
@@ -56,12 +66,21 @@ internal fun BoxScope.DesktopPreWarmOverlay(
     visible: Boolean,
     desktop: DesktopUiState,
     onRetry: () -> Unit,
+    onCancelInstall: () -> Unit = {},
+    onFallbackOpenbox: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
     val phase = desktop.desktopBootPhase
+    var showLogs by remember(phase) { mutableStateOf(false) }
+
+    val targetProgress = when {
+        phase == DesktopBootPhase.INSTALLING_DESKTOP && desktop.desktopInstallProgress > 0f ->
+            (0.35f + desktop.desktopInstallProgress.coerceIn(0f, 1f) * 0.50f)
+        else -> phase.progress.coerceIn(0f, 1f)
+    }
     val animatedProgress by animateFloatAsState(
-        targetValue = phase.progress.coerceIn(0f, 1f),
+        targetValue = targetProgress,
         animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow),
         label = "desktop_boot_progress",
     )
@@ -75,7 +94,7 @@ internal fun BoxScope.DesktopPreWarmOverlay(
         val headline = when (phase) {
             DesktopBootPhase.CONNECTING_DISPLAY -> stringResource(R.string.desktop_boot_connecting_display)
             DesktopBootPhase.CHECKING_ENV -> stringResource(R.string.desktop_boot_checking_env)
-            DesktopBootPhase.INSTALLING_DESKTOP -> stringResource(R.string.desktop_boot_installing)
+            DesktopBootPhase.INSTALLING_DESKTOP -> UiMessageMapper.desktopInstallStageLabel(desktop.desktopInstallStage).asString()
             DesktopBootPhase.STARTING_DESKTOP -> stringResource(R.string.desktop_boot_starting)
             DesktopBootPhase.FAILED -> stringResource(R.string.desktop_boot_failed)
             else -> ""
@@ -83,16 +102,16 @@ internal fun BoxScope.DesktopPreWarmOverlay(
         Card(
             modifier = Modifier
                 .padding(horizontal = 24.dp)
-                .widthIn(min = 248.dp, max = 320.dp)
+                .widthIn(min = 264.dp, max = 344.dp)
                 .testTag("desktop_prewarm_card"),
             shape = RoundedCornerShape(AegisRadius.card),
-            colors = CardDefaults.cardColors(containerColor = semantic.terminalCanvas.copy(alpha = 0.92f)),
+            colors = CardDefaults.cardColors(containerColor = semantic.terminalCanvas.copy(alpha = 0.94f)),
             border = BorderStroke(0.75.dp, semantic.terminalBorder),
             elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         ) {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -109,7 +128,7 @@ internal fun BoxScope.DesktopPreWarmOverlay(
                     )
                     if (phase != DesktopBootPhase.FAILED) {
                         Text(
-                            text = "${(phase.progress * 100).toInt()}%",
+                            text = "${(targetProgress * 100).toInt()}%",
                             style = MaterialTheme.typography.labelSmall.tabular(),
                             color = semantic.terminalInk.copy(alpha = 0.65f),
                         )
@@ -118,10 +137,25 @@ internal fun BoxScope.DesktopPreWarmOverlay(
 
                 if (phase == DesktopBootPhase.INSTALLING_DESKTOP) {
                     Text(
-                        text = stringResource(R.string.desktop_boot_installing_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = semantic.terminalInk.copy(alpha = 0.68f),
+                        text = UiMessageMapper.desktopProfileName(desktop.activeDesktopProfile).asString(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = cs.primary,
                     )
+                    if (desktop.desktopInstallDetail.isNotBlank()) {
+                        Text(
+                            text = desktop.desktopInstallDetail,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = semantic.terminalInk.copy(alpha = 0.68f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(R.string.desktop_boot_installing_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantic.terminalInk.copy(alpha = 0.68f),
+                        )
+                    }
                 }
 
                 if (phase != DesktopBootPhase.FAILED) {
@@ -133,6 +167,48 @@ internal fun BoxScope.DesktopPreWarmOverlay(
                         drawStopIndicator = {},
                         gapSize = 0.dp,
                     )
+                    if (phase == DesktopBootPhase.INSTALLING_DESKTOP) {
+                        if (showLogs && desktop.desktopInstallLogs.isNotEmpty()) {
+                            Text(
+                                text = desktop.desktopInstallLogs.takeLast(12).joinToString("\n"),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = semantic.terminalInk.copy(alpha = 0.85f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 120.dp)
+                                    .clip(RoundedCornerShape(AegisRadius.control))
+                                    .border(0.75.dp, semantic.terminalBorder, RoundedCornerShape(AegisRadius.control))
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(8.dp),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextButton(
+                                onClick = { showLogs = !showLogs },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    stringResource(if (showLogs) R.string.de_details_hide else R.string.de_details_show),
+                                    color = semantic.terminalInk.copy(alpha = 0.78f),
+                                )
+                            }
+                            if (desktop.desktopInstallCancellable) {
+                                OutlinedButton(
+                                    onClick = onCancelInstall,
+                                    modifier = Modifier.testTag("desktop_boot_cancel_btn"),
+                                    shape = RoundedCornerShape(AegisRadius.control),
+                                    border = BorderStroke(0.75.dp, semantic.terminalBorder),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                ) {
+                                    Text(stringResource(R.string.action_cancel), color = semantic.terminalInk)
+                                }
+                            }
+                        }
+                    }
                 } else {
                     val errDetail = desktop.desktopBootError?.asString().orEmpty()
                     if (errDetail.isNotBlank()) {
@@ -140,11 +216,31 @@ internal fun BoxScope.DesktopPreWarmOverlay(
                             text = errDetail,
                             style = MaterialTheme.typography.bodySmall,
                             color = semantic.terminalInk.copy(alpha = 0.72f),
-                            maxLines = 3,
+                            maxLines = 4,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (DesktopProfiles.normalizeId(desktop.activeDesktopProfile) != DesktopProfiles.ID_OPENBOX) {
+                            OutlinedButton(
+                                onClick = onFallbackOpenbox,
+                                modifier = Modifier.testTag("desktop_boot_fallback_openbox_btn"),
+                                shape = RoundedCornerShape(AegisRadius.control),
+                                border = BorderStroke(0.75.dp, semantic.terminalBorder),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    stringResource(R.string.de_fallback_openbox),
+                                    color = semantic.terminalInk,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                         Button(
                             onClick = onRetry,
                             modifier = Modifier.testTag("desktop_boot_retry_btn"),

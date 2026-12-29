@@ -337,6 +337,17 @@ impl ContainerRuntime {
             merged_env.push("AEGIS_AUDIO_SOCK=/run/aegis/host/pulse.sock".into());
             merged_env.push("AEGIS_DMABUF_SOCK=/run/aegis/host/dmabuf.sock".into());
             merged_env.push("MOZ_DISABLE_VAAPI=1".into());
+            if !lane_b {
+                // Path-based D-Bus socket inside RAM tmpfs /run/user/<uid> (immune to L3/Tier-2
+                // LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET and shared cleanly between DE and OpenPty!).
+                // Strictly isolated to Lane A; never leaked into Lane B (UID 0 aegis-sudo).
+                merged_env.push(format!("XDG_RUNTIME_DIR=/run/user/{lane_a_uid}"));
+                merged_env.push(format!(
+                    "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{lane_a_uid}/bus"
+                ));
+                merged_env.push("GDK_BACKEND=x11".into());
+                merged_env.push("QT_QPA_PLATFORM=xcb".into());
+            }
             if oci_ctl_enabled {
                 if let Some(ref mut ctok) = oci_ctl_token {
                     merged_env.push("AEGIS_OCI_CTL_SOCK=/run/aegis/host/oci-ctl.sock".into());
