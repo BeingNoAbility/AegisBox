@@ -407,6 +407,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     // Desktop & Audio delegates
     fun openDesktopTab(instId: Int) = desktopController.openDesktopTab(instId)
     fun setDesktopFullscreen(enabled: Boolean) = desktopController.setDesktopFullscreen(enabled)
+    fun setManualLandscapeLocked(locked: Boolean) = desktopController.setManualLandscapeLocked(locked)
+    fun consumeOrientationRestore(token: Long) = desktopController.consumeOrientationRestore(token)
+    fun requestOrientationRestore() = desktopController.requestOrientationRestore()
     fun toggleFpsOverlay() = desktopController.toggleFpsOverlay()
     fun setDesktopResolutionPreset(presetId: String) = desktopController.setDesktopResolutionPreset(presetId)
     fun attachDesktopSurfaceAdaptive(

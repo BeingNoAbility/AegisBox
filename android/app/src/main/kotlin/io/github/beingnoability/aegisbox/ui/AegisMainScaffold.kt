@@ -3,6 +3,7 @@ package io.github.beingnoability.aegisbox.ui
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -48,6 +49,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -96,6 +99,45 @@ internal fun ImmersiveSystemBarsEffect(immersive: Boolean, darkTheme: Boolean) {
                 controller.isAppearanceLightNavigationBars = !darkTheme
             }
         }
+    }
+}
+
+internal fun resolveOrientationRestoreSteps(needsPortraitReset: Boolean): List<Int> =
+    if (needsPortraitReset) {
+        listOf(
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT,
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+        )
+    } else {
+        listOf(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+    }
+
+/**
+ * Restores portrait on OEM ROMs (e.g. RedMagic OS with auto-rotate disabled) that mutate
+ * `user_rotation` when `SCREEN_ORIENTATION_SENSOR_LANDSCAPE` is applied, then hands control
+ * back to `SCREEN_ORIENTATION_UNSPECIFIED` once rotation settles.
+ */
+@Composable
+internal fun DesktopOrientationRestoreEffect(
+    restoreToken: Long,
+    restorePending: Boolean,
+    needsPortraitReset: Boolean,
+    manualLandscapeLocked: Boolean,
+    releaseDelayMs: Long = 500L,
+    onRestoreConsumed: (Long) -> Unit = {},
+) {
+    val context = LocalContext.current
+    LaunchedEffect(restoreToken, restorePending, manualLandscapeLocked) {
+        if (!restorePending || restoreToken <= 0L || manualLandscapeLocked) return@LaunchedEffect
+        val activity = context.findActivity() ?: return@LaunchedEffect
+        val steps = resolveOrientationRestoreSteps(needsPortraitReset)
+        steps.forEachIndexed { idx, orientation ->
+            activity.requestedOrientation = orientation
+            if (idx < steps.lastIndex) {
+                delay(releaseDelayMs)
+            }
+        }
+        onRestoreConsumed(restoreToken)
     }
 }
 

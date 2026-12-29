@@ -92,7 +92,6 @@ internal fun DesktopWorkspaceView(
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val imeFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
-    var wasFullscreen by remember { mutableStateOf(desktop.desktopFullscreen) }
 
     fun readAndroidClipboardText(): String {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
@@ -106,16 +105,9 @@ internal fun DesktopWorkspaceView(
         }
     }
 
-    LaunchedEffect(desktop.desktopFullscreen) {
-        if (wasFullscreen && !desktop.desktopFullscreen) {
-            context.findHostActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
-        wasFullscreen = desktop.desktopFullscreen
-    }
-
     DisposableEffect(Unit) {
         onDispose {
-            context.findHostActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            vm.requestOrientationRestore()
             if (vm.desktopState.value.activeExternalDisplayId == null) {
                 vm.detachDesktopSurface()
             }
@@ -255,10 +247,12 @@ internal fun DesktopWorkspaceView(
                 landscapeLocked = isLandscape,
                 onToggleFullscreen = { vm.setDesktopFullscreen(!desktop.desktopFullscreen) },
                 onToggleRotate = {
-                    context.findHostActivity()?.requestedOrientation = if (isLandscape) {
-                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                    } else {
+                    val targetLandscape = !isLandscape
+                    vm.setManualLandscapeLocked(targetLandscape)
+                    context.findHostActivity()?.requestedOrientation = if (targetLandscape) {
                         ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                     }
                 },
                 onToggleTouchpad = { vm.toggleTouchpadMode() },

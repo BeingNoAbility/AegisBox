@@ -145,7 +145,10 @@ class DesktopSessionController(
     }
 
     fun refreshDeviceHz(): Int = detectDeviceRefreshHz().also { hz -> updateDesktop { it.copy(displayRefreshHz = hz) } }
-    fun setDesktopFullscreen(enabled: Boolean) = updateDesktop { it.copy(desktopFullscreen = enabled) }
+    fun setManualLandscapeLocked(locked: Boolean) = updateDesktop { it.withManualLandscapeLocked(locked) }
+    fun consumeOrientationRestore(token: Long) = updateDesktop { it.withOrientationRestoreConsumed(token) }
+    fun requestOrientationRestore() = updateDesktop { it.withOrientationRestoreRequested() }
+    fun setDesktopFullscreen(enabled: Boolean) = updateDesktop { it.withDesktopFullscreen(enabled) }
     fun toggleFpsOverlay() = updateDesktop { it.copy(showFpsOverlay = !it.showFpsOverlay) }
     fun toggleTouchpadMode() = updateDesktop { it.copy(touchpadMode = !it.touchpadMode) }
 

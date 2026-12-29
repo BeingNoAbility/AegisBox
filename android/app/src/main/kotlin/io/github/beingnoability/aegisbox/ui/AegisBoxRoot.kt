@@ -151,6 +151,13 @@ fun AegisBoxRoot(
     AegisBoxTheme(themeMode = state.themeMode, immersive = isDesktopFullscreen) {
         val darkTheme = isAegisDarkTheme(state.themeMode)
         ImmersiveSystemBarsEffect(immersive = isDesktopFullscreen, darkTheme = darkTheme)
+        DesktopOrientationRestoreEffect(
+            restoreToken = desktopState.orientationRestoreToken,
+            restorePending = desktopState.orientationRestorePending,
+            needsPortraitReset = desktopState.orientationRestoreNeedsPortrait,
+            manualLandscapeLocked = desktopState.manualLandscapeLocked,
+            onRestoreConsumed = { vm.consumeOrientationRestore(it) },
+        )
         Box(modifier = Modifier.fillMaxSize()) {
         if (showHostOverview) {
             HostOverviewSheet(

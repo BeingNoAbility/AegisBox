@@ -40,6 +40,10 @@ data class DesktopUiState(
     val desktopHeight: Int = 720,
     val desktopConnected: Boolean = false,
     val desktopFullscreen: Boolean = false,
+    val manualLandscapeLocked: Boolean = false,
+    val orientationRestorePending: Boolean = false,
+    val orientationRestoreNeedsPortrait: Boolean = false,
+    val orientationRestoreToken: Long = 0L,
     val showFpsOverlay: Boolean = false,
     val resolutionPreset: String = "auto", // "auto", "720p", "900p", "1080p"
     val gpuTrackLabel: UiText = UiText.Res(R.string.desktop_gpu_standby),
@@ -72,7 +76,45 @@ data class DesktopUiState(
     val displayRefreshHz: Int = 60,
     val externalMonitors: List<ExternalMonitorInfo> = emptyList(),
     val activeExternalDisplayId: Int? = null,
-)
+) {
+    fun withManualLandscapeLocked(locked: Boolean): DesktopUiState = copy(
+        manualLandscapeLocked = locked,
+        orientationRestorePending = false,
+        orientationRestoreNeedsPortrait = false,
+    )
+
+    fun withOrientationRestoreConsumed(token: Long): DesktopUiState =
+        if (orientationRestoreToken == token) {
+            copy(orientationRestorePending = false, orientationRestoreNeedsPortrait = false)
+        } else {
+            this
+        }
+
+    fun withOrientationRestoreRequested(): DesktopUiState =
+        if (orientationRestorePending && orientationRestoreNeedsPortrait && !manualLandscapeLocked) {
+            this
+        } else {
+            copy(
+                manualLandscapeLocked = false,
+                orientationRestorePending = true,
+                orientationRestoreNeedsPortrait = manualLandscapeLocked,
+                orientationRestoreToken = orientationRestoreToken + 1L,
+            )
+        }
+
+    fun withDesktopFullscreen(enabled: Boolean): DesktopUiState =
+        if (desktopFullscreen && !enabled) {
+            copy(
+                desktopFullscreen = false,
+                manualLandscapeLocked = false,
+                orientationRestorePending = true,
+                orientationRestoreNeedsPortrait = manualLandscapeLocked,
+                orientationRestoreToken = orientationRestoreToken + 1L,
+            )
+        } else {
+            copy(desktopFullscreen = enabled)
+        }
+}
 
 data class AegisUiState(
     val selectedTab: Int = 0, // 0=Linux, 1=Containers, 2=Workspace, 3=Settings
