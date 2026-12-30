@@ -252,13 +252,13 @@ jobs:
             **Package ID**: `io.github.beingnoability.aegisbox.github` (`versionName: ${{ steps.meta.outputs.version_name }}`, `versionCode: ${{ steps.meta.outputs.version_code }}`)
 
             ### Which APK should I download?
-            - **`AegisBox-${{ steps.meta.outputs.tag }}-github-arm64-v8a.apk`** — Recommended for modern ARM64 Android phones and tablets.
-            - **`AegisBox-${{ steps.meta.outputs.tag }}-github-x86_64.apk`** — For x86_64 Android emulators and x86 devices.
-            - **`AegisBox-${{ steps.meta.outputs.tag }}-github-universal.apk`** — Universal APK bundling both ABIs.
+            - **[`AegisBox-${{ steps.meta.outputs.tag }}-github-arm64-v8a.apk`](https://github.com/${{ github.repository }}/releases/download/${{ steps.meta.outputs.tag }}/AegisBox-${{ steps.meta.outputs.tag }}-github-arm64-v8a.apk)** — Recommended for modern ARM64 Android phones and tablets.
+            - **[`AegisBox-${{ steps.meta.outputs.tag }}-github-x86_64.apk`](https://github.com/${{ github.repository }}/releases/download/${{ steps.meta.outputs.tag }}/AegisBox-${{ steps.meta.outputs.tag }}-github-x86_64.apk)** — For x86_64 Android emulators and x86 devices.
+            - **[`AegisBox-${{ steps.meta.outputs.tag }}-github-universal.apk`](https://github.com/${{ github.repository }}/releases/download/${{ steps.meta.outputs.tag }}/AegisBox-${{ steps.meta.outputs.tag }}-github-universal.apk)** — Universal APK bundling both ABIs.
 
             ### Verification
             - All native executables and shared libraries are verified **16 KB ELF page-size aligned** for Android 15/16+.
-            - Verify download integrity with `sha256sum -c SHA256SUMS.txt`.
+            - Verify download integrity with [`SHA256SUMS.txt`](https://github.com/${{ github.repository }}/releases/download/${{ steps.meta.outputs.tag }}/SHA256SUMS.txt) (`sha256sum -c SHA256SUMS.txt`).
             - Grant root permission to `io.github.beingnoability.aegisbox.github` in KernelSU Manager (zero kernel modules or boot scripts required).
           files: |
             ${{ runner.temp }}/aegis-dist/AegisBox-*.apk

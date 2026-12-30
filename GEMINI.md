@@ -68,6 +68,6 @@
 ## 4. Verification, Release Notes & Toolchain Discipline
 
 - Verify all empirical kernel/Android/GPU claims against live docs or live AVD execution — never guess from memory.
-- **GitHub Release Notes convention**: Every GitHub Release MUST open with a concise, plain-language, one-sentence user-facing summary of what practical problem(s) the release solves (EN + 简体中文, zero internal/technical jargon), followed by direct commit / compare links for technical details.
+- **GitHub Release Notes convention**: Every GitHub Release MUST open with a concise, plain-language, one-sentence user-facing summary of what practical problem(s) the release solves (EN + 简体中文, zero internal/technical jargon), followed by direct commit / compare links for technical details, and direct clickable download links (`https://github.com/BeingNoAbility/AegisBox/releases/download/<tag>/<asset>`) for all APK files and `SHA256SUMS.txt`.
 - For visual verification of emulator UI or desktop rendering, prefer short `adb shell screenrecord` MP4 videos inspected with `read_file` (video mode) or `android layout` + `android screen capture`, rather than guessing from text logs alone.
 - Host environment paths: `ANDROID_HOME=C:\Workspace\android-sdk`, `ANDROID_NDK_HOME=C:\Workspace\android-sdk\ndk\28.2.13676358`, `android` CLI at `C:\Users\Agent\AppData\AndroidCLI\android.exe`, Rust toolchain at `C:\Users\Agent\.cargo\bin`, JDK 21 in `JAVA_HOME`.
