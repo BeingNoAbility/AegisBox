@@ -81,6 +81,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         onRefreshTelemetry = { refreshLiveTelemetry() },
         onStatusBanner = { msg -> _state.update { it.withBanner(msg) } },
         pageSizeProvider = ::hostPageSizeBytes,
+        audioBridges = container.audioBridges,
     )
 
     private val terminalController: TerminalSessionController = TerminalSessionController(
@@ -493,6 +494,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         desktopController.installOrSwitchDesktopProfile(cfg, profileId, openDesktopAfter, { instancesController.startInstanceSync(it) }, onDesktopOpened)
     fun cancelDesktopInstall(instId: Int) = desktopController.cancelDesktopInstall(instId)
     fun fallbackDesktopToOpenbox(instId: Int) = desktopController.fallbackDesktopToOpenbox(instId)
+    fun openRawX11Display(instId: Int) = desktopController.openRawX11Display(instId)
     fun launch3dGpuDemo(instId: Int) = desktopController.launch3dGpuDemo(instId)
     fun toggleExternalMonitor(activityContext: Context, displayId: Int) = desktopController.toggleExternalMonitor(activityContext, displayId)
     fun testContainerAudio(instId: Int) = desktopController.testContainerAudio(instId)
@@ -585,7 +587,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         cleanupExecutor.execute {
             ptysToClose.forEach { runCatching { it.close() } }
             runCatching { desktopController.detachDesktopSurfaceSync() }
-            desktopController.stopAllAudioBridges()
+            desktopController.clearUiSessionState()
         }
         super.onCleared()
     }

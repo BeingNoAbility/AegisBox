@@ -69,6 +69,7 @@ internal fun BoxScope.DesktopPreWarmOverlay(
     onRetry: () -> Unit,
     onCancelInstall: () -> Unit = {},
     onFallbackOpenbox: () -> Unit = {},
+    onOpenRawX11: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -271,6 +272,22 @@ internal fun BoxScope.DesktopPreWarmOverlay(
                                     .border(0.75.dp, semantic.terminalBorder, RoundedCornerShape(AegisRadius.control))
                                     .verticalScroll(failLogScroll)
                                     .padding(8.dp),
+                            )
+                        }
+                    }
+                    if (desktop.desktopConnected) {
+                        OutlinedButton(
+                            onClick = onOpenRawX11,
+                            modifier = Modifier.fillMaxWidth().testTag("desktop_boot_raw_x11_btn"),
+                            shape = RoundedCornerShape(AegisRadius.control),
+                            border = BorderStroke(0.75.dp, semantic.terminalBorder),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                stringResource(R.string.desktop_open_raw_x11),
+                                color = semantic.terminalInk,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }

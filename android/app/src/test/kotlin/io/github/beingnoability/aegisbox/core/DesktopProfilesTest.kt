@@ -76,7 +76,8 @@ class DesktopProfilesTest {
             assertTrue("AELAUNCHEOF must sit at column 0 for ${spec.id}", lines.any { it == "AELAUNCHEOF" })
             assertTrue("Must disable DPMS/screensaver for ${spec.id}", script.contains("xset s off -dpms"))
             assertTrue("Must record session PGID for ${spec.id}", script.contains("aegis-de.pgid"))
-            assertTrue("Must verify post-launch PGID liveness for ${spec.id}", script.contains("kill -0 -\"\$de_pgid\""))
+            assertTrue("Must verify managed DE leader PID liveness for ${spec.id}", script.contains("kill -0 \"\$de_pgid\""))
+            assertTrue("Must probe X11 socket directly without requiring xsetroot for ${spec.id}", script.contains("[ -S /tmp/.X11-unix/X0 ]"))
             assertTrue("Must apply Xft.dpi for ${spec.id}", script.contains("Xft.dpi: 120"))
             assertFalse("Must never use dbus-run-session (abstract socket blocked on L3)", script.contains("dbus-run-session"))
             if (spec.id == DesktopProfiles.ID_XFCE) {
@@ -345,11 +346,11 @@ class DesktopProfilesTest {
         assertFalse(trimmed)
         assertTrue(maintenanceIds.isEmpty())
 
-        // 3. Unknown package manager -> rejected pre-flight!
+        // 3. Unknown package manager -> typed UnsupportedPackageManager (allows seamless Raw X11 fallback!)
         probeFreeMb = 4096L
         probePm = "unknown"
         val badPm = controller.installProfileSuspend(cfg.id, "xfce")
-        assertTrue(badPm is DesktopInstallOutcome.Failed)
+        assertEquals(DesktopInstallOutcome.UnsupportedPackageManager, badPm)
 
         // 3b. Insufficient free inodes (< 45,000 for XFCE/LXQt) -> rejected pre-flight!
         probePm = "apt"
@@ -434,6 +435,55 @@ class DesktopProfilesTest {
         assertTrue("Underlying ExecStreamHandle.cancel() must be invoked", handleCancelled.get())
         assertTrue("Maintenance lock must be cleared after cancel", maintenanceIds.isEmpty())
         assertFalse(controller.isInstalling(cfg.id))
+    }
+
+    @Test
+    fun audioInstallAndSessionScriptsEnforceDistroAgnosticPulseAudioAndTokenIsolation() {
+        for (spec in DesktopProfiles.ALL) {
+            val install = DesktopProfiles.installProfileScript(spec.id)
+            assertTrue("Alpine pulseaudio missing for ${spec.id}", install.contains("pulseaudio"))
+            assertTrue("Alpine best-effort alsa-plugins-pulse missing for ${spec.id}", install.contains("alsa-plugins-pulse"))
+            assertTrue("Debian/Ubuntu best-effort libasound2-plugins missing for ${spec.id}", install.contains("libasound2-plugins"))
+            assertTrue(
+                "Arch pipewire-pulse conflict guard missing for ${spec.id}",
+                install.contains("if ! command -v pipewire-pulse") && install.contains("pulseaudio-alsa"),
+            )
+
+            val start = DesktopProfiles.startDesktopSessionScript(spec.id)
+            assertTrue("PULSE_SERVER path socket export missing for ${spec.id}", start.contains("export PULSE_SERVER=\"unix:\$PULSE_SOCK\""))
+            assertTrue("PULSE_CLIENTCONFIG export missing for ${spec.id}", start.contains("export PULSE_CLIENTCONFIG=\"\$PULSE_DIR/client.conf\""))
+            assertTrue("client.conf must disable shm, memfd, and autospawn for ${spec.id}", start.contains("autospawn = no") && start.contains("daemon-binary = /bin/true") && start.contains("enable-shm = no") && start.contains("enable-memfd = no"))
+            assertTrue("module-pipe-sink pacing & suspend-on-idle missing for ${spec.id}", start.contains("use_system_clock_for_timing=yes") && start.contains("module-suspend-on-idle timeout=2") && start.contains("sink_properties=device.description=AegisBox_Audio"))
+            assertTrue("pulseaudio container flags missing for ${spec.id}", start.contains("env -u LD_PRELOAD pulseaudio") && start.contains("--disable-shm=yes") && start.contains("--realtime=no") && start.contains("--high-priority=no") && start.contains("--use-pid-file=no") && start.contains("--disallow-exit=yes"))
+            assertTrue("Multiarch .asoundrc managed guard missing for ${spec.id}", start.contains("libasound_module_pcm_pulse.so") && start.contains("# AegisBox managed"))
+            assertTrue("Non-blocking AEGIS_AUDIO_UNAVAILABLE sentinel missing for ${spec.id}", start.contains(DesktopAudioScripts.SENTINEL_AUDIO_UNAVAILABLE))
+
+            val bridgeIdx = start.indexOf("/run/aegis/bin/aegis-init --audio-bridge")
+            val unsetIdx = start.indexOf("unset AEGIS_AUDIO_TOKEN")
+            val pulseIdx = start.indexOf("env -u LD_PRELOAD pulseaudio")
+            assertTrue("aegis-init --audio-bridge must launch BEFORE unset AEGIS_AUDIO_TOKEN for ${spec.id}", bridgeIdx in 0 until unsetIdx)
+            assertTrue("unset AEGIS_AUDIO_TOKEN must run BEFORE pulseaudio and DE for ${spec.id}", unsetIdx in 0 until pulseIdx)
+        }
+    }
+
+    @Test
+    fun customXinitrcAndRawX11SessionScriptsAreDistroAgnosticAndPosixClean() {
+        val checkXinit = DesktopCustomSessionScripts.checkXinitrcScript()
+        assertTrue(checkXinit.contains("[ -f \"\$HOME/.xinitrc\" ] && [ -s \"\$HOME/.xinitrc\" ]"))
+
+        val xinit = DesktopCustomSessionScripts.startXinitrcSessionScript(dpi = 144, cursorSize = 32)
+        assertTrue(xinit.contains("[ -S /tmp/.X11-unix/X0 ]"))
+        assertTrue(xinit.contains("head -n 1 \"\$HOME/.xinitrc\""))
+        assertFalse("Must use POSIX head -n 1, never BusyBox-unsafe head -c", xinit.contains("head -c"))
+        assertTrue(xinit.contains("unset AEGIS_AUDIO_TOKEN"))
+        assertTrue(xinit.contains("kill -0 -\"\$de_pgid\""))
+        assertTrue(xinit.contains(DesktopCustomSessionScripts.SENTINEL_XINITRC_LAUNCHED))
+
+        val raw = DesktopCustomSessionScripts.startRawX11SessionScript(dpi = 96, cursorSize = 24)
+        assertTrue(raw.contains("[ -S /tmp/.X11-unix/X0 ]"))
+        assertTrue(raw.contains("command -v pulseaudio"))
+        assertTrue(raw.contains(DesktopCustomSessionScripts.SENTINEL_RAW_LAUNCHED))
+        assertFalse("Raw X11 must not fail if no WM/daemon stays resident", raw.contains("session exited immediately"))
     }
 
     private open class StubDaemonForDe : DaemonGateway {

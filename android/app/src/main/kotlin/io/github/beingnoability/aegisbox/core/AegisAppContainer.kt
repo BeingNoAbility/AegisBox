@@ -135,6 +135,52 @@ interface SecretVault {
 }
 
 /**
+ * Process-scoped AAudio bridge registry owned by [AegisAppContainer] so desktop sound survives
+ * Activity/ViewModel recreation, App process restarts (`syncLiveBridgesOnReconnect`), and
+ * headless `BOOT_COMPLETED` auto-start (`AegisForegroundService.runBootAutoStart`).
+ */
+class AudioBridgeRegistry(
+    private val vault: VaultStore,
+    private val tokenManager: KeystoreTokenManager,
+) {
+    private val audioHandles = ConcurrentHashMap<Int, Pair<Long, String>>() // instId -> (nativeHandle, token)
+
+    @Synchronized
+    fun ensureForInstance(instId: Int): String {
+        audioHandles[instId]?.let { return it.second }
+        return startForInstance(instId)
+    }
+
+    @Synchronized
+    fun startForInstance(instId: Int): String {
+        stopForInstance(instId)
+        val sockPath = vault.audioSocketPath(instId)
+        val token = TokenDeriver.deriveAudioToken(tokenManager.getOrCreateToken(), instId)
+        val handle = NativeAudioBridge.nativeStartServer(sockPath, token)
+        if (handle != 0L) {
+            audioHandles[instId] = handle to token
+        }
+        return token
+    }
+
+    @Synchronized
+    fun stopForInstance(instId: Int) {
+        audioHandles.remove(instId)?.let { (handle, _) ->
+            NativeAudioBridge.nativeStopServer(handle)
+        }
+    }
+
+    @Synchronized
+    fun stopAll() {
+        audioHandles.keys.toList().forEach { runCatching { stopForInstance(it) } }
+    }
+
+    @Synchronized
+    fun bytesPlayed(instId: Int): Long =
+        audioHandles[instId]?.first?.let { NativeAudioBridge.nativeBytesPlayed(it) } ?: 0L
+}
+
+/**
  * Lightweight manual Dependency Injection container (zero Hilt/Dagger overhead).
  * Wires concrete runtime subsystems once per process and exposes testable interfaces.
  */
@@ -146,6 +192,7 @@ class AegisAppContainer(appContext: Context) {
 
     val vault: VaultManager = VaultManager(context)
     val tokenManager: KeystoreTokenManager = KeystoreTokenManager(context)
+    val audioBridges: AudioBridgeRegistry = AudioBridgeRegistry(vault, tokenManager)
     val ociSecrets: OciSecretStore = OciSecretStore(vault)
     val dnsServer: AegisDnsServer = AegisDnsServer(context)
     val vpnProxy: AegisVpnProxy = AegisVpnProxy(context, tokenManager, vault)
@@ -185,6 +232,9 @@ class AegisAppContainer(appContext: Context) {
             }
             val proxyUrl = vpnProxy.httpProxyUrl().takeIf { it.isNotBlank() }
             for (inst in liveInstances) {
+                if (!inst.isOci && inst.state != "Stopped") {
+                    runCatching { audioBridges.ensureForInstance(inst.id) }
+                }
                 val urlForInst = when {
                     inst.isOci && inst.ociNetworkMode == "isolated_net_ns" -> proxyUrl
                     desktopLoopbackProxy -> proxyUrl
@@ -210,6 +260,7 @@ class AegisAppContainer(appContext: Context) {
     }
 
     fun onDeviceShutdown() {
+        runCatching { audioBridges.stopAll() }
         runCatching { daemon.updateVpnProxyBridge(null, null) }
         runCatching { daemon.shutdownDaemon() }
         runCatching { dnsServer.stop() }

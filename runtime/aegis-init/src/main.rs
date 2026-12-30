@@ -14,6 +14,12 @@
 //!      forwards `SIGTERM`/`SIGINT` to the workload process group, reaps all zombies, and exits
 //!      with the primary workload's exact exit code!
 
+//! 3. **On-Demand Audio Bridge Mode** (`--audio-bridge <fifo_path>`):
+//!    - Runs inside the desktop `setsid()` PGID as Lane A (`UID 60000+id`) with `PR_SET_DUMPABLE=0`,
+//!      forwarding PulseAudio `module-pipe-sink` PCM on-demand to `/run/aegis/host/pulse.sock`.
+
+mod audio_bridge;
+
 #[cfg(unix)]
 mod unix_impl {
     use std::env;
@@ -446,9 +452,14 @@ mod unix_impl {
         let mut oci_log: Option<String> = None;
         let mut workdir: Option<String> = None;
         let mut cmd_start: Option<usize> = None;
+        let mut audio_fifo: Option<String> = None;
         let mut i = 1;
         while i < args.len() {
             match args[i].as_str() {
+                "--audio-bridge" if i + 1 < args.len() => {
+                    audio_fifo = Some(args[i + 1].clone());
+                    i += 2;
+                }
                 "--oci-log" if i + 1 < args.len() => {
                     oci_log = Some(args[i + 1].clone());
                     i += 2;
@@ -465,6 +476,9 @@ mod unix_impl {
             }
         }
 
+        if let Some(fifo_path) = audio_fifo {
+            return crate::audio_bridge::unix_bridge::run_audio_bridge(&fifo_path);
+        }
         if let (Some(log_path), Some(start)) = (oci_log, cmd_start) {
             return run_oci_supervisor(&log_path, workdir.as_deref(), &args[start..]);
         }

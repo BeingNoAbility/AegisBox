@@ -21,6 +21,7 @@ sealed interface DesktopInstallOutcome {
     data class Installed(val xlorieRestarted: Boolean) : DesktopInstallOutcome
     data object Cancelled : DesktopInstallOutcome
     data object Busy : DesktopInstallOutcome
+    data object UnsupportedPackageManager : DesktopInstallOutcome
     data class Failed(val reason: UiText) : DesktopInstallOutcome
 }
 
@@ -195,9 +196,7 @@ class DesktopInstallController(
             val probe = probeGuestDesktopEnvSync(instId)
             if (probe != null) {
                 if (probe.packageManager == "unknown") {
-                    val err = UiText.Res(R.string.de_err_unsupported_pm)
-                    updateDesktop { cur -> cur.copy(desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance + (instId to err)) }
-                    return DesktopInstallOutcome.Failed(err)
+                    return DesktopInstallOutcome.UnsupportedPackageManager
                 }
                 if (probe.freeMb > 0L && probe.freeMb < spec.minGuestFreeMb.toLong()) {
                     val err = UiText.Res(R.string.de_err_guest_space, probe.freeMb, spec.minGuestFreeMb)

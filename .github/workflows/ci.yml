@@ -36,9 +36,9 @@ jobs:
         with:
           workspaces: runtime -> target
 
-      - name: Run Rust host unit tests (aegis-proto)
+      - name: Run Rust host unit tests (aegis-proto + aegis-init)
         working-directory: runtime
-        run: cargo test -p aegis-proto --locked
+        run: cargo test -p aegis-proto -p aegis-init --locked
 
       - name: Run Three Red Lines, Design-System & Per-File LOC Gate
         run: bash scripts/ci/check_gate.sh

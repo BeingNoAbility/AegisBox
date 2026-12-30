@@ -258,6 +258,7 @@ impl ContainerRuntime {
             gpu_mode,
             driver_icd,
             driver_has_dri_so,
+            has_sysvshm_shim,
             proxy_url,
             guest_tz,
             pid_ns_active,
@@ -290,6 +291,7 @@ impl ContainerRuntime {
                 inst.gpu_mode_active,
                 inst.driver_icd_in_container.clone(),
                 inst.driver_has_dri_so,
+                inst.has_sysvshm_shim,
                 inst.proxy_url.clone(),
                 inst.guest_tz.clone(),
                 inst.pid_ns_active,
@@ -364,15 +366,36 @@ impl ContainerRuntime {
             merged_env.push("AEGIS_DMABUF_SOCK=/run/aegis/host/dmabuf.sock".into());
             merged_env.push("MOZ_DISABLE_VAAPI=1".into());
             if !lane_b {
-                // Path-based D-Bus socket inside RAM tmpfs /run/user/<uid> (immune to L3/Tier-2
-                // LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET and shared cleanly between DE and OpenPty!).
-                // Strictly isolated to Lane A; never leaked into Lane B (UID 0 aegis-sudo).
+                // Path-based D-Bus & PulseAudio sockets inside RAM tmpfs /run/user/<uid> (immune
+                // to L3/Tier-2 LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET and shared cleanly between DE
+                // and OpenPty!). Strictly isolated to Lane A; never leaked into Lane B (UID 0).
                 merged_env.push(format!("XDG_RUNTIME_DIR=/run/user/{lane_a_uid}"));
                 merged_env.push(format!(
                     "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{lane_a_uid}/bus"
                 ));
+                merged_env.push(format!(
+                    "PULSE_SERVER=unix:/run/user/{lane_a_uid}/pulse/native"
+                ));
+                merged_env.push(format!(
+                    "PULSE_CLIENTCONFIG=/run/user/{lane_a_uid}/pulse/client.conf"
+                ));
+                merged_env.push("XDG_SESSION_TYPE=x11".into());
                 merged_env.push("GDK_BACKEND=x11".into());
                 merged_env.push("QT_QPA_PLATFORM=xcb".into());
+                merged_env.push("MOZ_ENABLE_WAYLAND=0".into());
+                merged_env.push("SDL_VIDEODRIVER=x11".into());
+                merged_env.push("SDL_VIDEO_DRIVER=x11".into());
+                merged_env.push("CLUTTER_BACKEND=x11".into());
+                merged_env.push("ELECTRON_OZONE_PLATFORM_HINT=x11".into());
+                if !self.probe.has_sysvipc
+                    && has_sysvshm_shim
+                    && !merged_env.iter().any(|kv| kv.starts_with("LD_PRELOAD="))
+                {
+                    merged_env.push("LD_PRELOAD=/run/aegis/bin/libaegis-sysvshm.so".into());
+                }
+                if let Some(ref atok) = audio_token {
+                    merged_env.push(format!("AEGIS_AUDIO_TOKEN={atok}"));
+                }
             }
             if oci_ctl_enabled {
                 if let Some(ref mut ctok) = oci_ctl_token {
@@ -386,9 +409,6 @@ impl ContainerRuntime {
             }
         }
         merged_env.push(format!("AEGIS_PAGE_SIZE={}", self.probe.page_size));
-        if let Some(ref atok) = audio_token {
-            merged_env.push(format!("AEGIS_AUDIO_TOKEN={atok}"));
-        }
         if let Some(ref purl) = effective_proxy {
             merged_env.push(format!("HTTP_PROXY={purl}"));
             merged_env.push(format!("HTTPS_PROXY={purl}"));

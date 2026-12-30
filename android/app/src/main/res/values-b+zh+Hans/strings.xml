@@ -569,6 +569,13 @@
     <string name="desktop_status_x11_booting">正在准备 Linux 桌面环境…</string>
     <string name="desktop_status_x11_install_failed">桌面组件安装失败（退出码 %1$d）：%2$s</string>
     <string name="desktop_status_live">桌面已就绪（%1$d×%2$d @ %3$dHz · %4$s）</string>
+    <string name="desktop_status_live_no_audio">桌面已就绪（%1$d×%2$d @ %3$dHz · %4$s · 无音频）</string>
+    <string name="desktop_status_live_xinitrc">自定义 ~/.xinitrc 已就绪（%1$d×%2$d @ %3$dHz）</string>
+    <string name="desktop_status_live_raw_x11">裸 X11 显示（:0）已就绪（%1$d×%2$d @ %3$dHz）</string>
+    <string name="desktop_audio_unavailable_hint">桌面已启动 — 在 Linux 内安装 pulseaudio 即可启用音频。</string>
+    <string name="desktop_raw_x11_hint">X11 显示（:0）已就绪 — 可在终端启动图形应用或配置 ~/.xinitrc。</string>
+    <string name="desktop_open_raw_x11">直接进入裸 X11 显示（:0）</string>
+    <string name="desktop_xinitrc_override_hint">本次已临时切换为所选桌面；如需长期生效请移除 ~/.xinitrc。</string>
     <string name="desktop_status_x11_output">桌面启动输出：%1$s</string>
     <string name="desktop_status_x11_error">桌面启动失败：%1$s</string>
     <string name="desktop_status_gpu_demo_boot">正在准备 3D GPU 渲染测试…</string>

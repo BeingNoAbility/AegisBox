@@ -180,6 +180,7 @@ pub struct RunningInstance {
     pub virgl_pid: Option<i32>,
     pub driver_icd_in_container: Option<String>,
     pub driver_has_dri_so: bool,
+    pub has_sysvshm_shim: bool,
     pub sudo_policy: SudoPolicy,
     pub sudo_token: Option<String>,
     pub proxy_url: Option<String>,

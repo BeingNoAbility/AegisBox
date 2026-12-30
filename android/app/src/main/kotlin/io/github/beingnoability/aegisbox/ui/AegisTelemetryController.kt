@@ -22,7 +22,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal const val REQUIRED_DAEMON_PROTOCOL_REV: Int = 3
+internal const val REQUIRED_DAEMON_PROTOCOL_REV: Int = 4
 
 internal fun isStaleDaemonProbe(probe: JSONObject): Boolean =
     probe.optInt("daemon_protocol_rev", 1) < REQUIRED_DAEMON_PROTOCOL_REV ||

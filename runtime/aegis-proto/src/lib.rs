@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 /// Base UID for Lane A container users (AOSP unallocated 60000..89999).
 pub const CONTAINER_UID_BASE: u32 = 60000;
 /// Monotonic daemon RPC/feature protocol revision checked by the Android app after in-place APK upgrades.
-pub const DAEMON_PROTOCOL_REV: u32 = 3;
+pub const DAEMON_PROTOCOL_REV: u32 = 4;
 /// Explicit unused GID for procfs hidepid=2 so UID 0 / GID 0 cannot silently bypass it.
 pub const PROCFS_HIDEPID_GID: u32 = 65533;
 /// Nobody/nogroup standard unprivileged sentinel UID/GID.

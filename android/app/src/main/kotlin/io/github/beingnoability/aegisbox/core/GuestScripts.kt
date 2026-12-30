@@ -46,7 +46,7 @@ object GuestScripts {
         export PATH=/usr/local/bin:/usr/bin:/bin
         export DISPLAY=:0
         export HOME=/home/aegis
-        if [ -f /run/aegis/bin/libaegis-sysvshm.so ]; then
+        if [ -z "${'$'}LD_PRELOAD" ] && [ -n "${'$'}AEGIS_SYSVSHM_SHIM" ] && [ -f /run/aegis/bin/libaegis-sysvshm.so ]; then
           export LD_PRELOAD=/run/aegis/bin/libaegis-sysvshm.so
         fi
         killall glxgears 2>/dev/null || pkill -x glxgears 2>/dev/null || true

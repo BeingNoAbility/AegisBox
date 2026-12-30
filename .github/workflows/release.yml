@@ -109,7 +109,7 @@ jobs:
 
       - name: Pre-release Rust & Static Red-Line / LOC Gate
         run: |
-          (cd runtime && cargo test -p aegis-proto --locked)
+          (cd runtime && cargo test -p aegis-proto -p aegis-init --locked)
           bash scripts/ci/check_gate.sh
 
       - name: Cache pinned upstream virglrenderer (libaegis_virgl.so)

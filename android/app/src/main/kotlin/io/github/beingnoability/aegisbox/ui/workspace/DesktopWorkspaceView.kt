@@ -281,6 +281,7 @@ internal fun DesktopWorkspaceView(
                 onRetry = { vm.launchRealX11Desktop(instId) },
                 onCancelInstall = { vm.cancelDesktopInstall(instId) },
                 onFallbackOpenbox = { vm.fallbackDesktopToOpenbox(instId) },
+                onOpenRawX11 = { vm.openRawX11Display(instId) },
             )
         }
 

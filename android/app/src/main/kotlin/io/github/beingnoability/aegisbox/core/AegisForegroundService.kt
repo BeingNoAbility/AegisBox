@@ -361,8 +361,10 @@ class AegisForegroundService : Service() {
         if (!AegisRuntimeHolder.daemon.isConnected) return
         runCatching {
             autoFrozenIds.clear()
-            // Notify ViewModel FIRST to detach local PTY/Desktop/Audio handles cleanly
+            // Notify ViewModel FIRST to detach local PTY/Desktop handles cleanly, and always stop
+            // process-scoped AAudio bridges directly (works even when MainActivity is closed).
             AegisRuntimeHolder.notifyRuntimeEvent(stoppedAll = true)
+            runCatching { AegisRuntimeHolder.container.audioBridges.stopAll() }
             var count = 0
             for (inst in AegisRuntimeHolder.daemon.listInstances()) {
                 if (inst.state == "Stopped") continue
@@ -424,7 +426,7 @@ class AegisForegroundService : Service() {
         for (cfg in targets) {
             runCatching {
                 val drvDir = vault.driverProfileDir(cfg.driverProfile)?.absolutePath
-                val audioTok = TokenDeriver.deriveAudioToken(masterToken, cfg.id)
+                val audioTok = AegisRuntimeHolder.container.audioBridges.startForInstance(cfg.id)
                 val sudoTok = if (cfg.sudoPolicy == "require_token") {
                     TokenDeriver.deriveSudoToken(masterToken, cfg.id)
                 } else {

@@ -105,7 +105,7 @@ object DesktopProfiles {
         inst=""
         has_xkb=0
         if [ -d /usr/share/X11/xkb ] || [ -d /usr/share/xkeyboard-config-2 ]; then has_xkb=1; fi
-        if [ "${'$'}has_xkb" -eq 1 ] && command -v openbox >/dev/null 2>&1 && (command -v xterm >/dev/null 2>&1 || command -v xfce4-terminal >/dev/null 2>&1 || command -v qterminal >/dev/null 2>&1) && command -v xsetroot >/dev/null 2>&1; then
+        if [ "${'$'}has_xkb" -eq 1 ] && command -v openbox >/dev/null 2>&1 && (command -v xterm >/dev/null 2>&1 || command -v xfce4-terminal >/dev/null 2>&1 || command -v qterminal >/dev/null 2>&1); then
           inst="${'$'}{inst}openbox,"
         fi
         if [ "${'$'}has_xkb" -eq 1 ] && command -v startxfce4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1 && command -v xfce4-panel >/dev/null 2>&1 && command -v xfdesktop >/dev/null 2>&1 && command -v xfce4-terminal >/dev/null 2>&1 && command -v thunar >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1; then
@@ -160,9 +160,9 @@ object DesktopProfiles {
     private fun checkExprFor(pid: String): String {
         val xkbCheck = "([ -d /usr/share/X11/xkb ] || [ -d /usr/share/xkeyboard-config-2 ])"
         return when (pid) {
-            ID_XFCE -> "command -v startxfce4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1 && command -v xfce4-panel >/dev/null 2>&1 && command -v xfdesktop >/dev/null 2>&1 && command -v xfce4-terminal >/dev/null 2>&1 && command -v thunar >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1 && command -v xsetroot >/dev/null 2>&1 && $xkbCheck"
-            ID_LXQT -> "command -v startlxqt >/dev/null 2>&1 && command -v lxqt-panel >/dev/null 2>&1 && command -v pcmanfm-qt >/dev/null 2>&1 && command -v qterminal >/dev/null 2>&1 && command -v openbox >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1 && command -v xsetroot >/dev/null 2>&1 && $xkbCheck"
-            else -> "command -v openbox >/dev/null 2>&1 && (command -v xterm >/dev/null 2>&1 || command -v xfce4-terminal >/dev/null 2>&1 || command -v qterminal >/dev/null 2>&1) && command -v xsetroot >/dev/null 2>&1 && $xkbCheck"
+            ID_XFCE -> "command -v startxfce4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1 && command -v xfce4-panel >/dev/null 2>&1 && command -v xfdesktop >/dev/null 2>&1 && command -v xfce4-terminal >/dev/null 2>&1 && command -v thunar >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1 && $xkbCheck"
+            ID_LXQT -> "command -v startlxqt >/dev/null 2>&1 && command -v lxqt-panel >/dev/null 2>&1 && command -v pcmanfm-qt >/dev/null 2>&1 && command -v qterminal >/dev/null 2>&1 && command -v openbox >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1 && $xkbCheck"
+            else -> "command -v openbox >/dev/null 2>&1 && (command -v xterm >/dev/null 2>&1 || command -v xfce4-terminal >/dev/null 2>&1 || command -v qterminal >/dev/null 2>&1) && $xkbCheck"
         }
     }
 
@@ -187,14 +187,14 @@ object DesktopProfiles {
     fun installProfileScript(profileId: String): String {
         val pid = normalizeId(profileId)
         val apkPkgs = when (pid) {
-            ID_XFCE -> "ca-certificates xfce4 xfce4-terminal thunar adwaita-icon-theme dbus xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles"
-            ID_LXQT -> "ca-certificates lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner pcmanfm-qt qterminal openbox tango-icon-theme adwaita-icon-theme dbus xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles"
-            else -> "ca-certificates openbox xterm xsetroot font-misc-misc xkeyboard-config mesa-dri-gallium mesa-gl mesa-gles"
+            ID_XFCE -> "ca-certificates xfce4 xfce4-terminal thunar adwaita-icon-theme dbus pulseaudio xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles"
+            ID_LXQT -> "ca-certificates lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner pcmanfm-qt qterminal openbox tango-icon-theme adwaita-icon-theme dbus pulseaudio xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles"
+            else -> "ca-certificates openbox xterm xsetroot font-misc-misc xkeyboard-config pulseaudio mesa-dri-gallium mesa-gl mesa-gles"
         }
         val aptPkgs = when (pid) {
-            ID_XFCE -> "ca-certificates xfwm4 xfce4-session xfce4-panel xfdesktop4 xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus-daemon dbus-x11 x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
-            ID_LXQT -> "ca-certificates lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner lxqt-themes lxqt-notificationd lxqt-globalkeys openbox qterminal pcmanfm-qt adwaita-icon-theme dbus-daemon dbus-x11 x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
-            else -> "ca-certificates openbox xterm x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core psmisc libgl1-mesa-dri libglx-mesa0"
+            ID_XFCE -> "ca-certificates xfwm4 xfce4-session xfce4-panel xfdesktop4 xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus-daemon dbus-x11 pulseaudio x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
+            ID_LXQT -> "ca-certificates lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner lxqt-themes lxqt-notificationd lxqt-globalkeys openbox qterminal pcmanfm-qt adwaita-icon-theme dbus-daemon dbus-x11 pulseaudio x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
+            else -> "ca-certificates openbox xterm pulseaudio x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core psmisc libgl1-mesa-dri libglx-mesa0"
         }
         val pacmanPkgs = when (pid) {
             ID_XFCE -> "xfwm4 xfce4-session xfce4-panel xfdesktop xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus xorg-xsetroot xorg-xset xorg-xrdb xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa"
@@ -242,6 +242,7 @@ object DesktopProfiles {
             appendLine("    if ! apk info -e $apkPkgs >/dev/null 2>&1 || ! (${checkExprFor(pid)}); then exit \"\$apk_rc\"; fi")
             appendLine("  fi")
             appendLine("  apk add --no-cache xrdb 2>/dev/null || true")
+            DesktopAudioScripts.alpineBestEffortAlsaLines().forEach(::appendLine)
             appendLine("  apk add --no-cache font-dejavu 2>/dev/null || apk add --no-cache ttf-dejavu 2>/dev/null || true")
             if (pid == ID_LXQT) {
                 appendLine("  apk add --no-cache qt6-qtsvg 2>/dev/null || apk add --no-cache qt5-qtsvg 2>/dev/null || true")
@@ -267,6 +268,7 @@ object DesktopProfiles {
             appendLine("  apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update")
             appendLine("  echo 'AEGIS_STAGE:DOWNLOADING'")
             appendLine("  apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends $aptPkgs")
+            DesktopAudioScripts.aptBestEffortAlsaLines().forEach(::appendLine)
             if (pid == ID_LXQT) {
                 appendLine("  for opt_pkg in tango-icon-theme adwaita-icon-theme-legacy; do")
                 appendLine("    apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends \"\$opt_pkg\" 2>/dev/null || true")
@@ -289,7 +291,7 @@ object DesktopProfiles {
             appendLine("  echo 'AEGIS_STAGE:UPDATING_INDEX'")
             appendLine("  pacman -Syu --noconfirm")
             appendLine("  echo 'AEGIS_STAGE:DOWNLOADING'")
-            appendLine("  pacman -S --noconfirm --needed $pacmanPkgs")
+            DesktopAudioScripts.archInstallWithAudioLines(pacmanPkgs).forEach(::appendLine)
             appendLine("  echo 'AEGIS_STAGE:CONFIGURING'")
             appendLine("  command -v locale-gen >/dev/null 2>&1 && locale-gen >/dev/null 2>&1 || true")
             appendLine("  rm -rf /var/cache/pacman/pkg/*")
@@ -336,7 +338,7 @@ object DesktopProfiles {
             appendLine("export DBUS_SESSION_BUS_ADDRESS=\"unix:path=\$BUS_SOCK\"")
             appendLine("export GDK_BACKEND=x11")
             appendLine("export QT_QPA_PLATFORM=xcb")
-            appendLine("if [ -f /run/aegis/bin/libaegis-sysvshm.so ]; then")
+            appendLine("if [ -z \"\$LD_PRELOAD\" ] && [ -n \"\$AEGIS_SYSVSHM_SHIM\" ] && [ -f /run/aegis/bin/libaegis-sysvshm.so ]; then")
             appendLine("  export LD_PRELOAD=/run/aegis/bin/libaegis-sysvshm.so")
             appendLine("fi")
             appendLine("PGID_FILE=\"\$XDG_RUNTIME_DIR/aegis-de.pgid\"")
@@ -350,13 +352,13 @@ object DesktopProfiles {
             appendLine("    done")
             appendLine("    kill -KILL -\"\$old_pgid\" 2>/dev/null || kill -KILL \"\$old_pgid\" 2>/dev/null || true")
             appendLine("  fi")
-            appendLine("  rm -f \"\$PGID_FILE\" \"\$BUS_SOCK\"")
+            appendLine("  rm -rf \"\$PGID_FILE\" \"\$BUS_SOCK\" \"\$XDG_RUNTIME_DIR/pulse\"")
             appendLine("else")
             appendLine("  killall openbox xfwm4 xfce4-session lxqt-session 2>/dev/null || true")
             appendLine("fi")
             appendLine("ready=0")
             appendLine("for _i in 1 2 3 4 5 6 7 8 9 10 11 12; do")
-            appendLine("  if xsetroot -solid \"#1A1D21\" 2>/dev/null; then")
+            appendLine("  if [ -S /tmp/.X11-unix/X0 ]; then")
             appendLine("    ready=1")
             appendLine("    break")
             appendLine("  fi")
@@ -366,6 +368,7 @@ object DesktopProfiles {
             appendLine("  echo \"Xlorie :0 display socket not ready\"")
             appendLine("  exit 1")
             appendLine("fi")
+            appendLine("command -v xsetroot >/dev/null 2>&1 && xsetroot -solid \"#1A1D21\" 2>/dev/null || true")
             appendLine("command -v xset >/dev/null 2>&1 && xset s off -dpms 2>/dev/null || true")
             appendLine("if command -v xrdb >/dev/null 2>&1; then")
             appendLine("  printf 'Xft.dpi: $safeDpi\\nXcursor.size: $safeCursor\\n' | xrdb -merge 2>/dev/null || true")
@@ -418,6 +421,7 @@ object DesktopProfiles {
             appendLine("cat > \"\$XDG_RUNTIME_DIR/aegis-launch-de.sh\" <<'AELAUNCHEOF'")
             appendLine("#!/bin/sh")
             appendLine("echo \"\$\$\" > \"\$XDG_RUNTIME_DIR/aegis-de.pgid\"")
+            DesktopAudioScripts.launchAudioInSessionLines().forEach(::appendLine)
             when (pid) {
                 ID_XFCE -> {
                     appendLine("export XDG_CURRENT_DESKTOP=XFCE")
@@ -468,11 +472,12 @@ object DesktopProfiles {
             appendLine("fi")
             appendLine("sleep 0.6")
             appendLine("de_pgid=\$(cat \"\$PGID_FILE\" 2>/dev/null || true)")
-            appendLine("if [ -z \"\$de_pgid\" ] || (! kill -0 -\"\$de_pgid\" 2>/dev/null && ! kill -0 \"\$de_pgid\" 2>/dev/null); then")
+            appendLine("if [ -z \"\$de_pgid\" ] || ! kill -0 \"\$de_pgid\" 2>/dev/null; then")
             appendLine("  echo \"Desktop session exited immediately\" >&2")
             appendLine("  tail -n 12 /tmp/aegis-desktop.log /tmp/aegis-dbus.log 2>/dev/null >&2 || true")
             appendLine("  exit 1")
             appendLine("fi")
+            appendLine("if ! command -v pulseaudio >/dev/null 2>&1; then echo \"${DesktopAudioScripts.SENTINEL_AUDIO_UNAVAILABLE}\"; fi")
             appendLine("echo \"X11_DESKTOP_LAUNCHED:$pid\"")
         }
     }

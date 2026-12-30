@@ -8,6 +8,7 @@ import android.system.OsConstants
 import android.view.Display
 import android.view.Surface
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.AudioBridgeRegistry
 import io.github.beingnoability.aegisbox.core.DaemonGateway
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DisplaySessionCallback
@@ -58,6 +59,7 @@ class DesktopSessionController(
     private val pageSizeProvider: () -> Long = {
         runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(4096L)
     },
+    private val audioBridges: AudioBridgeRegistry = AudioBridgeRegistry(vault, tokenManager),
 ) {
     private val _desktopState = MutableStateFlow(buildInitialDesktopState())
     val desktopState: StateFlow<DesktopUiState> = _desktopState.asStateFlow()
@@ -111,7 +113,7 @@ class DesktopSessionController(
     )
 
     private val audioExternalBridge = DesktopAudioExternalBridge(
-        app, scope, daemon, vault, tokenManager, { _desktopState.value }, liveStatusesProvider, ::updateDesktop,
+        app, scope, daemon, audioBridges, { _desktopState.value }, liveStatusesProvider, ::updateDesktop,
         onAttachExternalSurface = { instId, surface, w, h, displayId ->
             val t = DesktopResolutionPolicy.computeScaledResolution(w, h, DesktopAspectMode.AUTO_FIT, DesktopDisplayScale.NATIVE_100, true)
             attachDesktopSurface(instId, surface, t.width, t.height, w, h, displayId = displayId, dpi = t.dpi, cursorSize = t.cursorSize)
@@ -549,6 +551,7 @@ class DesktopSessionController(
     ) = bootController.installOrSwitchDesktopProfile(cfg, profileId, openDesktopAfter, startInstanceSync, onDesktopOpened)
     fun cancelDesktopInstall(instId: Int) = bootController.cancelDesktopInstall(instId)
     fun fallbackDesktopToOpenbox(instId: Int) = bootController.fallbackDesktopToOpenbox(instId)
+    fun openRawX11Display(instId: Int) = bootController.openRawX11Display(instId)
     fun launch3dGpuDemo(instId: Int) = bootController.launch3dGpuDemo(instId)
 
     // External monitor & AAudio bridge delegates
@@ -561,9 +564,12 @@ class DesktopSessionController(
         bootController.clearBootedInstance(instId)
         audioExternalBridge.stopAudioBridgeForInstance(instId)
     }
-    fun stopAllAudioBridges() {
+    fun clearUiSessionState() {
         installController.cancelAllInstalls()
         bootController.clearAllBootedInstances()
+    }
+    fun stopAllAudioBridges() {
+        clearUiSessionState()
         audioExternalBridge.stopAllAudioBridges()
     }
     fun stopWatchingExternalDisplays() = audioExternalBridge.stopWatchingExternalDisplays()

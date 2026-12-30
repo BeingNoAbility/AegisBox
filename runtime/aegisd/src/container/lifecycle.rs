@@ -704,6 +704,12 @@ impl ContainerRuntime {
             virgl_pid,
             driver_icd_in_container,
             driver_has_dri_so,
+            has_sysvshm_shim: !is_oci
+                && fs::metadata(format!(
+                    "/proc/{leader_pid}/root/run/aegis/bin/libaegis-sysvshm.so"
+                ))
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false),
             sudo_policy: params.sudo_policy,
             sudo_token: params.sudo_token.clone(),
             proxy_url: validated_proxy_url,

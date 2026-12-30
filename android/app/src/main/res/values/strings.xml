@@ -569,6 +569,13 @@
     <string name="desktop_status_x11_booting">Preparing Linux desktop environment…</string>
     <string name="desktop_status_x11_install_failed">Desktop setup failed (code %1$d): %2$s</string>
     <string name="desktop_status_live">Desktop live (%1$dx%2$d @ %3$dHz · %4$s)</string>
+    <string name="desktop_status_live_no_audio">Desktop live (%1$dx%2$d @ %3$dHz · %4$s · audio unavailable)</string>
+    <string name="desktop_status_live_xinitrc">Custom ~/.xinitrc live (%1$dx%2$d @ %3$dHz)</string>
+    <string name="desktop_status_live_raw_x11">X11 display :0 live (%1$dx%2$d @ %3$dHz)</string>
+    <string name="desktop_audio_unavailable_hint">Desktop ready — install pulseaudio in Linux to enable sound.</string>
+    <string name="desktop_raw_x11_hint">X11 display (:0) ready — launch GUI apps from Terminal or add ~/.xinitrc.</string>
+    <string name="desktop_open_raw_x11">Open X11 display (:0)</string>
+    <string name="desktop_xinitrc_override_hint">Switched desktop for this session; remove ~/.xinitrc to keep it permanent.</string>
     <string name="desktop_status_x11_output">Desktop launch output: %1$s</string>
     <string name="desktop_status_x11_error">Desktop launch error: %1$s</string>
     <string name="desktop_status_gpu_demo_boot">Preparing 3D GPU smoke test…</string>

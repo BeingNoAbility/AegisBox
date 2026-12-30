@@ -2,6 +2,8 @@ package io.github.beingnoability.aegisbox.ui
 
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DaemonGateway
+import io.github.beingnoability.aegisbox.core.DesktopAudioScripts
+import io.github.beingnoability.aegisbox.core.DesktopCustomSessionScripts
 import io.github.beingnoability.aegisbox.core.DesktopInstallStage
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.GuestScripts
@@ -69,8 +71,12 @@ internal class DesktopBootController(
         )
         val sameInstance = cur.desktopInstanceId == instId
         val alreadyBooting = sameInstance && cur.x11Booting && cur.activeDesktopProfile == desiredProfile
-        val alreadyReady = (live?.xloriePid != null && bootedDesktopInstances[instId] == desiredProfile) ||
-            (sameInstance && cur.desktopConnected && cur.desktopBootPhase == DesktopBootPhase.READY && cur.activeDesktopProfile == desiredProfile)
+        val bootedKey = bootedDesktopInstances[instId]
+        val isBootedMatch = bootedKey == desiredProfile ||
+            bootedKey == DesktopCustomSessionScripts.SESSION_XINITRC ||
+            bootedKey == DesktopCustomSessionScripts.SESSION_RAW_X11
+        val alreadyReady = (live?.xloriePid != null && isBootedMatch) ||
+            (sameInstance && cur.desktopConnected && cur.desktopBootPhase == DesktopBootPhase.READY && isBootedMatch)
         if (!sameInstance) onResetAutoFullscreen()
         updateDesktop {
             it.copy(
@@ -97,7 +103,11 @@ internal class DesktopBootController(
         it.copy(x11Booting = false, desktopBootPhase = DesktopBootPhase.FAILED, desktopBootError = err, desktopStatus = err)
     }
 
-    fun launchRealX11Desktop(instId: Int, overrideProfileId: String? = null) {
+    fun launchRealX11Desktop(
+        instId: Int,
+        overrideProfileId: String? = null,
+        ignoreXinitrc: Boolean = false,
+    ) {
         val profileId = DesktopProfiles.normalizeId(
             overrideProfileId ?: vault.listConfigs().firstOrNull { it.id == instId }?.desktopProfile,
         )
@@ -127,6 +137,16 @@ internal class DesktopBootController(
                         desktopStatus = UiText.Res(R.string.desktop_boot_checking_env),
                     )
                 }
+
+                val hasXinitrc = runCatching {
+                    daemon.execCommand(instId, false, listOf("/bin/sh", "-c", DesktopCustomSessionScripts.checkXinitrcScript())).exitCode == 0
+                }.getOrDefault(false)
+
+                if (hasXinitrc && !ignoreXinitrc) {
+                    launchXinitrcSuspend(instId)
+                    return@launch
+                }
+
                 val check = daemon.execCommand(instId, false, listOf("/bin/sh", "-c", DesktopProfiles.checkProfileInstalledScript(profileId)))
 
                 var xlorieRestarted = false
@@ -158,6 +178,14 @@ internal class DesktopBootController(
                             failDesktopBoot(UiText.Res(R.string.de_install_busy))
                             return@launch
                         }
+                        DesktopInstallOutcome.UnsupportedPackageManager -> {
+                            if (desktopStateProvider().desktopConnected) {
+                                launchRawX11Suspend(instId)
+                            } else {
+                                failDesktopBoot(UiText.Res(R.string.de_err_unsupported_pm))
+                            }
+                            return@launch
+                        }
                         is DesktopInstallOutcome.Failed -> {
                             failDesktopBoot(outcome.reason)
                             return@launch
@@ -178,10 +206,7 @@ internal class DesktopBootController(
                         desktopStatus = UiText.Res(R.string.desktop_boot_starting),
                     )
                 }
-                val stNow = desktopStateProvider()
-                val dpi = stNow.desktopDpi.takeIf { it > 0 }
-                    ?: DesktopProfiles.recommendedDpiForResolution(stNow.desktopWidth, stNow.desktopHeight)
-                val cursorSize = stNow.desktopCursorSize.takeIf { it > 0 } ?: 24
+                val (dpi, cursorSize) = currentDpiAndCursor()
                 val res = daemon.execCommand(
                     instId,
                     false,
@@ -189,6 +214,7 @@ internal class DesktopBootController(
                 )
                 if (res.exitCode == 0 && res.stdout.contains("X11_DESKTOP_LAUNCHED")) {
                     bootedDesktopInstances[instId] = profileId
+                    val audioUnavailable = res.stdout.contains(DesktopAudioScripts.SENTINEL_AUDIO_UNAVAILABLE)
                     updateDesktop {
                         it.copy(
                             x11Booting = false,
@@ -196,13 +222,110 @@ internal class DesktopBootController(
                             desktopBootPhase = DesktopBootPhase.READY,
                             desktopBootError = null,
                             desktopInstallErrorByInstance = it.desktopInstallErrorByInstance - instId,
-                            desktopStatus = UiText.Res(R.string.desktop_status_live, it.desktopWidth, it.desktopHeight, it.displayRefreshHz, it.gpuTrackLabel),
+                            desktopStatus = if (audioUnavailable) {
+                                UiText.Res(R.string.desktop_status_live_no_audio, it.desktopWidth, it.desktopHeight, it.displayRefreshHz, it.gpuTrackLabel)
+                            } else {
+                                UiText.Res(R.string.desktop_status_live, it.desktopWidth, it.desktopHeight, it.displayRefreshHz, it.gpuTrackLabel)
+                            },
                         )
+                    }
+                    if (hasXinitrc && ignoreXinitrc) {
+                        onStatusBanner(UiText.Res(R.string.desktop_xinitrc_override_hint))
+                    } else if (audioUnavailable) {
+                        onStatusBanner(UiText.Res(R.string.desktop_audio_unavailable_hint))
                     }
                     onMaybeAutoFullscreen()
                 } else {
                     failDesktopBoot(UiMessageMapper.formatDesktopStartFailure(res.exitCode, res.stdout + res.stderr, pageSizeProvider()))
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failDesktopBoot(UiText.Res(R.string.desktop_status_x11_error, e.message.orEmpty()))
+            }
+        }
+    }
+
+    private fun currentDpiAndCursor(): Pair<Int, Int> {
+        val stNow = desktopStateProvider()
+        val dpi = stNow.desktopDpi.takeIf { it > 0 }
+            ?: DesktopProfiles.recommendedDpiForResolution(stNow.desktopWidth, stNow.desktopHeight)
+        val cursorSize = stNow.desktopCursorSize.takeIf { it > 0 } ?: 24
+        return dpi to cursorSize
+    }
+
+    private fun launchXinitrcSuspend(instId: Int) {
+        updateDesktop {
+            it.copy(
+                desktopBootPhase = DesktopBootPhase.STARTING_DESKTOP,
+                desktopStatus = UiText.Res(R.string.desktop_boot_starting),
+            )
+        }
+        val (dpi, cursorSize) = currentDpiAndCursor()
+        val res = daemon.execCommand(
+            instId,
+            false,
+            listOf("/bin/sh", "-c", DesktopCustomSessionScripts.startXinitrcSessionScript(dpi, cursorSize)),
+        )
+        if (res.exitCode == 0 && res.stdout.contains(DesktopCustomSessionScripts.SENTINEL_XINITRC_LAUNCHED)) {
+            bootedDesktopInstances[instId] = DesktopCustomSessionScripts.SESSION_XINITRC
+            val audioUnavailable = res.stdout.contains(DesktopAudioScripts.SENTINEL_AUDIO_UNAVAILABLE)
+            updateDesktop {
+                it.copy(
+                    x11Booting = false,
+                    desktopBootPhase = DesktopBootPhase.READY,
+                    desktopBootError = null,
+                    desktopStatus = UiText.Res(R.string.desktop_status_live_xinitrc, it.desktopWidth, it.desktopHeight, it.displayRefreshHz),
+                )
+            }
+            if (audioUnavailable) {
+                onStatusBanner(UiText.Res(R.string.desktop_audio_unavailable_hint))
+            }
+            onMaybeAutoFullscreen()
+        } else {
+            failDesktopBoot(UiMessageMapper.formatDesktopStartFailure(res.exitCode, res.stdout + res.stderr, pageSizeProvider()))
+        }
+    }
+
+    private fun launchRawX11Suspend(instId: Int) {
+        val (dpi, cursorSize) = currentDpiAndCursor()
+        val res = daemon.execCommand(
+            instId,
+            false,
+            listOf("/bin/sh", "-c", DesktopCustomSessionScripts.startRawX11SessionScript(dpi, cursorSize)),
+        )
+        if (res.exitCode == 0 && res.stdout.contains(DesktopCustomSessionScripts.SENTINEL_RAW_LAUNCHED)) {
+            bootedDesktopInstances[instId] = DesktopCustomSessionScripts.SESSION_RAW_X11
+            updateDesktop {
+                it.copy(
+                    x11Booting = false,
+                    desktopBootPhase = DesktopBootPhase.READY,
+                    desktopBootError = null,
+                    desktopStatus = UiText.Res(R.string.desktop_status_live_raw_x11, it.desktopWidth, it.desktopHeight, it.displayRefreshHz),
+                )
+            }
+            onStatusBanner(UiText.Res(R.string.desktop_raw_x11_hint))
+            onMaybeAutoFullscreen()
+        } else {
+            failDesktopBoot(UiMessageMapper.formatDesktopStartFailure(res.exitCode, res.stdout + res.stderr, pageSizeProvider()))
+        }
+    }
+
+    /** Dismiss pre-warm failure and enter Raw X11 (`:0`) canvas directly while `Xlorie` is live. */
+    fun openRawX11Display(instId: Int) {
+        x11BootJob?.cancel()
+        x11BootJob = scope.launch(Dispatchers.IO) {
+            updateDesktop {
+                it.copy(
+                    desktopInstanceId = instId,
+                    x11Booting = true,
+                    desktopBootPhase = DesktopBootPhase.STARTING_DESKTOP,
+                    desktopBootError = null,
+                    desktopStatus = UiText.Res(R.string.desktop_boot_starting),
+                )
+            }
+            try {
+                launchRawX11Suspend(instId)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -275,6 +398,12 @@ internal class DesktopBootController(
                         onStatusBanner(UiText.Res(R.string.de_install_busy))
                         return@launch
                     }
+                    DesktopInstallOutcome.UnsupportedPackageManager -> {
+                        val err = UiText.Res(R.string.de_err_unsupported_pm)
+                        updateDesktop { cur -> cur.copy(desktopInstallErrorByInstance = cur.desktopInstallErrorByInstance + (cfg.id to err)) }
+                        onStatusBanner(err)
+                        return@launch
+                    }
                     is DesktopInstallOutcome.Failed -> {
                         onStatusBanner(outcome.reason)
                         return@launch
@@ -288,13 +417,14 @@ internal class DesktopBootController(
             bootedDesktopInstances.remove(cfg.id)
             if (openDesktopAfter) {
                 withContext(Dispatchers.Main) { onDesktopOpened() }
-                openDesktopTab(cfg.id)
+                onOpenWorkspaceDesktop()
+                launchRealX11Desktop(cfg.id, pid, ignoreXinitrc = true)
             } else if (liveStatusesProvider()[cfg.id]?.xloriePid != null) {
                 if (xlorieRestarted) {
                     onReconnectPresenter()
                     delay(300L)
                 }
-                launchRealX11Desktop(cfg.id, pid)
+                launchRealX11Desktop(cfg.id, pid, ignoreXinitrc = true)
             }
         }
     }
@@ -319,7 +449,7 @@ internal class DesktopBootController(
         vault.updateInstanceDesktopProfile(instId, DesktopProfiles.ID_OPENBOX)
         onConfigsMutated()
         bootedDesktopInstances.remove(instId)
-        launchRealX11Desktop(instId, DesktopProfiles.ID_OPENBOX)
+        launchRealX11Desktop(instId, DesktopProfiles.ID_OPENBOX, ignoreXinitrc = true)
     }
 
     fun launch3dGpuDemo(instId: Int) = scope.launch(Dispatchers.IO) {

@@ -5,13 +5,17 @@
  * - Unprivileged App listens on `/data/user/0/<pkg>/cache/run/ct_<id>/pulse.sock` (0666 + 64-byte token).
  * - Client connects and sends exact 64-byte hex `AEGIS_AUDIO_TOKEN`, followed by raw
  *   48000 Hz, 2-channel (stereo), 16-bit signed little-endian (S16LE, 4 bytes/frame) PCM stream.
- * - Played via Android NDK AAudio low-latency MMAP data callback backed by a lock-free SPSC ring buffer.
+ * - Played via Android NDK AAudio low-latency MMAP data callback backed by a strict SPSC ring buffer.
  *
  * Security & Stability Guarantees:
  * - Global mutex + refcounted handle table eliminates cross-thread raw-pointer UAF.
- * - Atomic `active_cfd` + wake pipe ensures `nativeStopServer()` interrupts blocked clients in <5ms (zero ANR!).
- * - Residual `n % 4` byte carry buffer preserves stereo L/R channel alignment across arbitrary read() splits.
- * - Error callback detects `AAUDIO_ERROR_DISCONNECTED` (Bluetooth / USB-C DAC / headset switch) and auto-reopens.
+ * - Atomic wake pipe ensures `nativeStopServer()` interrupts blocked clients in <5ms (zero ANR!).
+ * - Strict SPSC invariant: producer only writes `rb_write`; RT callback only writes `rb_read`.
+ * - Bounded lip-sync latency: 32 KiB (~170ms) ring + 19200 B (~100ms) high-water frame-aligned drop
+ *   + 16 KiB SO_RCVBUF + 20ms startup prefill gate (flushed on EOF for short chimes).
+ * - Callback-stall watchdog (400ms) + client idle timeout (5000ms) prevent wedged streams.
+ * - `AAUDIO_ERROR_DISCONNECTED` (Bluetooth / USB-C DAC switch) resets ring/carry cleanly on reopen.
+ * - Volatile zeroize of `token` prior to `free()`.
  */
 
 #define _GNU_SOURCE
@@ -40,9 +44,17 @@
 #define AEGIS_FRAME_BYTES     4u /* 2 channels * sizeof(int16_t) */
 
 #define MAX_AUDIO_BRIDGES 16
-/* Power-of-two ring buffer: 65536 bytes (~341ms @ 48kHz stereo S16LE) */
-#define RING_CAP_BYTES 65536u
-#define RING_MASK      (RING_CAP_BYTES - 1u)
+/* Power-of-two ring buffer: 32768 bytes (~170.7ms @ 48kHz stereo S16LE) */
+#define RING_CAP_BYTES        32768u
+#define RING_MASK             (RING_CAP_BYTES - 1u)
+/* High-water latency cap (~100ms) to keep browser A/V lip-sync tight without mutating rb_read */
+#define RING_HIGH_WATER_BYTES 19200u
+/* Startup prefill gate (~21.3ms) to prevent initial callback underrun pop */
+#define RING_PREFILL_BYTES    4096u
+#define SOCK_RCVBUF_BYTES     16384
+#define CLIENT_IDLE_TIMEOUT_MS 5000
+#define RING_WAIT_SLICE_MS    16
+#define CALLBACK_STALL_MS     400
 
 typedef struct {
     uint64_t handle_id;
@@ -54,9 +66,11 @@ typedef struct {
     pthread_t worker;
     atomic_int running;
     atomic_int need_reopen;
+    atomic_int primed;
     atomic_ulong bytes_played;
 
-    /* Lock-free SPSC ring buffer (producer: audio_worker_thread, consumer: AAudio RT callback) */
+    /* Strict lock-free SPSC ring buffer (producer: audio_worker_thread -> rb_write,
+       consumer: AAudio RT callback -> rb_read). Producer MUST NEVER write rb_read while stream is active! */
     uint8_t ring[RING_CAP_BYTES];
     atomic_size_t rb_read;
     atomic_size_t rb_write;
@@ -73,6 +87,13 @@ static pthread_mutex_t g_audio_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_audio_cond = PTHREAD_COND_INITIALIZER;
 static AudioHandleSlot g_audio_slots[MAX_AUDIO_BRIDGES];
 static uint64_t g_next_audio_id = 1;
+
+static void volatile_zeroize(void *ptr, size_t len) {
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) {
+        *p++ = 0;
+    }
+}
 
 static uint64_t register_audio_bridge(AegisAudioBridge *b) {
     pthread_mutex_lock(&g_audio_mtx);
@@ -165,6 +186,14 @@ static aaudio_data_callback_result_t audio_data_callback(
     }
 
     size_t avail = rb_available_read(b);
+    if (!atomic_load_explicit(&b->primed, memory_order_acquire)) {
+        if (avail < RING_PREFILL_BYTES) {
+            memset(out, 0, need_bytes);
+            return AAUDIO_CALLBACK_RESULT_CONTINUE;
+        }
+        atomic_store_explicit(&b->primed, 1, memory_order_release);
+    }
+
     size_t take = (avail < need_bytes) ? avail : need_bytes;
     take &= ~(size_t)(AEGIS_FRAME_BYTES - 1u);
 
@@ -239,6 +268,8 @@ static AAudioStream *open_low_latency_stream(AegisAudioBridge *b) {
     AAudioStreamBuilder_setSampleRate(builder, AEGIS_AUDIO_RATE);
     AAudioStreamBuilder_setChannelCount(builder, AEGIS_AUDIO_CHANNELS);
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
+    AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_MEDIA);
+    AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_MOVIE);
     AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
     AAudioStreamBuilder_setDataCallback(builder, audio_data_callback, b);
@@ -251,11 +282,27 @@ static AAudioStream *open_low_latency_stream(AegisAudioBridge *b) {
         ALOGE("AAudioStreamBuilder_openStream failed: %d", r);
         return NULL;
     }
+    int32_t burst = AAudioStream_getFramesPerBurst(stream);
+    if (burst > 0) {
+        (void)AAudioStream_setBufferSizeInFrames(stream, 2 * burst);
+    }
     if (AAudioStream_requestStart(stream) != AAUDIO_OK) {
         AAudioStream_close(stream);
         return NULL;
     }
     return stream;
+}
+
+static int client_or_wake_closed(AegisAudioBridge *b, int cfd) {
+    struct pollfd pfds[2] = {
+        {cfd, POLLHUP | POLLERR, 0},
+        {b->wake_pipe[0], POLLIN, 0},
+    };
+    int pr = poll(pfds, 2, 0);
+    if (pr <= 0) return 0;
+    if (pfds[1].revents & POLLIN) return 1;
+    if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) return 1;
+    return 0;
 }
 
 static void *audio_worker_thread(void *arg) {
@@ -284,20 +331,25 @@ static void *audio_worker_thread(void *arg) {
         atomic_store(&b->active_cfd, cfd);
         struct timeval tv = {2, 0};
         setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        int rcvbuf = SOCK_RCVBUF_BYTES;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 
         char peer_tok[AEGIS_AUDIO_TOKEN_LEN];
-        if (!audio_read_exact_interruptible(b, cfd, peer_tok, AEGIS_AUDIO_TOKEN_LEN) ||
-            !audio_ct_eq(peer_tok, b->token)) {
+        int auth_ok = audio_read_exact_interruptible(b, cfd, peer_tok, AEGIS_AUDIO_TOKEN_LEN) &&
+                      audio_ct_eq(peer_tok, b->token);
+        volatile_zeroize(peer_tok, sizeof(peer_tok));
+        if (!auth_ok) {
             ALOGE("Rejected unauthorized audio client on %s", b->sock_path);
             atomic_store(&b->active_cfd, -1);
             close(cfd);
             continue;
         }
 
-        /* Reset ring buffer & carry state cleanly for new client session */
+        /* Reset ring buffer & carry state cleanly for new client session (no active RT callback yet) */
         atomic_store(&b->rb_read, 0);
         atomic_store(&b->rb_write, 0);
         atomic_store(&b->need_reopen, 0);
+        atomic_store(&b->primed, 0);
 
         AAudioStream *stream = open_low_latency_stream(b);
         if (!stream) {
@@ -308,11 +360,23 @@ static void *audio_worker_thread(void *arg) {
         ALOGI("AAudio MMAP callback stream active (48kHz stereo S16LE) on %s", b->sock_path);
 
         size_t carry_len = 0;
+        int idle_ms = 0;
+        int stall_ms = 0;
+        size_t last_rb_read = 0;
+        int stream_stalled = 0;
+
         while (atomic_load(&b->running)) {
             /* Handle Bluetooth/headphone AAUDIO_ERROR_DISCONNECTED transparently */
             if (atomic_exchange(&b->need_reopen, 0) != 0) {
                 AAudioStream_requestStop(stream);
                 AAudioStream_close(stream);
+                /* Stream is closed -> safe to reset SPSC ring & stall state while preserving
+                   `carry_len` from the continuously open `cfd` stream to keep 4B alignment! */
+                atomic_store(&b->rb_read, 0);
+                atomic_store(&b->rb_write, 0);
+                atomic_store(&b->primed, 0);
+                stall_ms = 0;
+                last_rb_read = 0;
                 stream = open_low_latency_stream(b);
                 if (!stream) break;
             }
@@ -327,7 +391,14 @@ static void *audio_worker_thread(void *arg) {
                 break;
             }
             if (!atomic_load(&b->running) || (rpfds[1].revents & POLLIN)) break;
-            if (rpr == 0) continue;
+            if (rpr == 0) {
+                idle_ms += 200;
+                if (idle_ms >= CLIENT_IDLE_TIMEOUT_MS) {
+                    ALOGI("Audio client idle for %dms -> closing AAudioStream cleanly", idle_ms);
+                    break;
+                }
+                continue;
+            }
             if ((rpfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) && !(rpfds[0].revents & POLLIN)) {
                 break;
             }
@@ -337,22 +408,57 @@ static void *audio_worker_thread(void *arg) {
                 if (n < 0 && errno == EINTR) continue;
                 break;
             }
+            idle_ms = 0;
 
             size_t total = carry_len + (size_t)n;
             size_t aligned = total & ~(size_t)(AEGIS_FRAME_BYTES - 1u);
             size_t rem = total - aligned;
 
-            /* Push aligned 4-byte stereo frames into lock-free ring buffer (pacing gently if full) */
+            /* Push aligned 4-byte stereo frames while capping latency at RING_HIGH_WATER_BYTES
+               and detecting stalled AAudio callbacks without ever mutating rb_read (strict SPSC). */
             size_t pushed = 0;
+            int waited_ms = 0;
             while (pushed < aligned && atomic_load(&b->running)) {
                 if (atomic_load(&b->need_reopen)) break;
-                size_t wrote = rb_push(b, raw_buf + pushed, aligned - pushed);
-                if (wrote > 0) {
-                    pushed += wrote;
-                } else {
-                    usleep(2000);
+
+                size_t cur_read = atomic_load_explicit(&b->rb_read, memory_order_acquire);
+                if (cur_read != last_rb_read) {
+                    last_rb_read = cur_read;
+                    stall_ms = 0;
                 }
+
+                size_t cur_fill = rb_available_read(b);
+                if (cur_fill < RING_HIGH_WATER_BYTES) {
+                    size_t budget = RING_HIGH_WATER_BYTES - cur_fill;
+                    size_t chunk = aligned - pushed;
+                    if (chunk > budget) chunk = budget;
+                    chunk &= ~(size_t)(AEGIS_FRAME_BYTES - 1u);
+                    if (chunk > 0) {
+                        size_t wrote = rb_push(b, raw_buf + pushed, chunk);
+                        if (wrote > 0) {
+                            pushed += wrote;
+                            continue;
+                        }
+                    }
+                }
+
+                if (waited_ms >= RING_WAIT_SLICE_MS) {
+                    /* Ring is already >= 100ms full: drop excess aligned incoming frames to keep
+                       lip-sync tight; if callback stopped advancing for >= 400ms, break & close. */
+                    stall_ms += waited_ms;
+                    if (stall_ms >= CALLBACK_STALL_MS) {
+                        ALOGE("AAudio callback stalled for %dms -> closing wedged stream", stall_ms);
+                        stream_stalled = 1;
+                    }
+                    break;
+                }
+                if (client_or_wake_closed(b, cfd)) {
+                    break;
+                }
+                usleep(2000);
+                waited_ms += 2;
             }
+            if (stream_stalled) break;
 
             /* Preserve residual 1..3 bytes so next read() NEVER swaps L/R stereo channels! */
             if (rem > 0) {
@@ -361,10 +467,13 @@ static void *audio_worker_thread(void *arg) {
             carry_len = rem;
         }
 
-        /* Drain buffered frames briefly (up to 120ms) on normal EOF so short chimes finish playing */
-        for (int drain = 0; drain < 12 && atomic_load(&b->running) && rb_available_read(b) > 0; drain++) {
-            if (atomic_load(&b->need_reopen)) break;
-            usleep(10000);
+        /* Force primed=1 before EOF drain so short chimes (<4096B) still play cleanly */
+        atomic_store_explicit(&b->primed, 1, memory_order_release);
+        if (!stream_stalled) {
+            for (int drain = 0; drain < 12 && atomic_load(&b->running) && rb_available_read(b) > 0; drain++) {
+                if (atomic_load(&b->need_reopen)) break;
+                usleep(10000);
+            }
         }
 
         if (stream) {
@@ -391,6 +500,7 @@ Java_io_github_beingnoability_aegisbox_core_NativeAudioBridge_nativeStartServer(
     atomic_init(&b->active_cfd, -1);
     atomic_init(&b->running, 1);
     atomic_init(&b->need_reopen, 0);
+    atomic_init(&b->primed, 0);
     atomic_init(&b->bytes_played, 0);
     atomic_init(&b->rb_read, 0);
     atomic_init(&b->rb_write, 0);
@@ -415,6 +525,7 @@ Java_io_github_beingnoability_aegisbox_core_NativeAudioBridge_nativeStartServer(
     (*env)->ReleaseStringUTFChars(env, jtoken, tok);
 
     if (pipe2(b->wake_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        volatile_zeroize(b->token, sizeof(b->token));
         free(b);
         return 0;
     }
@@ -455,6 +566,7 @@ fail:
     if (b->wake_pipe[0] >= 0) close(b->wake_pipe[0]);
     if (b->wake_pipe[1] >= 0) close(b->wake_pipe[1]);
     unlink(b->sock_path);
+    volatile_zeroize(b->token, sizeof(b->token));
     free(b);
     return 0;
 }
@@ -517,5 +629,6 @@ Java_io_github_beingnoability_aegisbox_core_NativeAudioBridge_nativeStopServer(J
     if (b->wake_pipe[0] >= 0) close(b->wake_pipe[0]);
     if (b->wake_pipe[1] >= 0) close(b->wake_pipe[1]);
     unlink(b->sock_path);
+    volatile_zeroize(b->token, sizeof(b->token));
     free(b);
 }

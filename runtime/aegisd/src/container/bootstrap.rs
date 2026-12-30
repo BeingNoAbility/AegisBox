@@ -339,7 +339,9 @@ pub(super) fn run_container_leader_child(
         let dst_p = format!("{bin_dst}/{dst_name}");
         if Path::new(&src_p).exists() && !Path::new(&dst_p).exists() {
             let _ = fs::write(&dst_p, b"");
-            let _ = bind_mount(&src_p, &dst_p, true, false);
+            if bind_mount(&src_p, &dst_p, true, false).is_err() {
+                let _ = fs::remove_file(&dst_p);
+            }
         }
     }
 
