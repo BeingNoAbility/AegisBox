@@ -271,7 +271,7 @@ class AegisNarrowScreenLayoutUiTest {
                 state = AegisUiState(daemonConnected = true),
                 onConnect = {},
                 onRefresh = {},
-                onDeployDistro = { _, _, _, _ -> },
+                onDeployDistro = { _, _, _, _, _, _ -> },
                 onImportTarball = { _, _, _, _ -> },
                 onImportBackup = {},
                 onStart = {},

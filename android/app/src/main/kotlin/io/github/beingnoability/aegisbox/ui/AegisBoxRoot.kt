@@ -73,6 +73,7 @@ fun AegisBoxRoot(
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val desktopState by vm.desktopState.collectAsStateWithLifecycle()
+    val mirrorSpeedState by vm.mirrorSpeedState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val rootScope = rememberCoroutineScope()
@@ -218,6 +219,13 @@ fun AegisBoxRoot(
                         exchangeFilesError = state.exchangeFilesErrorByInstance[cfg.id],
                         onListExchangeFiles = { vm.listExchangeFiles(cfg.id) },
                         onExportExchangeFile = { name, uri -> vm.exportExchangeFileToUri(cfg.id, name, uri) },
+                        deviceArch = state.deviceArch,
+                        defaultDistroMirrorId = state.defaultDistroMirrorId,
+                        mirrorSpeedState = mirrorSpeedState,
+                        onLoadCachedMirrorSpeeds = { vm.loadCachedMirrorSpeeds(it) },
+                        onRunMirrorSpeedTest = { d, custom -> vm.runMirrorSpeedTest(d, custom) },
+                        onCancelMirrorSpeedTest = { vm.cancelMirrorSpeedTest() },
+                        onSetInstanceMirror = { mId, custom -> vm.setInstanceMirror(cfg, mId, custom) },
                     )
                 }
             }
@@ -360,10 +368,17 @@ fun AegisBoxRoot(
                 RegistrySettingsScreen(
                     mirrors = state.ociMirrors,
                     creds = state.ociRegistryCreds,
+                    defaultDistroMirrorId = state.defaultDistroMirrorId,
+                    deviceArch = state.deviceArch,
+                    mirrorSpeedState = mirrorSpeedState,
                     onBack = { route = AegisRoute.Main },
                     onSaveMirrors = { vm.saveOciMirrors(it) },
                     onSaveCred = { h, u, p -> vm.saveRegistryCred(h, u, p) },
                     onDeleteCred = { vm.deleteRegistryCred(it) },
+                    onLoadCachedMirrorSpeeds = { vm.loadCachedMirrorSpeeds(null) },
+                    onRunMirrorSpeedTest = { vm.runMirrorSpeedTest(null) },
+                    onCancelMirrorSpeedTest = { vm.cancelMirrorSpeedTest() },
+                    onSetDefaultDistroMirror = { vm.setDefaultDistroMirror(it) },
                 )
             }
 
@@ -415,9 +430,15 @@ fun AegisBoxRoot(
                     when (state.selectedTab) {
                         0 -> LinuxTab(
                             state = state,
+                            mirrorSpeedState = mirrorSpeedState,
                             onConnect = { connectWithPermission() },
                             onRefresh = { vm.refreshDaemonState() },
-                            onDeployDistro = { d, n, gb, de -> vm.deployDistro(d, n, gb, de) },
+                            onDeployDistro = { d, n, gb, de, mId, customUrl ->
+                                vm.deployDistro(d, n, gb, de, mId, customUrl)
+                            },
+                            onLoadCachedMirrorSpeeds = { vm.loadCachedMirrorSpeeds(it) },
+                            onRunMirrorSpeedTest = { d, custom -> vm.runMirrorSpeedTest(d, custom) },
+                            onCancelMirrorSpeedTest = { vm.cancelMirrorSpeedTest() },
                             onImportTarball = { uri, n, gb, de -> vm.importSafTarball(uri, n, gb, de) },
                             onImportBackup = { uri -> vm.importBackupViaSaf(uri) },
                             onStart = { vm.startInstance(it) },

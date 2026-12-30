@@ -64,6 +64,7 @@ internal class InstanceExchangeController(
                     daemon.stopInstance(cfg.id)
                 }
                 vault.deleteCheckpointDelta(cfg.id)
+                vault.updateInstanceAppliedMirrorKey(cfg.id, "")
                 stateFlow.update {
                     it.withBanner(UiText.Res(R.string.msg_checkpoint_rolled_back, cfg.name), busy = false)
                         .copy(commitNeedsBaseExpandIds = it.commitNeedsBaseExpandIds - cfg.id)

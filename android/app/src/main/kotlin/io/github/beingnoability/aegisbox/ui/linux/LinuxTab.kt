@@ -67,6 +67,7 @@ import io.github.beingnoability.aegisbox.core.DiskUsageInfo
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.ui.AegisUiState
+import io.github.beingnoability.aegisbox.ui.DistroMirrorSpeedUiState
 import io.github.beingnoability.aegisbox.ui.components.AegisCard
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
 import io.github.beingnoability.aegisbox.ui.components.EmptyStateCard
@@ -85,7 +86,14 @@ fun LinuxTab(
     state: AegisUiState,
     onConnect: () -> Unit,
     onRefresh: () -> Unit,
-    onDeployDistro: (distroId: String, name: String, sizeGb: Int, desktopProfile: String) -> Unit,
+    onDeployDistro: (
+        distroId: String,
+        name: String,
+        sizeGb: Int,
+        desktopProfile: String,
+        mirrorId: String,
+        customMirrorUrl: String,
+    ) -> Unit,
     onImportTarball: (uri: Uri, name: String, sizeGb: Int, desktopProfile: String) -> Unit,
     onImportBackup: (uri: Uri) -> Unit,
     onStart: (InstanceConfig) -> Unit,
@@ -98,6 +106,10 @@ fun LinuxTab(
     onDelete: (Int) -> Unit,
     onListExchangeFiles: (Int) -> Unit = {},
     onExportExchangeFile: (Int, String, Uri) -> Unit = { _, _, _ -> },
+    mirrorSpeedState: DistroMirrorSpeedUiState = DistroMirrorSpeedUiState(),
+    onLoadCachedMirrorSpeeds: (String) -> Unit = {},
+    onRunMirrorSpeedTest: (String, String) -> Unit = { _, _ -> },
+    onCancelMirrorSpeedTest: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
@@ -159,10 +171,16 @@ fun LinuxTab(
             daemonConnected = state.daemonConnected,
             busy = state.busy,
             hostStorage = state.hostStorage,
+            deviceArch = state.deviceArch,
+            defaultDistroMirrorId = state.defaultDistroMirrorId,
+            mirrorSpeedState = mirrorSpeedState,
+            onLoadCachedMirrorSpeeds = onLoadCachedMirrorSpeeds,
+            onRunMirrorSpeedTest = onRunMirrorSpeedTest,
+            onCancelMirrorSpeedTest = onCancelMirrorSpeedTest,
             onDismiss = { showCreateSheet = false },
-            onDeployDistro = { distroId, name, sizeGb, deProfile ->
+            onDeployDistro = { distroId, name, sizeGb, deProfile, mId, customUrl ->
                 showCreateSheet = false
-                onDeployDistro(distroId, name, sizeGb, deProfile)
+                onDeployDistro(distroId, name, sizeGb, deProfile, mId, customUrl)
             },
             onPickBackup = {
                 showCreateSheet = false

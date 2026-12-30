@@ -14,6 +14,8 @@ import io.github.beingnoability.aegisbox.core.AegisForegroundService
 import io.github.beingnoability.aegisbox.core.DaemonGateway
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.DistroMirrorApplier
+import io.github.beingnoability.aegisbox.core.DistroMirrorCatalog
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.GuestScripts
 import io.github.beingnoability.aegisbox.core.HostTimezoneHelper
@@ -84,6 +86,8 @@ class InstancesController(
         name: String,
         sizeGb: Int = 32,
         desktopProfile: String = DesktopProfiles.DEFAULT_ID,
+        packageMirrorId: String = "",
+        customMirrorUrl: String = "",
     ) {
         if (!daemon.isConnected) {
             stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
@@ -99,8 +103,13 @@ class InstancesController(
             }
             var createdId: Int? = null
             try {
+                val globalMirrorId = vault.getVaultSettings().defaultDistroMirrorId
+                val downloadMirrorId = when (val m = packageMirrorId.trim().lowercase()) {
+                    "", DistroMirrorCatalog.ID_CUSTOM -> globalMirrorId
+                    else -> m
+                }
                 val (spec, tar) = runInterruptible(Dispatchers.IO) {
-                    vault.downloadAndVerifyDistro(distroId) { event ->
+                    vault.downloadAndVerifyDistro(distroId, downloadMirrorId) { event ->
                         stateFlow.update { cur ->
                             val (label, frac) = UiMessageMapper.mapProgress(event, cur.busyProgress)
                             cur.withBusy(label = label, progress = frac, canCancel = true)
@@ -113,7 +122,15 @@ class InstancesController(
                 stateFlow.update {
                     it.withBusy(UiText.Res(R.string.msg_deploy_allocating, safeSizeGb, instName), progress = 0.84f)
                 }
-                val cfg = vault.allocateSparseInstance(instName, spec.displayName, safeSizeGb, desktopProfile)
+                val cfg = vault.allocateSparseInstance(
+                    name = instName,
+                    distro = spec.displayName,
+                    sizeGb = safeSizeGb,
+                    desktopProfile = desktopProfile,
+                    distroId = spec.id,
+                    packageMirrorId = packageMirrorId,
+                    customMirrorUrl = customMirrorUrl,
+                )
                 createdId = cfg.id
                 stateFlow.update {
                     it.withBusy(UiText.Res(R.string.msg_deploy_formatting, cfg.name), progress = 0.90f)
@@ -205,6 +222,10 @@ class InstancesController(
                 timezone = tzId,
                 tzPosix = tzPosix,
             )
+            runCatching {
+                val fresh = vault.listConfigs().firstOrNull { it.id == cfg.id } ?: cfg
+                DistroMirrorApplier.syncInstanceMirrorIfNeeded(daemon, vault, fresh)
+            }
             stateFlow.update { it.withBanner(UiText.Res(R.string.msg_instance_running, cfg.name), busy = false) }
             refreshDaemonState()
             true
@@ -244,7 +265,16 @@ class InstancesController(
         val hostName = resolveHostName(id)
         scope.launch(Dispatchers.IO) {
             try {
-                if (isFrozen) daemon.thawInstance(id) else daemon.freezeInstance(id)
+                if (isFrozen) {
+                    daemon.thawInstance(id)
+                    runCatching {
+                        vault.listConfigs().firstOrNull { it.id == id }?.let { fresh ->
+                            DistroMirrorApplier.syncInstanceMirrorIfNeeded(daemon, vault, fresh)
+                        }
+                    }
+                } else {
+                    daemon.freezeInstance(id)
+                }
                 refreshDaemonState()
                 val resId = if (isFrozen) R.string.msg_instance_resumed else R.string.msg_instance_paused
                 stateFlow.update { it.withBanner(UiText.Res(resId, hostName), busy = false) }

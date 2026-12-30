@@ -58,6 +58,13 @@ interface VaultStore {
     fun updateInstanceOciCtl(id: Int, enableOciCtl: Boolean)
     fun updateInstanceSizeGb(id: Int, newSizeGb: Int)
     fun updateInstanceDesktopProfile(id: Int, desktopProfile: String)
+    fun updateInstanceMirror(
+        id: Int,
+        packageMirrorId: String,
+        customMirrorUrl: String,
+        appliedMirrorKey: String = "",
+    )
+    fun updateInstanceAppliedMirrorKey(id: Int, appliedMirrorKey: String)
     fun listDriverProfiles(): List<String>
     fun driverProfileDir(profile: String): File?
     fun importDriverProfile(fileName: String, input: InputStream): String
@@ -67,6 +74,9 @@ interface VaultStore {
         distro: String,
         sizeGb: Int,
         desktopProfile: String = DesktopProfiles.DEFAULT_ID,
+        distroId: String = "",
+        packageMirrorId: String = "",
+        customMirrorUrl: String = "",
     ): InstanceConfig
     fun prepareRestoreSlot(): Pair<Int, File>
     fun commitRestoredSlot(id: Int, manifest: BackupManifestDto): InstanceConfig
@@ -116,7 +126,11 @@ interface VaultStore {
     fun listOciMirrors(): List<String>
     fun saveOciMirrors(rawMirrors: List<String>)
 
-    fun downloadAndVerifyDistro(distroId: String, onProgress: (ProgressEvent) -> Unit): Pair<DistroSpec, File>
+    fun downloadAndVerifyDistro(
+        distroId: String,
+        mirrorId: String = DistroMirrorCatalog.ID_OFFICIAL,
+        onProgress: (ProgressEvent) -> Unit,
+    ): Pair<DistroSpec, File>
     fun copySafTarballToCache(input: InputStream, nameHint: String): File
 }
 
@@ -193,6 +207,7 @@ class AegisAppContainer(appContext: Context) {
     val vault: VaultManager = VaultManager(context)
     val tokenManager: KeystoreTokenManager = KeystoreTokenManager(context)
     val audioBridges: AudioBridgeRegistry = AudioBridgeRegistry(vault, tokenManager)
+    val mirrorSpeedCache: MirrorSpeedCache = MirrorSpeedCache()
     val ociSecrets: OciSecretStore = OciSecretStore(vault)
     val dnsServer: AegisDnsServer = AegisDnsServer(context)
     val vpnProxy: AegisVpnProxy = AegisVpnProxy(context, tokenManager, vault)

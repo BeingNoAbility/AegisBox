@@ -147,7 +147,18 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         refreshDaemonState = { refreshDaemonState() },
     )
 
+    private val distroMirrorController: DistroMirrorController = DistroMirrorController(
+        app = application,
+        scope = viewModelScope,
+        stateFlow = _state,
+        container = container,
+        daemon = container.daemonGateway,
+        vault = container.vaultStore,
+        refreshConfigs = { refreshConfigs() },
+    )
+
     val desktopState: StateFlow<DesktopUiState> get() = desktopController.desktopState
+    val mirrorSpeedState: StateFlow<DistroMirrorSpeedUiState> get() = distroMirrorController.speedState
     val terminalSessions: StateFlow<List<Int>> get() = terminalController.sessions
     val terminalChunks: SharedFlow<PtyChunk> get() = terminalController.terminalChunks
     val terminalBytes: SharedFlow<ByteArray> get() = terminalController.terminalBytes
@@ -391,7 +402,16 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         name: String,
         sizeGb: Int = 32,
         desktopProfile: String = DesktopProfiles.DEFAULT_ID,
-    ) = instancesController.deployDistro(distroId, name, sizeGb, desktopProfile)
+        packageMirrorId: String = "",
+        customMirrorUrl: String = "",
+    ) = instancesController.deployDistro(distroId, name, sizeGb, desktopProfile, packageMirrorId, customMirrorUrl)
+    fun loadCachedMirrorSpeeds(distroId: String?) = distroMirrorController.loadCachedSpeedResults(distroId)
+    fun runMirrorSpeedTest(distroId: String?, customUrl: String = "") =
+        distroMirrorController.runSpeedTest(distroId, customUrl)
+    fun cancelMirrorSpeedTest() = distroMirrorController.cancelSpeedTest()
+    fun setDefaultDistroMirror(mirrorId: String) = distroMirrorController.setDefaultDistroMirror(mirrorId)
+    fun setInstanceMirror(cfg: InstanceConfig, mirrorId: String, customUrl: String = "") =
+        distroMirrorController.setInstanceMirror(cfg, mirrorId, customUrl)
     fun importSafTarball(
         uri: Uri,
         name: String = "custom-linux",
@@ -581,6 +601,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         daemonStatusCallback = null
         container.removeRuntimeListener(runtimeEventListener)
         unregisterVpnNetworkCallback()
+        distroMirrorController.cancelSpeedTest()
         desktopController.stopWatchingExternalDisplays()
         desktopController.clearActiveSurfaceRef()
         val ptysToClose = terminalController.detachAllHandlesForCleanup()

@@ -82,6 +82,14 @@ class VaultManager(
         instanceVault.updateInstanceSizeGb(id, newSizeGb)
     override fun updateInstanceDesktopProfile(id: Int, desktopProfile: String) =
         instanceVault.updateInstanceDesktopProfile(id, desktopProfile)
+    override fun updateInstanceMirror(
+        id: Int,
+        packageMirrorId: String,
+        customMirrorUrl: String,
+        appliedMirrorKey: String,
+    ) = instanceVault.updateInstanceMirror(id, packageMirrorId, customMirrorUrl, appliedMirrorKey)
+    override fun updateInstanceAppliedMirrorKey(id: Int, appliedMirrorKey: String) =
+        instanceVault.updateInstanceAppliedMirrorKey(id, appliedMirrorKey)
     override fun listDriverProfiles(): List<String> = instanceVault.listDriverProfiles()
     override fun driverProfileDir(profile: String): File? = instanceVault.driverProfileDir(profile)
     override fun importDriverProfile(fileName: String, input: InputStream): String =
@@ -92,7 +100,18 @@ class VaultManager(
         distro: String,
         sizeGb: Int,
         desktopProfile: String,
-    ): InstanceConfig = instanceVault.allocateSparseInstance(name, distro, sizeGb, desktopProfile)
+        distroId: String,
+        packageMirrorId: String,
+        customMirrorUrl: String,
+    ): InstanceConfig = instanceVault.allocateSparseInstance(
+        name = name,
+        distro = distro,
+        sizeGb = sizeGb,
+        desktopProfile = desktopProfile,
+        distroId = distroId,
+        packageMirrorId = packageMirrorId,
+        customMirrorUrl = customMirrorUrl,
+    )
     override fun prepareRestoreSlot(): Pair<Int, File> = instanceVault.prepareRestoreSlot()
     override fun commitRestoredSlot(id: Int, manifest: BackupManifestDto): InstanceConfig =
         instanceVault.commitRestoredSlot(id, manifest)
@@ -168,8 +187,12 @@ class VaultManager(
     override fun saveOciMirrors(rawMirrors: List<String>) = ociVault.saveOciMirrors(rawMirrors)
 
     // Verified distro downloads & SAF tarball cache
-    override fun downloadAndVerifyDistro(distroId: String, onProgress: (ProgressEvent) -> Unit): Pair<DistroSpec, File> =
-        distroDownloader.downloadAndVerifyDistro(distroId, onProgress)
+    override fun downloadAndVerifyDistro(
+        distroId: String,
+        mirrorId: String,
+        onProgress: (ProgressEvent) -> Unit,
+    ): Pair<DistroSpec, File> =
+        distroDownloader.downloadAndVerifyDistro(distroId, mirrorId, onProgress)
     override fun copySafTarballToCache(input: InputStream, nameHint: String): File =
         distroDownloader.copySafTarballToCache(input, nameHint)
 }

@@ -43,11 +43,15 @@ import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.DistroMirrorCatalog
 import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.VaultManager
+import io.github.beingnoability.aegisbox.core.VaultPaths
+import io.github.beingnoability.aegisbox.ui.DistroMirrorSpeedUiState
 import io.github.beingnoability.aegisbox.ui.UiMessageMapper
 import io.github.beingnoability.aegisbox.ui.components.AegisCard
 import io.github.beingnoability.aegisbox.ui.components.DiskCapacitySelector
+import io.github.beingnoability.aegisbox.ui.components.GroupedSettingsCard
 import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
 import io.github.beingnoability.aegisbox.ui.theme.aegisTextFieldColors
@@ -59,8 +63,21 @@ internal fun CreateLinuxHostSheet(
     daemonConnected: Boolean,
     busy: Boolean,
     hostStorage: HostStorageSnapshot = HostStorageSnapshot(),
+    deviceArch: String = VaultPaths.deviceArch(),
+    defaultDistroMirrorId: String = DistroMirrorCatalog.ID_OFFICIAL,
+    mirrorSpeedState: DistroMirrorSpeedUiState = DistroMirrorSpeedUiState(),
+    onLoadCachedMirrorSpeeds: (String) -> Unit = {},
+    onRunMirrorSpeedTest: (String, String) -> Unit = { _, _ -> },
+    onCancelMirrorSpeedTest: () -> Unit = {},
     onDismiss: () -> Unit,
-    onDeployDistro: (distroId: String, name: String, sizeGb: Int, desktopProfile: String) -> Unit,
+    onDeployDistro: (
+        distroId: String,
+        name: String,
+        sizeGb: Int,
+        desktopProfile: String,
+        mirrorId: String,
+        customMirrorUrl: String,
+    ) -> Unit,
     onPickBackup: () -> Unit,
     onPickTarball: (name: String, sizeGb: Int, desktopProfile: String) -> Unit,
 ) {
@@ -69,10 +86,34 @@ internal fun CreateLinuxHostSheet(
     var selectedDistroId by remember { mutableStateOf("ubuntu_24_04") }
     val selectedSpec = VaultManager.DISTRO_CATALOG.first { it.id == selectedDistroId }
     var customName by remember(selectedDistroId) { mutableStateOf(selectedSpec.defaultInstanceName) }
+    var selectedMirrorId by remember(selectedDistroId) { mutableStateOf("") }
+    var customMirrorUrl by remember(selectedDistroId) { mutableStateOf("") }
+    var showMirrorSheet by remember { mutableStateOf(false) }
     var tarName by remember { mutableStateOf("custom-linux") }
     var selectedDesktopProfile by remember { mutableStateOf(DesktopProfiles.DEFAULT_ID) }
     var sizeGb by remember(hostStorage.defaultLinuxDiskGb) { mutableIntStateOf(hostStorage.defaultLinuxDiskGb) }
     var diskSizeValid by remember(mode) { mutableStateOf(true) }
+
+    if (showMirrorSheet) {
+        DistroMirrorPickerSheet(
+            distroId = selectedDistroId,
+            arch = deviceArch,
+            selectedMirrorId = selectedMirrorId,
+            customMirrorUrl = customMirrorUrl,
+            globalDefaultId = defaultDistroMirrorId,
+            allowInheritDefault = true,
+            allowCustomUrl = true,
+            speedState = mirrorSpeedState,
+            onLoadCached = { onLoadCachedMirrorSpeeds(selectedDistroId) },
+            onRunSpeedTest = { custom -> onRunMirrorSpeedTest(selectedDistroId, custom) },
+            onCancelSpeedTest = onCancelMirrorSpeedTest,
+            onSelectMirror = { mId, custom ->
+                selectedMirrorId = mId
+                customMirrorUrl = custom
+            },
+            onDismiss = { showMirrorSheet = false },
+        )
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -155,6 +196,21 @@ internal fun CreateLinuxHostSheet(
                             )
                         }
                     }
+                    GroupedSettingsCard(containerColor = cs.surfaceContainer) {
+                        val mirrorSummary = formatMirrorSummaryLabel(
+                            distroId = selectedDistroId,
+                            arch = deviceArch,
+                            selectedMirrorId = selectedMirrorId,
+                            customMirrorUrl = customMirrorUrl,
+                            globalDefaultId = defaultDistroMirrorId,
+                        )
+                        DistroMirrorSummaryRow(
+                            title = stringResource(R.string.mirror_row_title),
+                            summary = mirrorSummary,
+                            testTag = "create_linux_mirror_row",
+                            onClick = { showMirrorSheet = true },
+                        )
+                    }
                     OutlinedTextField(
                         value = customName,
                         onValueChange = { customName = it },
@@ -181,7 +237,16 @@ internal fun CreateLinuxHostSheet(
                         onValidityChanged = { diskSizeValid = it },
                     )
                     Button(
-                        onClick = { onDeployDistro(selectedDistroId, customName, sizeGb, selectedDesktopProfile) },
+                        onClick = {
+                            onDeployDistro(
+                                selectedDistroId,
+                                customName,
+                                sizeGb,
+                                selectedDesktopProfile,
+                                selectedMirrorId,
+                                customMirrorUrl,
+                            )
+                        },
                         enabled = daemonConnected && !busy && diskSizeValid,
                         modifier = Modifier.fillMaxWidth().testTag("linux_deploy_submit"),
                         shape = RoundedCornerShape(AegisRadius.control),

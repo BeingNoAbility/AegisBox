@@ -5,6 +5,7 @@ import io.github.beingnoability.aegisbox.core.AppLanguageMode
 import io.github.beingnoability.aegisbox.core.DesktopInstallStage
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DiskUsageInfo
+import io.github.beingnoability.aegisbox.core.DistroMirrorCatalog
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.ExternalMonitorInfo
 import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
@@ -16,6 +17,7 @@ import io.github.beingnoability.aegisbox.core.OciImageRecord
 import io.github.beingnoability.aegisbox.core.OciPodRecord
 import io.github.beingnoability.aegisbox.core.OciVolumeConfig
 import io.github.beingnoability.aegisbox.core.RegistryCredSummary
+import io.github.beingnoability.aegisbox.core.VaultPaths
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopAspectMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopDisplayScale
@@ -187,6 +189,8 @@ data class AegisUiState(
     val composeDeployInProgress: Boolean = false,
     val ociMirrors: List<String> = emptyList(),
     val ociRegistryCreds: List<RegistryCredSummary> = emptyList(),
+    val defaultDistroMirrorId: String = DistroMirrorCatalog.ID_OFFICIAL,
+    val deviceArch: String = VaultPaths.deviceArch(),
     val ociLogContainerId: Int? = null,
     val ociLogText: String = "",
     // Multi-session PTY terminal state

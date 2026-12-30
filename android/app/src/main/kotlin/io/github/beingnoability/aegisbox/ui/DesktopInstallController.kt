@@ -6,6 +6,7 @@ import io.github.beingnoability.aegisbox.core.DesktopInstallProgress
 import io.github.beingnoability.aegisbox.core.DesktopInstallStage
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.DistroMirrorApplier
 import io.github.beingnoability.aegisbox.core.ExecStreamHandle
 import io.github.beingnoability.aegisbox.core.GuestDesktopProbe
 import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
@@ -211,6 +212,13 @@ class DesktopInstallController(
             }
             if (cancelledIds.remove(instId)) {
                 return DesktopInstallOutcome.Cancelled
+            }
+
+            // Ensure configured first-party package mirror is synced before downloading desktop packages
+            runCatching {
+                vault.listConfigs().firstOrNull { it.id == instId }?.let { cfg ->
+                    DistroMirrorApplier.syncInstanceMirrorIfNeeded(daemon, vault, cfg)
+                }
             }
 
             updateDesktop { cur ->

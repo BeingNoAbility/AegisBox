@@ -69,6 +69,7 @@ class InstanceVault(private val paths: VaultPaths) {
             themeMode = updated.themeMode.takeIf { it in ALLOWED_THEME_MODES } ?: "system",
             desktopTouchSensitivity = updated.desktopTouchSensitivity
                 .takeIf { it.isFinite() }?.coerceIn(0.4f, 2.5f) ?: 1.0f,
+            defaultDistroMirrorId = DistroMirrorCatalog.normalizePresetId(updated.defaultDistroMirrorId),
         )
         saveSettings(sanitized)
         return sanitized
@@ -202,6 +203,44 @@ class InstanceVault(private val paths: VaultPaths) {
         val safe = DesktopProfiles.normalizeId(desktopProfile)
         val updated = listConfigs().map { cfg ->
             if (cfg.id == id) cfg.copy(desktopProfile = safe) else cfg
+        }
+        saveConfigs(updated)
+    }
+
+    @Synchronized
+    fun updateInstanceMirror(
+        id: Int,
+        packageMirrorId: String,
+        customMirrorUrl: String,
+        appliedMirrorKey: String = "",
+    ) {
+        val cleanId = packageMirrorId.trim().lowercase()
+        val (safeId, safeCustom) = when {
+            cleanId.isEmpty() -> "" to ""
+            cleanId == DistroMirrorCatalog.ID_CUSTOM -> {
+                val valid = DistroMirrorCatalog.normalizeAndValidateCustomUrl(customMirrorUrl).getOrNull()
+                if (valid != null) DistroMirrorCatalog.ID_CUSTOM to valid else "" to ""
+            }
+            else -> DistroMirrorCatalog.normalizePresetId(cleanId) to ""
+        }
+        val updated = listConfigs().map { cfg ->
+            if (cfg.id == id) {
+                cfg.copy(
+                    packageMirrorId = safeId,
+                    customMirrorUrl = safeCustom,
+                    appliedMirrorKey = appliedMirrorKey,
+                )
+            } else {
+                cfg
+            }
+        }
+        saveConfigs(updated)
+    }
+
+    @Synchronized
+    fun updateInstanceAppliedMirrorKey(id: Int, appliedMirrorKey: String) {
+        val updated = listConfigs().map { cfg ->
+            if (cfg.id == id) cfg.copy(appliedMirrorKey = appliedMirrorKey) else cfg
         }
         saveConfigs(updated)
     }
@@ -347,6 +386,9 @@ class InstanceVault(private val paths: VaultPaths) {
         distro: String,
         sizeGb: Int,
         desktopProfile: String = DesktopProfiles.DEFAULT_ID,
+        distroId: String = "",
+        packageMirrorId: String = "",
+        customMirrorUrl: String = "",
     ): InstanceConfig {
         val existing = listConfigs()
         val nextId = (existing.maxOfOrNull { it.id } ?: 0) + 1
@@ -359,6 +401,17 @@ class InstanceVault(private val paths: VaultPaths) {
             raf.setLength(safeGb.toLong() * 1024L * 1024L * 1024L)
         }
 
+        val resolvedDistroId = DistroMirrorCatalog.resolveDistroId(distroId, distro).orEmpty()
+        val cleanMirror = packageMirrorId.trim().lowercase()
+        val (safeMirrorId, safeCustomUrl) = when {
+            resolvedDistroId.isEmpty() || cleanMirror.isEmpty() -> "" to ""
+            cleanMirror == DistroMirrorCatalog.ID_CUSTOM -> {
+                val valid = DistroMirrorCatalog.normalizeAndValidateCustomUrl(customMirrorUrl).getOrNull()
+                if (valid != null) DistroMirrorCatalog.ID_CUSTOM to valid else "" to ""
+            }
+            else -> DistroMirrorCatalog.normalizePresetId(cleanMirror) to ""
+        }
+
         val cfg = InstanceConfig(
             id = nextId,
             name = name.ifBlank { "linux-$nextId" },
@@ -369,6 +422,10 @@ class InstanceVault(private val paths: VaultPaths) {
             hasCheckpoint = false,
             hostSocketDir = paths.instanceSocketDir(nextId).absolutePath,
             desktopProfile = DesktopProfiles.normalizeId(desktopProfile),
+            distroId = resolvedDistroId,
+            packageMirrorId = safeMirrorId,
+            customMirrorUrl = safeCustomUrl,
+            appliedMirrorKey = "",
         )
         saveConfigs(existing + cfg)
         return cfg
@@ -418,6 +475,8 @@ class InstanceVault(private val paths: VaultPaths) {
             hostSocketDir = paths.instanceSocketDir(id).absolutePath,
             gpuMode = safeGpu,
             sudoPolicy = safeSudo,
+            distroId = DistroMirrorCatalog.resolveDistroId("", rawDistro).orEmpty(),
+            appliedMirrorKey = "",
         )
         saveConfigs(existing + cfg)
         return cfg

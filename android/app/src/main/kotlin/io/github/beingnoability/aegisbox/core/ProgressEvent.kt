@@ -6,13 +6,19 @@ package io.github.beingnoability.aegisbox.core
  */
 sealed interface ProgressEvent {
     // Official Linux distribution downloads
-    data class QueryingDistroIndex(val productKey: String) : ProgressEvent
+    data class QueryingDistroIndex(val productKey: String, val mirrorLabel: String = "") : ProgressEvent
     data class UsingCachedDistro(val name: String) : ProgressEvent
     data class DownloadingDistro(
         val name: String,
         val pct: Int?,
         val downloadedMb: Double,
         val totalMb: Double?,
+        val mirrorLabel: String = "",
+    ) : ProgressEvent
+    data class DistroMirrorFallback(
+        val fromMirror: String,
+        val toMirror: String,
+        val detail: String = "",
     ) : ProgressEvent
     data class VerifyingDistro(val name: String, val sizeMb: Long = 0L) : ProgressEvent
 

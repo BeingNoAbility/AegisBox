@@ -52,6 +52,10 @@ data class InstanceConfig(
     val autoStart: Boolean = false,
     val enableOciCtl: Boolean = false,
     val desktopProfile: String = "openbox",
+    val distroId: String = "",
+    val packageMirrorId: String = "",
+    val customMirrorUrl: String = "",
+    val appliedMirrorKey: String = "",
 )
 
 @Serializable
@@ -153,6 +157,7 @@ data class VaultSettings(
     val terminalExtraKeysJson: String = "",
     val desktopExtraKeysJson: String = "",
     val shareExtraKeysLayout: Boolean = false,
+    val defaultDistroMirrorId: String = "official",
 )
 
 @Serializable

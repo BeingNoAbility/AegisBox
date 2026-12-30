@@ -50,10 +50,15 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.DistroMirrorCatalog
 import io.github.beingnoability.aegisbox.core.RegistryCredSummary
+import io.github.beingnoability.aegisbox.core.VaultPaths
+import io.github.beingnoability.aegisbox.ui.DistroMirrorSpeedUiState
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
 import io.github.beingnoability.aegisbox.ui.components.GroupedSettingsCard
 import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
+import io.github.beingnoability.aegisbox.ui.linux.DistroMirrorPickerSheet
+import io.github.beingnoability.aegisbox.ui.linux.formatMirrorSummaryLabel
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
 import io.github.beingnoability.aegisbox.ui.theme.AegisSpacing
 import io.github.beingnoability.aegisbox.ui.theme.aegisTextFieldColors
@@ -67,8 +72,16 @@ fun RegistrySettingsScreen(
     onSaveMirrors: (List<String>) -> Unit,
     onSaveCred: (String, String, String) -> Unit,
     onDeleteCred: (String) -> Unit,
+    defaultDistroMirrorId: String = DistroMirrorCatalog.ID_OFFICIAL,
+    deviceArch: String = VaultPaths.deviceArch(),
+    mirrorSpeedState: DistroMirrorSpeedUiState = DistroMirrorSpeedUiState(),
+    onLoadCachedMirrorSpeeds: () -> Unit = {},
+    onRunMirrorSpeedTest: () -> Unit = {},
+    onCancelMirrorSpeedTest: () -> Unit = {},
+    onSetDefaultDistroMirror: (String) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
+    var showDistroMirrorSheet by remember { mutableStateOf(false) }
     var mirrorList by remember(mirrors) { mutableStateOf(mirrors) }
     var mirrorInput by remember { mutableStateOf("") }
     var mirrorErrorRes by remember { mutableStateOf<Pair<Int, String?>?>(null) }
@@ -86,6 +99,23 @@ fun RegistrySettingsScreen(
             onConfirm = { pendingDeleteCred = null; onDeleteCred(host) },
             onDismiss = { pendingDeleteCred = null },
             testTagPrefix = "delete_cred_$host",
+        )
+    }
+
+    if (showDistroMirrorSheet) {
+        DistroMirrorPickerSheet(
+            distroId = null,
+            arch = deviceArch,
+            selectedMirrorId = defaultDistroMirrorId,
+            globalDefaultId = defaultDistroMirrorId,
+            allowInheritDefault = false,
+            allowCustomUrl = false,
+            speedState = mirrorSpeedState,
+            onLoadCached = onLoadCachedMirrorSpeeds,
+            onRunSpeedTest = { onRunMirrorSpeedTest() },
+            onCancelSpeedTest = onCancelMirrorSpeedTest,
+            onSelectMirror = { mId, _ -> onSetDefaultDistroMirror(mId) },
+            onDismiss = { showDistroMirrorSheet = false },
         )
     }
 
@@ -120,6 +150,37 @@ fun RegistrySettingsScreen(
                 .padding(horizontal = AegisSpacing.lg, vertical = AegisSpacing.md),
             verticalArrangement = Arrangement.spacedBy(AegisSpacing.lg),
         ) {
+            GroupedSettingsCard(title = stringResource(R.string.mirror_global_section_title)) {
+                Column(modifier = Modifier.padding(AegisSpacing.lg), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(stringResource(R.string.mirror_global_section_desc), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = formatMirrorSummaryLabel(
+                                distroId = null,
+                                arch = deviceArch,
+                                selectedMirrorId = defaultDistroMirrorId,
+                                customMirrorUrl = "",
+                                globalDefaultId = defaultDistroMirrorId,
+                            ),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = cs.onSurface,
+                            modifier = Modifier.weight(1f).testTag("settings_default_distro_mirror_value"),
+                        )
+                        FilledTonalButton(
+                            modifier = Modifier.testTag("settings_default_distro_mirror_btn"),
+                            onClick = { showDistroMirrorSheet = true },
+                            shape = btnShape,
+                            colors = tonalColors,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) { Text(stringResource(R.string.mirror_global_select_btn), fontSize = 12.sp, fontWeight = FontWeight.Medium) }
+                    }
+                }
+            }
+
             GroupedSettingsCard(title = stringResource(R.string.reg_mirrors_title)) {
                 Column(modifier = Modifier.padding(AegisSpacing.lg), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(stringResource(R.string.reg_mirrors_desc), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)

@@ -51,11 +51,14 @@ import androidx.compose.ui.unit.dp
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.DiskUsageInfo
+import io.github.beingnoability.aegisbox.core.DistroMirrorCatalog
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
+import io.github.beingnoability.aegisbox.core.VaultPaths
 import io.github.beingnoability.aegisbox.ui.DesktopUiState
+import io.github.beingnoability.aegisbox.ui.DistroMirrorSpeedUiState
 import io.github.beingnoability.aegisbox.ui.UiMessageMapper
 import io.github.beingnoability.aegisbox.ui.UiText
 import io.github.beingnoability.aegisbox.ui.asString
@@ -106,6 +109,13 @@ fun InstanceDetailScreen(
     exchangeFilesError: UiText? = null,
     onListExchangeFiles: () -> Unit = {},
     onExportExchangeFile: (String, Uri) -> Unit = { _, _ -> },
+    deviceArch: String = VaultPaths.deviceArch(),
+    defaultDistroMirrorId: String = DistroMirrorCatalog.ID_OFFICIAL,
+    mirrorSpeedState: DistroMirrorSpeedUiState = DistroMirrorSpeedUiState(),
+    onLoadCachedMirrorSpeeds: (String) -> Unit = {},
+    onRunMirrorSpeedTest: (String, String) -> Unit = { _, _ -> },
+    onCancelMirrorSpeedTest: () -> Unit = {},
+    onSetInstanceMirror: (String, String) -> Unit = { _, _ -> },
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -119,8 +129,12 @@ fun InstanceDetailScreen(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showResizeDialog by remember { mutableStateOf(false) }
     var showDesktopEnvSheet by remember { mutableStateOf(false) }
+    var showMirrorSheet by remember { mutableStateOf(false) }
     var showExchangeExportDialog by remember { mutableStateOf(false) }
     var pendingExportFilename by remember { mutableStateOf<String?>(null) }
+    val resolvedDistroId = remember(cfg.distroId, cfg.distro) {
+        DistroMirrorCatalog.resolveDistroId(cfg.distroId, cfg.distro)
+    }
 
     val safExchangePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onSendSafFile(uri)
@@ -158,6 +172,14 @@ fun InstanceDetailScreen(
         onDismissDesktopEnv = { showDesktopEnvSheet = false },
         onProbeDesktops = onProbeDesktops, onSaveDefaultDesktop = onSaveDefaultDesktop,
         onInstallOrSwitchDesktop = onInstallOrSwitchDesktop, onCancelDesktopInstall = onCancelDesktopInstall,
+        resolvedDistroId = resolvedDistroId, deviceArch = deviceArch,
+        defaultDistroMirrorId = defaultDistroMirrorId, showMirrorSheet = showMirrorSheet,
+        mirrorSpeedState = mirrorSpeedState,
+        onDismissMirror = { showMirrorSheet = false },
+        onLoadCachedMirrorSpeeds = onLoadCachedMirrorSpeeds,
+        onRunMirrorSpeedTest = onRunMirrorSpeedTest,
+        onCancelMirrorSpeedTest = onCancelMirrorSpeedTest,
+        onSetInstanceMirror = onSetInstanceMirror,
     )
 
     if (showExchangeExportDialog) {
@@ -269,6 +291,22 @@ fun InstanceDetailScreen(
                         )
                     }
                     Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = cs.onSurfaceVariant)
+                }
+                if (resolvedDistroId != null) {
+                    SettingsHairlineDivider()
+                    DistroMirrorSummaryRow(
+                        title = stringResource(R.string.mirror_row_title),
+                        summary = formatMirrorSummaryLabel(
+                            distroId = resolvedDistroId,
+                            arch = deviceArch,
+                            selectedMirrorId = cfg.packageMirrorId,
+                            customMirrorUrl = cfg.customMirrorUrl,
+                            globalDefaultId = defaultDistroMirrorId,
+                        ),
+                        enabled = !busy && desktopState.desktopInstallInstanceId != cfg.id,
+                        testTag = "detail_mirror_row",
+                        onClick = { showMirrorSheet = true },
+                    )
                 }
                 SettingsHairlineDivider()
                 Column(modifier = Modifier.padding(AegisSpacing.lg), verticalArrangement = Arrangement.spacedBy(12.dp)) {

@@ -294,6 +294,9 @@ class AegisForegroundService : Service() {
                 }
                 runCatching {
                     AegisRuntimeHolder.daemon.thawInstance(id)
+                    AegisRuntimeHolder.vault.listConfigs().firstOrNull { it.id == id }?.let { fresh ->
+                        DistroMirrorApplier.syncInstanceMirrorIfNeeded(AegisRuntimeHolder.daemon, AegisRuntimeHolder.vault, fresh)
+                    }
                     thawed++
                 }
             }
@@ -340,6 +343,11 @@ class AegisForegroundService : Service() {
                 if (inst.state == "Frozen") {
                     val ok = runCatching {
                         AegisRuntimeHolder.daemon.thawInstance(inst.id)
+                        if (!inst.isOci) {
+                            AegisRuntimeHolder.vault.listConfigs().firstOrNull { it.id == inst.id }?.let { fresh ->
+                                DistroMirrorApplier.syncInstanceMirrorIfNeeded(AegisRuntimeHolder.daemon, AegisRuntimeHolder.vault, fresh)
+                            }
+                        }
                         true
                     }.getOrDefault(false)
                     if (ok) count++ else failedFrozen++
@@ -446,6 +454,7 @@ class AegisForegroundService : Service() {
                     proxyUrl = proxyUrl,
                     ociCtlToken = ociCtlTok,
                 )
+                runCatching { DistroMirrorApplier.syncInstanceMirrorIfNeeded(AegisRuntimeHolder.daemon, vault, cfg) }
                 started++
             }
         }

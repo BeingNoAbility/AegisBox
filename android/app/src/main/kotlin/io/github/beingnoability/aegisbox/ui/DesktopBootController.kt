@@ -6,6 +6,7 @@ import io.github.beingnoability.aegisbox.core.DesktopAudioScripts
 import io.github.beingnoability.aegisbox.core.DesktopCustomSessionScripts
 import io.github.beingnoability.aegisbox.core.DesktopInstallStage
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
+import io.github.beingnoability.aegisbox.core.DistroMirrorApplier
 import io.github.beingnoability.aegisbox.core.GuestScripts
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
@@ -366,6 +367,12 @@ internal class DesktopBootController(
             if (liveState == "Frozen") {
                 try {
                     daemon.thawInstance(cfg.id)
+                    runCatching {
+                        val fresh = vault.listConfigs().firstOrNull { it.id == cfg.id } ?: cfg
+                        if (DistroMirrorApplier.syncInstanceMirrorIfNeeded(daemon, vault, fresh)) {
+                            onConfigsMutated()
+                        }
+                    }
                     onRefreshTelemetry()
                 } catch (e: Exception) {
                     val raw = e.message.orEmpty()

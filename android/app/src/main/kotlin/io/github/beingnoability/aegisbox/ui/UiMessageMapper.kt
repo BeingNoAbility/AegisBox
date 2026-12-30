@@ -41,6 +41,9 @@ object UiMessageMapper {
             text to frac
         }
 
+        is ProgressEvent.DistroMirrorFallback ->
+            UiText.Res(R.string.prog_distro_mirror_fallback, event.fromMirror, event.toMirror) to (currentProgress ?: 0.05f)
+
         is ProgressEvent.VerifyingDistro ->
             UiText.Res(R.string.prog_verifying_distro, event.name) to 0.80f
 

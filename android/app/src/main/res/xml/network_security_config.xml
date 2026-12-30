@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- Official Arch Linux ARM mirror serves HTTP only and 302-redirects to *.mirror.archlinuxarm.org. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">mirror.archlinuxarm.org</domain>
+    </domain-config>
+</network-security-config>

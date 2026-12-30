@@ -36,11 +36,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.DistroMirrorCatalog
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
+import io.github.beingnoability.aegisbox.core.VaultPaths
 import io.github.beingnoability.aegisbox.ui.DesktopUiState
+import io.github.beingnoability.aegisbox.ui.DistroMirrorSpeedUiState
 import io.github.beingnoability.aegisbox.ui.UiText
 import io.github.beingnoability.aegisbox.ui.asString
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
@@ -249,6 +252,16 @@ internal fun InstanceDetailDialogs(
     onSaveDefaultDesktop: (String) -> Unit,
     onInstallOrSwitchDesktop: (String, Boolean) -> Unit,
     onCancelDesktopInstall: () -> Unit,
+    resolvedDistroId: String? = null,
+    deviceArch: String = VaultPaths.deviceArch(),
+    defaultDistroMirrorId: String = DistroMirrorCatalog.ID_OFFICIAL,
+    showMirrorSheet: Boolean = false,
+    mirrorSpeedState: DistroMirrorSpeedUiState = DistroMirrorSpeedUiState(),
+    onDismissMirror: () -> Unit = {},
+    onLoadCachedMirrorSpeeds: (String) -> Unit = {},
+    onRunMirrorSpeedTest: (String, String) -> Unit = { _, _ -> },
+    onCancelMirrorSpeedTest: () -> Unit = {},
+    onSetInstanceMirror: (String, String) -> Unit = { _, _ -> },
 ) {
     val semantic = AegisTheme.semantic
     if (showOciCtlConfirm) {
@@ -328,6 +341,23 @@ internal fun InstanceDetailDialogs(
             onInstallOrSwitch = onInstallOrSwitchDesktop,
             onCancelInstall = onCancelDesktopInstall,
             onDismiss = onDismissDesktopEnv,
+        )
+    }
+    if (showMirrorSheet && resolvedDistroId != null) {
+        DistroMirrorPickerSheet(
+            distroId = resolvedDistroId,
+            arch = deviceArch,
+            selectedMirrorId = cfg.packageMirrorId,
+            customMirrorUrl = cfg.customMirrorUrl,
+            globalDefaultId = defaultDistroMirrorId,
+            allowInheritDefault = true,
+            allowCustomUrl = true,
+            speedState = mirrorSpeedState,
+            onLoadCached = { onLoadCachedMirrorSpeeds(resolvedDistroId) },
+            onRunSpeedTest = { custom -> onRunMirrorSpeedTest(resolvedDistroId, custom) },
+            onCancelSpeedTest = onCancelMirrorSpeedTest,
+            onSelectMirror = onSetInstanceMirror,
+            onDismiss = onDismissMirror,
         )
     }
 }

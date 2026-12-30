@@ -316,8 +316,8 @@
     <string name="settings_import_driver">Import GPU Driver</string>
     <string name="settings_no_drivers">No custom drivers installed. Using built-in graphics acceleration.</string>
     <string name="settings_advanced_title">Advanced &amp; Maintenance</string>
-    <string name="settings_registries_title">Container Registries</string>
-    <string name="settings_registries_subtitle">HTTPS mirrors and encrypted private logins</string>
+    <string name="settings_registries_title">Mirrors &amp; Registries</string>
+    <string name="settings_registries_subtitle">Linux distro mirrors, speed test, and OCI registries</string>
     <string name="settings_diagnostics_title">System Diagnostics</string>
     <string name="settings_diagnostics_subtitle">Hardware capabilities, security self-check, and raw telemetry</string>
     <string name="settings_about_title">About AegisBox</string>
@@ -859,4 +859,37 @@
     <string name="extra_key_cat_function">Function Keys</string>
     <string name="extra_key_cat_actions">Actions &amp; Macros</string>
     <string name="extra_key_cat_symbols">Symbols</string>
+
+    <!-- First-Party Distro Mirror Selection & Speed Testing -->
+    <string name="mirror_row_title">Software Mirror</string>
+    <string name="mirror_picker_title">Select Software Mirror</string>
+    <string name="mirror_picker_hint">Used for both rootfs download and in-container package installs. Tap Speed Test to benchmark on your current network (&lt; 2 MB).</string>
+    <string name="mirror_speed_test_btn">Speed Test</string>
+    <string name="mirror_apply_fastest_btn">Use Fastest: %1$s</string>
+    <string name="mirror_badge_fastest">Fastest</string>
+    <string name="mirror_region_official">Official</string>
+    <string name="mirror_region_china">China Mainland</string>
+    <string name="mirror_region_global">Global</string>
+    <string name="mirror_rootfs_fallback_note">Packages only (rootfs auto-fallback)</string>
+    <string name="mirror_probe_unreachable">Unreachable</string>
+    <string name="mirror_follow_global_title">Follow Global Default</string>
+    <string name="mirror_follow_global_sub">Currently: %1$s</string>
+    <string name="mirror_follow_default_fmt">Default (%1$s)</string>
+    <string name="mirror_fallback_official_fmt">%1$s (fallback)</string>
+    <string name="mirror_custom_summary_fmt">Custom (%1$s)</string>
+    <string name="mirror_custom_title">Custom HTTPS Package Mirror</string>
+    <string name="mirror_custom_desc">Applies to in-container packages only (HTTPS required; rootfs downloads stay on verified built-in mirrors).</string>
+    <string name="mirror_custom_label">Repository root URL (https://…)</string>
+    <string name="mirror_custom_apply_btn">Use Custom Mirror</string>
+    <string name="mirror_custom_err_invalid">Invalid mirror URL. Enter a valid https:// repository root URL.</string>
+    <string name="mirror_global_section_title">Default Linux Distro Mirror</string>
+    <string name="mirror_global_section_desc">Default download and package mirror for newly created first-party Linux hosts (Alpine, Ubuntu, Debian, Arch).</string>
+    <string name="mirror_global_select_btn">Choose / Speed Test</string>
+    <string name="prog_distro_mirror_fallback">Mirror %1$s unavailable; falling back to %2$s…</string>
+    <string name="msg_mirror_default_saved">Default Linux mirror set to %1$s</string>
+    <string name="msg_mirror_applied_live">Updated package mirror inside %1$s</string>
+    <string name="msg_mirror_apply_failed">Saved mirror for %1$s; live apply failed and will retry on next start</string>
+    <string name="msg_mirror_saved_next_start">Saved mirror for %1$s (will apply automatically on next start)</string>
+    <string name="msg_mirror_saved_on_resume">Saved mirror for %1$s (will apply automatically when resumed)</string>
+    <string name="msg_mirror_busy_installing">Wait for desktop installation on %1$s to finish before changing mirrors</string>
 </resources>

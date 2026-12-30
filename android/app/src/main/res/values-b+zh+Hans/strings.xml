@@ -316,8 +316,8 @@
     <string name="settings_import_driver">导入 GPU 驱动</string>
     <string name="settings_no_drivers">未安装自定义驱动，当前使用内置图形加速。</string>
     <string name="settings_advanced_title">高级与维护</string>
-    <string name="settings_registries_title">容器镜像源与登录</string>
-    <string name="settings_registries_subtitle">管理 HTTPS 加速镜像源与加密私有仓库凭据</string>
+    <string name="settings_registries_title">镜像源与仓库</string>
+    <string name="settings_registries_subtitle">Linux 发行版镜像测速、OCI 加速源与私有仓库凭据</string>
     <string name="settings_diagnostics_title">系统诊断</string>
     <string name="settings_diagnostics_subtitle">硬件与隔离能力清单、安全自检及原始探测数据</string>
     <string name="settings_about_title">关于 AegisBox</string>
@@ -859,4 +859,37 @@
     <string name="extra_key_cat_function">功能键</string>
     <string name="extra_key_cat_actions">动作与组合宏</string>
     <string name="extra_key_cat_symbols">常用符号</string>
+
+    <!-- First-Party Distro Mirror Selection & Speed Testing -->
+    <string name="mirror_row_title">软件镜像源</string>
+    <string name="mirror_picker_title">选择软件镜像源</string>
+    <string name="mirror_picker_hint">同时用于系统镜像下载与容器内软件包安装。点击测速按当前网络实时优选（整轮流量 &lt; 2 MB）。</string>
+    <string name="mirror_speed_test_btn">测速</string>
+    <string name="mirror_apply_fastest_btn">选用最快源：%1$s</string>
+    <string name="mirror_badge_fastest">最快</string>
+    <string name="mirror_region_official">官方</string>
+    <string name="mirror_region_china">中国大陆</string>
+    <string name="mirror_region_global">国际</string>
+    <string name="mirror_rootfs_fallback_note">仅包源（系统包自动回退）</string>
+    <string name="mirror_probe_unreachable">不可达</string>
+    <string name="mirror_follow_global_title">跟随全局默认</string>
+    <string name="mirror_follow_global_sub">当前默认：%1$s</string>
+    <string name="mirror_follow_default_fmt">跟随默认（%1$s）</string>
+    <string name="mirror_fallback_official_fmt">%1$s（自动回退）</string>
+    <string name="mirror_custom_summary_fmt">自定义（%1$s）</string>
+    <string name="mirror_custom_title">自定义 HTTPS 包镜像源</string>
+    <string name="mirror_custom_desc">仅用于容器内包管理器（须使用 HTTPS；系统基础镜像仍从可信内置源校验下载）。</string>
+    <string name="mirror_custom_label">仓库根目录地址（https://…）</string>
+    <string name="mirror_custom_apply_btn">使用自定义镜像源</string>
+    <string name="mirror_custom_err_invalid">镜像地址无效，请输入合法的 https:// 仓库根目录地址。</string>
+    <string name="mirror_global_section_title">Linux 发行版默认镜像源</string>
+    <string name="mirror_global_section_desc">新建第一方 Linux 主机（Alpine、Ubuntu、Debian、Arch）时的默认下载与包管理器源。</string>
+    <string name="mirror_global_select_btn">选择 / 测速</string>
+    <string name="prog_distro_mirror_fallback">镜像 %1$s 不可用，正在自动回退至 %2$s…</string>
+    <string name="msg_mirror_default_saved">已将 Linux 默认镜像源设为 %1$s</string>
+    <string name="msg_mirror_applied_live">已即时更新 %1$s 的容器软件源</string>
+    <string name="msg_mirror_apply_failed">已保存 %1$s 的镜像源；实时写入未完成，将在下次启动时自动重试</string>
+    <string name="msg_mirror_saved_next_start">已保存 %1$s 的镜像源（下次启动时自动生效）</string>
+    <string name="msg_mirror_saved_on_resume">已保存 %1$s 的镜像源（恢复运行时自动生效）</string>
+    <string name="msg_mirror_busy_installing">请等待 %1$s 的桌面环境安装完成后再切换软件源</string>
 </resources>
