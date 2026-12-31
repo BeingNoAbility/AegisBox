@@ -60,11 +60,30 @@ class DesktopProfilesTest {
             assertTrue("apt partial archive cleanup missing for ${spec.id}", script.contains("/var/cache/apt/archives/partial/*"))
             assertTrue("Arch pacman -Syu missing for ${spec.id}", script.contains("pacman -Syu --noconfirm"))
             assertTrue("Success sentinel missing for ${spec.id}", script.contains("AEGIS_DESKTOP_INSTALL_OK:${spec.id}"))
-            if (spec.id != DesktopProfiles.ID_OPENBOX) {
-                assertTrue("CJK font missing on Deb/Ubu for ${spec.id}", script.contains("fonts-wqy-microhei"))
-                assertTrue("CJK font missing on Arch for ${spec.id}", script.contains("wqy-microhei"))
-                assertTrue("CJK font missing on Alpine for ${spec.id}", script.contains("font-wqy-zenhei"))
-            }
+            assertTrue("CJK font missing on Deb/Ubu for ${spec.id}", script.contains("fonts-wqy-microhei"))
+            assertTrue("CJK font missing on Arch for ${spec.id}", script.contains("wqy-microhei"))
+            assertTrue("CJK font missing on Alpine for ${spec.id}", script.contains("font-wqy-zenhei"))
+        }
+    }
+
+    @Test
+    fun openboxIncludesLightweightCjkFontsWithoutAlpineNotoCjkFallback() {
+        val openbox = DesktopProfiles.installProfileScript(DesktopProfiles.ID_OPENBOX)
+        assertTrue("Openbox Deb/Ubu must include fonts-wqy-microhei", openbox.contains("fonts-wqy-microhei"))
+        assertTrue("Openbox Arch must include wqy-microhei", openbox.contains("wqy-microhei"))
+        assertTrue("Openbox Alpine must include font-wqy-zenhei", openbox.contains("font-wqy-zenhei"))
+        assertTrue(
+            "Openbox Alpine must install font-wqy-zenhei best-effort without fallback",
+            openbox.contains("apk add --no-cache font-wqy-zenhei 2>/dev/null || true"),
+        )
+        assertFalse("Openbox must never fall back to heavyweight font-noto-cjk on Alpine", openbox.contains("font-noto-cjk"))
+
+        for (profileId in listOf(DesktopProfiles.ID_XFCE, DesktopProfiles.ID_LXQT)) {
+            val script = DesktopProfiles.installProfileScript(profileId)
+            assertTrue(
+                "$profileId Alpine must retain font-noto-cjk fallback",
+                script.contains("apk add --no-cache font-wqy-zenhei 2>/dev/null || apk add --no-cache font-noto-cjk 2>/dev/null || true"),
+            )
         }
     }
 

@@ -288,3 +288,26 @@ fn exchange_list_and_stream_reject_symlinks_dirs_hidden_and_enforce_cap() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn prepare_exec_with_desktop_compat_env_preserves_caller_overrides() {
+    let mut merged = vec![
+        "APPIMAGE_EXTRACT_AND_RUN=0".to_string(),
+        "ELECTRON_DISABLE_SANDBOX=".to_string(),
+        "NO_AT_BRIDGE_EXTRA=1".to_string(),
+    ];
+    aegis_proto::desktop_env::append_desktop_compat_env(&mut merged, false, false);
+    let prep = prepare_exec(&["/bin/sh".into()], "/home/aegis", &merged, false, 60001).unwrap();
+    let envs: Vec<String> = prep
+        .c_envs
+        .iter()
+        .map(|c| c.to_string_lossy().into_owned())
+        .collect();
+    assert!(envs.iter().any(|e| e == "APPIMAGE_EXTRACT_AND_RUN=0"));
+    assert!(envs.iter().any(|e| e == "ELECTRON_DISABLE_SANDBOX="));
+    assert!(envs.iter().any(|e| e == "NO_AT_BRIDGE=1"));
+    assert!(envs.iter().any(|e| e == "NO_AT_BRIDGE_EXTRA=1"));
+    assert!(envs.iter().any(|e| e == "GVFS_DISABLE_FUSE=1"));
+    assert!(envs.iter().any(|e| e == "QTWEBENGINE_DISABLE_SANDBOX=1"));
+    assert!(!envs.iter().any(|e| e.starts_with("WEBKIT_")));
+}

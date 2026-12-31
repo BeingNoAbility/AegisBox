@@ -387,6 +387,11 @@ impl ContainerRuntime {
                 merged_env.push("SDL_VIDEO_DRIVER=x11".into());
                 merged_env.push("CLUTTER_BACKEND=x11".into());
                 merged_env.push("ELECTRON_OZONE_PLATFORM_HINT=x11".into());
+                aegis_proto::desktop_env::append_desktop_compat_env(
+                    &mut merged_env,
+                    self.probe.has_user_ns,
+                    self.probe.has_pid_ns,
+                );
                 if !self.probe.has_sysvipc
                     && has_sysvshm_shim
                     && !merged_env.iter().any(|kv| kv.starts_with("LD_PRELOAD="))

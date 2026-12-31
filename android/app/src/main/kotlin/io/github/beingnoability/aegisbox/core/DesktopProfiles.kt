@@ -194,14 +194,13 @@ object DesktopProfiles {
         val aptPkgs = when (pid) {
             ID_XFCE -> "ca-certificates xfwm4 xfce4-session xfce4-panel xfdesktop4 xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus-daemon dbus-x11 pulseaudio x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
             ID_LXQT -> "ca-certificates lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner lxqt-themes lxqt-notificationd lxqt-globalkeys openbox qterminal pcmanfm-qt adwaita-icon-theme dbus-daemon dbus-x11 pulseaudio x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
-            else -> "ca-certificates openbox xterm pulseaudio x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core psmisc libgl1-mesa-dri libglx-mesa0"
+            else -> "ca-certificates openbox xterm pulseaudio x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
         }
         val pacmanPkgs = when (pid) {
             ID_XFCE -> "xfwm4 xfce4-session xfce4-panel xfdesktop xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus xorg-xsetroot xorg-xset xorg-xrdb xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa"
             ID_LXQT -> "lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner lxqt-themes pcmanfm-qt qterminal openbox breeze-icons qt6-svg dbus xorg-xsetroot xorg-xset xorg-xrdb xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa"
-            else -> "openbox xterm xorg-xsetroot xkeyboard-config ttf-dejavu psmisc mesa"
+            else -> "openbox xterm xorg-xsetroot xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa"
         }
-        val needCjkAlpine = pid != ID_OPENBOX
 
         return buildString {
             appendLine("set -e")
@@ -248,7 +247,10 @@ object DesktopProfiles {
                 appendLine("  apk add --no-cache qt6-qtsvg 2>/dev/null || apk add --no-cache qt5-qtsvg 2>/dev/null || true")
                 appendLine("  apk add --no-cache lxqt-themes 2>/dev/null || true")
             }
-            if (needCjkAlpine) {
+            if (pid == ID_OPENBOX) {
+                // Keep Openbox lightweight: best-effort font-wqy-zenhei only (never fall back to ~72 MiB font-noto-cjk).
+                appendLine("  apk add --no-cache font-wqy-zenhei 2>/dev/null || true")
+            } else {
                 appendLine("  apk add --no-cache font-wqy-zenhei 2>/dev/null || apk add --no-cache font-noto-cjk 2>/dev/null || true")
             }
             appendLine("elif command -v apt-get >/dev/null 2>&1; then")

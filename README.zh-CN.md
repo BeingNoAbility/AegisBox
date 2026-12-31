@@ -99,6 +99,8 @@ AegisBox 启用了 Product Flavor 与 `.debug` 构建后缀，正式版与测试
 ## 技术细节
 
 > 以下内容面向开发者与安全审计者，涵盖内核隔离架构、存储/网络/图形管线与源码编译方法，默认折叠，点击即可展开。
+>
+> **技术文档：** [架构规范](docs/ARCHITECTURE.md) · [自定义 Rootfs 与运行时兼容指南（EN）](docs/CUSTOM_ROOTFS.md) · [发版手册](docs/RELEASING.md)
 
 <details>
 <summary><strong>架构设计与内核安全隔离模型</strong></summary>

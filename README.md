@@ -99,6 +99,8 @@ AegisBox uses Gradle product flavors and a `.debug` build suffix so release and 
 ## Technical Reference
 
 > The sections below cover AegisBox's internal kernel isolation model, storage/network/graphics pipelines, and source build instructions. Click any section to expand.
+>
+> **Docs:** [Architecture](docs/ARCHITECTURE.md) · [Custom Rootfs & Runtime Compatibility](docs/CUSTOM_ROOTFS.md) · [Release Runbook](docs/RELEASING.md)
 
 <details>
 <summary><strong>Architecture &amp; Kernel Isolation Model</strong></summary>

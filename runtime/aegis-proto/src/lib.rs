@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub mod desktop_env;
+
 /// Base UID for Lane A container users (AOSP unallocated 60000..89999).
 pub const CONTAINER_UID_BASE: u32 = 60000;
 /// Monotonic daemon RPC/feature protocol revision checked by the Android app after in-place APK upgrades.
