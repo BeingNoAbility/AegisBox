@@ -18,6 +18,8 @@ fn read_android_prop(name: &str) -> String {
     {
         if let Ok(cname) = CString::new(name) {
             let mut buf = [0u8; 92];
+            // SAFETY: `cname` is a valid NUL-terminated C string and `buf` has length 92
+            // (`PROP_VALUE_MAX`), satisfying Bionic's `__system_property_get` contract.
             let n = unsafe {
                 __system_property_get(cname.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char)
             };
@@ -32,18 +34,20 @@ fn read_android_prop(name: &str) -> String {
 }
 
 fn probe_unshare_flag(flag: libc::c_int) -> bool {
-    unsafe {
-        let pid = libc::fork();
-        if pid < 0 {
-            return false;
-        }
-        if pid == 0 {
-            let rc = libc::unshare(flag);
-            libc::_exit(if rc == 0 { 0 } else { 1 });
-        }
-        let mut status: libc::c_int = 0;
-        let _ = libc::waitpid(pid, &mut status, 0);
-        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+    // SAFETY: Forked child executes only `unshare(2)` and `_exit(2)` without touching parent
+    // heap allocations or Rust locks.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return false;
+    }
+    if pid == 0 {
+        let code = if crate::sys::unshare(flag).is_ok() { 0 } else { 1 };
+        // SAFETY: Disposable probe child exits immediately without running destructors.
+        unsafe { libc::_exit(code) };
+    }
+    match crate::sys::waitpid_status(pid, 0) {
+        Ok((_, status)) => libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        Err(_) => false,
     }
 }
 
@@ -57,57 +61,61 @@ fn probe_unshare_flag(flag: libc::c_int) -> bool {
 ///    `netd.c` eBPF `BACKGROUND_MATCH` `BPF_DROP`!
 fn probe_netns_tun() -> bool {
     use std::net::UdpSocket;
-    use std::os::unix::io::AsRawFd;
+    use std::os::unix::io::{AsFd, AsRawFd};
 
     if !Path::new("/dev/tun").exists() && !Path::new("/dev/net/tun").exists() {
         return false;
     }
     let probe_uid = aegis_proto::oci_uid_block_for_instance(100).0;
-    unsafe {
-        let pid = libc::fork();
-        if pid < 0 {
-            return false;
-        }
-        if pid == 0 {
-            if libc::unshare(libc::CLONE_NEWNET) != 0 {
-                libc::_exit(1);
+    // SAFETY: Forked probe child runs isolated namespace/TUN setup on stack/OS primitives and
+    // terminates unconditionally via `_exit(2)` without mutating parent state.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return false;
+    }
+    if pid == 0 {
+        let code = (|| -> i32 {
+            if crate::sys::unshare(libc::CLONE_NEWNET).is_err() {
+                return 1;
             }
             let Ok(tun_file) = crate::oci_tun::create_netns_tun_aegis0() else {
-                libc::_exit(2);
+                return 2;
             };
             let gids: [libc::gid_t; 2] = [
                 probe_uid as libc::gid_t,
                 aegis_proto::AID_INET_GID as libc::gid_t,
             ];
-            if libc::setgroups(gids.len() as _, gids.as_ptr()) != 0 {
-                libc::_exit(3);
+            if crate::sys::set_supplementary_groups(&gids).is_err() {
+                return 3;
             }
-            if libc::setresgid(probe_uid, probe_uid, probe_uid) != 0 {
-                libc::_exit(4);
+            if crate::sys::setresgid_all(probe_uid).is_err() {
+                return 4;
             }
-            if libc::setresuid(probe_uid, probe_uid, probe_uid) != 0 {
-                libc::_exit(5);
+            if crate::sys::setresuid_all(probe_uid).is_err() {
+                return 5;
             }
             let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-                libc::_exit(6);
+                return 6;
             };
             if sock.send_to(b"AEGIS_TUN_PROBE", "198.51.100.1:53").is_err() {
-                libc::_exit(7);
+                return 7;
             }
-            let tun_fd = tun_file.as_raw_fd();
             let mut pfd = libc::pollfd {
-                fd: tun_fd,
+                fd: tun_file.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             };
             let mut got_ipv4_udp = false;
             for _ in 0..8 {
-                let pr = libc::poll(&mut pfd, 1, 250);
+                // SAFETY: `pfd` is a valid stack-allocated `pollfd` referencing live `tun_file`.
+                let pr = unsafe { libc::poll(&mut pfd, 1, 250) };
                 if pr <= 0 {
                     break;
                 }
                 let mut buf = [0u8; 2048];
-                let n = libc::read(tun_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+                let Ok(n) = crate::sys::read_fd(tun_file.as_fd(), &mut buf) else {
+                    break;
+                };
                 if n >= 28
                     && (buf[0] >> 4) == 4
                     && buf[9] == 17
@@ -119,11 +127,14 @@ fn probe_netns_tun() -> bool {
             }
             drop(sock);
             drop(tun_file);
-            libc::_exit(if got_ipv4_udp { 0 } else { 8 });
-        }
-        let mut status: libc::c_int = 0;
-        let _ = libc::waitpid(pid, &mut status, 0);
-        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+            if got_ipv4_udp { 0 } else { 8 }
+        })();
+        // SAFETY: Disposable probe child exits immediately without unwinding into parent handlers.
+        unsafe { libc::_exit(code) };
+    }
+    match crate::sys::waitpid_status(pid, 0) {
+        Ok((_, status)) => libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        Err(_) => false,
     }
 }
 
@@ -132,6 +143,8 @@ fn probe_sysvipc() -> bool {
     const IPC_PRIVATE: libc::c_int = 0;
     const IPC_CREAT: libc::c_int = 0o1000;
     const IPC_RMID: libc::c_int = 0;
+    // SAFETY: `SYS_shmget` takes scalar IPC key/size/flags; `SYS_shmctl(IPC_RMID)` accepts a
+    // NULL `shmid_ds` pointer to immediately destroy the temporary probe segment.
     unsafe {
         let shmid = libc::syscall(libc::SYS_shmget, IPC_PRIVATE, 4096usize, IPC_CREAT | 0o600);
         if shmid >= 0 {
@@ -148,6 +161,7 @@ fn probe_seccomp_unotify() -> bool {
     const SECCOMP_GET_ACTION_AVAIL: libc::c_ulong = 2;
     const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
     let action: u32 = SECCOMP_RET_USER_NOTIF;
+    // SAFETY: `&action` points to a valid aligned `u32` action value read by `seccomp(2)`.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_seccomp,
@@ -232,50 +246,58 @@ pub fn kernel_version_at_least(req_major: u32, req_minor: u32) -> bool {
     (major, minor) >= (req_major, req_minor)
 }
 
+fn read_uname() -> Option<libc::utsname> {
+    let mut uts = std::mem::MaybeUninit::<libc::utsname>::uninit();
+    // SAFETY: `uts` points to writable `libc::utsname` storage initialized by `uname(2)` on 0.
+    if unsafe { libc::uname(uts.as_mut_ptr()) } == 0 {
+        // SAFETY: `libc::uname` returned 0, guaranteeing all `uts` string fields are initialized
+        // and NUL-terminated.
+        Some(unsafe { uts.assume_init() })
+    } else {
+        None
+    }
+}
+
 fn get_uname_release() -> String {
-    unsafe {
-        let mut uts: libc::utsname = std::mem::zeroed();
-        if libc::uname(&mut uts) == 0 {
-            CStr::from_ptr(uts.release.as_ptr())
+    match read_uname() {
+        Some(uts) => {
+            // SAFETY: `uname(2)` guarantees `uts.release` is a NUL-terminated C string.
+            unsafe { CStr::from_ptr(uts.release.as_ptr()) }
                 .to_string_lossy()
                 .into_owned()
-        } else {
-            String::from("unknown")
         }
+        None => String::from("unknown"),
     }
 }
 
 fn get_uname_machine() -> String {
-    unsafe {
-        let mut uts: libc::utsname = std::mem::zeroed();
-        if libc::uname(&mut uts) == 0 {
-            CStr::from_ptr(uts.machine.as_ptr())
+    match read_uname() {
+        Some(uts) => {
+            // SAFETY: `uname(2)` guarantees `uts.machine` is a NUL-terminated C string.
+            unsafe { CStr::from_ptr(uts.machine.as_ptr()) }
                 .to_string_lossy()
                 .into_owned()
-        } else {
-            String::from("unknown")
         }
+        None => String::from("unknown"),
     }
 }
 
 pub fn statvfs_data() -> (u64, u64) {
-    let path = std::ffi::CString::new("/data").unwrap();
-    unsafe {
-        let mut st: libc::statvfs = std::mem::zeroed();
-        if libc::statvfs(path.as_ptr(), &mut st) == 0 {
+    match crate::sys::statvfs(c"/data") {
+        Ok(st) => {
             let frsize = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
             let total = (st.f_blocks as u64).saturating_mul(frsize);
             let avail = (st.f_bavail as u64).saturating_mul(frsize);
             (total, avail)
-        } else {
-            (0, 0)
         }
+        Err(_) => (0, 0),
     }
 }
 
 pub fn probe_system() -> ProbeReport {
     let kernel_release = get_uname_release();
     let arch = get_uname_machine();
+    // SAFETY: `sysconf(_SC_PAGESIZE)` queries a scalar OS parameter with no pointer arguments.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
 
     let selinux_enforcing = fs::read_to_string("/sys/fs/selinux/enforce")

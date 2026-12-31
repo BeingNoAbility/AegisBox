@@ -6,13 +6,14 @@ use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 
 use crate::oci::{
     validate_confined_volume_image_path, validate_volume_name, validate_volume_target_path,
 };
 use crate::storage::{restore_parent_selinux_context, run_e2fsck};
+use crate::sys::{lock_or_recover, open_cloexec};
 
 use super::ContainerRuntime;
 
@@ -36,7 +37,7 @@ impl ContainerRuntime {
     pub fn is_volume_in_use(&self, volume_image_path: &str) -> bool {
         let target = fs::canonicalize(volume_image_path)
             .unwrap_or_else(|_| PathBuf::from(volume_image_path));
-        self.mounted_volumes.lock().unwrap().contains_key(&target)
+        lock_or_recover(&self.mounted_volumes).contains_key(&target)
     }
 
     /// Validate and atomically acquire single-writer/single-mount OS `flock(LOCK_EX | LOCK_NB)`
@@ -72,7 +73,7 @@ impl ContainerRuntime {
                     ));
                 }
                 {
-                    let guard = self.mounted_volumes.lock().unwrap();
+                    let guard = lock_or_recover(&self.mounted_volumes);
                     if let Some((owner, _, _)) = guard.get(&canon) {
                         return Err(format!(
                             "VOLUME_BUSY: volume '{}' is already mounted by container #{owner}",
@@ -82,20 +83,10 @@ impl ContainerRuntime {
                 }
                 let cpath = CString::new(canon.as_os_str().as_bytes())
                     .map_err(|_| "NUL in volume path".to_string())?;
-                let fd = unsafe {
-                    libc::open(
-                        cpath.as_ptr(),
-                        libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                    )
-                };
-                if fd < 0 {
-                    return Err(format!(
-                        "open volume '{}' failed: {}",
-                        vol.volume_name,
-                        std::io::Error::last_os_error()
-                    ));
-                }
-                let lock_file = unsafe { fs::File::from_raw_fd(fd) };
+                let fd = open_cloexec(&cpath, libc::O_RDWR | libc::O_NOFOLLOW, 0)
+                    .map_err(|e| format!("open volume '{}' failed: {e}", vol.volume_name))?;
+                let lock_file = fs::File::from(fd);
+                // SAFETY: `lock_file` is a live open FD; `flock` takes only scalar FD and lock-operation flags.
                 if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
                 {
                     return Err(format!(
@@ -115,7 +106,7 @@ impl ContainerRuntime {
         }
 
         let mut mount_specs = Vec::with_capacity(acquired.len());
-        let mut guard = self.mounted_volumes.lock().unwrap();
+        let mut guard = lock_or_recover(&self.mounted_volumes);
         for (canon, _, _, _) in &acquired {
             if let Some((owner, _, _)) = guard.get(canon) {
                 return Err(format!(
@@ -135,7 +126,7 @@ impl ContainerRuntime {
     /// NEVER release or re-label volumes mounted by a newer generation of the same container ID!
     pub(super) fn release_oci_volumes_for_gen(&self, inst_id: u32, inst_gen: u64) {
         let released: Vec<PathBuf> = {
-            let mut guard = self.mounted_volumes.lock().unwrap();
+            let mut guard = lock_or_recover(&self.mounted_volumes);
             let keys: Vec<PathBuf> = guard
                 .iter()
                 .filter_map(|(k, (owner, gen, _))| {

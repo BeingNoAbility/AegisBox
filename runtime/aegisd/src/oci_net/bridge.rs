@@ -2,16 +2,16 @@
 
 use aegis_proto::{OciPortMapping, OciPortProtocol, DNS_FORWARD_BIND_ADDR};
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
 use std::fs::File;
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::io::AsFd;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::oci_tun::{create_netns_tun_aegis0, NetRelayConfig, OciTunEngine};
+use crate::sys::{lock_or_recover, open_cloexec, setns, to_cstr};
 use crate::unix_util::WakePipe;
 
 use super::dns::{serve_netns_dns_tcp, serve_netns_dns_udp};
@@ -77,16 +77,10 @@ impl OciNetBridge {
     ) -> Result<Self, String> {
         validate_port_slice(ports)?;
 
-        // Open container/Pod's network namespace FD wrapped in RAII File (zero FD leak on any error!)
-        let ns_path = CString::new(format!("/proc/{leader_pid}/ns/net")).unwrap();
-        let net_raw = unsafe { libc::open(ns_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if net_raw < 0 {
-            return Err(format!(
-                "open /proc/{leader_pid}/ns/net failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let net_file = unsafe { File::from_raw_fd(net_raw) };
+        // Open container/Pod's network namespace FD wrapped in RAII OwnedFd (zero FD leak on any error!)
+        let ns_path = to_cstr(&format!("/proc/{leader_pid}/ns/net"), "netns path")?;
+        let net_fd = open_cloexec(&ns_path, libc::O_RDONLY, 0)
+            .map_err(|e| format!("open /proc/{leader_pid}/ns/net failed: {e}"))?;
 
         let (wake_rd_file, wake_wr) = WakePipe::new()?.into_parts();
         let wake_rd = Arc::new(WakeReadEnd(wake_rd_file));
@@ -104,10 +98,9 @@ impl OciNetBridge {
         let netns_handle = thread::Builder::new()
             .name(format!("oci-netns-{inst_id}"))
             .spawn(move || {
-                let rc = unsafe { libc::setns(net_file.as_raw_fd(), libc::CLONE_NEWNET) };
-                let err = std::io::Error::last_os_error();
-                drop(net_file);
-                if rc != 0 {
+                let ns_res = setns(net_fd.as_fd(), libc::CLONE_NEWNET);
+                drop(net_fd);
+                if let Err(err) = ns_res {
                     let _ = setup_tx.send(Err(format!("setns(CLONE_NEWNET) failed: {err}")));
                     return;
                 }
@@ -189,8 +182,7 @@ impl OciNetBridge {
                             }
                             let res = UdpSocket::bind("127.0.0.1:0")
                                 .and_then(|s| {
-                                    let target: SocketAddr =
-                                        format!("127.0.0.1:{port}").parse().unwrap();
+                                    let target = SocketAddr::from(([127, 0, 0, 1], port));
                                     s.connect(target)?;
                                     s.set_nonblocking(true)?;
                                     Ok(s)
@@ -326,7 +318,7 @@ impl OciNetBridge {
     /// Dial a TCP port inside this container/Pod's `CLONE_NEWNET` (`127.0.0.1:<port>`) for `HEALTHCHECK`.
     pub fn dial_container_tcp(&self, port: u16, timeout: Duration) -> Result<(), String> {
         let tx = {
-            let guard = self.dial_tx.lock().unwrap();
+            let guard = lock_or_recover(&self.dial_tx);
             guard
                 .clone()
                 .ok_or_else(|| "network bridge already stopped".to_string())?
@@ -354,14 +346,14 @@ impl OciNetBridge {
         }
         validate_port_slice(ports)?;
         let dial_tx = {
-            let guard = self.dial_tx.lock().unwrap();
+            let guard = lock_or_recover(&self.dial_tx);
             guard
                 .clone()
                 .ok_or_else(|| "network bridge already stopped".to_string())?
         };
 
         {
-            let mp = self.member_ports.lock().unwrap();
+            let mp = lock_or_recover(&self.member_ports);
             let existing_count: usize = mp
                 .iter()
                 .filter(|(&k, _)| k != member_id)
@@ -435,7 +427,7 @@ impl OciNetBridge {
             }
         }
 
-        let old = self.member_ports.lock().unwrap().insert(
+        let old = lock_or_recover(&self.member_ports).insert(
             member_id,
             MemberPortGroup {
                 stop: m_stop,
@@ -451,7 +443,7 @@ impl OciNetBridge {
     }
 
     pub fn unpublish_member_ports(&self, member_id: u32) {
-        let removed = self.member_ports.lock().unwrap().remove(&member_id);
+        let removed = lock_or_recover(&self.member_ports).remove(&member_id);
         if let Some(mut grp) = removed {
             grp.stop_and_join();
         }
@@ -461,7 +453,7 @@ impl OciNetBridge {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let mut groups: Vec<MemberPortGroup> = {
-            let mut mp = self.member_ports.lock().unwrap();
+            let mut mp = lock_or_recover(&self.member_ports);
             mp.drain().map(|(_, g)| g).collect()
         };
         for g in &mut groups {

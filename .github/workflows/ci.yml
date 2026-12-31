@@ -30,15 +30,21 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: runtime -> target
 
-      - name: Run Rust host unit tests (aegis-proto + aegis-init)
+      - name: Run Rust host unit tests (aegis-proto + aegis-init + aegis-sudo)
         working-directory: runtime
-        run: cargo test -p aegis-proto -p aegis-init --locked
+        run: cargo test -p aegis-proto -p aegis-init -p aegis-sudo --locked
+
+      - name: Run Rust production Clippy gate (host unix crates)
+        working-directory: runtime
+        run: cargo clippy -p aegis-proto -p aegis-init -p aegis-sudo -p aegis-oci --lib --bins --locked -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::undocumented_unsafe_blocks
 
       - name: Run Three Red Lines, Design-System & Per-File LOC Gate
         run: bash scripts/ci/check_gate.sh
@@ -117,12 +123,21 @@ jobs:
       - name: Setup Rust toolchain (arm64 + x86_64 Android targets)
         uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy
           targets: aarch64-linux-android,x86_64-linux-android
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: runtime -> target
+
+      - name: Run Android-target Rust production Clippy gate (all 5 production crates)
+        working-directory: runtime
+        run: |
+          NDK_BIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC_x86_64_linux_android="${NDK_BIN}/x86_64-linux-android33-clang" \
+          AR_x86_64_linux_android="${NDK_BIN}/llvm-ar" \
+          cargo clippy --target x86_64-linux-android -p aegis-proto -p aegis-init -p aegis-sudo -p aegis-oci -p aegisd --lib --bins --locked -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::undocumented_unsafe_blocks
 
       - name: Cache pinned upstream virglrenderer (libaegis_virgl.so)
         uses: actions/cache@v6

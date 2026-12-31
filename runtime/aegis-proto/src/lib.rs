@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::undocumented_unsafe_blocks))]
+
 use serde::{Deserialize, Serialize};
 
 pub mod desktop_env;

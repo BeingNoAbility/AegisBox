@@ -5,14 +5,17 @@
 use aegis_proto::{SudoProxyRequest, SudoProxyResponse};
 use std::collections::VecDeque;
 use std::io::Write;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::mem::MaybeUninit;
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::sys::{fcntl_set_nonblocking, read_fd, write_fd};
+
 use super::pty::allocate_container_pty;
 use super::sudo_srv::{
-    close_fds, read_wait_fd_exit_code, send_lane_b_signal, send_sudo_resp, try_reap_child,
+    read_wait_fd_exit_code, recv_nonblock, send_lane_b_signal, send_sudo_resp, try_reap_child,
     wait_bounded_reap,
 };
 use super::{ContainerRuntime, SpawnHandle};
@@ -32,17 +35,17 @@ pub(super) fn serve_sudo_pty_session(
     leader_pid: i32,
     req: &SudoProxyRequest,
     safe_env: &[String],
-    fds: [RawFd; 3],
+    fds: [OwnedFd; 3],
     pre_buf: Vec<u8>,
     stream: &mut UnixStream,
 ) {
     let cols = if req.cols == 0 { 80 } else { req.cols.clamp(10, 1000) };
     let rows = if req.rows == 0 { 24 } else { req.rows.clamp(4, 500) };
 
-    let (master_fd, slave_fd) = match allocate_container_pty(leader_pid, 0, 0o600, cols, rows) {
+    let (master_raw, slave_raw) = match allocate_container_pty(leader_pid, 0, 0o600, cols, rows) {
         Ok(pair) => pair,
         Err(e) => {
-            close_fds(fds);
+            drop(fds);
             send_sudo_resp(
                 stream,
                 &SudoProxyResponse {
@@ -54,27 +57,32 @@ pub(super) fn serve_sudo_pty_session(
             return;
         }
     };
+    // SAFETY: `allocate_container_pty` delegates to `recv_2_fds`, which verifies both returned
+    // descriptors are `>= 0` and freshly installed exclusively owned FDs in this process.
+    let (master_fd, slave_fd) =
+        unsafe { (OwnedFd::from_raw_fd(master_raw), OwnedFd::from_raw_fd(slave_raw)) };
 
     // Inherit outer terminal erase character & UTF-8 input mode on inner slave
+    let mut outer_t = MaybeUninit::<libc::termios>::uninit();
+    let mut inner_t = MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: `fds[0]` and `slave_fd` are live open FDs; `outer_t` and `inner_t` point to writable
+    // stack `libc::termios` storage, each guaranteed initialized when `tcgetattr` returns 0.
     unsafe {
-        let mut outer_t: libc::termios = std::mem::zeroed();
-        let mut inner_t: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(fds[0], &mut outer_t) == 0 && libc::tcgetattr(slave_fd, &mut inner_t) == 0 {
+        if libc::tcgetattr(fds[0].as_raw_fd(), outer_t.as_mut_ptr()) == 0
+            && libc::tcgetattr(slave_fd.as_raw_fd(), inner_t.as_mut_ptr()) == 0
+        {
+            let outer_t = outer_t.assume_init();
+            let mut inner_t = inner_t.assume_init();
             inner_t.c_cc[libc::VERASE] = outer_t.c_cc[libc::VERASE];
             if (outer_t.c_iflag & libc::IUTF8) != 0 {
                 inner_t.c_iflag |= libc::IUTF8;
             }
-            let _ = libc::tcsetattr(slave_fd, libc::TCSANOW, &inner_t);
+            let _ = libc::tcsetattr(slave_fd.as_raw_fd(), libc::TCSANOW, &inner_t);
         }
     }
 
     // Step 1 of 2-step barrier: notify client that policy passed and nested PTY is ready
     if stream.write_all(&[SUDO_PTY_ACK]).is_err() || stream.flush().is_err() {
-        unsafe {
-            libc::close(master_fd);
-            libc::close(slave_fd);
-        }
-        close_fds(fds);
         return;
     }
 
@@ -95,6 +103,7 @@ pub(super) fn serve_sudo_pty_session(
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `pfd` is a valid 1-element stack `libc::pollfd` watching the live client socket.
         let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
         if rc < 0 {
             if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -107,14 +116,7 @@ pub(super) fn serve_sudo_pty_session(
         }
         if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
             let mut tmp = [0u8; 64];
-            let n = unsafe {
-                libc::recv(
-                    stream.as_raw_fd(),
-                    tmp.as_mut_ptr() as *mut libc::c_void,
-                    tmp.len(),
-                    libc::MSG_DONTWAIT,
-                )
-            };
+            let n = recv_nonblock(stream.as_fd(), &mut tmp);
             if n <= 0 {
                 break;
             }
@@ -122,34 +124,26 @@ pub(super) fn serve_sudo_pty_session(
         }
     }
     if !got_client_ack {
-        unsafe {
-            libc::close(master_fd);
-            libc::close(slave_fd);
-        }
-        close_fds(fds);
         return;
     }
 
+    let slave_raw_fd = slave_fd.as_raw_fd();
     let spawn_res = rt.spawn_in_container(
         inst_id,
         true, // Lane B (UID 0)!
         &req.argv,
         &req.cwd,
         safe_env,
-        [slave_fd, slave_fd, slave_fd],
+        [slave_raw_fd, slave_raw_fd, slave_raw_fd],
         true, // Own controlling terminal (/dev/tty + real job control)!
     );
-    unsafe {
-        libc::close(slave_fd);
-    }
+    drop(slave_fd);
 
     let handle = match spawn_res {
         Ok(h) => h,
         Err(e) => {
-            unsafe {
-                libc::close(master_fd);
-            }
-            close_fds(fds);
+            drop(master_fd);
+            drop(fds);
             send_sudo_resp(
                 stream,
                 &SudoProxyResponse {
@@ -163,19 +157,19 @@ pub(super) fn serve_sudo_pty_session(
     };
 
     // Set O_NONBLOCK ONLY on private inner master_fd — NEVER on shared outer fds[0..2]!
-    unsafe {
-        let fl = libc::fcntl(master_fd, libc::F_GETFL);
-        if fl >= 0 {
-            let _ = libc::fcntl(master_fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-        }
-    }
+    let _ = fcntl_set_nonblocking(master_fd.as_fd());
 
-    let exit_code = pump_sudo_pty_child(handle, master_fd, fds[0], fds[1], stream, &mut ctrl_rx);
+    let exit_code = pump_sudo_pty_child(
+        handle,
+        master_fd.as_fd(),
+        fds[0].as_fd(),
+        fds[1].as_fd(),
+        stream,
+        &mut ctrl_rx,
+    );
 
-    unsafe {
-        libc::close(master_fd);
-    }
-    close_fds(fds);
+    drop(master_fd);
+    drop(fds);
 
     send_sudo_resp(
         stream,
@@ -190,19 +184,23 @@ pub(super) fn serve_sudo_pty_session(
 /// Parse complete 5-byte `[0x02, cols_hi, cols_lo, rows_hi, rows_lo]` resize frames from `buf`.
 pub(crate) fn consume_pty_resize_frames(buf: &mut VecDeque<u8>) -> Vec<(u16, u16)> {
     let mut out = Vec::new();
-    while !buf.is_empty() {
-        if buf[0] != SUDO_PTY_RESIZE_TAG {
+    while let Some(&first) = buf.front() {
+        if first != SUDO_PTY_RESIZE_TAG {
             buf.pop_front();
             continue;
         }
         if buf.len() < 5 {
             break;
         }
-        let _tag = buf.pop_front();
-        let c_hi = buf.pop_front().unwrap();
-        let c_lo = buf.pop_front().unwrap();
-        let r_hi = buf.pop_front().unwrap();
-        let r_lo = buf.pop_front().unwrap();
+        let (Some(_), Some(c_hi), Some(c_lo), Some(r_hi), Some(r_lo)) = (
+            buf.pop_front(),
+            buf.pop_front(),
+            buf.pop_front(),
+            buf.pop_front(),
+            buf.pop_front(),
+        ) else {
+            break;
+        };
         let cols = u16::from_be_bytes([c_hi, c_lo]).clamp(10, 1000);
         let rows = u16::from_be_bytes([r_hi, r_lo]).clamp(4, 500);
         out.push((cols, rows));
@@ -210,19 +208,20 @@ pub(crate) fn consume_pty_resize_frames(buf: &mut VecDeque<u8>) -> Vec<(u16, u16
     out
 }
 
-fn apply_master_winsize(master_fd: RawFd, cols: u16, rows: u16) {
+fn apply_master_winsize(master_fd: BorrowedFd<'_>, cols: u16, rows: u16) {
     let ws = libc::winsize {
         ws_row: rows.clamp(4, 500),
         ws_col: cols.clamp(10, 1000),
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    // SAFETY: `master_fd` is a live PTY master FD and `&ws` points to a valid initialized `libc::winsize`.
     unsafe {
-        let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ as _, &ws);
+        let _ = libc::ioctl(master_fd.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
     }
 }
 
-fn flush_queue_to_fd_chunked(fd: RawFd, queue: &mut VecDeque<u8>, max_chunk: usize) -> bool {
+fn flush_queue_to_fd_chunked(fd: BorrowedFd<'_>, queue: &mut VecDeque<u8>, max_chunk: usize) -> bool {
     if queue.is_empty() {
         return true;
     }
@@ -231,22 +230,23 @@ fn flush_queue_to_fd_chunked(fd: RawFd, queue: &mut VecDeque<u8>, max_chunk: usi
     if take == 0 {
         return true;
     }
-    let n = unsafe { libc::write(fd, slice.as_ptr() as *const libc::c_void, take) };
-    if n > 0 {
-        queue.drain(..n as usize);
-        true
-    } else if n < 0 {
-        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        err == libc::EINTR || err == libc::EAGAIN || err == libc::EWOULDBLOCK
-    } else {
-        false
+    match write_fd(fd, &slice[..take]) {
+        Ok(n) if n > 0 => {
+            queue.drain(..n);
+            true
+        }
+        Ok(_) => false,
+        Err(e) => {
+            let raw = e.raw_os_error().unwrap_or(0);
+            raw == libc::EINTR || raw == libc::EAGAIN || raw == libc::EWOULDBLOCK
+        }
     }
 }
 
 fn drain_master_output_bounded(
-    master_fd: RawFd,
+    master_fd: BorrowedFd<'_>,
     master_closed: bool,
-    outer_stdout: RawFd,
+    outer_stdout: BorrowedFd<'_>,
     to_stdout: &mut VecDeque<u8>,
 ) {
     let deadline = Instant::now() + Duration::from_millis(EXIT_DRAIN_BUDGET_MS);
@@ -255,27 +255,23 @@ fn drain_master_output_bounded(
 
     while !master_closed && Instant::now() < deadline && drained < EXIT_DRAIN_MAX_BYTES {
         let mut pfd = libc::pollfd {
-            fd: master_fd,
+            fd: master_fd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `pfd` is a valid 1-element stack `libc::pollfd` watching the live PTY master FD.
         let rc = unsafe { libc::poll(&mut pfd, 1, 15) };
         if rc <= 0 {
             break;
         }
         if (pfd.revents & libc::POLLIN) != 0 {
-            let n = unsafe {
-                libc::read(
-                    master_fd,
-                    tmp.as_mut_ptr() as *mut libc::c_void,
-                    tmp.len().min(EXIT_DRAIN_MAX_BYTES - drained),
-                )
-            };
-            if n > 0 {
-                to_stdout.extend(&tmp[..n as usize]);
-                drained += n as usize;
-            } else {
-                break;
+            let max_read = tmp.len().min(EXIT_DRAIN_MAX_BYTES - drained);
+            match read_fd(master_fd, &mut tmp[..max_read]) {
+                Ok(n) if n > 0 => {
+                    to_stdout.extend(&tmp[..n]);
+                    drained += n;
+                }
+                _ => break,
             }
         } else {
             break;
@@ -285,10 +281,11 @@ fn drain_master_output_bounded(
     let flush_deadline = Instant::now() + Duration::from_millis(EXIT_DRAIN_BUDGET_MS);
     while !to_stdout.is_empty() && Instant::now() < flush_deadline {
         let mut pfd = libc::pollfd {
-            fd: outer_stdout,
+            fd: outer_stdout.as_raw_fd(),
             events: libc::POLLOUT,
             revents: 0,
         };
+        // SAFETY: `pfd` is a valid 1-element stack `libc::pollfd` watching the live outer stdout FD.
         let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
         if rc <= 0 || (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
             break;
@@ -310,15 +307,18 @@ pub(crate) fn is_master_pty_hangup(revents: libc::c_short) -> bool {
 
 fn pump_sudo_pty_child(
     handle: SpawnHandle,
-    master_fd: RawFd,
-    outer_stdin: RawFd,
-    outer_stdout: RawFd,
+    master_fd: BorrowedFd<'_>,
+    outer_stdin: BorrowedFd<'_>,
+    outer_stdout: BorrowedFd<'_>,
     stream: &UnixStream,
     ctrl_rx: &mut VecDeque<u8>,
 ) -> i32 {
     let pid = handle.pid;
     let mut wait_fd = handle.wait_fd;
     let sfd = stream.as_raw_fd();
+    let master_raw = master_fd.as_raw_fd();
+    let stdin_raw = outer_stdin.as_raw_fd();
+    let stdout_raw = outer_stdout.as_raw_fd();
     let mut to_master: VecDeque<u8> = VecDeque::with_capacity(4096);
     let mut to_stdout: VecDeque<u8> = VecDeque::with_capacity(8192);
     let mut peer_closed = false;
@@ -337,7 +337,7 @@ fn pump_sudo_pty_child(
 
         let mut pfds = [
             libc::pollfd {
-                fd: if master_closed { -1 } else { outer_stdin },
+                fd: if master_closed { -1 } else { stdin_raw },
                 events: if !master_closed && to_master.len() < MAX_TO_MASTER_BUF {
                     libc::POLLIN
                 } else {
@@ -346,12 +346,12 @@ fn pump_sudo_pty_child(
                 revents: 0,
             },
             libc::pollfd {
-                fd: outer_stdout,
+                fd: stdout_raw,
                 events: if !to_stdout.is_empty() { libc::POLLOUT } else { 0 },
                 revents: 0,
             },
             libc::pollfd {
-                fd: if master_closed { -1 } else { master_fd },
+                fd: if master_closed { -1 } else { master_raw },
                 events: if master_closed {
                     0
                 } else {
@@ -372,6 +372,7 @@ fn pump_sudo_pty_child(
             },
         ];
         let nfds: libc::nfds_t = if wait_fd.is_some() { 5 } else { 4 };
+        // SAFETY: `pfds` has 5 initialized `libc::pollfd` entries and `nfds` is 4 or 5 (`<= pfds.len()`).
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 30) };
 
         if rc > 0 {
@@ -391,23 +392,20 @@ fn pump_sudo_pty_child(
 
             if !master_closed {
                 if (pfds[2].revents & libc::POLLIN) != 0 {
-                    let n = unsafe {
-                        libc::read(
-                            master_fd,
-                            buf.as_mut_ptr() as *mut libc::c_void,
-                            buf.len().min(MAX_TO_STDOUT_BUF.saturating_sub(to_stdout.len())),
-                        )
-                    };
-                    if n > 0 {
-                        to_stdout.extend(&buf[..n as usize]);
-                    } else if n == 0 {
-                        master_closed = true;
-                        to_master.clear();
-                    } else {
-                        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                        if err != libc::EINTR && err != libc::EAGAIN && err != libc::EWOULDBLOCK {
+                    let max_read = buf.len().min(MAX_TO_STDOUT_BUF.saturating_sub(to_stdout.len()));
+                    match read_fd(master_fd, &mut buf[..max_read]) {
+                        Ok(n) if n > 0 => to_stdout.extend(&buf[..n]),
+                        Ok(_) => {
                             master_closed = true;
                             to_master.clear();
+                        }
+                        Err(e) => {
+                            let raw = e.raw_os_error().unwrap_or(0);
+                            if raw != libc::EINTR && raw != libc::EAGAIN && raw != libc::EWOULDBLOCK
+                            {
+                                master_closed = true;
+                                to_master.clear();
+                            }
                         }
                     }
                 } else if is_master_pty_hangup(pfds[2].revents) {
@@ -416,48 +414,41 @@ fn pump_sudo_pty_child(
                 }
             }
 
-            if (pfds[1].revents & libc::POLLOUT) != 0 && !to_stdout.is_empty() {
-                if !flush_queue_to_fd_chunked(outer_stdout, &mut to_stdout, STDOUT_WRITE_CHUNK) {
-                    peer_closed = true;
-                }
+            if (pfds[1].revents & libc::POLLOUT) != 0
+                && !to_stdout.is_empty()
+                && !flush_queue_to_fd_chunked(outer_stdout, &mut to_stdout, STDOUT_WRITE_CHUNK)
+            {
+                peer_closed = true;
             }
 
             if !master_closed {
                 if (pfds[0].revents & libc::POLLIN) != 0 {
                     let avail = MAX_TO_MASTER_BUF.saturating_sub(to_master.len()).min(buf.len());
                     if avail > 0 {
-                        let n = unsafe {
-                            libc::read(outer_stdin, buf.as_mut_ptr() as *mut libc::c_void, avail)
-                        };
-                        if n > 0 {
-                            to_master.extend(&buf[..n as usize]);
-                        } else if n == 0 {
-                            peer_closed = true;
+                        match read_fd(outer_stdin, &mut buf[..avail]) {
+                            Ok(n) if n > 0 => to_master.extend(&buf[..n]),
+                            Ok(_) => peer_closed = true,
+                            Err(_) => {}
                         }
                     }
                 } else if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                     peer_closed = true;
                 }
 
-                if !master_closed && (pfds[2].revents & libc::POLLOUT) != 0 && !to_master.is_empty() {
-                    if !flush_queue_to_fd_chunked(master_fd, &mut to_master, 4096) {
-                        master_closed = true;
-                        to_master.clear();
-                    }
+                if !master_closed
+                    && (pfds[2].revents & libc::POLLOUT) != 0
+                    && !to_master.is_empty()
+                    && !flush_queue_to_fd_chunked(master_fd, &mut to_master, 4096)
+                {
+                    master_closed = true;
+                    to_master.clear();
                 }
             }
 
             let srev = pfds[3].revents;
             if (srev & libc::POLLIN) != 0 {
                 let mut rx = [0u8; 64];
-                let n = unsafe {
-                    libc::recv(
-                        sfd,
-                        rx.as_mut_ptr() as *mut libc::c_void,
-                        rx.len(),
-                        libc::MSG_DONTWAIT,
-                    )
-                };
+                let n = recv_nonblock(stream.as_fd(), &mut rx);
                 if n > 0 {
                     ctrl_rx.extend(&rx[..n as usize]);
                     for (c, r) in consume_pty_resize_frames(ctrl_rx) {
@@ -475,7 +466,8 @@ fn pump_sudo_pty_child(
 
         if peer_closed {
             // Also notify any job-controlled foreground child process group on inner PTY!
-            let fg_pgid = unsafe { libc::tcgetpgrp(master_fd) };
+            // SAFETY: `master_fd` is a live PTY master FD; `tcgetpgrp` takes only a scalar FD.
+            let fg_pgid = unsafe { libc::tcgetpgrp(master_raw) };
             if fg_pgid > 1 && fg_pgid != pid {
                 send_lane_b_signal(fg_pgid, libc::SIGHUP);
             }

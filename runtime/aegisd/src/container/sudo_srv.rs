@@ -6,13 +6,14 @@
 use aegis_proto::{SudoPolicy, SudoProxyRequest, SudoProxyResponse};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::sys::{kill, lock_or_recover, read_fd, waitpid_status};
 use crate::trust::sanitize_sudo_env;
 use crate::unix_util::{constant_time_eq, get_peer_cred, recv_3_fds};
 
@@ -52,7 +53,7 @@ pub(super) fn serve_sudo_socket(
     wake_rd: Option<fs::File>,
 ) {
     let inflight_counter = {
-        let guard = rt.instances.lock().unwrap();
+        let guard = lock_or_recover(&rt.instances);
         guard
             .get(&inst_id)
             .map(|i| Arc::clone(&i.sudo_inflight))
@@ -76,6 +77,8 @@ pub(super) fn serve_sudo_socket(
                     revents: 0,
                 },
             ];
+            // SAFETY: `pfds` is a valid 2-element stack array of initialized `libc::pollfd` structs
+            // watching the live listener and wake-pipe read FDs.
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
             if stop.load(Ordering::Relaxed) || rc < 0 {
                 if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -136,28 +139,34 @@ pub(super) fn send_sudo_resp(stream: &mut UnixStream, resp: &SudoProxyResponse) 
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
-pub(super) fn close_fds(fds: [RawFd; 3]) {
-    for fd in fds {
-        if fd >= 0 {
-            unsafe {
-                libc::close(fd);
-            }
-        }
+fn own_received_fds(fds: [RawFd; 3]) -> [OwnedFd; 3] {
+    // SAFETY: `recv_3_fds` verifies all 3 returned descriptors are `>= 0` and freshly installed
+    // distinct FDs owned exclusively by this process via `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`).
+    unsafe {
+        [
+            OwnedFd::from_raw_fd(fds[0]),
+            OwnedFd::from_raw_fd(fds[1]),
+            OwnedFd::from_raw_fd(fds[2]),
+        ]
+    }
+}
+
+pub(super) fn recv_nonblock(fd: BorrowedFd<'_>, buf: &mut [u8]) -> isize {
+    // SAFETY: `fd` is a valid borrowed socket FD and `buf` provides `buf.len()` writable bytes.
+    unsafe {
+        libc::recv(
+            fd.as_raw_fd(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+            libc::MSG_DONTWAIT,
+        )
     }
 }
 
 fn drain_unread_client_bytes(stream: &UnixStream) {
-    let fd = stream.as_raw_fd();
     let mut junk = [0u8; 2048];
     for _ in 0..32 {
-        let n = unsafe {
-            libc::recv(
-                fd,
-                junk.as_mut_ptr() as *mut libc::c_void,
-                junk.len(),
-                libc::MSG_DONTWAIT,
-            )
-        };
+        let n = recv_nonblock(stream.as_fd(), &mut junk);
         if n <= 0 {
             break;
         }
@@ -175,7 +184,7 @@ fn handle_sudo_client(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let (sudo_policy, sudo_token, leader_pid) = {
-        let guard = rt.instances.lock().unwrap();
+        let guard = lock_or_recover(&rt.instances);
         let Some(inst) = guard.get(&inst_id) else {
             return;
         };
@@ -214,8 +223,8 @@ fn handle_sudo_client(
 
     if sudo_policy == SudoPolicy::Disabled {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-        if let Ok(fds) = recv_3_fds(stream.as_raw_fd()) {
-            close_fds(fds);
+        if let Ok(raw_fds) = recv_3_fds(stream.as_raw_fd()) {
+            drop(own_received_fds(raw_fds));
         }
         send_sudo_resp(
             &mut stream,
@@ -233,7 +242,7 @@ fn handle_sudo_client(
     }
 
     let fds = match recv_3_fds(stream.as_raw_fd()) {
-        Ok(f) => f,
+        Ok(raw) => own_received_fds(raw),
         Err(e) => {
             send_sudo_resp(
                 &mut stream,
@@ -249,20 +258,14 @@ fn handle_sudo_client(
 
     let reader_sock = match stream.try_clone() {
         Ok(s) => s,
-        Err(_) => {
-            close_fds(fds);
-            return;
-        }
+        Err(_) => return,
     };
     let mut reader = BufReader::new(reader_sock).take(MAX_SUDO_REQ_BYTES);
     let mut line = String::new();
     match reader.read_line(&mut line) {
-        Ok(0) | Err(_) => {
-            close_fds(fds);
-            return;
-        }
+        Ok(0) | Err(_) => return,
         Ok(n) if (n as u64) >= MAX_SUDO_REQ_BYTES && !line.ends_with('\n') => {
-            close_fds(fds);
+            drop(fds);
             send_sudo_resp(
                 &mut stream,
                 &SudoProxyResponse {
@@ -280,7 +283,7 @@ fn handle_sudo_client(
     let req: SudoProxyRequest = match serde_json::from_str(line.trim()) {
         Ok(r) => r,
         Err(e) => {
-            close_fds(fds);
+            drop(fds);
             send_sudo_resp(
                 &mut stream,
                 &SudoProxyResponse {
@@ -294,7 +297,7 @@ fn handle_sudo_client(
     };
 
     if req.argv.is_empty() || req.argv.len() > 256 || req.argv[0].is_empty() {
-        close_fds(fds);
+        drop(fds);
         send_sudo_resp(
             &mut stream,
             &SudoProxyResponse {
@@ -312,7 +315,7 @@ fn handle_sudo_client(
             _ => false,
         };
         if !authorized {
-            close_fds(fds);
+            drop(fds);
             send_sudo_resp(
                 &mut stream,
                 &SudoProxyResponse {
@@ -336,16 +339,17 @@ fn handle_sudo_client(
     }
 
     let buffered_sigint = pre_buf.contains(&0x03);
+    let raw_fds = [fds[0].as_raw_fd(), fds[1].as_raw_fd(), fds[2].as_raw_fd()];
     let spawn_res = rt.spawn_in_container(
         inst_id,
         true, // Lane B (UID 0)!
         &req.argv,
         &req.cwd,
         &safe_env,
-        fds,
+        raw_fds,
         false,
     );
-    close_fds(fds);
+    drop(fds);
 
     let resp = match spawn_res {
         Ok(handle) => {
@@ -373,10 +377,8 @@ pub(super) fn send_lane_b_signal(pid: i32, sig: libc::c_int) {
     if pid <= 1 {
         return;
     }
-    unsafe {
-        if libc::kill(-pid, sig) != 0 {
-            let _ = libc::kill(pid, sig);
-        }
+    if kill(-pid, sig).is_err() {
+        let _ = kill(pid, sig);
     }
 }
 
@@ -391,30 +393,22 @@ fn status_to_exit_code(status: libc::c_int) -> i32 {
 }
 
 pub(super) fn read_wait_fd_exit_code(wfd: RawFd) -> i32 {
+    if wfd < 0 {
+        return 1;
+    }
+    // SAFETY: Caller transfers exclusive ownership of the wait-pipe FD from `SpawnHandle`.
+    let wfd = unsafe { OwnedFd::from_raw_fd(wfd) };
     let mut buf = [0u8; 4];
     let mut off = 0usize;
     while off < 4 {
-        let n = unsafe {
-            libc::read(
-                wfd,
-                buf[off..].as_mut_ptr() as *mut libc::c_void,
-                4 - off,
-            )
-        };
-        if n < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            break;
+        match read_fd(wfd.as_fd(), &mut buf[off..]) {
+            Ok(0) => break,
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
-        if n == 0 {
-            break;
-        }
-        off += n as usize;
     }
-    unsafe {
-        libc::close(wfd);
-    }
+    drop(wfd);
     if off == 4 {
         i32::from_ne_bytes(buf)
     } else {
@@ -429,6 +423,7 @@ pub(super) fn try_reap_child(pid: i32, wait_fd: &mut Option<RawFd>) -> Option<i3
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `pfd` is a valid 1-element stack `libc::pollfd` polling the live wait-pipe FD.
         let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
         if rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
             *wait_fd = None;
@@ -436,14 +431,11 @@ pub(super) fn try_reap_child(pid: i32, wait_fd: &mut Option<RawFd>) -> Option<i3
         }
         None
     } else {
-        let mut st: libc::c_int = 0;
-        let wr = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
-        if wr == pid {
-            Some(status_to_exit_code(st))
-        } else if wr < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            Some(1)
-        } else {
-            None
+        match waitpid_status(pid, libc::WNOHANG) {
+            Ok((wr, st)) if wr == pid => Some(status_to_exit_code(st)),
+            Ok(_) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => None,
+            Err(_) => Some(1),
         }
     }
 }
@@ -486,6 +478,7 @@ fn wait_sudo_child_with_signals(handle: SpawnHandle, stream: &UnixStream) -> i32
             },
         ];
         let nfds: libc::nfds_t = if wait_fd.is_some() { 2 } else { 1 };
+        // SAFETY: `pfds` has 2 initialized `libc::pollfd` entries and `nfds` is 1 or 2 (`<= pfds.len()`).
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 30) };
 
         if rc > 0 {
@@ -499,14 +492,7 @@ fn wait_sudo_child_with_signals(handle: SpawnHandle, stream: &UnixStream) -> i32
 
             let rev = pfds[0].revents;
             if (rev & libc::POLLIN) != 0 {
-                let n = unsafe {
-                    libc::recv(
-                        sfd,
-                        rx.as_mut_ptr() as *mut libc::c_void,
-                        rx.len(),
-                        libc::MSG_DONTWAIT,
-                    )
-                };
+                let n = recv_nonblock(stream.as_fd(), &mut rx);
                 if n > 0 {
                     for &b in &rx[..n as usize] {
                         if b == 0x03 {

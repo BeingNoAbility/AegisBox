@@ -6,16 +6,16 @@ use aegis_proto::{
     InstanceState, InstanceSummary, OciCtlRequest, OciCtlResponse, OciHealthStatus,
     OciPortProtocol,
 };
-use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use crate::sys::{lock_or_recover, open_cloexec, to_cstr};
 use crate::unix_util::{constant_time_eq, get_peer_cred, zeroize_string};
 
 use super::sudo_srv::{try_acquire_limited_slot, SlotGuard};
@@ -32,7 +32,7 @@ pub(super) fn serve_oci_ctl_socket(
     wake_rd: Option<fs::File>,
 ) {
     let inflight_counter = {
-        let guard = rt.instances.lock().unwrap();
+        let guard = lock_or_recover(&rt.instances);
         guard
             .get(&inst_id)
             .map(|i| Arc::clone(&i.oci_ctl_inflight))
@@ -56,6 +56,8 @@ pub(super) fn serve_oci_ctl_socket(
                     revents: 0,
                 },
             ];
+            // SAFETY: `pfds` is a valid 2-element stack array of initialized `libc::pollfd` structs
+            // watching the live listener and wake-pipe read FDs.
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
             if stop.load(Ordering::Relaxed) || rc < 0 {
                 if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -135,20 +137,10 @@ fn resolve_oci_target_id(rt: &ContainerRuntime, target: &str) -> Result<u32, Str
 
 fn read_oci_log_tail_nofollow(host_socket_dir: &str, tail_lines: usize) -> Result<String, String> {
     let log_path = format!("{host_socket_dir}/oci.log");
-    let cpath = CString::new(log_path.as_str()).map_err(|_| "invalid log path".to_string())?;
-    let fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(format!(
-            "cannot open oci.log: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    let cpath = to_cstr(&log_path, "oci.log path")?;
+    let fd = open_cloexec(&cpath, libc::O_RDONLY | libc::O_NOFOLLOW, 0)
+        .map_err(|e| format!("cannot open oci.log: {e}"))?;
+    let mut file = fs::File::from(fd);
     let meta = file
         .metadata()
         .map_err(|e| format!("fstat oci.log failed: {e}"))?;
@@ -193,7 +185,7 @@ fn handle_oci_ctl_client(
     }
 
     let expected_token = ZeroizeOptString({
-        let guard = rt.instances.lock().unwrap();
+        let guard = lock_or_recover(&rt.instances);
         let Some(inst) = guard.get(&inst_id) else {
             return;
         };
@@ -440,7 +432,7 @@ fn dispatch_oci_ctl_action(rt: &Arc<ContainerRuntime>, req: &OciCtlRequest) -> O
         {
             Ok(tid) => {
                 let host_dir = {
-                    let guard = rt.instances.lock().unwrap();
+                    let guard = lock_or_recover(&rt.instances);
                     guard
                         .get(&tid)
                         .filter(|i| i.is_oci)
@@ -499,7 +491,7 @@ fn dispatch_oci_ctl_action(rt: &Arc<ContainerRuntime>, req: &OciCtlRequest) -> O
         {
             Ok(tid) => {
                 let saved_params = {
-                    let guard = rt.instances.lock().unwrap();
+                    let guard = lock_or_recover(&rt.instances);
                     guard
                         .get(&tid)
                         .filter(|i| i.is_oci)

@@ -1,13 +1,13 @@
 //! Named Volume validation, vault path confinement, OCI blob confinement, and `ext4 -b 4096` formatting.
 
-use std::ffi::CString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::storage::{
-    attach_loop_autoclear, format_ext4_image_with_opts, isolate_private_staging_mnt,
-    mount_ext4_loop, read_child_pipe_result, SelinuxRestoreGuard,
+    attach_and_mount_ext4_loop, finish_forked_child, format_ext4_image_with_opts,
+    isolate_private_staging_mnt, read_child_pipe_result, SelinuxRestoreGuard,
 };
+use crate::sys::{chmod_cstr, pipe2_cloexec, umount2};
 
 /// Validate Named Volume identifier (`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`).
 pub fn validate_volume_name(name: &str) -> Result<(), String> {
@@ -137,49 +137,28 @@ pub fn format_volume_image(volume_image_path: &str, volume_name: &str) -> Result
     validate_volume_name(volume_name)?;
     format_ext4_image_with_opts(volume_image_path, &format!("vol_{volume_name}"), 0)?;
 
-    let mut pipe_fds = [0i32; 2];
-    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err("pipe2 failed".into());
-    }
+    let (rd, wr) = pipe2_cloexec().map_err(|e| format!("pipe2 failed: {e}"))?;
+    // SAFETY: Forks an isolated worker child that creates a private mount namespace, initializes
+    // the volume root mode to 0777, reports its status over `wr`, and exits via `_exit`.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        unsafe {
-            libc::close(pipe_fds[0]);
-            libc::close(pipe_fds[1]);
-        }
         return Err("fork format_volume_image failed".into());
     }
     if pid == 0 {
-        unsafe {
-            libc::close(pipe_fds[0]);
-        }
+        drop(rd);
         let res = (|| -> Result<(), String> {
             isolate_private_staging_mnt()?;
             let mnt = "/mnt/vol_init";
             fs::create_dir_all(mnt).map_err(|e| format!("mkdir vol_init: {e}"))?;
-            let (loop_fd, dev_path) = attach_loop_autoclear(volume_image_path)?;
-            mount_ext4_loop(&dev_path, mnt)?;
-            unsafe {
-                libc::close(loop_fd);
-            }
-            let mnt_c = CString::new(mnt).unwrap();
-            unsafe {
-                let _ = libc::chmod(mnt_c.as_ptr(), 0o777);
-                libc::sync();
-                let _ = libc::umount2(mnt_c.as_ptr(), 0);
-            }
+            attach_and_mount_ext4_loop(volume_image_path, mnt, false)?;
+            let _ = chmod_cstr(c"/mnt/vol_init", 0o777);
+            // SAFETY: `sync(2)` takes no arguments and flushes dirty ext4 metadata before unmount.
+            unsafe { libc::sync() };
+            let _ = umount2(c"/mnt/vol_init", 0);
             Ok(())
         })();
-        let msg = match res {
-            Ok(()) => "OK".to_string(),
-            Err(e) => format!("ERR:{e}"),
-        };
-        unsafe {
-            let _ = libc::write(pipe_fds[1], msg.as_ptr() as *const libc::c_void, msg.len());
-            libc::close(pipe_fds[1]);
-            libc::_exit(if msg == "OK" { 0 } else { 1 });
-        }
+        finish_forked_child(wr, res);
     }
     let _restore_guard = SelinuxRestoreGuard(volume_image_path.to_string());
-    read_child_pipe_result(pid, pipe_fds[0], pipe_fds[1])
+    read_child_pipe_result(pid, rd, wr, None)
 }

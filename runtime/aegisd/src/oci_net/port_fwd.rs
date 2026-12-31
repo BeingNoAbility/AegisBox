@@ -42,7 +42,7 @@ pub(super) fn serve_netns_egress(
             let _ = thread::Builder::new().name("oci-eg-w".into()).spawn(move || {
                 let _guard = slot;
                 let _ = client.set_nonblocking(false);
-                let dst: SocketAddr = format!("127.0.0.1:{target_port}").parse().unwrap();
+                let dst = SocketAddr::from(([127, 0, 0, 1], target_port));
                 if let Ok(upstream) = TcpStream::connect_timeout(&dst, Duration::from_secs(5)) {
                     pump_tcp_pair(client, upstream, st_w);
                 }
@@ -138,6 +138,8 @@ pub(super) fn serve_published_udp_port(
         }
 
         let timeout_ms = if sessions.is_empty() { -1 } else { 2000 };
+        // SAFETY: `pfds` is a contiguous initialized slice of `pfds.len()` `libc::pollfd` entries
+        // referencing open descriptors owned by this loop and `wake_rd`.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if stop.load(Ordering::Relaxed) {
             break;

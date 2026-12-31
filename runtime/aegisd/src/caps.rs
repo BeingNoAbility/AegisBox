@@ -73,6 +73,8 @@ fn capset_mask(mask: u64) -> Result<(), String> {
             inheritable: 0,
         },
     ];
+    // SAFETY: `hdr` is a valid `#[repr(C)]` `LINUX_CAPABILITY_VERSION_3` header targeting the
+    // calling thread (`pid == 0`), and `data` supplies the 2-element `CapUserData` array required by `capset(2)`.
     let rc = unsafe { libc::syscall(libc::SYS_capset, &hdr, data.as_ptr()) };
     if rc != 0 {
         return Err(format!("capset failed: {}", std::io::Error::last_os_error()));
@@ -84,24 +86,12 @@ fn capset_mask(mask: u64) -> Result<(), String> {
 pub fn drop_to_lane_a(uid: u32, extra_gids: &[u32]) -> Result<(), String> {
     let last = max_cap();
     for cap in 0..=last {
-        unsafe {
-            let _ = libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
-        }
+        let _ = crate::sys::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
     }
 
-    unsafe {
-        if !extra_gids.is_empty() {
-            let _ = libc::setgroups(extra_gids.len() as _, extra_gids.as_ptr());
-        } else {
-            let _ = libc::setgroups(0, std::ptr::null());
-        }
-        if libc::setresgid(uid, uid, uid) != 0 {
-            return Err(format!("setresgid({uid}) failed: {}", std::io::Error::last_os_error()));
-        }
-        if libc::setresuid(uid, uid, uid) != 0 {
-            return Err(format!("setresuid({uid}) failed: {}", std::io::Error::last_os_error()));
-        }
-    }
+    let _ = crate::sys::set_supplementary_groups(extra_gids);
+    crate::sys::setresgid_all(uid).map_err(|e| format!("setresgid({uid}) failed: {e}"))?;
+    crate::sys::setresuid_all(uid).map_err(|e| format!("setresuid({uid}) failed: {e}"))?;
 
     capset_mask(0)?;
     set_no_new_privs()?;
@@ -113,11 +103,9 @@ pub fn drop_to_lane_a(uid: u32, extra_gids: &[u32]) -> Result<(), String> {
 /// down to strictly [0, 3003], keep ONLY minimal package-management caps, and set PR_SET_NO_NEW_PRIVS.
 pub fn drop_to_lane_b() -> Result<(), String> {
     let lane_b_gids: [u32; 2] = [0, 3003];
-    unsafe {
-        let _ = libc::setgroups(lane_b_gids.len() as _, lane_b_gids.as_ptr());
-        let _ = libc::setresgid(0, 0, 0);
-        let _ = libc::setresuid(0, 0, 0);
-    }
+    let _ = crate::sys::set_supplementary_groups(&lane_b_gids);
+    let _ = crate::sys::setresgid_all(0);
+    let _ = crate::sys::setresuid_all(0);
 
     let last = max_cap();
     let mut keep_mask: u64 = 0;
@@ -129,9 +117,7 @@ pub fn drop_to_lane_b() -> Result<(), String> {
 
     for cap in 0..=last {
         if (keep_mask & (1u64 << cap)) == 0 {
-            unsafe {
-                let _ = libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
-            }
+            let _ = crate::sys::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
         }
     }
 
@@ -147,11 +133,9 @@ pub fn drop_to_lane_b() -> Result<(), String> {
 /// Android-privileged supplementary group is ever retained!
 pub fn drop_to_lane_b_oci() -> Result<(), String> {
     let oci_gids: [u32; 1] = [aegis_proto::AID_INET_GID];
-    unsafe {
-        let _ = libc::setgroups(oci_gids.len() as _, oci_gids.as_ptr());
-        let _ = libc::setresgid(0, 0, 0);
-        let _ = libc::setresuid(0, 0, 0);
-    }
+    let _ = crate::sys::set_supplementary_groups(&oci_gids);
+    let _ = crate::sys::setresgid_all(0);
+    let _ = crate::sys::setresuid_all(0);
 
     let last = max_cap();
     let mut keep_mask: u64 = 0;
@@ -163,9 +147,7 @@ pub fn drop_to_lane_b_oci() -> Result<(), String> {
 
     for cap in 0..=last {
         if (keep_mask & (1u64 << cap)) == 0 {
-            unsafe {
-                let _ = libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
-            }
+            let _ = crate::sys::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
         }
     }
 
@@ -179,11 +161,9 @@ pub fn drop_to_lane_b_oci() -> Result<(), String> {
 /// execute `PR_CAPBSET_DROP` to clear their own bounding sets cleanly (and drop `CAP_SETPCAP`).
 pub fn drop_to_l3_anchor() -> Result<(), String> {
     let lane_b_gids: [u32; 2] = [0, 3003];
-    unsafe {
-        let _ = libc::setgroups(lane_b_gids.len() as _, lane_b_gids.as_ptr());
-        let _ = libc::setresgid(0, 0, 0);
-        let _ = libc::setresuid(0, 0, 0);
-    }
+    let _ = crate::sys::set_supplementary_groups(&lane_b_gids);
+    let _ = crate::sys::setresgid_all(0);
+    let _ = crate::sys::setresuid_all(0);
 
     let last = max_cap();
     let mut keep_mask: u64 = 0;
@@ -198,9 +178,7 @@ pub fn drop_to_l3_anchor() -> Result<(), String> {
 
     for cap in 0..=last {
         if (keep_mask & (1u64 << cap)) == 0 {
-            unsafe {
-                let _ = libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
-            }
+            let _ = crate::sys::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
         }
     }
 
@@ -210,31 +188,18 @@ pub fn drop_to_l3_anchor() -> Result<(), String> {
 }
 
 pub fn set_no_new_privs() -> Result<(), String> {
-    let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-    if rc != 0 {
-        return Err(format!(
-            "PR_SET_NO_NEW_PRIVS failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(())
+    crate::sys::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+        .map(|_| ())
+        .map_err(|e| format!("PR_SET_NO_NEW_PRIVS failed: {e}"))
 }
 
 pub fn set_non_dumpable() {
-    unsafe {
-        let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-    }
+    let _ = crate::sys::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
 }
 
 /// Close all FDs >= min_fd using Linux 5.9+ close_range(3, ~0U, 0) (anti-CVE-2024-21626).
 pub fn close_fds_from(min_fd: u32) {
-    #[cfg(target_arch = "aarch64")]
-    const SYS_CLOSE_RANGE: libc::c_long = 436;
-    #[cfg(target_arch = "x86_64")]
-    const SYS_CLOSE_RANGE: libc::c_long = 436;
-
-    let rc = unsafe { libc::syscall(SYS_CLOSE_RANGE, min_fd as libc::c_uint, !0u32, 0u32) };
-    if rc == 0 {
+    if crate::sys::close_range_from(min_fd) {
         return;
     }
 
@@ -249,6 +214,9 @@ pub fn close_fds_from(min_fd: u32) {
             }
         }
         for fd in to_close {
+            // SAFETY: Only invoked in single-threaded post-fork child contexts before `execve`
+            // after collecting `/proc/self/fd`; closing descriptors `>= min_fd` cannot invalidate
+            // any live Rust I/O handle retained past this boundary.
             unsafe {
                 let _ = libc::close(fd);
             }

@@ -10,6 +10,7 @@ use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 // Landlock syscall numbers are identical on aarch64 and x86_64 (Linux 5.13+)
 const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
@@ -53,6 +54,8 @@ struct LandlockPathBeneathAttr {
 }
 
 pub fn probe_landlock_abi() -> i32 {
+    // SAFETY: `LANDLOCK_CREATE_RULESET_VERSION` queries the kernel Landlock ABI version
+    // with NULL `attr` and `size == 0` per Linux Landlock UAPI.
     let rc = unsafe {
         libc::syscall(
             SYS_LANDLOCK_CREATE_RULESET,
@@ -122,35 +125,33 @@ pub(crate) fn compute_ruleset_layout(
     (handled_fs, scoped, attr_size)
 }
 
-fn add_path_rule(ruleset_fd: i32, path: &str, allowed: u64) -> Result<(), String> {
+fn add_path_rule(ruleset_fd: BorrowedFd<'_>, path: &str, allowed: u64) -> Result<(), String> {
     let cpath = CString::new(path).map_err(|_| format!("invalid path {path}"))?;
-    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(());
-        }
-        return Err(format!("open O_PATH {path} failed: {err}"));
-    }
+    let path_fd = match crate::sys::open_cloexec(&cpath, libc::O_PATH, 0) {
+        Ok(fd) => fd,
+        Err(err) if err.raw_os_error() == Some(libc::ENOENT) => return Ok(()),
+        Err(err) => return Err(format!("open O_PATH {path} failed: {err}")),
+    };
     let attr = LandlockPathBeneathAttr {
         allowed_access: allowed,
-        parent_fd: fd,
+        parent_fd: path_fd.as_raw_fd(),
     };
+    // SAFETY: `ruleset_fd` and `path_fd` are valid open descriptors for the duration of the
+    // syscall, and `&attr` points to a packed `LandlockPathBeneathAttr` for `LANDLOCK_RULE_PATH_BENEATH`.
     let rc = unsafe {
         libc::syscall(
             SYS_LANDLOCK_ADD_RULE,
-            ruleset_fd,
+            ruleset_fd.as_raw_fd(),
             LANDLOCK_RULE_PATH_BENEATH,
             &attr as *const LandlockPathBeneathAttr,
             0u32,
         )
     };
-    let err = std::io::Error::last_os_error();
-    unsafe {
-        let _ = libc::close(fd);
-    }
     if rc != 0 {
-        return Err(format!("landlock_add_rule({path}) failed: {err}"));
+        return Err(format!(
+            "landlock_add_rule({path}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(())
 }
@@ -177,7 +178,9 @@ pub fn apply_container_landlock(
         scoped,
     };
 
-    let ruleset_fd = unsafe {
+    // SAFETY: `&attr` is a valid `#[repr(C)]` `LandlockRulesetAttr` whose prefix of length
+    // `attr_size` (`<= size_of::<LandlockRulesetAttr>()`) matches the probed kernel Landlock ABI.
+    let raw_ruleset_fd = unsafe {
         libc::syscall(
             SYS_LANDLOCK_CREATE_RULESET,
             &attr as *const LandlockRulesetAttr,
@@ -185,12 +188,14 @@ pub fn apply_container_landlock(
             0u32,
         )
     } as i32;
-    if ruleset_fd < 0 {
+    if raw_ruleset_fd < 0 {
         return Err(format!(
             "landlock_create_ruleset(abi={abi}) failed: {}",
             std::io::Error::last_os_error()
         ));
     }
+    // SAFETY: `landlock_create_ruleset` succeeded and returned a newly created, exclusively owned FD.
+    let ruleset_fd = unsafe { OwnedFd::from_raw_fd(raw_ruleset_fd) };
 
     // 1. "/" itself: READ_DIR | READ_FILE | REFER | MAKE_DIR (STRICTLY NO WRITE_FILE / NO TRUNCATE!)
     let mut root_rights = LANDLOCK_ACCESS_FS_READ_DIR
@@ -208,58 +213,52 @@ pub fn apply_container_landlock(
     // 3. "/proc" and "/sys": STRICTLY read-only (0 WRITE_FILE -> blocks /proc/*/mem write with EACCES!)
     let ro_rights = (LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_READ_FILE) & handled_fs;
 
-    let res = (|| -> Result<(), String> {
-        add_path_rule(ruleset_fd, "/", root_rights)?;
+    add_path_rule(ruleset_fd.as_fd(), "/", root_rights)?;
 
-        let entries = fs::read_dir("/").map_err(|e| format!("read_dir(/) for landlock failed: {e}"))?;
-        for ent in entries.flatten() {
-            let name_os = ent.file_name();
-            let name_bytes = name_os.as_bytes();
-            let name_str = String::from_utf8_lossy(name_bytes);
-            let full_path = format!("/{name_str}");
-            if name_str == "proc" || name_str == "sys" {
-                add_path_rule(ruleset_fd, &full_path, ro_rights)?;
+    let entries = fs::read_dir("/").map_err(|e| format!("read_dir(/) for landlock failed: {e}"))?;
+    for ent in entries.flatten() {
+        let name_os = ent.file_name();
+        let name_bytes = name_os.as_bytes();
+        let name_str = String::from_utf8_lossy(name_bytes);
+        let full_path = format!("/{name_str}");
+        if name_str == "proc" || name_str == "sys" {
+            add_path_rule(ruleset_fd.as_fd(), &full_path, ro_rights)?;
+        } else {
+            // Follow symlinks (e.g. merged-usr /bin -> usr/bin) so file-type rights match O_PATH target.
+            // Note: Landlock ABI v5+ returns EINVAL if LANDLOCK_ACCESS_FS_IOCTL_DEV is requested on a regular file!
+            let meta = match fs::metadata(&full_path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let ft = meta.file_type();
+            let rights = if ft.is_dir() {
+                rw_rights
+            } else if ft.is_char_device() || ft.is_block_device() {
+                rw_rights
+                    & (LANDLOCK_ACCESS_FS_WRITE_FILE
+                        | LANDLOCK_ACCESS_FS_READ_FILE
+                        | LANDLOCK_ACCESS_FS_TRUNCATE
+                        | LANDLOCK_ACCESS_FS_IOCTL_DEV)
             } else {
-                // Follow symlinks (e.g. merged-usr /bin -> usr/bin) so file-type rights match O_PATH target.
-                // Note: Landlock ABI v5+ returns EINVAL if LANDLOCK_ACCESS_FS_IOCTL_DEV is requested on a regular file!
-                let meta = match fs::metadata(&full_path) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                let ft = meta.file_type();
-                let rights = if ft.is_dir() {
-                    rw_rights
-                } else if ft.is_char_device() || ft.is_block_device() {
-                    rw_rights
-                        & (LANDLOCK_ACCESS_FS_WRITE_FILE
-                            | LANDLOCK_ACCESS_FS_READ_FILE
-                            | LANDLOCK_ACCESS_FS_TRUNCATE
-                            | LANDLOCK_ACCESS_FS_IOCTL_DEV)
-                } else {
-                    rw_rights
-                        & (LANDLOCK_ACCESS_FS_EXECUTE
-                            | LANDLOCK_ACCESS_FS_WRITE_FILE
-                            | LANDLOCK_ACCESS_FS_READ_FILE
-                            | LANDLOCK_ACCESS_FS_TRUNCATE)
-                };
-                add_path_rule(ruleset_fd, &full_path, rights)?;
-            }
+                rw_rights
+                    & (LANDLOCK_ACCESS_FS_EXECUTE
+                        | LANDLOCK_ACCESS_FS_WRITE_FILE
+                        | LANDLOCK_ACCESS_FS_READ_FILE
+                        | LANDLOCK_ACCESS_FS_TRUNCATE)
+            };
+            add_path_rule(ruleset_fd.as_fd(), &full_path, rights)?;
         }
-
-        let rc = unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) };
-        if rc != 0 {
-            return Err(format!(
-                "landlock_restrict_self failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(())
-    })();
-
-    unsafe {
-        let _ = libc::close(ruleset_fd);
     }
-    res
+
+    // SAFETY: `ruleset_fd` is a live owned Landlock ruleset FD and flags == 0 per Landlock UAPI.
+    let rc = unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd.as_raw_fd(), 0u32) };
+    if rc != 0 {
+        return Err(format!(
+            "landlock_restrict_self failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

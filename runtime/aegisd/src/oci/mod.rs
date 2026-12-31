@@ -28,13 +28,15 @@ use aegis_proto::{is_valid_oci_uid_block, OciLayerSpec, OCI_UID_BLOCK_SIZE};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::FromRawFd;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use crate::storage::{
-    attach_loop_autoclear, check_host_data_reserve, ensure_real_dir, isolate_private_staging_mnt,
-    mount_ext4_loop, write_file_no_symlink, SelinuxRestoreGuard,
+    attach_and_mount_ext4_loop, check_host_data_reserve, ensure_real_dir, finish_forked_child,
+    isolate_private_staging_mnt, pivot_into_staging_root, read_child_pipe_result,
+    sync_and_remount_root_ro, write_file_no_symlink, SelinuxRestoreGuard,
 };
+use crate::sys::{chmod_cstr, open_cloexec, pipe2_cloexec};
 
 use idmap::{rewrite_passwd_and_group, OciIdRemapper};
 use layer::{apply_single_oci_layer_file, validate_sha256_digest_spec, verify_file_sha256};
@@ -71,84 +73,23 @@ pub fn apply_oci_layers_into_image(
         validated.push((canon, hex));
     }
 
-    let mut pipe_fds = [0i32; 2];
-    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err("pipe2 failed".into());
-    }
-
+    let (rd, wr) = pipe2_cloexec().map_err(|e| format!("pipe2 failed: {e}"))?;
+    // SAFETY: Forks an isolated OCI layer applier child that enters a private mount namespace,
+    // `pivot_root`s into the image, applies verified layers, reports status over `wr`, and `_exit`s.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        unsafe {
-            libc::close(pipe_fds[0]);
-            libc::close(pipe_fds[1]);
-        }
         return Err("fork apply_oci_layers failed".into());
     }
 
     if pid == 0 {
-        unsafe {
-            libc::close(pipe_fds[0]);
-        }
+        drop(rd);
         let res = apply_oci_layers_child(image_path, &validated, oci_uid_base, oci_uid_max);
-        let msg = match res {
-            Ok(()) => "OK".to_string(),
-            Err(e) => format!("ERR:{e}"),
-        };
-        unsafe {
-            let _ = libc::write(pipe_fds[1], msg.as_ptr() as *const libc::c_void, msg.len());
-            libc::close(pipe_fds[1]);
-            libc::_exit(if msg == "OK" { 0 } else { 1 });
-        }
+        finish_forked_child(wr, res);
     }
 
     // Parent owns SelinuxRestoreGuard around waitpid so child OOM/SIGKILL still restores MCS context!
     let _restore_guard = SelinuxRestoreGuard(image_path.to_string());
-    unsafe {
-        libc::close(pipe_fds[1]);
-    }
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 512];
-    loop {
-        let n = unsafe {
-            libc::read(
-                pipe_fds[0],
-                tmp.as_mut_ptr() as *mut libc::c_void,
-                tmp.len(),
-            )
-        };
-        if n > 0 {
-            buf.extend_from_slice(&tmp[..n as usize]);
-        } else if n == 0 {
-            break;
-        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        } else {
-            break;
-        }
-    }
-    unsafe {
-        libc::close(pipe_fds[0]);
-    }
-
-    let mut status: libc::c_int = 0;
-    unsafe {
-        while libc::waitpid(pid, &mut status, 0) < 0 {
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                break;
-            }
-        }
-    }
-    let msg = String::from_utf8_lossy(&buf).to_string();
-    if msg == "OK" {
-        Ok(())
-    } else if msg.is_empty() && libc::WIFSIGNALED(status) {
-        Err(format!(
-            "OCI applier child terminated by signal {} (possible decompression OOM bomb)",
-            libc::WTERMSIG(status)
-        ))
-    } else {
-        Err(msg.strip_prefix("ERR:").unwrap_or(&msg).to_string())
-    }
+    read_child_pipe_result(pid, rd, wr, Some("OCI applier child"))
 }
 
 fn apply_oci_layers_child(
@@ -165,20 +106,9 @@ fn apply_oci_layers_child(
     for (canon, expected_hex) in validated_layers {
         let cpath = CString::new(canon.as_os_str().as_bytes())
             .map_err(|_| "NUL in layer path".to_string())?;
-        let fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            )
-        };
-        if fd < 0 {
-            return Err(format!(
-                "open OCI layer {} failed: {}",
-                canon.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        let mut f = unsafe { File::from_raw_fd(fd) };
+        let fd = open_cloexec(&cpath, libc::O_RDONLY | libc::O_NOFOLLOW, 0)
+            .map_err(|e| format!("open OCI layer {} failed: {e}", canon.display()))?;
+        let mut f = File::from(fd);
         let meta = f.metadata().map_err(|e| format!("fstat layer: {e}"))?;
         if !meta.is_file() {
             return Err(format!("OCI layer {} is not a regular file", canon.display()));
@@ -187,82 +117,29 @@ fn apply_oci_layers_child(
         opened_layers.push(f);
     }
 
-    let data_c = CString::new("/data").unwrap();
-    let host_data_fd = unsafe {
-        libc::open(
-            data_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
+    let host_data_fd = open_cloexec(c"/data", libc::O_RDONLY | libc::O_DIRECTORY, 0).ok();
 
     // 2. Private Mount NS + RAM tmpfs staging + ext4 loop mount + HARD pivot_root boundary!
-    if let Err(e) = isolate_private_staging_mnt() {
-        if host_data_fd >= 0 {
-            unsafe {
-                libc::close(host_data_fd);
-            }
-        }
-        return Err(e);
-    }
+    isolate_private_staging_mnt()?;
 
     let mnt = "/mnt/oci_rootfs";
     fs::create_dir_all(mnt).map_err(|e| format!("mkdir oci_rootfs: {e}"))?;
-    let (loop_fd, dev_path) = attach_loop_autoclear(image_path)?;
-    mount_ext4_loop(&dev_path, mnt)?;
-    unsafe {
-        libc::close(loop_fd);
-    }
-
-    let put_old = format!("{mnt}/.put_old");
-    fs::create_dir_all(&put_old).map_err(|e| format!("mkdir .put_old: {e}"))?;
-    let mnt_c = CString::new(mnt).unwrap();
-    let po_c = CString::new(put_old.as_str()).unwrap();
-    let root_c = CString::new("/").unwrap();
-    if unsafe { libc::syscall(libc::SYS_pivot_root, mnt_c.as_ptr(), po_c.as_ptr()) } != 0 {
-        if host_data_fd >= 0 {
-            unsafe {
-                libc::close(host_data_fd);
-            }
-        }
-        return Err(format!(
-            "OCI applier pivot_root failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    if unsafe { libc::chdir(root_c.as_ptr()) } != 0 {
-        if host_data_fd >= 0 {
-            unsafe {
-                libc::close(host_data_fd);
-            }
-        }
-        return Err("chdir(/) after OCI pivot_root failed".into());
-    }
-    let old_in_new_c = CString::new("/.put_old").unwrap();
-    if unsafe { libc::umount2(old_in_new_c.as_ptr(), libc::MNT_DETACH) } != 0 {
-        if host_data_fd >= 0 {
-            unsafe {
-                libc::close(host_data_fd);
-            }
-        }
-        return Err(format!(
-            "umount2(/.put_old) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let _ = fs::remove_dir("/.put_old");
+    attach_and_mount_ext4_loop(image_path, mnt, false)?;
+    pivot_into_staging_root(mnt, "OCI applier")?;
 
     // 3. Apply all layers in order into "/" with shared Android-safe OciIdRemapper
     let mut remapper = OciIdRemapper::new(oci_uid_base, oci_uid_max)?;
     let mut total_entries = 0usize;
     let mut total_bytes = 0u64;
     let mut bytes_since_check = 0u64;
+    let raw_data_fd = host_data_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
 
     let apply_res = (|| -> Result<(), String> {
         for layer_file in opened_layers {
             apply_single_oci_layer_file(
                 layer_file,
                 Path::new("/"),
-                host_data_fd,
+                raw_data_fd,
                 &mut remapper,
                 &mut total_entries,
                 &mut total_bytes,
@@ -271,11 +148,7 @@ fn apply_oci_layers_child(
         }
         Ok(())
     })();
-    if host_data_fd >= 0 {
-        unsafe {
-            libc::close(host_data_fd);
-        }
-    }
+    drop(host_data_fd);
     apply_res?;
 
     // 4. Rewrite /etc/passwd & /etc/group consistently + persist /etc/aegis-oci-idmap.json
@@ -293,10 +166,7 @@ fn apply_oci_layers_child(
     ] {
         let _ = ensure_real_dir(Path::new(rel));
     }
-    let tmp_c = CString::new("/tmp").unwrap();
-    unsafe {
-        let _ = libc::chmod(tmp_c.as_ptr(), 0o1777);
-    }
+    let _ = chmod_cstr(c"/tmp", 0o1777);
     write_file_no_symlink(Path::new("/etc/resolv.conf"), b"nameserver 127.0.53.1\n")?;
     if !Path::new("/etc/hosts").exists() {
         let _ = write_file_no_symlink(
@@ -305,16 +175,7 @@ fn apply_oci_layers_child(
         );
     }
 
-    unsafe {
-        libc::sync();
-        // Synchronously flush ext4 journal & mark superblock clean before Mount NS teardown!
-        let _ = libc::mount(
-            std::ptr::null(),
-            root_c.as_ptr(),
-            std::ptr::null(),
-            libc::MS_REMOUNT | libc::MS_RDONLY,
-            std::ptr::null(),
-        );
-    }
+    // Synchronously flush ext4 journal & mark superblock clean before Mount NS teardown!
+    sync_and_remount_root_ro();
     Ok(())
 }

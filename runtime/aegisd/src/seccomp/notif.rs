@@ -6,10 +6,11 @@
 use aegis_proto::is_allowed_oci_gid;
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
 use crate::cgroup::HybridCgroupManager;
+use crate::sys::open_cloexec;
 
 use super::{
     SeccompNotif, SeccompNotifResp, IOPRIO_WHO_PROCESS, PRIO_PROCESS, SYS_PIDFD_OPEN,
@@ -70,6 +71,8 @@ fn read_pidfd_target_pid(owner_pid: u32, fd: u64) -> Option<i32> {
 
 fn notif_id_valid(notif_fd: RawFd, id: u64) -> bool {
     let mut id_val = id;
+    // SAFETY: `notif_fd` is owned by the live `serve_seccomp_notif` loop and `id_val` is a valid
+    // stack `u64` matching `SECCOMP_IOCTL_NOTIF_ID_VALID`'s `__u64 *` argument.
     unsafe { libc::ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_ID_VALID as _, &mut id_val) == 0 }
 }
 
@@ -82,19 +85,25 @@ fn safe_signal_container_pid(
     sig: i32,
     expected_pgid: Option<i32>,
 ) -> bool {
-    let pfd = unsafe { libc::syscall(SYS_PIDFD_OPEN as libc::c_long, pid as libc::c_int, 0u32) } as i32;
-    if pfd < 0 {
+    // SAFETY: `SYS_pidfd_open` takes scalar `(pid, flags)` arguments only.
+    let raw_pfd =
+        unsafe { libc::syscall(SYS_PIDFD_OPEN as libc::c_long, pid as libc::c_int, 0u32) } as i32;
+    if raw_pfd < 0 {
         return false;
     }
+    // SAFETY: `SYS_pidfd_open` succeeded and returned a newly created, exclusively owned pidfd.
+    let pfd = unsafe { OwnedFd::from_raw_fd(raw_pfd) };
     let still_in_container = cgroups.list_pids(inst_id).contains(&pid);
     let pgid_ok = expected_pgid
         .map(|want| read_pid_pgid(pid) == Some(want))
         .unwrap_or(true);
-    let ok = if still_in_container && pgid_ok {
+    if still_in_container && pgid_ok {
+        // SAFETY: `pfd` is an open pidfd owned by this scope, `sig` is a scalar signal number,
+        // and NULL `siginfo_t` pointer requests default kernel-generated siginfo.
         unsafe {
             libc::syscall(
                 SYS_PIDFD_SEND_SIGNAL as libc::c_long,
-                pfd,
+                pfd.as_raw_fd(),
                 sig as libc::c_int,
                 std::ptr::null::<libc::siginfo_t>(),
                 0u32,
@@ -102,11 +111,7 @@ fn safe_signal_container_pid(
         }
     } else {
         false
-    };
-    unsafe {
-        libc::close(pfd);
     }
-    ok
 }
 
 fn forward_signal_to_pgid(
@@ -140,22 +145,18 @@ fn read_tracee_gids(pid: u32, remote_addr: u64, count: usize) -> Option<Vec<u32>
     }
     let byte_len = count.checked_mul(4)?;
     let path = std::ffi::CString::new(format!("/proc/{pid}/mem")).ok()?;
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return None;
-    }
+    let mem_fd = open_cloexec(&path, libc::O_RDONLY, 0).ok()?;
     let mut raw = vec![0u8; byte_len];
+    // SAFETY: `mem_fd` is an open `/proc/<pid>/mem` FD and `raw` provides `byte_len` writable bytes.
     let n = unsafe {
         libc::pread64(
-            fd,
+            mem_fd.as_raw_fd(),
             raw.as_mut_ptr() as *mut libc::c_void,
             byte_len,
             remote_addr as libc::off64_t,
         )
     };
-    unsafe {
-        libc::close(fd);
-    }
+    drop(mem_fd);
     if n != byte_len as isize {
         return None;
     }
@@ -175,6 +176,14 @@ pub fn serve_seccomp_notif(
     cgroups: Arc<HybridCgroupManager>,
     oci_uid_range: Option<(u32, u32)>,
 ) {
+    if notif_fd < 0 {
+        return;
+    }
+    // SAFETY: Caller transfers exclusive ownership of the seccomp listener FD returned by
+    // `install_seccomp`; wrapping it in `OwnedFd` guarantees deterministic close on loop exit.
+    let notif_owned = unsafe { OwnedFd::from_raw_fd(notif_fd) };
+    let notif_fd = notif_owned.as_raw_fd();
+
     loop {
         // Per man 2 seccomp_unotify: SECCOMP_IOCTL_NOTIF_RECV blocks forever after all tracees exit
         // unless we poll() for POLLHUP first!
@@ -183,6 +192,7 @@ pub fn serve_seccomp_notif(
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `pfd` points to 1 initialized `libc::pollfd` entry for the owned `notif_fd`.
         let prc = unsafe { libc::poll(&mut pfd, 1, -1) };
         if prc < 0 {
             let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -199,6 +209,8 @@ pub fn serve_seccomp_notif(
         }
 
         let mut req = SeccompNotif::default();
+        // SAFETY: `notif_fd` is owned by `notif_owned` and `req` is a zero-initialized `#[repr(C)]`
+        // struct matching Linux's `struct seccomp_notif` layout for `SECCOMP_IOCTL_NOTIF_RECV`.
         let rc = unsafe { libc::ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_RECV as _, &mut req) };
         if rc < 0 {
             let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -343,10 +355,8 @@ pub fn serve_seccomp_notif(
             }
         }
 
+        // SAFETY: `notif_fd` is owned by `notif_owned` and `resp` is an initialized `#[repr(C)]`
+        // struct matching Linux's `struct seccomp_notif_resp` layout for `SECCOMP_IOCTL_NOTIF_SEND`.
         let _ = unsafe { libc::ioctl(notif_fd, SECCOMP_IOCTL_NOTIF_SEND as _, &mut resp) };
-    }
-
-    unsafe {
-        let _ = libc::close(notif_fd);
     }
 }

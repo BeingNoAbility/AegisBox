@@ -9,14 +9,18 @@ use aegis_proto::{ExchangeExportResult, ExchangeFileEntry, InstanceState};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use crate::caps::{close_fds_from, drop_to_lane_a};
+use crate::sys::{
+    dup2_raw, fstat, fstatat_nofollow, lock_or_recover, open_cloexec, openat_cloexec,
+    pipe2_cloexec, read_fd, waitpid_status, write_all_fd,
+};
 use crate::unix_util::{
-    constant_time_eq_bytes, verify_peer_uid, volatile_zeroize_bytes, write_all_fd, zeroize_string,
+    constant_time_eq_bytes, verify_peer_uid, volatile_zeroize_bytes, zeroize_string,
 };
 
 use super::mounts::enter_ns;
@@ -86,30 +90,78 @@ pub(crate) fn validate_confined_export_sock_path(
     Ok(parent_canon.join(fname))
 }
 
+struct DirGuard(*mut libc::DIR);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid non-null `DIR*` returned by `fdopendir` and exclusively owned by `DirGuard`.
+        unsafe {
+            libc::closedir(self.0);
+        }
+    }
+}
+
+fn dup_fd_cloexec_from(fd: RawFd, min_fd: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: `F_DUPFD_CLOEXEC` duplicates `fd` to the lowest descriptor `>= min_fd` atomically
+    // with `FD_CLOEXEC`; invalid `fd` returns `-1` with `EBADF`.
+    let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min_fd) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` succeeded and returned a newly created, exclusively owned FD.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn read_pipe_bounded(fd: BorrowedFd<'_>, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while out.len() < cap {
+        let to_read = buf.len().min(cap - out.len());
+        match read_fd(fd, &mut buf[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn reap_child_eintr(cpid: libc::pid_t) {
+    loop {
+        match waitpid_status(cpid, 0) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            _ => break,
+        }
+    }
+}
+
 /// Iterate an already-open `O_DIRECTORY | O_NOFOLLOW` `dir_fd`, returning ONLY regular non-hidden
 /// files (`S_ISREG`, `!name.starts_with('.')`), sorted by `modified_epoch_secs` desc then `name` asc,
 /// capped at 256 entries. Does NOT close `dir_fd`.
 pub(crate) fn list_exchange_dir_fd(dir_fd: RawFd) -> Result<Vec<ExchangeFileEntry>, String> {
-    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 3) };
-    if dup_fd < 0 {
-        return Err(format!(
-            "dup exchange dir_fd failed: {}",
-            io::Error::last_os_error()
-        ));
+    if dir_fd < 0 {
+        return Err("invalid exchange dir_fd".into());
     }
-    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    // SAFETY: Caller passes a valid open directory FD live for the duration of this call;
+    // `dir_fd` is never closed here (`fdopendir` operates on a duplicated FD).
+    let dir_bfd = unsafe { BorrowedFd::borrow_raw(dir_fd) };
+    let dup_fd =
+        dup_fd_cloexec_from(dir_fd, 3).map_err(|e| format!("dup exchange dir_fd failed: {e}"))?;
+    // SAFETY: `dup_fd` is a valid open directory FD; `fdopendir` assumes ownership only on a
+    // non-null return, so `into_raw_fd()` is deferred until non-null is confirmed.
+    let dirp = unsafe { libc::fdopendir(dup_fd.as_raw_fd()) };
     if dirp.is_null() {
-        let err = io::Error::last_os_error();
-        unsafe {
-            libc::close(dup_fd);
-        }
-        return Err(format!("fdopendir failed: {err}"));
+        return Err(format!("fdopendir failed: {}", io::Error::last_os_error()));
     }
+    let _ = dup_fd.into_raw_fd();
+    let dir = DirGuard(dirp);
 
     let mut entries = Vec::new();
     let mut scanned = 0usize;
     loop {
-        let ent = unsafe { libc::readdir(dirp) };
+        // SAFETY: `dir.0` is a valid open `DIR*` accessed exclusively by this thread.
+        let ent = unsafe { libc::readdir(dir.0) };
         if ent.is_null() {
             break;
         }
@@ -117,6 +169,8 @@ pub(crate) fn list_exchange_dir_fd(dir_fd: RawFd) -> Result<Vec<ExchangeFileEntr
         if scanned > EXCHANGE_LIST_SCAN_CAP {
             break;
         }
+        // SAFETY: `ent` is non-null from `readdir` and valid until the next `readdir`/`closedir`;
+        // `d_name` is a kernel-provided NUL-terminated C string inside `dirent`.
         let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
         let Ok(name) = c_name.to_str() else {
             continue;
@@ -124,24 +178,19 @@ pub(crate) fn list_exchange_dir_fd(dir_fd: RawFd) -> Result<Vec<ExchangeFileEntr
         if name.is_empty() || name.starts_with('.') {
             continue;
         }
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatat(dir_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
-            != 0
-        {
+        let Ok(st) = fstatat_nofollow(dir_bfd, c_name) else {
             continue;
-        }
+        };
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             continue;
         }
         entries.push(ExchangeFileEntry {
             name: name.to_string(),
             size_bytes: st.st_size.max(0) as u64,
-            modified_epoch_secs: st.st_mtime as i64,
+            modified_epoch_secs: st.st_mtime,
         });
     }
-    unsafe {
-        libc::closedir(dirp);
-    }
+    drop(dir);
 
     entries.sort_by(|a, b| {
         b.modified_epoch_secs
@@ -152,110 +201,79 @@ pub(crate) fn list_exchange_dir_fd(dir_fd: RawFd) -> Result<Vec<ExchangeFileEntr
     Ok(entries)
 }
 
-/// Open `filename_c` under `ex_dir_fd` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`, verify `S_ISREG`,
-/// and stream in 64 KiB chunks directly to `sock_fd`. Returns total bytes streamed.
-pub(crate) fn stream_exchange_file_from_dir_fd(
-    ex_dir_fd: RawFd,
+fn stream_exchange_file(
+    ex_dir: BorrowedFd<'_>,
     filename_c: &CStr,
-    sock_fd: RawFd,
+    sock: BorrowedFd<'_>,
 ) -> Result<u64, String> {
-    let file_fd = unsafe {
-        libc::openat(
-            ex_dir_fd,
-            filename_c.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if file_fd < 0 {
-        return Err(format!(
-            "open Exchange file (O_NOFOLLOW) rejected: {}",
-            io::Error::last_os_error()
-        ));
-    }
+    let file_fd = openat_cloexec(ex_dir, filename_c, libc::O_RDONLY | libc::O_NOFOLLOW, 0)
+        .map_err(|e| format!("open Exchange file (O_NOFOLLOW) rejected: {e}"))?;
 
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(file_fd, &mut st) } != 0 {
-        let err = io::Error::last_os_error();
-        unsafe {
-            libc::close(file_fd);
-        }
-        return Err(format!("fstat Exchange file failed: {err}"));
-    }
+    let st = fstat(file_fd.as_fd()).map_err(|e| format!("fstat Exchange file failed: {e}"))?;
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        unsafe {
-            libc::close(file_fd);
-        }
         return Err("Exchange target is not a regular file".into());
     }
 
     let mut buf = [0u8; 65536];
     let mut total: u64 = 0;
     loop {
-        let n = unsafe { libc::read(file_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
+        match read_fd(file_fd.as_fd(), &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                write_all_fd(sock, &buf[..n])
+                    .map_err(|e| format!("stream Exchange file to socket failed: {e}"))?;
+                total = total.saturating_add(n as u64);
             }
-            unsafe {
-                libc::close(file_fd);
-            }
-            return Err(format!("read Exchange file failed: {err}"));
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read Exchange file failed: {e}")),
         }
-        if n == 0 {
-            break;
-        }
-        let chunk = &buf[..n as usize];
-        if let Err(e) = write_all_fd(sock_fd, chunk) {
-            unsafe {
-                libc::close(file_fd);
-            }
-            return Err(format!("stream Exchange file to socket failed: {e}"));
-        }
-        total = total.saturating_add(n as u64);
-    }
-    unsafe {
-        libc::close(file_fd);
     }
     Ok(total)
 }
 
-fn open_exchange_dir_in_guest() -> Result<Option<RawFd>, String> {
-    let home_c = CString::new("/home/aegis").unwrap();
-    let home_fd = unsafe {
-        libc::open(
-            home_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+/// Open `filename_c` under `ex_dir_fd` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`, verify `S_ISREG`,
+/// and stream in 64 KiB chunks directly to `sock_fd`. Returns total bytes streamed.
+#[cfg(test)]
+pub(crate) fn stream_exchange_file_from_dir_fd(
+    ex_dir_fd: RawFd,
+    filename_c: &CStr,
+    sock_fd: RawFd,
+) -> Result<u64, String> {
+    if ex_dir_fd < 0 || sock_fd < 0 {
+        return Err("invalid exchange descriptor".into());
+    }
+    // SAFETY: Caller guarantees `ex_dir_fd` and `sock_fd` are live open descriptors for the
+    // duration of this call; neither descriptor is closed here.
+    let (ex_dir, sock) = unsafe {
+        (
+            BorrowedFd::borrow_raw(ex_dir_fd),
+            BorrowedFd::borrow_raw(sock_fd),
         )
     };
-    if home_fd < 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(None);
-        }
-        return Err(format!("open /home/aegis failed: {err}"));
-    }
+    stream_exchange_file(ex_dir, filename_c, sock)
+}
 
-    let ex_c = CString::new("Exchange").unwrap();
-    let ex_fd = unsafe {
-        libc::openat(
-            home_fd,
-            ex_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
+fn open_exchange_dir_in_guest() -> Result<Option<OwnedFd>, String> {
+    let home_fd = match open_cloexec(
+        c"/home/aegis",
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        0,
+    ) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+        Err(e) => return Err(format!("open /home/aegis failed: {e}")),
     };
-    unsafe {
-        libc::close(home_fd);
-    }
-    if ex_fd < 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(None);
-        }
-        return Err(format!(
-            "open /home/aegis/Exchange (O_NOFOLLOW) rejected: {err}"
-        ));
-    }
+
+    let ex_fd = match openat_cloexec(
+        home_fd.as_fd(),
+        c"Exchange",
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        0,
+    ) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+        Err(e) => return Err(format!("open /home/aegis/Exchange (O_NOFOLLOW) rejected: {e}")),
+    };
     Ok(Some(ex_fd))
 }
 
@@ -263,7 +281,7 @@ impl ContainerRuntime {
     /// List regular non-hidden files inside running container's `/home/aegis/Exchange/` as `lane_a_uid`.
     pub fn list_exchange_files(&self, id: u32) -> Result<Vec<ExchangeFileEntry>, String> {
         let (leader_pid, lane_a_uid) = {
-            let guard = self.instances.lock().unwrap();
+            let guard = lock_or_recover(&self.instances);
             let inst = guard
                 .get(&id)
                 .ok_or_else(|| format!("instance {id} is not running"))?;
@@ -273,41 +291,40 @@ impl ContainerRuntime {
             (inst.leader_pid, inst.lane_a_uid)
         };
 
-        let mut p = [0i32; 2];
-        if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err("pipe2 failed".into());
-        }
+        let (p_rd, p_wr) = pipe2_cloexec().map_err(|_| "pipe2 failed".to_string())?;
+        // SAFETY: Short-lived helper fork to enter the container's mount NS and permanently drop
+        // privileges to `lane_a_uid`; the child closes inherited FDs and terminates via `_exit`.
         let cpid = unsafe { libc::fork() };
         if cpid < 0 {
-            unsafe {
-                libc::close(p[0]);
-                libc::close(p[1]);
-            }
             return Err("fork list_exchange_files failed".into());
         }
         if cpid == 0 {
-            let p_tmp = unsafe { libc::fcntl(p[1], libc::F_DUPFD_CLOEXEC, 20) };
-            if p_tmp < 0 {
+            let p_wr_raw = p_wr.into_raw_fd();
+            // Released before `close_fds_from(4)` so child never double-closes the parent's `OwnedFd`.
+            let _ = p_rd.into_raw_fd();
+            let Ok(p_tmp) = dup_fd_cloexec_from(p_wr_raw, 20) else {
+                // SAFETY: Immediate child termination after post-fork FD duplication failure.
+                unsafe {
+                    libc::_exit(1);
+                }
+            };
+            if dup2_raw(p_tmp.into_raw_fd(), 3).is_err() {
+                // SAFETY: Immediate child termination after post-fork `dup2` failure.
                 unsafe {
                     libc::_exit(1);
                 }
             }
-            unsafe {
-                let _ = libc::dup2(p_tmp, 3);
-            }
             close_fds_from(4);
-            let pipe_wr: RawFd = 3;
+            // SAFETY: FD 3 was just populated by `dup2_raw` and all FDs >= 4 were closed;
+            // the child exclusively owns FD 3.
+            let pipe_wr = unsafe { OwnedFd::from_raw_fd(3) };
             let res = (|| -> Result<Vec<ExchangeFileEntry>, String> {
                 enter_ns(leader_pid, "mnt", libc::CLONE_NEWNS)?;
                 drop_to_lane_a(lane_a_uid, &[lane_a_uid])?;
                 let Some(ex_fd) = open_exchange_dir_in_guest()? else {
                     return Ok(Vec::new());
                 };
-                let files = list_exchange_dir_fd(ex_fd);
-                unsafe {
-                    libc::close(ex_fd);
-                }
-                files
+                list_exchange_dir_fd(ex_fd.as_raw_fd())
             })();
             let msg = match res {
                 Ok(files) => match serde_json::to_string(&files) {
@@ -316,43 +333,18 @@ impl ContainerRuntime {
                 },
                 Err(e) => format!("ERR:{e}"),
             };
-            let _ = write_all_fd(pipe_wr, msg.as_bytes());
+            let _ = write_all_fd(pipe_wr.as_fd(), msg.as_bytes());
+            drop(pipe_wr);
+            // SAFETY: Post-fork helper child terminates directly via `_exit` without running parent destructors.
             unsafe {
-                libc::close(pipe_wr);
                 libc::_exit(0);
             }
         }
 
-        unsafe {
-            libc::close(p[1]);
-        }
-        let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = unsafe { libc::read(p[0], buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n > 0 {
-                let take = (n as usize).min(EXCHANGE_LIST_PIPE_CAP.saturating_sub(out.len()));
-                out.extend_from_slice(&buf[..take]);
-                if out.len() >= EXCHANGE_LIST_PIPE_CAP {
-                    break;
-                }
-            } else if n == 0 {
-                break;
-            } else if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            } else {
-                break;
-            }
-        }
-        unsafe {
-            libc::close(p[0]);
-            let mut st: libc::c_int = 0;
-            while libc::waitpid(cpid, &mut st, 0) < 0 {
-                if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break;
-                }
-            }
-        }
+        drop(p_wr);
+        let out = read_pipe_bounded(p_rd.as_fd(), EXCHANGE_LIST_PIPE_CAP);
+        drop(p_rd);
+        reap_child_eintr(cpid);
         let s = String::from_utf8_lossy(&out);
         if let Some(json) = s.strip_prefix("OK:") {
             serde_json::from_str::<Vec<ExchangeFileEntry>>(json)
@@ -390,7 +382,7 @@ impl ContainerRuntime {
         let safe_sock = validate_confined_export_sock_path(&self.app_data_dir, export_sock_path)?;
 
         let (leader_pid, lane_a_uid) = {
-            let guard = self.instances.lock().unwrap();
+            let guard = lock_or_recover(&self.instances);
             let inst = guard
                 .get(&id)
                 .ok_or_else(|| format!("instance {id} is not running"))?;
@@ -432,36 +424,44 @@ impl ContainerRuntime {
 
         let filename_c = CString::new(guest_filename)
             .map_err(|_| "invalid NUL in guest_filename".to_string())?;
-        let mut p = [0i32; 2];
-        if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err("pipe2 failed".into());
-        }
+        let (p_rd, p_wr) = pipe2_cloexec().map_err(|_| "pipe2 failed".to_string())?;
         let sock_raw_fd = stream.as_raw_fd();
 
+        // SAFETY: Short-lived helper fork to enter the container's mount NS and stream the file
+        // permanently dropped to `lane_a_uid`; the child closes inherited FDs and exits via `_exit`.
         let cpid = unsafe { libc::fork() };
         if cpid < 0 {
-            unsafe {
-                libc::close(p[0]);
-                libc::close(p[1]);
-            }
             return Err("fork export_exchange_file failed".into());
         }
 
         if cpid == 0 {
-            let s_tmp = unsafe { libc::fcntl(sock_raw_fd, libc::F_DUPFD_CLOEXEC, 20) };
-            let p_tmp = unsafe { libc::fcntl(p[1], libc::F_DUPFD_CLOEXEC, 21) };
-            if s_tmp < 0 || p_tmp < 0 {
+            let p_wr_raw = p_wr.into_raw_fd();
+            // Released before `close_fds_from(5)` so child never double-closes parent's FDs.
+            let _ = p_rd.into_raw_fd();
+            let Ok(s_tmp) = dup_fd_cloexec_from(sock_raw_fd, 20) else {
+                // SAFETY: Immediate child termination after post-fork socket duplication failure.
+                unsafe {
+                    libc::_exit(1);
+                }
+            };
+            let Ok(p_tmp) = dup_fd_cloexec_from(p_wr_raw, 21) else {
+                // SAFETY: Immediate child termination after post-fork pipe duplication failure.
+                unsafe {
+                    libc::_exit(1);
+                }
+            };
+            if dup2_raw(s_tmp.into_raw_fd(), 3).is_err()
+                || dup2_raw(p_tmp.into_raw_fd(), 4).is_err()
+            {
+                // SAFETY: Immediate child termination after post-fork `dup2` failure.
                 unsafe {
                     libc::_exit(1);
                 }
             }
-            unsafe {
-                let _ = libc::dup2(s_tmp, 3);
-                let _ = libc::dup2(p_tmp, 4);
-            }
             close_fds_from(5);
-            let sock_fd: RawFd = 3;
-            let pipe_wr: RawFd = 4;
+            // SAFETY: FDs 3 and 4 were just populated by `dup2_raw` and all FDs >= 5 were closed;
+            // the child exclusively owns both descriptors.
+            let (sock_fd, pipe_wr) = unsafe { (OwnedFd::from_raw_fd(3), OwnedFd::from_raw_fd(4)) };
 
             let res = (|| -> Result<u64, String> {
                 enter_ns(leader_pid, "mnt", libc::CLONE_NEWNS)?;
@@ -469,59 +469,28 @@ impl ContainerRuntime {
                 let Some(ex_fd) = open_exchange_dir_in_guest()? else {
                     return Err("Exchange directory does not exist".into());
                 };
-                let bytes = stream_exchange_file_from_dir_fd(ex_fd, &filename_c, sock_fd);
-                unsafe {
-                    libc::close(ex_fd);
-                }
-                bytes
+                stream_exchange_file(ex_fd.as_fd(), &filename_c, sock_fd.as_fd())
             })();
 
-            unsafe {
-                libc::close(sock_fd);
-            }
+            drop(sock_fd);
             let msg = match res {
                 Ok(n) => format!("OK:{n}"),
                 Err(e) => format!("ERR:{e}"),
             };
-            let _ = write_all_fd(pipe_wr, msg.as_bytes());
+            let _ = write_all_fd(pipe_wr.as_fd(), msg.as_bytes());
+            drop(pipe_wr);
+            // SAFETY: Post-fork helper child terminates directly via `_exit` without running parent destructors.
             unsafe {
-                libc::close(pipe_wr);
                 libc::_exit(0);
             }
         }
 
         // Parent closes its socket copy immediately so child EOF terminates App's reader cleanly!
         drop(stream);
-        unsafe {
-            libc::close(p[1]);
-        }
-        let mut out = Vec::new();
-        let mut buf = [0u8; 512];
-        loop {
-            let n = unsafe { libc::read(p[0], buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n > 0 {
-                let take = (n as usize).min(512usize.saturating_sub(out.len()));
-                out.extend_from_slice(&buf[..take]);
-                if out.len() >= 512 {
-                    break;
-                }
-            } else if n == 0 {
-                break;
-            } else if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            } else {
-                break;
-            }
-        }
-        unsafe {
-            libc::close(p[0]);
-            let mut st: libc::c_int = 0;
-            while libc::waitpid(cpid, &mut st, 0) < 0 {
-                if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break;
-                }
-            }
-        }
+        drop(p_wr);
+        let out = read_pipe_bounded(p_rd.as_fd(), 512);
+        drop(p_rd);
+        reap_child_eintr(cpid);
         let s = String::from_utf8_lossy(&out).to_string();
         if let Some(num_str) = s.strip_prefix("OK:") {
             let bytes_exported = num_str

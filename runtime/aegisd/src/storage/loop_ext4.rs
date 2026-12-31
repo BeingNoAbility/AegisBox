@@ -5,9 +5,14 @@ use aegis_proto::StorageOpResult;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::io::{AsFd, AsRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::process::Command;
+
+use crate::sys::{
+    chdir, ioctl_u64, lgetxattr, lsetxattr, mount, open_cloexec, pipe2_cloexec, pivot_root,
+    read_fd, to_cstr, umount2, unshare, waitpid_status, write_all_fd,
+};
 
 use super::{check_host_data_reserve, file_allocated_and_logical_bytes};
 
@@ -35,6 +40,26 @@ struct LoopInfo64 {
     lo_crypt_name: [u8; 64],
     lo_encrypt_key: [u8; 32],
     lo_init: [u64; 2],
+}
+
+impl LoopInfo64 {
+    const fn zeroed() -> Self {
+        Self {
+            lo_device: 0,
+            lo_inode: 0,
+            lo_rdevice: 0,
+            lo_offset: 0,
+            lo_sizelimit: 0,
+            lo_number: 0,
+            lo_encrypt_type: 0,
+            lo_encrypt_key_size: 0,
+            lo_flags: 0,
+            lo_file_name: [0; 64],
+            lo_crypt_name: [0; 64],
+            lo_encrypt_key: [0; 32],
+            lo_init: [0; 2],
+        }
+    }
 }
 
 #[repr(C)]
@@ -170,21 +195,14 @@ pub fn run_e2fsck(image_path: &str) -> Result<(), String> {
 /// Allows both `u:r:kernel:s0` loop kworker I/O AND `u:r:installd:s0` traceless uninstall unlink
 /// under stock Enforcing `plat_sepolicy.cil` with zero `sepolicy.rule` patches!
 fn set_loop_selinux_context(image_path: &str) {
-    let p = match CString::new(image_path) {
-        Ok(c) => c,
-        Err(_) => return,
+    let Ok(p) = CString::new(image_path) else {
+        return;
     };
-    let name = CString::new("security.selinux").unwrap();
-    let val = b"u:object_r:media_rw_data_file:s0\0";
-    unsafe {
-        let _ = libc::lsetxattr(
-            p.as_ptr(),
-            name.as_ptr(),
-            val.as_ptr() as *const libc::c_void,
-            val.len(),
-            0,
-        );
-    }
+    let _ = lsetxattr(
+        &p,
+        c"security.selinux",
+        b"u:object_r:media_rw_data_file:s0\0",
+    );
 }
 
 /// Wait deterministically for the Linux kernel's async `delayed_fput` / `LO_FLAGS_AUTOCLEAR`
@@ -248,44 +266,22 @@ pub(crate) fn wait_loop_detached(image_path: &str) -> bool {
 pub fn restore_parent_selinux_context(image_path: &str) {
     let _ = wait_loop_detached(image_path);
 
-    let parent = match Path::new(image_path).parent().and_then(|p| p.to_str()) {
-        Some(s) => s,
-        None => return,
+    let Some(parent) = Path::new(image_path).parent().and_then(|p| p.to_str()) else {
+        return;
     };
-    let parent_c = match CString::new(parent) {
-        Ok(c) => c,
-        Err(_) => return,
+    let (Ok(parent_c), Ok(img_c)) = (CString::new(parent), CString::new(image_path)) else {
+        return;
     };
-    let img_c = match CString::new(image_path) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let name = CString::new("security.selinux").unwrap();
-    let mut buf = [0u8; 256];
-    let n = unsafe {
-        libc::lgetxattr(
-            parent_c.as_ptr(),
-            name.as_ptr(),
-            buf.as_mut_ptr() as *mut libc::c_void,
-            buf.len(),
-        )
-    };
-    if n > 0 {
-        unsafe {
-            let _ = libc::lsetxattr(
-                img_c.as_ptr(),
-                name.as_ptr(),
-                buf.as_ptr() as *const libc::c_void,
-                n as usize,
-                0,
-            );
+    if let Ok(val) = lgetxattr(&parent_c, c"security.selinux") {
+        if !val.is_empty() {
+            let _ = lsetxattr(&img_c, c"security.selinux", &val);
         }
     }
 }
 
-/// Attach `image_path` to a dynamically allocated loop device with `LO_FLAGS_AUTOCLEAR`.
-/// NEVER enables `LO_FLAGS_DIRECT_IO` on sparse `fscrypt` images!
-pub fn attach_loop_autoclear(image_path: &str) -> Result<(RawFd, String), String> {
+/// Attach `image_path` to a dynamically allocated loop device with `LO_FLAGS_AUTOCLEAR`,
+/// returning an RAII `OwnedFd` for the loop device. NEVER enables `LO_FLAGS_DIRECT_IO`!
+fn attach_loop_autoclear_owned(image_path: &str) -> Result<(OwnedFd, String), String> {
     set_loop_selinux_context(image_path);
 
     let img_file = OpenOptions::new()
@@ -295,24 +291,12 @@ pub fn attach_loop_autoclear(image_path: &str) -> Result<(RawFd, String), String
         .map_err(|e| format!("open image {image_path} failed: {e}"))?;
     let img_fd = img_file.as_raw_fd();
 
-    let ctrl_cstr = CString::new("/dev/loop-control").unwrap();
-    let ctrl_fd = unsafe { libc::open(ctrl_cstr.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if ctrl_fd < 0 {
-        return Err(format!(
-            "open /dev/loop-control failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
+    let ctrl_fd = open_cloexec(c"/dev/loop-control", libc::O_RDWR, 0)
+        .map_err(|e| format!("open /dev/loop-control failed: {e}"))?;
 
     for _ in 0..8 {
-        let dev_num = unsafe { libc::ioctl(ctrl_fd, LOOP_CTL_GET_FREE as _) };
-        if dev_num < 0 {
-            let err = std::io::Error::last_os_error();
-            unsafe {
-                libc::close(ctrl_fd);
-            }
-            return Err(format!("LOOP_CTL_GET_FREE failed: {err}"));
-        }
+        let dev_num = ioctl_u64(ctrl_fd.as_fd(), LOOP_CTL_GET_FREE as libc::c_int, 0)
+            .map_err(|e| format!("LOOP_CTL_GET_FREE failed: {e}"))?;
 
         let block_path = format!("/dev/block/loop{dev_num}");
         let legacy_path = format!("/dev/loop{dev_num}");
@@ -332,54 +316,70 @@ pub fn attach_loop_autoclear(image_path: &str) -> Result<(RawFd, String), String
             continue;
         }
 
-        let dev_cstr = CString::new(dev_path.as_str()).unwrap();
-        let loop_fd = unsafe { libc::open(dev_cstr.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-        if loop_fd < 0 {
+        let dev_cstr = to_cstr(&dev_path, "loop device path")?;
+        let Ok(loop_fd) = open_cloexec(&dev_cstr, libc::O_RDWR, 0) else {
             std::thread::sleep(std::time::Duration::from_millis(20));
             continue;
-        }
+        };
 
-        if unsafe { libc::ioctl(loop_fd, LOOP_SET_FD as _, img_fd) } < 0 {
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            unsafe {
-                libc::close(loop_fd);
-            }
-            if err == libc::EBUSY {
+        if let Err(err) = ioctl_u64(
+            loop_fd.as_fd(),
+            LOOP_SET_FD as libc::c_int,
+            img_fd as libc::c_ulong,
+        ) {
+            if err.raw_os_error() == Some(libc::EBUSY) {
                 continue;
             }
-            unsafe {
-                libc::close(ctrl_fd);
-            }
-            return Err(format!("LOOP_SET_FD on {dev_path} failed: errno {err}"));
+            return Err(format!(
+                "LOOP_SET_FD on {dev_path} failed: errno {}",
+                err.raw_os_error().unwrap_or(0)
+            ));
         }
 
-        let mut info: LoopInfo64 = unsafe { std::mem::zeroed() };
+        let mut info = LoopInfo64::zeroed();
         info.lo_flags = LO_FLAGS_AUTOCLEAR;
         let name_bytes = image_path.as_bytes();
         let copy_len = name_bytes.len().min(63);
         info.lo_file_name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
 
-        if unsafe { libc::ioctl(loop_fd, LOOP_SET_STATUS64 as _, &info) } < 0 {
+        // SAFETY: `loop_fd` is an open loop block device FD and `info` is an initialized
+        // `#[repr(C)] LoopInfo64` matching Linux's `struct loop_info64` layout for `LOOP_SET_STATUS64`.
+        if unsafe { libc::ioctl(loop_fd.as_raw_fd(), LOOP_SET_STATUS64 as _, &info) } < 0 {
             let err = std::io::Error::last_os_error();
-            unsafe {
-                let _ = libc::ioctl(loop_fd, LOOP_CLR_FD as _, 0);
-                libc::close(loop_fd);
-                libc::close(ctrl_fd);
-            }
+            let _ = ioctl_u64(loop_fd.as_fd(), LOOP_CLR_FD as libc::c_int, 0);
             return Err(format!("LOOP_SET_STATUS64(AUTOCLEAR) failed: {err}"));
         }
 
-        unsafe {
-            libc::close(ctrl_fd);
-        }
+        drop(ctrl_fd);
         drop(img_file);
         return Ok((loop_fd, dev_path));
     }
 
-    unsafe {
-        libc::close(ctrl_fd);
-    }
     Err("exhausted retries allocating free loop device".into())
+}
+
+/// Attach `image_path` to a dynamically allocated loop device with `LO_FLAGS_AUTOCLEAR`.
+/// NEVER enables `LO_FLAGS_DIRECT_IO` on sparse `fscrypt` images!
+pub fn attach_loop_autoclear(image_path: &str) -> Result<(RawFd, String), String> {
+    let (fd, dev_path) = attach_loop_autoclear_owned(image_path)?;
+    Ok((fd.into_raw_fd(), dev_path))
+}
+
+/// Attach `image_path` with `LO_FLAGS_AUTOCLEAR`, mount it at `target_dir` (RW or RO),
+/// and immediately close the loop FD so unmount automatically detaches the loop device.
+pub(crate) fn attach_and_mount_ext4_loop(
+    image_path: &str,
+    target_dir: &str,
+    read_only: bool,
+) -> Result<(), String> {
+    let (loop_fd, dev_path) = attach_loop_autoclear_owned(image_path)?;
+    let res = if read_only {
+        mount_ext4_loop_ro(&dev_path, target_dir)
+    } else {
+        mount_ext4_loop(&dev_path, target_dir)
+    };
+    drop(loop_fd);
+    res
 }
 
 /// Mount ext4 image with safe buffered I/O + `data=ordered,barrier=1,noinit_itable`.
@@ -389,37 +389,26 @@ pub fn attach_loop_autoclear(image_path: &str) -> Result<(RawFd, String), String
 /// - Inline `-o discard` is intentionally omitted to avoid F2FS fragmentation & sync storms
 ///   during `apt`/`cargo` deletes; space reclamation uses clean stop/Tier-1/manual `FITRIM`.
 pub fn mount_ext4_loop(dev_path: &str, target_dir: &str) -> Result<(), String> {
-    let src = CString::new(dev_path).unwrap();
-    let dst = CString::new(target_dir).unwrap();
-    let fstype = CString::new("ext4").unwrap();
-    let data = CString::new("data=ordered,barrier=1,noinit_itable").unwrap();
+    let src = to_cstr(dev_path, "ext4 dev_path")?;
+    let dst = to_cstr(target_dir, "ext4 target_dir")?;
 
-    let rc = unsafe {
-        libc::mount(
-            src.as_ptr(),
-            dst.as_ptr(),
-            fstype.as_ptr(),
+    if mount(
+        Some(&src),
+        &dst,
+        Some(c"ext4"),
+        libc::MS_NOATIME,
+        Some(c"data=ordered,barrier=1,noinit_itable"),
+    )
+    .is_err()
+    {
+        mount(
+            Some(&src),
+            &dst,
+            Some(c"ext4"),
             libc::MS_NOATIME,
-            data.as_ptr() as *const libc::c_void,
+            Some(c"data=ordered,barrier=1"),
         )
-    };
-    if rc != 0 {
-        let data_fallback = CString::new("data=ordered,barrier=1").unwrap();
-        let rc2 = unsafe {
-            libc::mount(
-                src.as_ptr(),
-                dst.as_ptr(),
-                fstype.as_ptr(),
-                libc::MS_NOATIME,
-                data_fallback.as_ptr() as *const libc::c_void,
-            )
-        };
-        if rc2 != 0 {
-            return Err(format!(
-                "mount ext4 {dev_path} -> {target_dir} failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+        .map_err(|e| format!("mount ext4 {dev_path} -> {target_dir} failed: {e}"))?;
     }
     Ok(())
 }
@@ -435,36 +424,26 @@ impl Drop for SelinuxRestoreGuard {
 
 /// Mount ext4 image read-only (used for single-layer OverlayFS `base.img` lowerdir or RO volumes).
 pub fn mount_ext4_loop_ro(dev_path: &str, target_dir: &str) -> Result<(), String> {
-    let src = CString::new(dev_path).unwrap();
-    let dst = CString::new(target_dir).unwrap();
-    let fstype = CString::new("ext4").unwrap();
+    let src = to_cstr(dev_path, "ext4 dev_path")?;
+    let dst = to_cstr(target_dir, "ext4 target_dir")?;
 
-    let rc = unsafe {
-        libc::mount(
-            src.as_ptr(),
-            dst.as_ptr(),
-            fstype.as_ptr(),
+    if mount(
+        Some(&src),
+        &dst,
+        Some(c"ext4"),
+        libc::MS_RDONLY | libc::MS_NOATIME,
+        None,
+    )
+    .is_err()
+    {
+        mount(
+            Some(&src),
+            &dst,
+            Some(c"ext4"),
             libc::MS_RDONLY | libc::MS_NOATIME,
-            std::ptr::null(),
+            Some(c"noload"),
         )
-    };
-    if rc != 0 {
-        let data = CString::new("noload").unwrap();
-        let rc2 = unsafe {
-            libc::mount(
-                src.as_ptr(),
-                dst.as_ptr(),
-                fstype.as_ptr(),
-                libc::MS_RDONLY | libc::MS_NOATIME,
-                data.as_ptr() as *const libc::c_void,
-            )
-        };
-        if rc2 != 0 {
-            return Err(format!(
-                "mount ext4 RO {dev_path} -> {target_dir} failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+        .map_err(|e| format!("mount ext4 RO {dev_path} -> {target_dir} failed: {e}"))?;
     }
     Ok(())
 }
@@ -476,9 +455,14 @@ pub fn fstrim_fd_minlen(fd: RawFd, minlen: u64) -> Result<u64, String> {
         len: u64::MAX,
         minlen,
     };
+    // SAFETY: `fd` is an open filesystem directory FD (invalid FDs yield `EBADF`) and `range`
+    // is an initialized `#[repr(C)] FstrimRange` matching Linux's `struct fstrim_range` for `FITRIM`.
     let rc = unsafe { libc::ioctl(fd, FITRIM as _, &mut range) };
     if rc != 0 {
-        return Err(format!("FITRIM ioctl failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "FITRIM ioctl failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(range.len)
 }
@@ -508,114 +492,47 @@ pub fn offline_trim_ext4_image_minlen(
     }
     let cpath = CString::new(Path::new(image_path).as_os_str().as_bytes())
         .map_err(|_| "invalid NUL byte in image_path".to_string())?;
-    let lock_fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if lock_fd < 0 {
-        return Err(format!(
-            "open {image_path} for offline trim failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let lock_file = unsafe { File::from_raw_fd(lock_fd) };
+    let lock_fd = open_cloexec(&cpath, libc::O_RDWR | libc::O_NOFOLLOW, 0)
+        .map_err(|e| format!("open {image_path} for offline trim failed: {e}"))?;
+    let lock_file = File::from(lock_fd);
     let meta = lock_file
         .metadata()
         .map_err(|e| format!("fstat {image_path} failed: {e}"))?;
     if !meta.is_file() {
         return Err("offline trim target is not a regular file".into());
     }
+    // SAFETY: `lock_file` holds an open regular-file descriptor for the duration of `flock(2)`.
     if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err("VOLUME_BUSY: image is locked by another active operation".into());
     }
 
     let (alloc_before, _) = file_allocated_and_logical_bytes(image_path);
-    let mut pipe_fds = [0i32; 2];
-    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err("pipe2 failed".into());
-    }
+    let (rd, wr) = pipe2_cloexec().map_err(|e| format!("pipe2 failed: {e}"))?;
+    // SAFETY: Forks an isolated worker child that creates a private mount namespace, trims the
+    // image, reports its result over `wr`, and exits via `_exit` without unwinding parent state.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        unsafe {
-            libc::close(pipe_fds[0]);
-            libc::close(pipe_fds[1]);
-        }
         return Err("fork offline_trim_ext4_image failed".into());
     }
     if pid == 0 {
-        unsafe {
-            libc::close(lock_fd);
-            libc::close(pipe_fds[0]);
-        }
-        let res = (|| -> Result<u64, String> {
+        drop(lock_file);
+        drop(rd);
+        let res = (|| -> Result<(), String> {
             isolate_private_staging_mnt()?;
             let mnt = "/mnt/trim_mnt";
             fs::create_dir_all(mnt).map_err(|e| format!("mkdir trim_mnt: {e}"))?;
-            let (loop_fd, dev_path) = attach_loop_autoclear(image_path)?;
-            mount_ext4_loop(&dev_path, mnt)?;
-            unsafe {
-                libc::close(loop_fd);
-            }
+            attach_and_mount_ext4_loop(image_path, mnt, false)?;
             let trim_res = fstrim_path_minlen(mnt, minlen);
-            unsafe {
-                libc::sync();
-            }
-            let mnt_c = CString::new(mnt).unwrap();
-            let _ = unsafe { libc::umount2(mnt_c.as_ptr(), 0) };
-            trim_res
+            // SAFETY: `sync(2)` takes no arguments and flushes dirty ext4 pages before unmount.
+            unsafe { libc::sync() };
+            let _ = umount2(c"/mnt/trim_mnt", 0);
+            trim_res.map(|_| ())
         })();
-        let msg = match res {
-            Ok(n) => format!("OK:{n}"),
-            Err(e) => format!("ERR:{e}"),
-        };
-        unsafe {
-            let _ = libc::write(pipe_fds[1], msg.as_ptr() as *const libc::c_void, msg.len());
-            libc::close(pipe_fds[1]);
-            libc::_exit(0);
-        }
+        finish_forked_child(wr, res);
     }
     let trim_ok = {
         let _restore_guard = SelinuxRestoreGuard(image_path.to_string());
-        unsafe {
-            libc::close(pipe_fds[1]);
-        }
-        let mut out = Vec::new();
-        let mut tmp = [0u8; 256];
-        loop {
-            let n = unsafe {
-                libc::read(
-                    pipe_fds[0],
-                    tmp.as_mut_ptr() as *mut libc::c_void,
-                    tmp.len(),
-                )
-            };
-            if n > 0 {
-                out.extend_from_slice(&tmp[..n as usize]);
-            } else if n == 0 {
-                break;
-            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            } else {
-                break;
-            }
-        }
-        unsafe {
-            libc::close(pipe_fds[0]);
-            let mut st: libc::c_int = 0;
-            while libc::waitpid(pid, &mut st, 0) < 0 {
-                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break;
-                }
-            }
-        }
-        let s = String::from_utf8_lossy(&out).to_string();
-        if s.starts_with("OK:") {
-            Ok(())
-        } else {
-            Err(s.strip_prefix("ERR:").unwrap_or(&s).to_string())
-        }
+        read_child_pipe_result(pid, rd, wr, None)
     };
     drop(lock_file);
     trim_ok?;
@@ -633,66 +550,92 @@ pub fn offline_trim_ext4_image(image_path: &str) -> Result<u64, String> {
 }
 
 pub(crate) fn isolate_private_staging_mnt() -> Result<(), String> {
-    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
-        return Err(format!(
-            "unshare(CLONE_NEWNS) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let root_c = CString::new("/").unwrap();
-    if unsafe {
-        libc::mount(
-            std::ptr::null(),
-            root_c.as_ptr(),
-            std::ptr::null(),
-            libc::MS_REC | libc::MS_PRIVATE,
-            std::ptr::null(),
-        )
-    } != 0
-    {
-        return Err("mount MS_PRIVATE failed".into());
-    }
-    let tmpfs_c = CString::new("tmpfs").unwrap();
-    let stage_c = CString::new("/mnt").unwrap();
-    if unsafe {
-        libc::mount(
-            tmpfs_c.as_ptr(),
-            stage_c.as_ptr(),
-            tmpfs_c.as_ptr(),
-            0,
-            std::ptr::null(),
-        )
-    } != 0
-    {
-        return Err(format!(
-            "mount staging tmpfs failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
+    unshare(libc::CLONE_NEWNS).map_err(|e| format!("unshare(CLONE_NEWNS) failed: {e}"))?;
+    mount(None, c"/", None, libc::MS_REC | libc::MS_PRIVATE, None)
+        .map_err(|_| "mount MS_PRIVATE failed".to_string())?;
+    mount(Some(c"tmpfs"), c"/mnt", Some(c"tmpfs"), 0, None)
+        .map_err(|e| format!("mount staging tmpfs failed: {e}"))?;
     Ok(())
 }
 
-pub(crate) fn read_child_pipe_result(pid: i32, rd: RawFd, wr: RawFd) -> Result<(), String> {
-    unsafe {
-        libc::close(wr);
-    }
+/// Hard kernel boundary: `pivot_root` into `mnt_path` and detach host root BEFORE unpacking!
+pub(crate) fn pivot_into_staging_root(mnt_path: &str, label: &str) -> Result<(), String> {
+    let put_old = format!("{mnt_path}/.put_old");
+    fs::create_dir_all(&put_old).map_err(|e| format!("mkdir {label} .put_old: {e}"))?;
+    let mnt_c = to_cstr(mnt_path, "staging root")?;
+    let po_c = to_cstr(&put_old, "staging put_old")?;
+    pivot_root(&mnt_c, &po_c).map_err(|e| format!("{label} pivot_root failed: {e}"))?;
+    chdir(c"/").map_err(|_| format!("chdir(/) after {label} pivot_root failed"))?;
+    umount2(c"/.put_old", libc::MNT_DETACH).map_err(|e| format!("umount2(/.put_old) failed: {e}"))?;
+    let _ = fs::remove_dir("/.put_old");
+    Ok(())
+}
+
+/// Flush dirty ext4 buffers and remount `/` read-only so the journal/superblock are clean
+/// before Mount NS teardown.
+pub(crate) fn sync_and_remount_root_ro() {
+    // SAFETY: `sync(2)` takes no arguments and flushes dirty filesystem buffers to backing storage.
+    unsafe { libc::sync() };
+    let _ = mount(None, c"/", None, libc::MS_REMOUNT | libc::MS_RDONLY, None);
+}
+
+/// Report a forked storage/OCI child's status over `wr`, close `wr`, and exit via `_exit`.
+pub(crate) fn finish_forked_child(wr: OwnedFd, res: Result<(), String>) -> ! {
+    let (msg, code) = match res {
+        Ok(()) => ("OK".to_string(), 0),
+        Err(e) => (format!("ERR:{e}"), 1),
+    };
+    let _ = write_all_fd(wr.as_fd(), msg.as_bytes());
+    drop(wr);
+    // SAFETY: Terminates the forked worker child immediately without unwinding or running
+    // destructors belonging to parent stack frames.
+    unsafe { libc::_exit(code) }
+}
+
+pub(crate) fn read_child_pipe_result(
+    pid: libc::pid_t,
+    rd: OwnedFd,
+    wr: OwnedFd,
+    oom_signal_label: Option<&str>,
+) -> Result<(), String> {
+    drop(wr);
     let mut buf = Vec::new();
     let mut tmp = [0u8; 512];
     loop {
-        let n = unsafe { libc::read(rd, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len()) };
-        if n <= 0 {
-            break;
+        match read_fd(rd.as_fd(), &mut tmp) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
-        buf.extend_from_slice(&tmp[..n as usize]);
     }
-    unsafe {
-        libc::close(rd);
-    }
+    drop(rd);
     let mut status: libc::c_int = 0;
-    let _ = unsafe { libc::waitpid(pid, &mut status, 0) };
+    loop {
+        match waitpid_status(pid, 0) {
+            Ok((_, st)) => {
+                status = st;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
     let msg = String::from_utf8_lossy(&buf).to_string();
-    if msg == "OK" {
+    if msg == "OK" || msg.starts_with("OK:") {
         Ok(())
+    } else if msg.is_empty() && libc::WIFSIGNALED(status) {
+        if let Some(label) = oom_signal_label {
+            Err(format!(
+                "{label} terminated by signal {} (possible decompression OOM bomb)",
+                libc::WTERMSIG(status)
+            ))
+        } else {
+            Err(format!(
+                "child terminated by signal {}",
+                libc::WTERMSIG(status)
+            ))
+        }
     } else {
         Err(msg.strip_prefix("ERR:").unwrap_or(&msg).to_string())
     }

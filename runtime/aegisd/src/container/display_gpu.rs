@@ -2,7 +2,6 @@
 //! and Track 2 `virgl_test_server` (`libaegis_virgl.so`) lifecycle helpers inside `helpers_<id>`.
 
 use aegis_proto::GpuMode;
-use std::ffi::CString;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -11,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::caps::{close_fds_from, set_non_dumpable};
+use crate::sys::{dup2_raw, lock_or_recover, prctl, setsid, to_cstr, waitpid_status};
 use crate::unix_util::terminate_pid_bounded;
 
 use super::ContainerRuntime;
@@ -81,7 +81,7 @@ impl ContainerRuntime {
             existing_xlorie_params,
             old_presenter_pid,
         ) = {
-            let mut guard = self.instances.lock().unwrap();
+            let mut guard = lock_or_recover(&self.instances);
             let inst = guard
                 .get_mut(&id)
                 .ok_or_else(|| format!("instance {id} is not running"))?;
@@ -134,7 +134,7 @@ impl ContainerRuntime {
         let ppid = child.id() as i32;
         let _ = self.cgroups.attach_helper_pid(id, ppid);
 
-        if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
+        if let Some(inst) = lock_or_recover(&self.instances).get_mut(&id) {
             inst.presenter_pid = Some(ppid);
         }
 
@@ -170,11 +170,11 @@ impl ContainerRuntime {
                         target_dpi,
                     );
                 }
-            } else if existing_xlorie_params != Some((width, height, hz, target_dpi)) {
-                if send_xlorie_ctrl_resize(&host_socket_dir, width, height, hz, target_dpi) {
-                    if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
-                        inst.xlorie_params = Some((width, height, hz, target_dpi));
-                    }
+            } else if existing_xlorie_params != Some((width, height, hz, target_dpi))
+                && send_xlorie_ctrl_resize(&host_socket_dir, width, height, hz, target_dpi)
+            {
+                if let Some(inst) = lock_or_recover(&self.instances).get_mut(&id) {
+                    inst.xlorie_params = Some((width, height, hz, target_dpi));
                 }
             }
         }
@@ -252,7 +252,7 @@ impl ContainerRuntime {
             .map_err(|e| format!("spawn Xlorie {} failed: {e}", xlorie_bin.display()))?;
         let xpid = xchild.id() as i32;
         let _ = self.cgroups.attach_helper_pid(id, xpid);
-        if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
+        if let Some(inst) = lock_or_recover(&self.instances).get_mut(&id) {
             inst.xlorie_pid = Some(xpid);
             inst.xlorie_has_xkb = has_xkb;
             inst.xlorie_bin = Some(xlorie_bin.to_string_lossy().into_owned());
@@ -278,7 +278,7 @@ impl ContainerRuntime {
     /// were installed (e.g. fresh container desktop installation). Returns `true` if restarted.
     pub fn refresh_xlorie_xkb(self: &Arc<Self>, id: u32) -> Result<bool, String> {
         let (old_pid, has_xkb, leader_pid, host_socket_dir, stored_bin, params) = {
-            let guard = self.instances.lock().unwrap();
+            let guard = lock_or_recover(&self.instances);
             let inst = guard
                 .get(&id)
                 .ok_or_else(|| format!("instance {id} is not running"))?;
@@ -341,7 +341,7 @@ impl ContainerRuntime {
 
     pub fn stop_presenter(&self, id: u32) -> Result<(), String> {
         let old_pid = {
-            let mut guard = self.instances.lock().unwrap();
+            let mut guard = lock_or_recover(&self.instances);
             guard.get_mut(&id).and_then(|i| i.presenter_pid.take())
         };
         if let Some(ppid) = old_pid {
@@ -356,29 +356,34 @@ pub(super) fn spawn_virgl_server(virgl_bin: &str, virgl_sock: &str) -> Result<i3
     if !Path::new(virgl_bin).exists() {
         return Err(format!("virgl binary missing: {virgl_bin}"));
     }
-    let bin_c = CString::new(virgl_bin).map_err(|e| e.to_string())?;
-    let arg_sock = CString::new("--socket-path").unwrap();
-    let arg_sock_val = CString::new(virgl_sock).map_err(|e| e.to_string())?;
-    let arg_surf = CString::new("--use-egl-surfaceless").unwrap();
-    let arg_gles = CString::new("--use-gles").unwrap();
+    let bin_c = to_cstr(virgl_bin, "virgl_bin")?;
+    let arg_sock = c"--socket-path";
+    let arg_sock_val = to_cstr(virgl_sock, "virgl_sock")?;
+    let arg_surf = c"--use-egl-surfaceless";
+    let arg_gles = c"--use-gles";
 
-    let orig_ppid = unsafe { libc::getpid() };
+    let orig_ppid = std::process::id() as libc::pid_t;
+    // SAFETY: The child branch invokes only async-signal-safe syscalls on pre-allocated CStrings
+    // and terminates via `execv`/`_exit` without allocating or acquiring locks.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err("fork for virgl_test_server failed".into());
     }
     if pid == 0 {
+        let _ = setsid();
+        let _ = prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as _, 0, 0, 0);
+        // SAFETY: Post-fork child checks parent liveness, redirects stdio to `/dev/null` without
+        // `OwnedFd` (which could double-close across `close_fds_from(3)`), then invokes `execv`
+        // with NUL-terminated pointers valid for the call and exits via `_exit(127)` on failure.
         unsafe {
-            let _ = libc::setsid();
-            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
             if libc::getppid() != orig_ppid {
                 libc::_exit(1);
             }
             set_non_dumpable();
-            let devnull = libc::open(b"/dev/null\0".as_ptr() as *const libc::c_char, libc::O_RDWR);
+            let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
             if devnull >= 0 {
-                let _ = libc::dup2(devnull, 0);
-                let _ = libc::dup2(devnull, 1);
+                let _ = dup2_raw(devnull, 0);
+                let _ = dup2_raw(devnull, 1);
                 if devnull > 2 {
                     libc::close(devnull);
                 }
@@ -401,9 +406,7 @@ pub(super) fn spawn_virgl_server(virgl_bin: &str, virgl_sock: &str) -> Result<i3
         if Path::new(virgl_sock).exists() {
             return Ok(pid);
         }
-        let mut st: libc::c_int = 0;
-        let done = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
-        if done == pid {
+        if matches!(waitpid_status(pid, libc::WNOHANG), Ok((done, _)) if done == pid) {
             return Err("virgl_test_server exited immediately".into());
         }
         thread::sleep(Duration::from_millis(50));

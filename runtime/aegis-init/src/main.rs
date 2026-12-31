@@ -14,6 +14,8 @@
 //!      forwards `SIGTERM`/`SIGINT` to the workload process group, reaps all zombies, and exits
 //!      with the primary workload's exact exit code!
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::undocumented_unsafe_blocks))]
+
 //! 3. **On-Demand Audio Bridge Mode** (`--audio-bridge <fifo_path>`):
 //!    - Runs inside the desktop `setsid()` PGID as Lane A (`UID 60000+id`) with `PR_SET_DUMPABLE=0`,
 //!      forwarding PulseAudio `module-pipe-sink` PCM on-demand to `/run/aegis/host/pulse.sock`.
@@ -26,8 +28,9 @@ mod unix_impl {
     use std::ffi::CString;
     use std::fs::{self, File};
     use std::io::Write;
-    use std::os::unix::io::FromRawFd;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::time::Duration;
 
     const OCI_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB cap per log file
 
@@ -41,6 +44,8 @@ mod unix_impl {
         FORWARD_SIG.store(sig, Ordering::SeqCst);
         let pg = CHILD_PGID.load(Ordering::SeqCst);
         if pg > 0 {
+            // SAFETY: `libc::kill` is async-signal-safe (POSIX.1-2008); `pg > 0` negates without
+            // overflow and targets only the OCI workload's dedicated process group (`setpgid(0,0)`).
             unsafe {
                 let _ = libc::kill(-pg, sig);
             }
@@ -51,6 +56,9 @@ mod unix_impl {
         let fd = SIGCHLD_WAKE_FD.load(Ordering::Relaxed);
         if fd >= 0 {
             let b = [1u8];
+            // SAFETY: `libc::write` is async-signal-safe (POSIX.1-2008); `b` is a valid 1-byte
+            // stack buffer and `SIGCHLD_WAKE_FD` is cleared to `-1` in `SigChldSelfPipe::drop`
+            // before closing the self-pipe write descriptor.
             unsafe {
                 let _ = libc::write(fd, b.as_ptr() as *const libc::c_void, 1);
             }
@@ -58,6 +66,9 @@ mod unix_impl {
     }
 
     fn install_handler(sig: libc::c_int, handler: extern "C" fn(libc::c_int)) {
+        // SAFETY: `libc::sigaction` is a POD C struct valid when zero-initialized; `handler` is
+        // an `extern "C" fn(c_int)` performing only async-signal-safe operations, `sa_mask` is
+        // cleared via `sigemptyset`, and `oldact` is null.
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = handler as *const () as libc::sighandler_t;
@@ -67,7 +78,46 @@ mod unix_impl {
         }
     }
 
+    struct SigChldSelfPipe {
+        read_end: OwnedFd,
+        _write_end: OwnedFd,
+    }
+
+    impl SigChldSelfPipe {
+        fn new() -> Option<Self> {
+            let mut fds = [-1i32; 2];
+            // SAFETY: `fds` is a valid writable 2-element `c_int` array for `pipe2`.
+            let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+            if rc != 0 {
+                return None;
+            }
+            // SAFETY: `pipe2` succeeded, returning two newly created, distinct open descriptors
+            // with no other owner; wrapping both in `OwnedFd` guarantees closing on drop.
+            let (read_end, write_end) =
+                unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+            SIGCHLD_WAKE_FD.store(write_end.as_raw_fd(), Ordering::SeqCst);
+            Some(Self {
+                read_end,
+                _write_end: write_end,
+            })
+        }
+
+        fn read_raw_fd(&self) -> libc::c_int {
+            self.read_end.as_raw_fd()
+        }
+    }
+
+    impl Drop for SigChldSelfPipe {
+        fn drop(&mut self) {
+            // Clear the atomic wake fd BEFORE Rust drops `_write_end` and `read_end` so
+            // `handle_sigchld` can never write to a closed or reused descriptor.
+            SIGCHLD_WAKE_FD.store(-1, Ordering::SeqCst);
+        }
+    }
+
     fn run_desktop_subreaper() -> i32 {
+        // SAFETY: `PR_SET_CHILD_SUBREAPER` takes only scalar integer arguments (`1`) and
+        // dereferences no pointers.
         unsafe {
             // Become subreaper so orphaned container processes reparent here even without PID_NS.
             let _ = libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
@@ -80,21 +130,26 @@ mod unix_impl {
         let _ = fs::write("/run/aegis/init.ready", format!("{}\n", std::process::id()));
 
         // Block SIGTERM/SIGINT/SIGCHLD and use atomic sigsuspend() so no signal can be lost between check & sleep!
-        let mut block_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
-        let mut empty_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
-        unsafe {
+        // SAFETY: `libc::sigset_t` is a POD C struct valid when zero-initialized; both masks are
+        // initialized via `sigemptyset`/`sigaddset` before passing `&block_mask` to `sigprocmask`
+        // with a null `oldset` pointer.
+        let empty_mask = unsafe {
+            let mut block_mask: libc::sigset_t = std::mem::zeroed();
+            let mut empty_mask: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut block_mask);
             libc::sigemptyset(&mut empty_mask);
             libc::sigaddset(&mut block_mask, libc::SIGTERM);
             libc::sigaddset(&mut block_mask, libc::SIGINT);
             libc::sigaddset(&mut block_mask, libc::SIGCHLD);
             let _ = libc::sigprocmask(libc::SIG_BLOCK, &block_mask, std::ptr::null_mut());
-        }
+            empty_mask
+        };
 
         // Zero-wakeup race-free reap loop until SIGTERM/SIGINT.
         while !SHUTDOWN.load(Ordering::SeqCst) {
             loop {
                 let mut status: libc::c_int = 0;
+                // SAFETY: `&mut status` is a valid, aligned writable `c_int` out-parameter.
                 let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
                 if pid <= 0 {
                     break;
@@ -103,6 +158,8 @@ mod unix_impl {
             if SHUTDOWN.load(Ordering::SeqCst) {
                 break;
             }
+            // SAFETY: `empty_mask` was initialized via `sigemptyset` above and points to a valid
+            // `sigset_t` that atomically unblocks signals while sleeping.
             unsafe {
                 // Atomically unblocks SIGTERM/SIGINT/SIGCHLD and sleeps with 0 wakeups until one arrives
                 let _ = libc::sigsuspend(&empty_mask);
@@ -110,6 +167,8 @@ mod unix_impl {
         }
 
         // Forward SIGTERM to our own process group on shutdown (safe: Lane A is setsid + UID 60000+id).
+        // SAFETY: `kill(0, SIGTERM)` signals only our own container process group (Lane A runs in
+        // a dedicated `setsid()` session as UID 60000+id).
         unsafe {
             let _ = libc::kill(0, libc::SIGTERM);
         }
@@ -121,6 +180,8 @@ mod unix_impl {
     /// already exists (and never follows a container-planted symlink!).
     fn open_oci_log_nofollow(path: &str) -> Option<(File, u64)> {
         let cpath = CString::new(path).ok()?;
+        // SAFETY: `cpath` is a valid NUL-terminated path string; `open` without `O_CREAT` takes
+        // no variadic mode argument and returns either a newly owned fd (`>= 0`) or `-1`.
         let mut fd = unsafe {
             libc::open(
                 cpath.as_ptr(),
@@ -128,17 +189,25 @@ mod unix_impl {
             )
         };
         if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+            // SAFETY: `cpath` is a valid NUL-terminated path string; `O_CREAT` requires a variadic
+            // mode argument promoted to `c_uint` (`0o644`).
             fd = unsafe {
                 libc::open(
                     cpath.as_ptr(),
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    0o644,
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_APPEND
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o644 as libc::c_uint,
                 )
             };
         }
         if fd < 0 {
             return None;
         }
+        // SAFETY: `fd >= 0` was just returned by `libc::open` with no other owner; transferring it
+        // to `File` ensures automatic closing on drop.
         let f = unsafe { File::from_raw_fd(fd) };
         let meta = f.metadata().ok()?;
         if !meta.is_file() {
@@ -198,11 +267,10 @@ mod unix_impl {
         }
 
         // Self-pipe for SIGCHLD wakeup -> 0 idle wakeups/sec while workload runs!
-        let mut sig_pipe = [-1i32; 2];
-        if unsafe { libc::pipe2(sig_pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0 {
-            SIGCHLD_WAKE_FD.store(sig_pipe[1], Ordering::SeqCst);
-        }
+        let sig_pipe = SigChldSelfPipe::new();
 
+        // SAFETY: `PR_SET_CHILD_SUBREAPER` takes only scalar integer arguments (`1`) and
+        // dereferences no pointers.
         unsafe {
             let _ = libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
         }
@@ -213,7 +281,9 @@ mod unix_impl {
         let _ = fs::write("/run/aegis/init.ready", format!("{}\n", std::process::id()));
 
         let mut pipe_fds = [0i32; 2];
-        if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        // SAFETY: `pipe_fds` is a valid writable 2-element `c_int` array for `pipe2`.
+        let pipe_rc = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        if pipe_rc != 0 {
             write_rotated_log(&mut log_opt, b"[aegis-init] error: pipe2 failed\n");
             return 1;
         }
@@ -221,14 +291,21 @@ mod unix_impl {
         let candidates = resolve_exec_candidates(&cmd_argv[0]);
         let c_args: Vec<CString> = cmd_argv
             .iter()
-            .map(|s| CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
+            .map(|s| CString::new(s.as_str()).unwrap_or_default())
             .collect();
+        let mut ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
         let c_workdir = workdir
             .filter(|w| !w.is_empty())
             .and_then(|w| CString::new(w).ok());
 
+        // SAFETY: `aegis-init` is strictly single-threaded, so `fork()` cannot inherit locked
+        // allocator or stdio mutexes; the child branch invokes only async-signal-safe syscalls on
+        // the happy path before `execv` or `_exit(127)`.
         let child = unsafe { libc::fork() };
         if child < 0 {
+            // SAFETY: `pipe_fds[0]` and `pipe_fds[1]` were created by `pipe2` above and `fork()`
+            // failed, so this parent is their sole owner.
             unsafe {
                 libc::close(pipe_fds[0]);
                 libc::close(pipe_fds[1]);
@@ -238,11 +315,14 @@ mod unix_impl {
         }
 
         if child == 0 {
+            // SAFETY: Post-`fork()` child in a single-threaded process; all calls (`setpgid`,
+            // `close`, `open` on static `c"/dev/null"`, `dup2`, `chdir` on valid NUL-terminated
+            // `CString`) are async-signal-safe and never double-close `pipe_fds`.
             unsafe {
                 // Place OCI workload in its own process group so SIGTERM/SIGINT forward cleanly to all workers!
                 let _ = libc::setpgid(0, 0);
                 libc::close(pipe_fds[0]);
-                let devnull = libc::open(b"/dev/null\0".as_ptr() as *const libc::c_char, libc::O_RDONLY);
+                let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
                 if devnull >= 0 {
                     let _ = libc::dup2(devnull, 0);
                     if devnull > 2 {
@@ -258,10 +338,10 @@ mod unix_impl {
                     let _ = libc::chdir(wd.as_ptr());
                 }
             }
-            let mut ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-            ptrs.push(std::ptr::null());
 
             for cand in &candidates {
+                // SAFETY: `cand` is a valid NUL-terminated `CString`, and `ptrs` is a
+                // NUL-terminated argv array whose `CString` buffers remain alive in `c_args`.
                 unsafe {
                     if libc::access(cand.as_ptr(), libc::X_OK) == 0 {
                         libc::execv(cand.as_ptr(), ptrs.as_ptr());
@@ -269,6 +349,8 @@ mod unix_impl {
                 }
             }
             for cand in &candidates {
+                // SAFETY: `cand` is a valid NUL-terminated `CString`, and `ptrs` is a
+                // NUL-terminated argv array whose `CString` buffers remain alive in `c_args`.
                 unsafe {
                     libc::execv(cand.as_ptr(), ptrs.as_ptr());
                 }
@@ -278,6 +360,8 @@ mod unix_impl {
                 cmd_argv[0],
                 std::io::Error::last_os_error()
             );
+            // SAFETY: `msg` is a valid readable buffer for `write(2, ...)`; `_exit(127)`
+            // terminates the child immediately without running parent `Drop` handlers or stdio flush.
             unsafe {
                 let _ = libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
                 libc::_exit(127);
@@ -286,19 +370,32 @@ mod unix_impl {
 
         // Parent supervisor
         CHILD_PGID.store(child, Ordering::SeqCst);
-        unsafe {
+        // SAFETY: `pipe_fds[0]` and `pipe_fds[1]` were created by `pipe2` above and are uniquely
+        // owned in this parent after `fork()`. Closing `pipe_fds[1]` ensures EOF on child exit;
+        // wrapping `pipe_fds[0]` in `OwnedFd` guarantees closing once on drop; `setpgid` and
+        // `fcntl` operate on the valid child PID and open read descriptor.
+        let pipe_read = unsafe {
             let _ = libc::setpgid(child, child);
             libc::close(pipe_fds[1]);
-            let flags = libc::fcntl(pipe_fds[0], libc::F_GETFL);
+            let read_fd = OwnedFd::from_raw_fd(pipe_fds[0]);
+            let flags = libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL);
             if flags >= 0 {
-                let _ = libc::fcntl(pipe_fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK);
+                let _ = libc::fcntl(
+                    read_fd.as_raw_fd(),
+                    libc::F_SETFL,
+                    flags | libc::O_NONBLOCK,
+                );
             }
-        }
+            read_fd
+        };
 
         if SHUTDOWN.load(Ordering::SeqCst) {
             let sig = FORWARD_SIG.load(Ordering::SeqCst);
             if sig > 0 {
-                unsafe { let _ = libc::kill(-child, sig); }
+                // SAFETY: `child > 0` targets only the OCI workload's dedicated process group.
+                unsafe {
+                    let _ = libc::kill(-child, sig);
+                }
             }
         }
 
@@ -312,23 +409,31 @@ mod unix_impl {
         let mut pipe_open = true;
         let mut buf = [0u8; 8192];
         let mut sig_drain = [0u8; 64];
+        let sig_read_fd = sig_pipe.as_ref().map(SigChldSelfPipe::read_raw_fd);
 
         loop {
             // Drain SIGCHLD self-pipe tokens
-            if sig_pipe[0] >= 0 {
-                while unsafe {
-                    libc::read(
-                        sig_pipe[0],
-                        sig_drain.as_mut_ptr() as *mut libc::c_void,
-                        sig_drain.len(),
-                    )
-                } > 0
-                {}
+            if let Some(sfd) = sig_read_fd {
+                loop {
+                    // SAFETY: `sfd` is borrowed from the live `sig_pipe` and `sig_drain` is a
+                    // valid writable 64-byte stack buffer.
+                    let drained = unsafe {
+                        libc::read(
+                            sfd,
+                            sig_drain.as_mut_ptr() as *mut libc::c_void,
+                            sig_drain.len(),
+                        )
+                    };
+                    if drained <= 0 {
+                        break;
+                    }
+                }
             }
 
             // Reap any exited children (both primary workload & reparented orphans!)
             loop {
                 let mut st: libc::c_int = 0;
+                // SAFETY: `&mut st` is a valid, aligned writable `c_int` out-parameter.
                 let w = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
                 if w <= 0 {
                     break;
@@ -348,9 +453,11 @@ mod unix_impl {
             // Drain available log bytes
             if pipe_open {
                 loop {
+                    // SAFETY: `pipe_read` is an open owned descriptor and `buf` is a valid
+                    // writable 8192-byte stack buffer.
                     let n = unsafe {
                         libc::read(
-                            pipe_fds[0],
+                            pipe_read.as_raw_fd(),
                             buf.as_mut_ptr() as *mut libc::c_void,
                             buf.len(),
                         )
@@ -378,58 +485,55 @@ mod unix_impl {
             // Event-driven poll (timeout = -1 while alive -> 0 idle wakeups/sec; 50ms drain after primary exits!)
             let timeout_ms = if primary_exit_code.is_some() {
                 50
-            } else if sig_pipe[0] >= 0 {
+            } else if sig_read_fd.is_some() {
                 -1
             } else {
                 250
             };
-            if pipe_open && sig_pipe[0] >= 0 {
-                let mut pfds = [
-                    libc::pollfd {
-                        fd: pipe_fds[0],
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: sig_pipe[0],
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                ];
-                let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
-                if primary_exit_code.is_some() && (pfds[0].revents & libc::POLLIN) == 0 {
-                    break;
-                }
-            } else if pipe_open {
-                let mut pfd = libc::pollfd {
-                    fd: pipe_fds[0],
+            let mut pfds = [
+                libc::pollfd {
+                    fd: -1,
+                    events: 0,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: -1,
+                    events: 0,
+                    revents: 0,
+                },
+            ];
+            let mut nfds = 0usize;
+            if pipe_open {
+                pfds[nfds] = libc::pollfd {
+                    fd: pipe_read.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-                if primary_exit_code.is_some() && (pfd.revents & libc::POLLIN) == 0 {
-                    break;
-                }
-            } else if sig_pipe[0] >= 0 {
-                let mut pfd = libc::pollfd {
-                    fd: sig_pipe[0],
+                nfds += 1;
+            }
+            if let Some(sfd) = sig_read_fd {
+                pfds[nfds] = libc::pollfd {
+                    fd: sfd,
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                let _ = unsafe { libc::poll(&mut pfd, 1, -1) };
+                nfds += 1;
+            }
+            if nfds > 0 {
+                // SAFETY: `pfds` holds `nfds` (`1..=2`) initialized `libc::pollfd` entries
+                // referencing open descriptors (`pipe_read` and/or `sig_pipe`).
+                let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+                if pipe_open && primary_exit_code.is_some() && (pfds[0].revents & libc::POLLIN) == 0
+                {
+                    break;
+                }
             } else {
-                unsafe { libc::usleep(20_000); }
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
 
-        SIGCHLD_WAKE_FD.store(-1, Ordering::SeqCst);
-        unsafe {
-            libc::close(pipe_fds[0]);
-            if sig_pipe[0] >= 0 {
-                libc::close(sig_pipe[0]);
-                libc::close(sig_pipe[1]);
-            }
-        }
+        drop(sig_pipe);
+        drop(pipe_read);
 
         let code = primary_exit_code.unwrap_or(0);
         let end_banner = format!("[aegis-init] exited code={code}\n");
@@ -437,6 +541,7 @@ mod unix_impl {
         if let Some((ref mut f, _)) = log_opt {
             let _ = f.flush();
         }
+        // SAFETY: `child > 0` targets only the OCI workload's dedicated process group on teardown.
         unsafe {
             let _ = libc::kill(-child, libc::SIGTERM);
         }

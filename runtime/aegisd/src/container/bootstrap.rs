@@ -9,7 +9,7 @@ use aegis_proto::{
 };
 use std::ffi::CString;
 use std::fs;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::thread;
 
@@ -24,15 +24,32 @@ use crate::seccomp::{install_seccomp, SeccompProfile};
 use crate::storage::{
     attach_loop_autoclear, mount_ext4_loop, mount_ext4_loop_ro, resolve_confined_dest,
 };
+use crate::sys::{
+    chdir, chmod_cstr, chown_cstr, dup2_raw, mount, open_cloexec, pivot_root, read_fd, setns,
+    setsid, to_cstr, umount2, unshare, waitpid_status, write_all_fd,
+};
 use crate::trust::{resolve_guest_tz_in_root, synthesize_driver_icd_json};
 use crate::unix_util::send_single_fd;
 
+use super::exec::append_proxy_env;
 use super::exec_child::run_l3_anchor_loop;
 use super::mounts::{
     bind_mount, mask_host_uid0_proc_dirs, mount_hardened_proc, mount_hardened_sys, mount_tmpfs,
     setup_minimal_dev,
 };
 use super::RLIMIT_NPROC_DEFAULT;
+
+fn mount_loop_ext4(image_path: &str, target: &str, read_only: bool) -> Result<(), String> {
+    let (lfd_raw, dev_path) = attach_loop_autoclear(image_path)?;
+    // SAFETY: `attach_loop_autoclear` returns a freshly opened, exclusively owned loop FD;
+    // wrapping in `OwnedFd` guarantees it closes on both success and mount error before Step 9.
+    let _loop_fd = unsafe { OwnedFd::from_raw_fd(lfd_raw) };
+    if read_only {
+        mount_ext4_loop_ro(&dev_path, target)
+    } else {
+        mount_ext4_loop(&dev_path, target)
+    }
+}
 
 /// Set up isolated Mount NS (+ optional `CLONE_NEWNET` for OCI), synthetic `/dev`, RO `/sys`,
 /// `hidepid=2,gid=65533` `/proc`, Named Volumes, `pivot_root`, and launch either L3 shared-domain
@@ -62,9 +79,7 @@ pub(super) fn run_container_leader_child(
         .unwrap_or(false);
 
     // 1. New session & isolated Mount NS (+ UTS NS + Pod setns(CLONE_NEWNET) OR fresh unshare(CLONE_NEWNET)!)
-    unsafe {
-        let _ = libc::setsid();
-    }
+    let _ = setsid();
     let mut ns_flags = libc::CLONE_NEWNS;
     if probe.has_uts_ns {
         ns_flags |= libc::CLONE_NEWUTS;
@@ -72,18 +87,13 @@ pub(super) fn run_container_leader_child(
     if oci_isolated_net && pod_net_fd.is_none() {
         ns_flags |= libc::CLONE_NEWNET;
     }
-    if unsafe { libc::unshare(ns_flags) } != 0 {
-        return Err(format!("unshare failed: {}", std::io::Error::last_os_error()));
-    }
+    unshare(ns_flags).map_err(|e| format!("unshare failed: {e}"))?;
     if let Some(pfd) = pod_net_fd {
-        let rc = unsafe { libc::setns(pfd, libc::CLONE_NEWNET) };
-        let err = std::io::Error::last_os_error();
-        unsafe {
-            libc::close(pfd);
-        }
-        if rc != 0 {
-            return Err(format!("setns(pod_net_fd, CLONE_NEWNET) failed: {err}"));
-        }
+        // SAFETY: Parent handed exclusive ownership of `pod_net_fd` to this leader child;
+        // wrapping ensures it is closed immediately after `setns` (long before Step 9).
+        let pfd_owned = unsafe { OwnedFd::from_raw_fd(pfd) };
+        setns(pfd_owned.as_fd(), libc::CLONE_NEWNET)
+            .map_err(|e| format!("setns(pod_net_fd, CLONE_NEWNET) failed: {e}"))?;
     } else if oci_isolated_net {
         bring_up_loopback()?;
     }
@@ -93,50 +103,26 @@ pub(super) fn run_container_leader_child(
         } else {
             format!("aegis-{}", params.id)
         };
+        // SAFETY: `host` provides `host.len()` readable ASCII bytes for `sethostname` inside our
+        // private UTS namespace.
         unsafe {
-            let _ = libc::sethostname(host.as_ptr() as *const libc::c_char, host.len());
+            let _ = libc::sethostname(host.as_ptr().cast::<libc::c_char>(), host.len());
         }
     }
 
     // Disconnect mount propagation completely from Android host
-    let slash_c = CString::new("/").unwrap();
-    if unsafe {
-        libc::mount(
-            std::ptr::null(),
-            slash_c.as_ptr(),
-            std::ptr::null(),
-            libc::MS_REC | libc::MS_PRIVATE,
-            std::ptr::null(),
-        )
-    } != 0
-    {
-        return Err("MS_PRIVATE failed".into());
-    }
+    mount(None, c"/", None, libc::MS_REC | libc::MS_PRIVATE, None)
+        .map_err(|_| "MS_PRIVATE failed".to_string())?;
 
     // 2. Stage rootfs in private RAM tmpfs (/mnt inside our private NS only -> zero host EBUSY!)
-    let tmpfs_c = CString::new("tmpfs").unwrap();
-    let stage_c = CString::new("/mnt").unwrap();
-    if unsafe {
-        libc::mount(
-            tmpfs_c.as_ptr(),
-            stage_c.as_ptr(),
-            tmpfs_c.as_ptr(),
-            0,
-            std::ptr::null(),
-        )
-    } != 0
-    {
-        return Err(format!(
-            "mount RAM stage tmpfs failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
+    mount(Some(c"tmpfs"), c"/mnt", Some(c"tmpfs"), 0, None)
+        .map_err(|e| format!("mount RAM stage tmpfs failed: {e}"))?;
 
     let newroot = "/mnt/newroot";
     fs::create_dir_all(newroot).map_err(|e| format!("mkdir newroot: {e}"))?;
 
     // 3. Attach sparse ext4 -b 4096 image (or single-layer OverlayFS: base.img RO + delta.img RW!)
-    if let Some(ref delta_path) = params
+    if let Some(delta_path) = params
         .overlay_delta_path
         .as_deref()
         .filter(|p| !p.is_empty() && Path::new(p).exists())
@@ -146,84 +132,51 @@ pub(super) fn run_container_leader_child(
         fs::create_dir_all(lower_dir).map_err(|e| format!("mkdir ov_lower: {e}"))?;
         fs::create_dir_all(upper_mnt).map_err(|e| format!("mkdir ov_upper: {e}"))?;
 
-        let (base_lfd, base_dev) = attach_loop_autoclear(&params.image_path)?;
-        mount_ext4_loop_ro(&base_dev, lower_dir)?;
-        unsafe {
-            libc::close(base_lfd);
-        }
+        mount_loop_ext4(&params.image_path, lower_dir, true)?;
+        mount_loop_ext4(delta_path, upper_mnt, false)?;
 
-        let (delta_lfd, delta_dev) = attach_loop_autoclear(delta_path)?;
-        mount_ext4_loop(&delta_dev, upper_mnt)?;
-        unsafe {
-            libc::close(delta_lfd);
-        }
+        fs::create_dir_all("/mnt/ov_upper/upper").map_err(|e| format!("mkdir ov upper: {e}"))?;
+        fs::create_dir_all("/mnt/ov_upper/work").map_err(|e| format!("mkdir ov work: {e}"))?;
 
-        let upper_dir = format!("{upper_mnt}/upper");
-        let work_dir = format!("{upper_mnt}/work");
-        fs::create_dir_all(&upper_dir).map_err(|e| format!("mkdir ov upper: {e}"))?;
-        fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir ov work: {e}"))?;
-
-        let ov_src = CString::new("overlay").unwrap();
-        let ov_dst = CString::new(newroot).unwrap();
-        let ov_opts_on = CString::new(format!(
-            "lowerdir={lower_dir},upperdir={upper_dir},workdir={work_dir},override_creds=on"
-        ))
-        .unwrap();
-        let mut ov_rc = unsafe {
-            libc::mount(
-                ov_src.as_ptr(),
-                ov_dst.as_ptr(),
-                ov_src.as_ptr(),
-                0,
-                ov_opts_on.as_ptr() as *const libc::c_void,
-            )
-        };
-        if ov_rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
-            let ov_opts_plain = CString::new(format!(
-                "lowerdir={lower_dir},upperdir={upper_dir},workdir={work_dir}"
-            ))
-            .unwrap();
-            ov_rc = unsafe {
-                libc::mount(
-                    ov_src.as_ptr(),
-                    ov_dst.as_ptr(),
-                    ov_src.as_ptr(),
+        let ov_opts_on = c"lowerdir=/mnt/ov_lower,upperdir=/mnt/ov_upper/upper,workdir=/mnt/ov_upper/work,override_creds=on";
+        let ov_res = mount(
+            Some(c"overlay"),
+            c"/mnt/newroot",
+            Some(c"overlay"),
+            0,
+            Some(ov_opts_on),
+        )
+        .or_else(|e| {
+            if e.raw_os_error() == Some(libc::EINVAL) {
+                let ov_opts_plain =
+                    c"lowerdir=/mnt/ov_lower,upperdir=/mnt/ov_upper/upper,workdir=/mnt/ov_upper/work";
+                mount(
+                    Some(c"overlay"),
+                    c"/mnt/newroot",
+                    Some(c"overlay"),
                     0,
-                    ov_opts_plain.as_ptr() as *const libc::c_void,
+                    Some(ov_opts_plain),
                 )
-            };
-        }
-        if ov_rc != 0 {
-            return Err(format!(
-                "mount single-layer overlayfs failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+            } else {
+                Err(e)
+            }
+        });
+        ov_res.map_err(|e| format!("mount single-layer overlayfs failed: {e}"))?;
 
         if let Some(sfd) = ov_fd_send {
-            let up_c = CString::new(upper_mnt).unwrap();
-            let dir_fd = unsafe {
-                libc::open(
-                    up_c.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                )
-            };
-            if dir_fd >= 0 {
-                let _ = send_single_fd(sfd, dir_fd);
-                unsafe {
-                    libc::close(dir_fd);
-                }
-            }
-            unsafe {
-                libc::close(sfd);
+            // SAFETY: Parent transferred exclusive ownership of `ov_fd_send` to this child;
+            // wrapping closes it immediately after sending `/mnt/ov_upper` (before Step 9).
+            let send_sock = unsafe { OwnedFd::from_raw_fd(sfd) };
+            if let Ok(dir_fd) = open_cloexec(
+                c"/mnt/ov_upper",
+                libc::O_RDONLY | libc::O_DIRECTORY,
+                0,
+            ) {
+                let _ = send_single_fd(send_sock.as_raw_fd(), dir_fd.as_raw_fd());
             }
         }
     } else {
-        let (loop_fd, dev_path) = attach_loop_autoclear(&params.image_path)?;
-        mount_ext4_loop(&dev_path, newroot)?;
-        unsafe {
-            libc::close(loop_fd);
-        }
+        mount_loop_ext4(&params.image_path, newroot, false)?;
     }
 
     // 3b. Mount single-writer Named Volumes inside container's private Mount NS BEFORE pivot_root
@@ -249,15 +202,7 @@ pub(super) fn run_container_leader_child(
         }
         fs::create_dir_all(&dst_path)
             .map_err(|e| format!("mkdir volume target {}: {e}", dst_path.display()))?;
-        let (vfd, vdev) = attach_loop_autoclear(vol_img)?;
-        if *read_only {
-            mount_ext4_loop_ro(&vdev, &dst_path.to_string_lossy())?;
-        } else {
-            mount_ext4_loop(&vdev, &dst_path.to_string_lossy())?;
-        }
-        unsafe {
-            libc::close(vfd);
-        }
+        mount_loop_ext4(vol_img, &dst_path.to_string_lossy(), *read_only)?;
     }
 
     // 4. Populate synthetic minimal /dev (NO /dev/block/*, /dev/mem, /dev/binder!)
@@ -288,10 +233,8 @@ pub(super) fn run_container_leader_child(
         let user_run = format!("{run_dir}/user/{lane_a_uid}");
         if fs::create_dir_all(&user_run).is_ok() {
             if let Ok(uc) = CString::new(user_run.as_str()) {
-                unsafe {
-                    let _ = libc::chown(uc.as_ptr(), lane_a_uid, lane_a_uid);
-                    let _ = libc::chmod(uc.as_ptr(), 0o700);
-                }
+                let _ = chown_cstr(&uc, lane_a_uid, lane_a_uid);
+                let _ = chmod_cstr(&uc, 0o700);
             }
         }
     }
@@ -299,10 +242,8 @@ pub(super) fn run_container_leader_child(
     let ready_file = format!("{run_dir}/aegis/init.ready");
     if fs::write(&ready_file, b"").is_ok() {
         if let Ok(rc) = CString::new(ready_file.as_str()) {
-            unsafe {
-                let _ = libc::chown(rc.as_ptr(), lane_a_uid, lane_a_uid);
-                let _ = libc::chmod(rc.as_ptr(), 0o644);
-            }
+            let _ = chown_cstr(&rc, lane_a_uid, lane_a_uid);
+            let _ = chmod_cstr(&rc, 0o644);
         }
     }
 
@@ -310,9 +251,7 @@ pub(super) fn run_container_leader_child(
     let tmp_dir = format!("{newroot}/tmp");
     let _ = fs::create_dir_all(&tmp_dir);
     if let Ok(tc) = CString::new(tmp_dir.as_str()) {
-        unsafe {
-            let _ = libc::chmod(tc.as_ptr(), 0o1777);
-        }
+        let _ = chmod_cstr(&tc, 0o1777);
     }
     if oci_spec.is_none() {
         let _ = std::os::unix::fs::symlink(
@@ -347,7 +286,7 @@ pub(super) fn run_container_leader_child(
         }
     }
 
-    if let Some(ref drv_dir) = params
+    if let Some(drv_dir) = params
         .driver_overlay_dir
         .as_deref()
         .filter(|d| !d.is_empty() && Path::new(d).is_dir())
@@ -365,29 +304,20 @@ pub(super) fn run_container_leader_child(
     let _ = fs::write(format!("{newroot}/etc/resolv.conf"), "nameserver 127.0.53.1\n");
 
     // 8. pivot_root + detach old host root completely!
-    let put_old = format!("{newroot}/.put_old");
-    fs::create_dir_all(&put_old).map_err(|e| format!("mkdir .put_old: {e}"))?;
-    let nr_c = CString::new(newroot).unwrap();
-    let po_c = CString::new(put_old.as_str()).unwrap();
-    if unsafe { libc::syscall(libc::SYS_pivot_root, nr_c.as_ptr(), po_c.as_ptr()) } != 0 {
-        return Err(format!("pivot_root failed: {}", std::io::Error::last_os_error()));
-    }
-    if unsafe { libc::chdir(slash_c.as_ptr()) } != 0 {
-        return Err("chdir(/) after pivot_root failed".into());
-    }
-    let old_in_new_c = CString::new("/.put_old").unwrap();
-    if unsafe { libc::umount2(old_in_new_c.as_ptr(), libc::MNT_DETACH) } != 0 {
-        return Err(format!(
-            "umount2(/.put_old) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
+    let put_old = "/mnt/newroot/.put_old";
+    fs::create_dir_all(put_old).map_err(|e| format!("mkdir .put_old: {e}"))?;
+    pivot_root(c"/mnt/newroot", c"/mnt/newroot/.put_old")
+        .map_err(|e| format!("pivot_root failed: {e}"))?;
+    chdir(c"/").map_err(|_| "chdir(/) after pivot_root failed".to_string())?;
+    umount2(c"/.put_old", libc::MNT_DETACH)
+        .map_err(|e| format!("umount2(/.put_old) failed: {e}"))?;
     let _ = fs::remove_dir("/.put_old");
 
     let lim = libc::rlimit {
         rlim_cur: RLIMIT_NPROC_DEFAULT,
         rlim_max: RLIMIT_NPROC_DEFAULT,
     };
+    // SAFETY: `lim` is a valid stack `libc::rlimit` struct for `RLIMIT_NPROC`.
     unsafe {
         let _ = libc::setrlimit(libc::RLIMIT_NPROC, &lim);
     }
@@ -437,14 +367,14 @@ pub(super) fn run_container_leader_child(
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     let _ = std::os::unix::fs::symlink("/run/aegis/bin/aegis-sudo", su_link);
                 }
-                Ok(m) if m.file_type().is_symlink() => {
-                    if fs::read_link(su_link)
-                        .map(|t| t == Path::new("/run/aegis/bin/aegis-sudo"))
-                        .unwrap_or(false)
-                    {
-                        let _ = fs::remove_file(su_link);
-                        let _ = std::os::unix::fs::symlink("/run/aegis/bin/aegis-sudo", su_link);
-                    }
+                Ok(m)
+                    if m.file_type().is_symlink()
+                        && fs::read_link(su_link)
+                            .map(|t| t == Path::new("/run/aegis/bin/aegis-sudo"))
+                            .unwrap_or(false) =>
+                {
+                    let _ = fs::remove_file(su_link);
+                    let _ = std::os::unix::fs::symlink("/run/aegis/bin/aegis-sudo", su_link);
                 }
                 _ => {}
             }
@@ -471,13 +401,11 @@ pub(super) fn run_container_leader_child(
     } else {
         "OK".to_string()
     };
-    unsafe {
-        let _ = libc::write(
-            ready_fd,
-            ready_msg.as_ptr() as *const libc::c_void,
-            ready_msg.len(),
-        );
-        libc::close(ready_fd);
+    {
+        // SAFETY: Parent handed exclusive ownership of `ready_fd` to this leader child; closing it
+        // immediately after signalling readiness happens strictly before Step 9's `close_fds_from`.
+        let ready = unsafe { OwnedFd::from_raw_fd(ready_fd) };
+        let _ = write_all_fd(ready.as_fd(), ready_msg.as_bytes());
     }
 
     // 9-OCI: Hardened Native OCI Runner (`LaneBOciService` or mapped non-root Lane A)
@@ -506,29 +434,30 @@ pub(super) fn run_container_leader_child(
     if let Some(ctrl_fd) = l3_anchor_ctrl {
         set_non_dumpable();
         if ctrl_fd != 3 {
-            unsafe {
-                let _ = libc::dup2(ctrl_fd, 3);
-            }
+            let _ = dup2_raw(ctrl_fd, 3);
         }
         close_fds_from(4);
         set_no_new_privs()?;
         apply_container_landlock(probe.landlock_abi, true, true)?;
         drop_to_l3_anchor()?;
 
+        // SAFETY: Single-threaded L3 anchor forks `aegis-init` (closing FD 3 and execing or
+        // exiting via `_exit(1)`), then serves `run_l3_anchor_loop` on FD 3.
         let init_pid = unsafe { libc::fork() };
         if init_pid == 0 {
+            // SAFETY: FD 3 is the parent anchor's control socket; close it before execing Lane A init.
             unsafe {
                 libc::close(3);
             }
             let _ = exec_lane_a_init(lane_a_uid, guest_tz.as_deref(), guest_locale);
+            // SAFETY: Child exits immediately if `exec_lane_a_init` returns an error.
             unsafe {
                 libc::_exit(1);
             }
         }
         if init_pid > 0 {
             let _ = thread::spawn(move || {
-                let mut st: libc::c_int = 0;
-                let _ = unsafe { libc::waitpid(init_pid, &mut st, 0) };
+                let _ = waitpid_status(init_pid, 0);
             });
         }
         run_l3_anchor_loop(3, lane_a_uid);
@@ -559,27 +488,19 @@ fn exec_oci_leader(
 ) -> Result<(), String> {
     let mut egress_port: u16 = 0;
     let mut tun_active = false;
-    if let Some(sync_rd) = oci_net_sync_rd {
+    if let Some(sync_rd_raw) = oci_net_sync_rd {
+        // SAFETY: Parent handed exclusive ownership of `oci_net_sync_rd` to this OCI leader child;
+        // `sync_rd` drops and closes before `close_fds_from` below.
+        let sync_rd = unsafe { OwnedFd::from_raw_fd(sync_rd_raw) };
         let mut pb = [0u8; 3];
         let mut off = 0usize;
         while off < 3 {
-            let n = unsafe {
-                libc::read(
-                    sync_rd,
-                    pb[off..].as_mut_ptr() as *mut libc::c_void,
-                    3 - off,
-                )
-            };
-            if n <= 0 {
-                unsafe {
-                    libc::close(sync_rd);
-                }
-                return Err("parent aborted OCI netns bridge setup".into());
+            match read_fd(sync_rd.as_fd(), &mut pb[off..]) {
+                Ok(0) => return Err("parent aborted OCI netns bridge setup".into()),
+                Ok(n) => off += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err("parent aborted OCI netns bridge setup".into()),
             }
-            off += n as usize;
-        }
-        unsafe {
-            libc::close(sync_rd);
         }
         egress_port = u16::from_ne_bytes([pb[0], pb[1]]);
         tun_active = pb[2] != 0;
@@ -589,49 +510,46 @@ fn exec_oci_leader(
         mask_host_uid0_proc_dirs(oci_host_root_pids);
     }
 
-    let keep_notif = if target_uid == 0 {
-        if let Some(nfd) = oci_notif_send_fd {
-            if nfd != 3 {
-                let duped = unsafe { libc::fcntl(nfd, libc::F_DUPFD_CLOEXEC, 10) };
-                unsafe {
+    // SAFETY: Single-threaded OCI leader relocates `oci_notif_send_fd` onto FD 3 (when root),
+    // wires stdio 0/1/2 to `/dev/null`, and closes all remaining descriptors via `close_fds_from`
+    // with no live `OwnedFd` in scope.
+    let keep_notif = unsafe {
+        let kn = if target_uid == 0 {
+            if let Some(nfd) = oci_notif_send_fd {
+                if nfd != 3 {
+                    let duped = libc::fcntl(nfd, libc::F_DUPFD_CLOEXEC, 10);
                     libc::close(nfd);
-                }
-                if duped >= 0 {
-                    unsafe {
-                        let _ = libc::dup2(duped, 3);
+                    if duped >= 0 {
+                        let _ = dup2_raw(duped, 3);
                         libc::close(duped);
+                        3
+                    } else {
+                        -1
                     }
-                    3
                 } else {
-                    -1
+                    3
                 }
             } else {
-                3
+                -1
             }
         } else {
-            -1
-        }
-    } else {
-        if let Some(nfd) = oci_notif_send_fd {
-            unsafe {
+            if let Some(nfd) = oci_notif_send_fd {
                 libc::close(nfd);
             }
-        }
-        -1
-    };
+            -1
+        };
 
-    let devnull_c = CString::new("/dev/null").unwrap();
-    let dn = unsafe { libc::open(devnull_c.as_ptr(), libc::O_RDWR) };
-    if dn >= 0 {
-        unsafe {
-            let _ = libc::dup2(dn, 0);
-            let _ = libc::dup2(dn, 1);
-            let _ = libc::dup2(dn, 2);
+        let dn = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+        if dn >= 0 {
+            let _ = dup2_raw(dn, 0);
+            let _ = dup2_raw(dn, 1);
+            let _ = dup2_raw(dn, 2);
             if dn > 2 {
                 libc::close(dn);
             }
         }
-    }
+        kn
+    };
     if keep_notif >= 0 {
         close_fds_from(4);
     } else {
@@ -689,14 +607,7 @@ fn exec_oci_leader(
         env_list.push("LD_PRELOAD=/run/aegis/bin/libaegis-sysvshm.so".into());
     }
     if let Some(ref purl) = effective_proxy {
-        env_list.push(format!("HTTP_PROXY={purl}"));
-        env_list.push(format!("HTTPS_PROXY={purl}"));
-        env_list.push(format!("ALL_PROXY={purl}"));
-        env_list.push(format!("http_proxy={purl}"));
-        env_list.push(format!("https_proxy={purl}"));
-        env_list.push(format!("all_proxy={purl}"));
-        env_list.push("NO_PROXY=localhost,127.0.0.1,127.0.53.1,127.0.53.2,::1".into());
-        env_list.push("no_proxy=localhost,127.0.0.1,127.0.53.1,127.0.53.2,::1".into());
+        append_proxy_env(&mut env_list, purl);
     }
 
     let mut init_argv: Vec<String> = vec![
@@ -713,12 +624,12 @@ fn exec_oci_leader(
 
     let c_args: Vec<CString> = init_argv
         .iter()
-        .map(|s| CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
-        .collect();
+        .map(|s| to_cstr(s, "oci init argv"))
+        .collect::<Result<Vec<_>, _>>()?;
     let c_envs: Vec<CString> = env_list
         .iter()
-        .map(|s| CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
-        .collect();
+        .map(|s| to_cstr(s, "oci init env"))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let oci_scope_signal = !use_pid_ns && probe.landlock_abi >= 6;
     if target_uid == 0 {
@@ -738,11 +649,14 @@ fn exec_oci_leader(
         };
         if let Some(listener_fd) = install_seccomp(profile)? {
             let _ = send_single_fd(keep_notif, listener_fd);
+            // SAFETY: `listener_fd` was returned by `install_seccomp` and `keep_notif` (FD 3) is
+            // the dedicated `SCM_RIGHTS` socket; both are closed immediately before `execve`.
             unsafe {
                 libc::close(listener_fd);
                 libc::close(keep_notif);
             }
         } else if keep_notif >= 0 {
+            // SAFETY: `keep_notif` (FD 3) is closed immediately before `execve`.
             unsafe {
                 libc::close(keep_notif);
             }
@@ -775,6 +689,7 @@ fn exec_oci_leader(
     ptr_args.push(std::ptr::null());
     let mut ptr_envs: Vec<*const libc::c_char> = c_envs.iter().map(|s| s.as_ptr()).collect();
     ptr_envs.push(std::ptr::null());
+    // SAFETY: `c_args` and `c_envs` own valid NUL-terminated CStrings alive for the `execve` call.
     unsafe {
         libc::execve(c_args[0].as_ptr(), ptr_args.as_ptr(), ptr_envs.as_ptr());
     }
@@ -794,6 +709,8 @@ pub(super) fn exec_lane_a_init(
 
     let set_env = |k: &str, v: &str| {
         if let (Ok(ck), Ok(cv)) = (CString::new(k), CString::new(v)) {
+            // SAFETY: Executed in a single-threaded post-fork child immediately prior to `execv`;
+            // `ck` and `cv` are valid NUL-terminated CStrings.
             unsafe {
                 let _ = libc::setenv(ck.as_ptr(), cv.as_ptr(), 1);
             }
@@ -801,6 +718,8 @@ pub(super) fn exec_lane_a_init(
     };
     let unset_env = |k: &str| {
         if let Ok(ck) = CString::new(k) {
+            // SAFETY: Executed in a single-threaded post-fork child immediately prior to `execv`;
+            // `ck` is a valid NUL-terminated CString.
             unsafe {
                 let _ = libc::unsetenv(ck.as_ptr());
             }
@@ -825,8 +744,9 @@ pub(super) fn exec_lane_a_init(
             "fail-closed: required {INIT_BIN} missing from container"
         ));
     }
-    let prog = CString::new(INIT_BIN).unwrap();
+    let prog = c"/run/aegis/bin/aegis-init";
     let argv = [prog.as_ptr(), std::ptr::null()];
+    // SAFETY: `prog` and `argv` hold valid static NUL-terminated pointers for `execv`.
     unsafe {
         libc::execv(prog.as_ptr(), argv.as_ptr());
     }

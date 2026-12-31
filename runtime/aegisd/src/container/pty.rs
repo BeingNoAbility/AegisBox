@@ -4,13 +4,18 @@ use aegis_proto::{PTY_MSG_DATA, PTY_MSG_EXIT, PTY_MSG_RESET_TTY, PTY_MSG_RESIZE}
 use std::ffi::CString;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use crate::unix_util::{recv_2_fds, send_2_fds, verify_peer_uid, write_all_fd};
+use crate::sys::{
+    fchmod, fchown, ioctl_u64, lock_or_recover, open_cloexec, pipe2_cloexec, read_fd,
+    socketpair_unix_cloexec, to_cstr, waitpid_status, write_all_fd,
+};
+use crate::unix_util::{recv_2_fds, send_2_fds, verify_peer_uid};
 
 use super::mounts::enter_ns;
 use super::{ContainerRuntime, SpawnHandle};
@@ -26,7 +31,7 @@ impl ContainerRuntime {
         shell: Option<String>,
     ) -> Result<(), String> {
         let (leader_pid, lane_a_uid, is_oci, oci_target_uid) = {
-            let guard = self.instances.lock().unwrap();
+            let guard = lock_or_recover(&self.instances);
             let inst = guard
                 .get(&id)
                 .ok_or_else(|| format!("instance {id} is not running"))?;
@@ -47,7 +52,12 @@ impl ContainerRuntime {
         } else {
             lane_a_uid
         };
-        let (master_fd, slave_fd) = allocate_container_pty(leader_pid, pty_uid, 0o620, cols, rows)?;
+        let (master_raw, slave_raw) =
+            allocate_container_pty(leader_pid, pty_uid, 0o620, cols, rows)?;
+        // SAFETY: `allocate_container_pty` returns two distinct, freshly received, exclusively
+        // owned PTY descriptors via `SCM_RIGHTS`.
+        let (master_fd, slave_fd) =
+            unsafe { (OwnedFd::from_raw_fd(master_raw), OwnedFd::from_raw_fd(slave_raw)) };
 
         let sh = shell
             .as_deref()
@@ -62,27 +72,17 @@ impl ContainerRuntime {
         };
         let env = vec!["TERM=xterm-256color".into(), "COLORTERM=truecolor".into()];
 
-        let child_handle = match self.spawn_in_container(
+        let slave_raw_fd = slave_fd.as_raw_fd();
+        let child_handle = self.spawn_in_container(
             id,
             false,
             &argv,
             if is_oci { "/" } else { "/home/aegis" },
             &env,
-            [slave_fd, slave_fd, slave_fd],
+            [slave_raw_fd, slave_raw_fd, slave_raw_fd],
             true,
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                unsafe {
-                    libc::close(master_fd);
-                    libc::close(slave_fd);
-                }
-                return Err(e);
-            }
-        };
-        unsafe {
-            libc::close(slave_fd);
-        }
+        )?;
+        drop(slave_fd);
 
         let _ = thread::Builder::new()
             .name(format!("pty-ct-{id}"))
@@ -102,118 +102,75 @@ pub(super) fn allocate_container_pty(
     cols: u16,
     rows: u16,
 ) -> Result<(RawFd, RawFd), String> {
-    let mut sp = [0i32; 2];
-    if unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-            0,
-            sp.as_mut_ptr(),
-        )
-    } != 0
-    {
-        return Err("socketpair pty failed".into());
-    }
+    let (sp_parent, sp_child) =
+        socketpair_unix_cloexec(libc::SOCK_STREAM).map_err(|_| "socketpair pty failed".to_string())?;
 
+    // SAFETY: Helper child enters container Mount NS, opens `/dev/ptmx` + slave PTY, sends both
+    // FDs over `sp_child`, explicitly drops its `OwnedFd`s (never calling `close_fds_from`), and
+    // terminates immediately via `libc::_exit`.
     let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err("fork pty helper failed".into());
+    }
     if pid == 0 {
-        unsafe {
-            libc::close(sp[0]);
-        }
+        drop(sp_parent);
         let res = (|| -> Result<(), String> {
             enter_ns(leader_pid, "mnt", libc::CLONE_NEWNS)?;
-            let ptmx_c = CString::new("/dev/ptmx").unwrap();
-            let master = unsafe {
-                libc::open(
-                    ptmx_c.as_ptr(),
-                    libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-                )
-            };
-            if master < 0 {
-                return Err(format!(
-                    "open /dev/ptmx failed: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
+            let master = open_cloexec(c"/dev/ptmx", libc::O_RDWR | libc::O_NOCTTY, 0)
+                .map_err(|e| format!("open /dev/ptmx failed: {e}"))?;
             let mut unlock: libc::c_int = 0;
             let mut pty_num: libc::c_int = 0;
             const TIOCSPTLCK: libc::c_ulong = 0x4004_5431;
             const TIOCGPTN: libc::c_ulong = 0x8004_5430;
+            // SAFETY: `master` is a valid `/dev/ptmx` FD; `unlock` and `pty_num` are valid aligned
+            // stack `c_int` targets matching the `TIOCSPTLCK` and `TIOCGPTN` kernel ioctl ABIs.
             unsafe {
-                if libc::ioctl(master, TIOCSPTLCK as _, &mut unlock) != 0 {
-                    libc::close(master);
+                if libc::ioctl(master.as_raw_fd(), TIOCSPTLCK as _, &mut unlock) != 0 {
                     return Err("TIOCSPTLCK failed".into());
                 }
-                if libc::ioctl(master, TIOCGPTN as _, &mut pty_num) != 0 {
-                    libc::close(master);
+                if libc::ioctl(master.as_raw_fd(), TIOCGPTN as _, &mut pty_num) != 0 {
                     return Err("TIOCGPTN failed".into());
                 }
             }
-            let slave_path = CString::new(format!("/dev/pts/{pty_num}")).unwrap();
-            let slave = unsafe {
-                libc::open(
-                    slave_path.as_ptr(),
-                    libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-                )
-            };
-            if slave < 0 {
-                unsafe {
-                    libc::close(master);
-                }
-                return Err(format!(
-                    "open /dev/pts/{pty_num} failed: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            unsafe {
-                let _ = libc::fchown(slave, pty_uid, pty_uid);
-                let _ = libc::fchmod(slave, slave_mode);
-            }
+            let slave_path = to_cstr(&format!("/dev/pts/{pty_num}"), "pty slave path")?;
+            let slave = open_cloexec(&slave_path, libc::O_RDWR | libc::O_NOCTTY, 0)
+                .map_err(|e| format!("open /dev/pts/{pty_num} failed: {e}"))?;
+            let _ = fchown(slave.as_fd(), pty_uid, pty_uid);
+            let _ = fchmod(slave.as_fd(), slave_mode);
             let ws = libc::winsize {
                 ws_row: rows.clamp(4, 500),
                 ws_col: cols.clamp(10, 1000),
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };
+            // SAFETY: `master` is a valid PTY master FD and `ws` is a valid stack `libc::winsize`.
             unsafe {
-                let _ = libc::ioctl(master, libc::TIOCSWINSZ as _, &ws);
+                let _ = libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
             }
-            send_2_fds(sp[1], [master, slave])?;
-            unsafe {
-                libc::close(master);
-                libc::close(slave);
-            }
+            send_2_fds(sp_child.as_raw_fd(), [master.as_raw_fd(), slave.as_raw_fd()])?;
             Ok(())
         })();
+        drop(sp_child);
+        // SAFETY: Helper child exits without running parent destructors or stdio flushes.
         unsafe {
-            libc::close(sp[1]);
             libc::_exit(if res.is_ok() { 0 } else { 1 });
         }
     }
 
-    unsafe {
-        libc::close(sp[1]);
-    }
-    let pair = recv_2_fds(sp[0]);
-    unsafe {
-        libc::close(sp[0]);
-        let mut st: libc::c_int = 0;
-        let _ = libc::waitpid(pid, &mut st, 0);
-    }
+    drop(sp_child);
+    let pair = recv_2_fds(sp_parent.as_raw_fd());
+    drop(sp_parent);
+    let _ = waitpid_status(pid, 0);
     pair
 }
 
-fn pump_pty_session(master_fd: RawFd, sock: &mut UnixStream, child_handle: SpawnHandle) {
+fn pump_pty_session(master_fd: OwnedFd, sock: &mut UnixStream, child_handle: SpawnHandle) {
     let shell_pid = child_handle.pid;
-    let sock_reader = match sock.try_clone() {
-        Ok(s) => s,
-        Err(_) => {
-            unsafe {
-                libc::close(master_fd);
-            }
-            return;
-        }
+    let Ok(sock_reader) = sock.try_clone() else {
+        return;
     };
+    let master = Arc::new(master_fd);
+    let master_in = Arc::clone(&master);
     let done = Arc::new(AtomicBool::new(false));
     let done_r = Arc::clone(&done);
 
@@ -238,7 +195,7 @@ fn pump_pty_session(master_fd: RawFd, sock: &mut UnixStream, child_handle: Spawn
                     if sr.read_exact(&mut buf).is_err() {
                         break;
                     }
-                    let _ = write_all_fd(master_fd, &buf);
+                    let _ = write_all_fd(master_in.as_fd(), &buf);
                 }
                 PTY_MSG_RESIZE => {
                     let mut rb = [0u8; 4];
@@ -253,12 +210,14 @@ fn pump_pty_session(master_fd: RawFd, sock: &mut UnixStream, child_handle: Spawn
                         ws_xpixel: 0,
                         ws_ypixel: 0,
                     };
+                    // SAFETY: `master_in` is a live `Arc<OwnedFd>` PTY master and `ws` is a valid
+                    // stack `libc::winsize`.
                     unsafe {
-                        let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ as _, &ws);
+                        let _ = libc::ioctl(master_in.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
                     }
                 }
                 PTY_MSG_RESET_TTY => {
-                    reset_pty_termios(master_fd, shell_pid);
+                    reset_pty_termios(master_in.as_fd(), shell_pid);
                 }
                 _ => break,
             }
@@ -268,14 +227,16 @@ fn pump_pty_session(master_fd: RawFd, sock: &mut UnixStream, child_handle: Spawn
 
     let mut buf = [0u8; 4096];
     while !done.load(Ordering::Relaxed) {
-        let n = unsafe { libc::read(master_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n <= 0 {
-            break;
-        }
-        let mut frame = Vec::with_capacity(5 + n as usize);
+        let n = match read_fd(master.as_fd(), &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let mut frame = Vec::with_capacity(5 + n);
         frame.push(PTY_MSG_DATA);
         frame.extend_from_slice(&(n as u32).to_be_bytes());
-        frame.extend_from_slice(&buf[..n as usize]);
+        frame.extend_from_slice(&buf[..n]);
         if sock.write_all(&frame).is_err() {
             break;
         }
@@ -288,9 +249,6 @@ fn pump_pty_session(master_fd: RawFd, sock: &mut UnixStream, child_handle: Spawn
     exit_frame[1..5].copy_from_slice(&code.to_be_bytes());
     let _ = sock.write_all(&exit_frame);
     let _ = sock.shutdown(std::net::Shutdown::Both);
-    unsafe {
-        libc::close(master_fd);
-    }
     let _ = t_in.join();
 }
 
@@ -325,37 +283,33 @@ fn is_executable_regular_file(path: &str) -> bool {
     if !path.starts_with('/') || path.contains('\0') {
         return false;
     }
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        return false;
+    }
     let Ok(c_path) = CString::new(path) else {
         return false;
     };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::stat(c_path.as_ptr(), &mut st) } != 0 {
-        return false;
-    }
-    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-        && (st.st_mode & 0o111) != 0
-        && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+    // SAFETY: `c_path` is a valid NUL-terminated C string; `access(X_OK)` only queries metadata.
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
 }
 
 /// Probe the container's default interactive login shell strictly inside its Mount NS
 /// so both relative and absolute symlinks resolve against the container rootfs.
 fn probe_default_shell(leader_pid: i32, is_oci: bool) -> String {
-    let mut p = [0i32; 2];
-    if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+    let Ok((p_rd, p_wr)) = pipe2_cloexec() else {
         return "/bin/sh".into();
-    }
+    };
+    // SAFETY: Short-lived child enters container Mount NS, writes the resolved shell path to
+    // `p_wr`, explicitly drops its `OwnedFd`s (never calling `close_fds_from`), and exits via `_exit`.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        unsafe {
-            libc::close(p[0]);
-            libc::close(p[1]);
-        }
         return "/bin/sh".into();
     }
     if pid == 0 {
-        unsafe {
-            libc::close(p[0]);
-        }
+        drop(p_rd);
         let chosen = (|| -> String {
             if enter_ns(leader_pid, "mnt", libc::CLONE_NEWNS).is_err() {
                 return "/bin/sh".into();
@@ -382,25 +336,21 @@ fn probe_default_shell(leader_pid: i32, is_oci: bool) -> String {
             }
             "/bin/sh".into()
         })();
+        let _ = write_all_fd(p_wr.as_fd(), chosen.as_bytes());
+        drop(p_wr);
+        // SAFETY: Helper child exits immediately without running parent destructors.
         unsafe {
-            let _ = libc::write(p[1], chosen.as_ptr() as *const libc::c_void, chosen.len());
-            libc::close(p[1]);
             libc::_exit(0);
         }
     }
 
-    unsafe {
-        libc::close(p[1]);
-    }
+    drop(p_wr);
     let mut buf = [0u8; 256];
-    let n = unsafe { libc::read(p[0], buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-    unsafe {
-        libc::close(p[0]);
-        let mut st: libc::c_int = 0;
-        let _ = libc::waitpid(pid, &mut st, 0);
-    }
+    let n = read_fd(p_rd.as_fd(), &mut buf).unwrap_or(0);
+    drop(p_rd);
+    let _ = waitpid_status(pid, 0);
     if n > 0 {
-        let s = String::from_utf8_lossy(&buf[..n as usize]).trim().to_string();
+        let s = String::from_utf8_lossy(&buf[..n]).trim().to_string();
         if s.starts_with('/') && !s.contains('\0') {
             return s;
         }
@@ -408,10 +358,12 @@ fn probe_default_shell(leader_pid: i32, is_oci: bool) -> String {
     "/bin/sh".into()
 }
 
-fn restore_sane_termios_fd(fd: RawFd) {
+fn restore_sane_termios_fd(fd: BorrowedFd<'_>) {
+    // SAFETY: `fd` is a valid borrowed TTY descriptor and `t` is valid stack `libc::termios`
+    // storage populated by `tcgetattr` before passing to `tcsetattr`.
     unsafe {
         let mut t: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(fd, &mut t) == 0 {
+        if libc::tcgetattr(fd.as_raw_fd(), &mut t) == 0 {
             t.c_lflag |= libc::ECHO
                 | libc::ECHOE
                 | libc::ECHOK
@@ -421,7 +373,7 @@ fn restore_sane_termios_fd(fd: RawFd) {
             t.c_iflag |= libc::ICRNL;
             t.c_iflag &= !(libc::IGNCR | libc::INLCR);
             t.c_oflag |= libc::OPOST | libc::ONLCR;
-            let _ = libc::tcsetattr(fd, libc::TCSANOW, &t);
+            let _ = libc::tcsetattr(fd.as_raw_fd(), libc::TCSANOW, &t);
         }
     }
 }
@@ -432,25 +384,25 @@ fn restore_sane_termios_fd(fd: RawFd) {
 /// Additionally, when the foreground process group is strictly the idle login readline shell itself
 /// (`fg_pgid == shell_pid` and `/proc/<shell_pid>/comm` is `bash`/`zsh` — never `vim`/`nano`/`python`/
 /// `su`/`ssh`), emits `\x15 stty sane\n` so GNU Readline / ZLE refreshes its cached `otio` permanently.
-fn reset_pty_termios(master_fd: RawFd, shell_pid: i32) {
-    const TIOCGPTPEER: libc::c_ulong = 0x5441;
-    let peer_fd = unsafe {
-        libc::ioctl(
-            master_fd,
-            TIOCGPTPEER as _,
-            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-        )
-    };
-    if peer_fd >= 0 {
-        restore_sane_termios_fd(peer_fd);
-        unsafe {
-            libc::close(peer_fd);
+fn reset_pty_termios(master_fd: BorrowedFd<'_>, shell_pid: i32) {
+    const TIOCGPTPEER: libc::c_int = 0x5441;
+    if let Ok(peer_raw) = ioctl_u64(
+        master_fd,
+        TIOCGPTPEER,
+        (libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) as libc::c_ulong,
+    ) {
+        if peer_raw >= 0 {
+            // SAFETY: `TIOCGPTPEER` succeeded and returned a newly created, exclusively owned
+            // slave PTY FD that closes immediately at the end of this block.
+            let peer = unsafe { OwnedFd::from_raw_fd(peer_raw) };
+            restore_sane_termios_fd(peer.as_fd());
         }
     }
     restore_sane_termios_fd(master_fd);
 
     if shell_pid > 0 {
-        let fg_pgid = unsafe { libc::tcgetpgrp(master_fd) };
+        // SAFETY: `master_fd` is a valid borrowed PTY master descriptor.
+        let fg_pgid = unsafe { libc::tcgetpgrp(master_fd.as_raw_fd()) };
         if fg_pgid == shell_pid {
             let comm = fs::read_to_string(format!("/proc/{shell_pid}/comm"))
                 .unwrap_or_default()

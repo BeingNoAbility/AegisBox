@@ -11,11 +11,12 @@ use aegis_proto::{compute_safe_max_disk_gb, StorageOpResult};
 use std::ffi::CString;
 use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::process::Command;
 
 use crate::probe::statvfs_data;
+use crate::sys::open_cloexec;
 
 use super::loop_ext4::{run_e2fsck, wait_loop_detached};
 use super::{check_host_data_reserve, file_allocated_and_logical_bytes};
@@ -27,6 +28,7 @@ pub fn has_resize2fs() -> bool {
     let Ok(cpath) = CString::new(RESIZE2FS_SYSTEM_BIN) else {
         return false;
     };
+    // SAFETY: `cpath` is a valid NUL-terminated C path string.
     unsafe { libc::access(cpath.as_ptr(), libc::X_OK) == 0 }
 }
 
@@ -64,19 +66,9 @@ pub fn resize_ext4_image_offline(
 
     let cpath = CString::new(Path::new(image_path).as_os_str().as_bytes())
         .map_err(|_| "invalid NUL byte in image_path".to_string())?;
-    let fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if fd < 0 {
-        return Err(format!(
-            "open {image_path} for resize failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let img_file = unsafe { File::from_raw_fd(fd) };
+    let fd = open_cloexec(&cpath, libc::O_RDWR | libc::O_NOFOLLOW, 0)
+        .map_err(|e| format!("open {image_path} for resize failed: {e}"))?;
+    let img_file = File::from(fd);
 
     let meta = img_file
         .metadata()
@@ -84,6 +76,7 @@ pub fn resize_ext4_image_offline(
     if !meta.is_file() {
         return Err("resize target is not a regular file".into());
     }
+    // SAFETY: `img_file` holds a valid open file descriptor for the duration of `flock(2)`.
     if unsafe { libc::flock(img_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err("image is currently locked by another active operation".into());
     }
@@ -106,12 +99,9 @@ pub fn resize_ext4_image_offline(
     run_e2fsck(image_path)?;
 
     // Expand sparse EOF strictly on the existing inode (preserves App UID/GID & app_data_file MCS).
-    if unsafe { libc::ftruncate64(img_file.as_raw_fd(), new_bytes as libc::off64_t) } != 0 {
-        return Err(format!(
-            "ftruncate64 to {new_size_gb} GiB failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
+    img_file
+        .set_len(new_bytes)
+        .map_err(|e| format!("ftruncate64 to {new_size_gb} GiB failed: {e}"))?;
     let _ = img_file.sync_all();
 
     // Run stock /system/bin/resize2fs -f (keeps advisory flock held via CLOEXEC FD in parent).

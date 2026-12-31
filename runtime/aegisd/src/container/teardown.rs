@@ -6,6 +6,7 @@ use std::os::unix::io::RawFd;
 use std::sync::atomic::Ordering;
 
 use crate::storage::{offline_trim_ext4_image_minlen, restore_parent_selinux_context};
+use crate::sys::{kill, lock_or_recover, waitpid_status};
 use crate::unix_util::{
     kill_process_group, reap_pid_blocking, remove_non_symlink_subdir, terminate_pid_bounded,
     WakePipe,
@@ -74,24 +75,10 @@ impl<'a> StartRollbackGuard<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn track_pair(&mut self, pair: [RawFd; 2]) {
         self.track_fd(pair[0]);
         self.track_fd(pair[1]);
-    }
-
-    pub(super) fn untrack_fd(&mut self, fd: RawFd) {
-        if let Some(pos) = self.tracked_fds.iter().position(|&x| x == fd) {
-            self.tracked_fds.swap_remove(pos);
-        }
-    }
-
-    pub(super) fn close_and_untrack_fd(&mut self, fd: RawFd) {
-        if fd >= 0 {
-            self.untrack_fd(fd);
-            unsafe {
-                libc::close(fd);
-            }
-        }
     }
 
     pub(super) fn track_unlink(&mut self, path: String) {
@@ -115,6 +102,8 @@ impl<'a> Drop for StartRollbackGuard<'a> {
         }
         for fd in self.tracked_fds.drain(..) {
             if fd >= 0 {
+                // SAFETY: Every FD remaining in `tracked_fds` on an armed rollback is exclusively
+                // owned by `StartRollbackGuard` and has not been handed off to `RunningInstance`.
                 unsafe {
                     libc::close(fd);
                 }
@@ -126,9 +115,7 @@ impl<'a> Drop for StartRollbackGuard<'a> {
         if self.kill_before_reap {
             if let Some(pid) = self.reap_pid {
                 if pid > 1 {
-                    unsafe {
-                        let _ = libc::kill(pid, libc::SIGKILL);
-                    }
+                    let _ = kill(pid, libc::SIGKILL);
                 }
             }
         }
@@ -169,22 +156,22 @@ impl ContainerRuntime {
         graceful_ms: u64,
         auto_trim: bool,
     ) -> Result<(), String> {
-        if let Some(flag) = self.pending_restarts.lock().unwrap().remove(&id) {
+        if let Some(flag) = lock_or_recover(&self.pending_restarts).remove(&id) {
             flag.store(true, Ordering::SeqCst);
         }
-        if let Some(inst) = self.instances.lock().unwrap().get(&id) {
+        if let Some(inst) = lock_or_recover(&self.instances).get(&id) {
             inst.cancel_restart.store(true, Ordering::SeqCst);
             inst.cancel_health.store(true, Ordering::SeqCst);
         }
 
         let lc_mu = self.lifecycle_mutex(id);
-        let _lc_guard = lc_mu.lock().unwrap();
+        let _lc_guard = lock_or_recover(&lc_mu);
 
-        if let Some(flag) = self.pending_restarts.lock().unwrap().remove(&id) {
+        if let Some(flag) = lock_or_recover(&self.pending_restarts).remove(&id) {
             flag.store(true, Ordering::SeqCst);
         }
-        self.exited_oci_codes.lock().unwrap().remove(&id);
-        let removed = self.instances.lock().unwrap().remove(&id);
+        lock_or_recover(&self.exited_oci_codes).remove(&id);
+        let removed = lock_or_recover(&self.instances).remove(&id);
         let mut trim_target: Option<String> = None;
         if let Some(mut inst) = removed {
             inst.cancel_restart.store(true, Ordering::SeqCst);
@@ -210,6 +197,8 @@ impl ContainerRuntime {
                 kill_process_group(vpid);
             }
             if let Some(ov_fd) = inst.ov_upper_fd {
+                // SAFETY: `RunningInstance` was removed from `self.instances` under `lifecycle_mutex`;
+                // `ov_upper_fd` is exclusively owned and no longer reachable by `storage_ops`.
                 unsafe {
                     libc::close(ov_fd);
                 }
@@ -223,9 +212,15 @@ impl ContainerRuntime {
                 WakePipe::signal_and_close(&mut wg);
             }
             if let Some(ref fd_lock) = inst.anchor_ctrl_fd {
-                if let Ok(fd) = fd_lock.lock() {
-                    unsafe {
-                        libc::close(*fd);
+                if let Ok(mut fd) = fd_lock.lock() {
+                    if *fd >= 0 {
+                        // SAFETY: `RunningInstance` was removed from `self.instances` under
+                        // `lifecycle_mutex`, and holding `fd_lock` ensures exclusive close before
+                        // invalidating `*fd` to `-1`.
+                        unsafe {
+                            libc::close(*fd);
+                        }
+                        *fd = -1;
                     }
                 }
             }
@@ -239,8 +234,7 @@ impl ContainerRuntime {
 
             self.cgroups.atomic_kill_and_cleanup(id, graceful_ms)?;
             if !inst.is_oci && !inst.pid_ns_active {
-                let mut st: libc::c_int = 0;
-                let _ = unsafe { libc::waitpid(inst.leader_pid, &mut st, libc::WNOHANG) };
+                let _ = waitpid_status(inst.leader_pid, libc::WNOHANG);
             }
             self.release_oci_volumes_for_gen(id, inst.gen);
             restore_parent_selinux_context(&inst.image_path);
@@ -270,13 +264,13 @@ impl ContainerRuntime {
     pub fn stop_all(&self, graceful_ms: u64) {
         self.shutting_down.store(true, Ordering::SeqCst);
         {
-            let mut pr = self.pending_restarts.lock().unwrap();
+            let mut pr = lock_or_recover(&self.pending_restarts);
             for (_, flag) in pr.drain() {
                 flag.store(true, Ordering::SeqCst);
             }
         }
         let ids: Vec<u32> = {
-            let guard = self.instances.lock().unwrap();
+            let guard = lock_or_recover(&self.instances);
             for inst in guard.values() {
                 inst.cancel_restart.store(true, Ordering::SeqCst);
             }

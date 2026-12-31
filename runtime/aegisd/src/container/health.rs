@@ -2,11 +2,13 @@
 //! and in-NetNS TCP port dials (NEVER auto-kills unhealthy containers).
 
 use aegis_proto::{InstanceState, OciHealthCheckSpec, OciHealthStatus};
-use std::ffi::CString;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::sys::{kill, lock_or_recover, open_cloexec, waitpid_status};
 
 use super::ContainerRuntime;
 
@@ -50,7 +52,7 @@ pub(super) fn spawn_oci_health_monitor(
                     break;
                 }
                 let bridge_and_state = {
-                    let guard = rt.instances.lock().unwrap();
+                    let guard = lock_or_recover(&rt.instances);
                     guard.get(&inst_id).and_then(|i| {
                         if i.gen == inst_gen {
                             Some((i.state, i.oci_net_bridge.clone()))
@@ -75,8 +77,7 @@ pub(super) fn spawn_oci_health_monitor(
                     if let Some(ref br) = bridge_opt {
                         br.dial_container_tcp(port, timeout).is_ok()
                     } else {
-                        let addr: std::net::SocketAddr =
-                            format!("127.0.0.1:{port}").parse().unwrap();
+                        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
                         std::net::TcpStream::connect_timeout(&addr, timeout).is_ok()
                     }
                 } else {
@@ -89,9 +90,9 @@ pub(super) fn spawn_oci_health_monitor(
 
                 if probe_ok {
                     streak_arc.store(0, Ordering::SeqCst);
-                    *status_arc.lock().unwrap() = Some(OciHealthStatus::Healthy);
+                    *lock_or_recover(&status_arc) = Some(OciHealthStatus::Healthy);
                 } else {
-                    let cur_status = *status_arc.lock().unwrap();
+                    let cur_status = *lock_or_recover(&status_arc);
                     if cur_status == Some(OciHealthStatus::Starting)
                         && started_at.elapsed() < start_period
                     {
@@ -99,7 +100,7 @@ pub(super) fn spawn_oci_health_monitor(
                     } else {
                         let streak = streak_arc.fetch_add(1, Ordering::SeqCst).saturating_add(1);
                         if streak >= retries {
-                            *status_arc.lock().unwrap() = Some(OciHealthStatus::Unhealthy);
+                            *lock_or_recover(&status_arc) = Some(OciHealthStatus::Unhealthy);
                         }
                     }
                 }
@@ -118,15 +119,20 @@ fn run_bounded_health_cmd(
     argv: &[String],
     timeout: Duration,
 ) -> bool {
-    let devnull_c = CString::new("/dev/null").unwrap();
-    let dn = unsafe { libc::open(devnull_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if dn < 0 {
+    let Ok(dn) = open_cloexec(c"/dev/null", libc::O_RDWR, 0) else {
         return false;
-    }
-    let spawn_res = rt.spawn_in_container(inst_id, lane_b, argv, "/", &[], [dn, dn, dn], false);
-    unsafe {
-        libc::close(dn);
-    }
+    };
+    let dn_raw = dn.as_raw_fd();
+    let spawn_res = rt.spawn_in_container(
+        inst_id,
+        lane_b,
+        argv,
+        "/",
+        &[],
+        [dn_raw, dn_raw, dn_raw],
+        false,
+    );
+    drop(dn);
     let Ok(handle) = spawn_res else {
         return false;
     };
@@ -138,36 +144,36 @@ fn run_bounded_health_cmd(
             revents: 0,
         };
         let rem_ms = timeout.as_millis().min(60_000) as libc::c_int;
+        // SAFETY: `pfd` is a valid stack-allocated 1-element `libc::pollfd` watching `wfd`.
         let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
         if rc > 0 {
             return handle.wait_exit_code() == 0;
         }
         if handle.pid > 1 {
-            unsafe {
-                let _ = libc::kill(-handle.pid, libc::SIGKILL);
-                let _ = libc::kill(handle.pid, libc::SIGKILL);
-            }
+            let _ = kill(-handle.pid, libc::SIGKILL);
+            let _ = kill(handle.pid, libc::SIGKILL);
         }
-        unsafe {
-            libc::close(wfd);
+        if wfd >= 0 {
+            // SAFETY: `handle` exclusively owns `wfd` and `wait_exit_code()` is not called on timeout;
+            // transferring into `OwnedFd` closes `wfd` cleanly once.
+            drop(unsafe { OwnedFd::from_raw_fd(wfd) });
         }
         return false;
     }
     loop {
-        let mut st: libc::c_int = 0;
-        let w = unsafe { libc::waitpid(handle.pid, &mut st, libc::WNOHANG) };
-        if w == handle.pid {
-            return libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0;
-        }
-        if w < 0 {
-            return false;
+        match waitpid_status(handle.pid, libc::WNOHANG) {
+            Ok((w, st)) if w == handle.pid => {
+                return libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0;
+            }
+            Ok(_) => {}
+            Err(_) => return false,
         }
         if Instant::now() >= deadline {
-            unsafe {
-                let _ = libc::kill(-handle.pid, libc::SIGKILL);
-                let _ = libc::kill(handle.pid, libc::SIGKILL);
-                let _ = libc::waitpid(handle.pid, &mut st, 0);
+            if handle.pid > 1 {
+                let _ = kill(-handle.pid, libc::SIGKILL);
+                let _ = kill(handle.pid, libc::SIGKILL);
             }
+            let _ = waitpid_status(handle.pid, 0);
             return false;
         }
         thread::sleep(Duration::from_millis(50));

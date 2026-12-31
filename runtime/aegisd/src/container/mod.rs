@@ -33,7 +33,7 @@ use aegis_proto::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -44,6 +44,7 @@ use crate::oci_net::{extract_proxy_port, OciNetBridge};
 use crate::oci_tun::NetRelayConfig;
 use crate::probe::statvfs_data;
 use crate::storage::{check_host_data_reserve, file_allocated_and_logical_bytes};
+use crate::sys::{lock_or_recover, read_fd, waitpid_status};
 use crate::trust::{
     sanitize_proxy_url, validate_helper_bin_dir, validate_presenter_bin,
     validate_trusted_helper_exe,
@@ -267,6 +268,16 @@ pub(super) struct ExitedOciRecord {
     pub(super) crash_loop: bool,
 }
 
+pub(super) fn wait_status_to_exit_code(status: libc::c_int) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        1
+    }
+}
+
 pub struct SpawnHandle {
     pub pid: i32,
     pub wait_fd: Option<RawFd>,
@@ -275,23 +286,18 @@ pub struct SpawnHandle {
 impl SpawnHandle {
     pub fn wait_exit_code(self) -> i32 {
         if let Some(fd) = self.wait_fd {
+            // SAFETY: `SpawnHandle` exclusively owns `wait_fd` received from `spawn_via_l3_anchor`;
+            // consuming `self` transfers ownership to `OwnedFd` so it is closed once on drop.
+            let wait_fd = unsafe { OwnedFd::from_raw_fd(fd) };
             let mut buf = [0u8; 4];
             let mut off = 0;
             while off < 4 {
-                let n = unsafe {
-                    libc::read(
-                        fd,
-                        buf[off..].as_mut_ptr() as *mut libc::c_void,
-                        4 - off,
-                    )
-                };
-                if n <= 0 {
-                    break;
+                match read_fd(wait_fd.as_fd(), &mut buf[off..]) {
+                    Ok(0) => break,
+                    Ok(n) => off += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
-                off += n as usize;
-            }
-            unsafe {
-                libc::close(fd);
             }
             if off == 4 {
                 i32::from_ne_bytes(buf)
@@ -299,15 +305,14 @@ impl SpawnHandle {
                 1
             }
         } else {
-            let mut status: libc::c_int = 0;
-            let _ = unsafe { libc::waitpid(self.pid, &mut status, 0) };
-            if libc::WIFEXITED(status) {
-                libc::WEXITSTATUS(status)
-            } else if libc::WIFSIGNALED(status) {
-                128 + libc::WTERMSIG(status)
-            } else {
-                1
-            }
+            let status = loop {
+                match waitpid_status(self.pid, 0) {
+                    Ok((_, st)) => break st,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return 1,
+                }
+            };
+            wait_status_to_exit_code(status)
         }
     }
 }
@@ -380,15 +385,13 @@ impl ContainerRuntime {
     }
 
     pub fn has_running_non_frozen_instances(&self) -> bool {
-        self.instances
-            .lock()
-            .unwrap()
+        lock_or_recover(&self.instances)
             .values()
             .any(|i| i.state == InstanceState::Running)
     }
 
     pub fn has_active_workloads(&self) -> bool {
-        !self.instances.lock().unwrap().is_empty() || !self.pods.lock().unwrap().is_empty()
+        !lock_or_recover(&self.instances).is_empty() || !lock_or_recover(&self.pods).is_empty()
     }
 
     /// Return a `ProbeReport` with live host `/data` free space, reserve, safe cap, low-storage state,
@@ -413,7 +416,7 @@ impl ContainerRuntime {
     /// Acquires per-instance `lifecycle_mutex` with `try_lock()` so concurrent Stop/Restart is never corrupted.
     pub fn freeze_running_for_storage_guard(&self) -> usize {
         let ids: Vec<u32> = {
-            let guard = self.instances.lock().unwrap();
+            let guard = lock_or_recover(&self.instances);
             guard
                 .values()
                 .filter(|i| i.state == InstanceState::Running)
@@ -426,10 +429,7 @@ impl ContainerRuntime {
             let Ok(_lc_guard) = lc_mu.try_lock() else {
                 continue;
             };
-            let still_running = self
-                .instances
-                .lock()
-                .unwrap()
+            let still_running = lock_or_recover(&self.instances)
                 .get(&id)
                 .map(|i| i.state == InstanceState::Running)
                 .unwrap_or(false);
@@ -437,7 +437,7 @@ impl ContainerRuntime {
                 continue;
             }
             if self.cgroups.freeze(id).is_ok() {
-                if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
+                if let Some(inst) = lock_or_recover(&self.instances).get_mut(&id) {
                     inst.state = InstanceState::Frozen;
                     inst.storage_guard_frozen = true;
                 }
@@ -451,7 +451,7 @@ impl ContainerRuntime {
     /// Uses non-blocking `lifecycle_mutex.try_lock()` so slow teardowns never stall the storage guard.
     pub fn auto_trim_running_instances(&self, minlen: u64) -> u64 {
         let ids: Vec<u32> = {
-            let guard = self.instances.lock().unwrap();
+            let guard = lock_or_recover(&self.instances);
             guard
                 .values()
                 .filter(|i| i.state == InstanceState::Running)
@@ -464,10 +464,7 @@ impl ContainerRuntime {
             let Ok(_lc_guard) = lc_mu.try_lock() else {
                 continue;
             };
-            let still_running = self
-                .instances
-                .lock()
-                .unwrap()
+            let still_running = lock_or_recover(&self.instances)
                 .get(&id)
                 .map(|i| i.state == InstanceState::Running)
                 .unwrap_or(false);
@@ -482,7 +479,7 @@ impl ContainerRuntime {
     }
 
     pub(super) fn lifecycle_mutex(&self, id: u32) -> Arc<Mutex<()>> {
-        let mut map = self.lifecycle_locks.lock().unwrap();
+        let mut map = lock_or_recover(&self.lifecycle_locks);
         Arc::clone(map.entry(id).or_insert_with(|| Arc::new(Mutex::new(()))))
     }
 
@@ -517,7 +514,7 @@ impl ContainerRuntime {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         else {
-            *self.net_relay_cfg.lock().unwrap() = None;
+            *lock_or_recover(&self.net_relay_cfg) = None;
             return Ok(());
         };
         let Some(tok) = token
@@ -548,7 +545,7 @@ impl ContainerRuntime {
             .filter(|n| !n.is_empty() && !n.contains('/') && *n != "." && *n != "..")
             .ok_or_else(|| "invalid net_relay_sock filename".to_string())?;
         let safe_path = parent_canon.join(fname).to_string_lossy().into_owned();
-        *self.net_relay_cfg.lock().unwrap() = Some(NetRelayConfig {
+        *lock_or_recover(&self.net_relay_cfg) = Some(NetRelayConfig {
             sock_path: safe_path,
             token: tok,
             expected_app_uid: self.expected_app_uid,
@@ -557,13 +554,11 @@ impl ContainerRuntime {
     }
 
     pub fn set_vpn_bridge(&self, bridge: Arc<VpnProxyBridge>) {
-        *self.vpn_bridge.lock().unwrap() = Some(bridge);
+        *lock_or_recover(&self.vpn_bridge) = Some(bridge);
     }
 
     pub fn vpn_bridge_url(&self) -> Option<String> {
-        self.vpn_bridge
-            .lock()
-            .unwrap()
+        lock_or_recover(&self.vpn_bridge)
             .as_ref()
             .map(|b| b.proxy_url())
     }
@@ -573,7 +568,7 @@ impl ContainerRuntime {
         sock_path: Option<String>,
         token: Option<String>,
     ) -> Result<(), String> {
-        let bridge = self.vpn_bridge.lock().unwrap().clone();
+        let bridge = lock_or_recover(&self.vpn_bridge).clone();
         let Some(b) = bridge else {
             return Err("vpn proxy bridge is not active".into());
         };
@@ -582,7 +577,7 @@ impl ContainerRuntime {
 
     pub fn list_instances(&self) -> Vec<InstanceSummary> {
         let mut out: Vec<InstanceSummary> = {
-            let guard = self.instances.lock().unwrap();
+            let guard = lock_or_recover(&self.instances);
             guard
                 .values()
                 .map(|inst| {
@@ -621,7 +616,7 @@ impl ContainerRuntime {
                         oci_pod_id: inst.oci_pod_id.clone(),
                         oci_service_name: inst.oci_service_name.clone(),
                         oci_tun_active: inst.oci_tun_active,
-                        oci_health_status: *inst.oci_health_status.lock().unwrap(),
+                        oci_health_status: *lock_or_recover(&inst.oci_health_status),
                         oci_health_failing_streak: inst
                             .oci_health_failing_streak
                             .load(Ordering::Relaxed),
@@ -635,7 +630,7 @@ impl ContainerRuntime {
                 .collect()
         };
         let live_ids: HashSet<u32> = out.iter().map(|s| s.id).collect();
-        let exited = self.exited_oci_codes.lock().unwrap();
+        let exited = lock_or_recover(&self.exited_oci_codes);
         for (&id, rec) in exited.iter() {
             if live_ids.contains(&id) {
                 continue;
@@ -681,7 +676,7 @@ impl ContainerRuntime {
     /// Returns true if `image_path` (canonicalized) is currently mounted as base or delta by ANY running instance.
     pub fn is_image_in_use(&self, image_path: &str) -> bool {
         let target = fs::canonicalize(image_path).unwrap_or_else(|_| PathBuf::from(image_path));
-        let guard = self.instances.lock().unwrap();
+        let guard = lock_or_recover(&self.instances);
         guard.values().any(|inst| {
             let base = fs::canonicalize(&inst.image_path)
                 .unwrap_or_else(|_| PathBuf::from(&inst.image_path));
@@ -699,12 +694,12 @@ impl ContainerRuntime {
     }
 
     pub fn is_running(&self, id: u32) -> bool {
-        self.instances.lock().unwrap().contains_key(&id)
+        lock_or_recover(&self.instances).contains_key(&id)
     }
 
     pub fn update_proxy_url(&self, id: u32, proxy_url: Option<String>) -> Result<(), String> {
         let validated = sanitize_proxy_url(proxy_url)?;
-        let mut guard = self.instances.lock().unwrap();
+        let mut guard = lock_or_recover(&self.instances);
         let inst = guard
             .get_mut(&id)
             .ok_or_else(|| format!("instance {id} is not running"))?;
@@ -721,7 +716,7 @@ impl ContainerRuntime {
 
     pub fn set_power_profile(&self, id: u32, profile: PowerProfile) -> Result<(), String> {
         {
-            let mut guard = self.instances.lock().unwrap();
+            let mut guard = lock_or_recover(&self.instances);
             let inst = guard
                 .get_mut(&id)
                 .ok_or_else(|| format!("instance {id} is not running"))?;
@@ -735,9 +730,9 @@ impl ContainerRuntime {
 
     pub fn freeze_instance(&self, id: u32) -> Result<(), String> {
         let lc_mu = self.lifecycle_mutex(id);
-        let _lc_guard = lc_mu.lock().unwrap();
+        let _lc_guard = lock_or_recover(&lc_mu);
         self.cgroups.freeze(id)?;
-        if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
+        if let Some(inst) = lock_or_recover(&self.instances).get_mut(&id) {
             inst.state = InstanceState::Frozen;
         }
         Ok(())
@@ -745,16 +740,16 @@ impl ContainerRuntime {
 
     pub fn thaw_instance(&self, id: u32) -> Result<(), String> {
         let lc_mu = self.lifecycle_mutex(id);
-        let _lc_guard = lc_mu.lock().unwrap();
+        let _lc_guard = lock_or_recover(&lc_mu);
         if let Err(e) = check_host_data_reserve() {
-            if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
+            if let Some(inst) = lock_or_recover(&self.instances).get_mut(&id) {
                 inst.storage_guard_frozen = true;
             }
             self.host_low_storage.store(true, Ordering::Relaxed);
             return Err(format!("STORAGE_GUARD_LOW_SPACE: {e}"));
         }
         self.cgroups.thaw(id)?;
-        if let Some(inst) = self.instances.lock().unwrap().get_mut(&id) {
+        if let Some(inst) = lock_or_recover(&self.instances).get_mut(&id) {
             inst.state = InstanceState::Running;
             inst.storage_guard_frozen = false;
         }

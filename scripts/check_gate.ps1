@@ -24,12 +24,18 @@ function Step-Header($title) {
 }
 
 try {
-    # 1. Rust Host Unit Tests
-    Step-Header "1/5 Rust Host Unit Tests (aegis-proto + aegis-init + aegis-sudo)"
+    # 1. Rust Host Unit Tests + Cross-Target Production Clippy Gate
+    Step-Header "1/5 Rust Host Unit Tests & Production Clippy Gate"
     Push-Location (Join-Path $RepoRoot "runtime")
     try {
         cargo test -p aegis-proto -p aegis-init -p aegis-sudo
         if ($LASTEXITCODE -ne 0) { $failures.Add("cargo test -p aegis-proto -p aegis-init -p aegis-sudo failed ($LASTEXITCODE)") }
+        if (-not $env:ANDROID_NDK_HOME) { $env:ANDROID_NDK_HOME = "C:\Workspace\android-sdk\ndk\28.2.13676358" }
+        $ndkToolBin = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin"
+        $env:CC_x86_64_linux_android = "$ndkToolBin\x86_64-linux-android33-clang.cmd"
+        $env:AR_x86_64_linux_android = "$ndkToolBin\llvm-ar.exe"
+        cargo clippy --target x86_64-linux-android -p aegis-proto -p aegis-init -p aegis-sudo -p aegis-oci -p aegisd --lib --bins -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::undocumented_unsafe_blocks
+        if ($LASTEXITCODE -ne 0) { $failures.Add("cargo clippy production unwrap_used/expect_used/undocumented_unsafe_blocks gate failed ($LASTEXITCODE)") }
     } finally {
         Pop-Location
     }

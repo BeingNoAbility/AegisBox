@@ -2,6 +2,8 @@
 //! Compiled with Android NDK r28c (`aarch64-linux-android` / `x86_64-linux-android`), 16KB ELF aligned.
 //! Packaged inside APK jniLibs/<abi>/libaegisd.so (read-only nativeLibraryDir, vanishes on uninstall).
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::undocumented_unsafe_blocks))]
+
 mod backup;
 mod caps;
 mod cgroup;
@@ -15,6 +17,7 @@ mod oci_tun;
 mod probe;
 mod seccomp;
 mod storage;
+mod sys;
 mod trust;
 mod unix_util;
 mod vpn_bridge;
@@ -23,6 +26,8 @@ mod watchdog;
 use std::env;
 use std::fs;
 use std::io::BufRead;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::{AsFd, AsRawFd, IntoRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -39,14 +44,9 @@ use crate::vpn_bridge::VpnProxyBridge;
 /// manager CLI flag). Must run while single-threaded, before spawning any worker thread.
 /// Containers still create private `unshare(CLONE_NEWNS) + MS_PRIVATE` namespaces.
 fn enter_global_mount_namespace() {
-    let ns_path = std::ffi::CString::new("/proc/1/ns/mnt").unwrap();
-    let fd = unsafe { libc::open(ns_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd >= 0 {
-        let rc = unsafe { libc::setns(fd, libc::CLONE_NEWNS) };
-        unsafe { libc::close(fd); }
-        if rc == 0 {
-            let root = std::ffi::CString::new("/").unwrap();
-            unsafe { libc::chdir(root.as_ptr()); }
+    if let Ok(fd) = crate::sys::open_cloexec(c"/proc/1/ns/mnt", libc::O_RDONLY, 0) {
+        if crate::sys::setns(fd.as_fd(), libc::CLONE_NEWNS).is_ok() {
+            let _ = crate::sys::chdir(c"/");
         }
     }
 }
@@ -117,13 +117,13 @@ fn reap_stale_deleted_daemons(my_app_uid: u32) {
         }
     }
     for &pid in &targets {
-        unsafe { libc::kill(pid, libc::SIGTERM); }
+        let _ = crate::sys::kill(pid, libc::SIGTERM);
     }
     if !targets.is_empty() {
         thread::sleep(Duration::from_millis(350));
         for &pid in &targets {
             if Path::new(&format!("/proc/{pid}")).exists() {
-                unsafe { libc::kill(pid, libc::SIGKILL); }
+                let _ = crate::sys::kill(pid, libc::SIGKILL);
             }
         }
         thread::sleep(Duration::from_millis(100));
@@ -131,33 +131,36 @@ fn reap_stale_deleted_daemons(my_app_uid: u32) {
 }
 
 fn daemonize() -> Result<(), String> {
-    unsafe {
-        let p1 = libc::fork();
-        if p1 < 0 {
-            return Err("first fork failed".into());
-        }
-        if p1 > 0 {
-            libc::_exit(0);
-        }
-        if libc::setsid() < 0 {
-            return Err("setsid failed".into());
-        }
-        let p2 = libc::fork();
-        if p2 < 0 {
-            return Err("second fork failed".into());
-        }
-        if p2 > 0 {
-            libc::_exit(0);
-        }
-        let devnull = std::ffi::CString::new("/dev/null").unwrap();
-        let fd = libc::open(devnull.as_ptr(), libc::O_RDWR);
-        if fd >= 0 {
-            libc::dup2(fd, 0);
-            libc::dup2(fd, 1);
-            libc::dup2(fd, 2);
-            if fd > 2 {
-                libc::close(fd);
-            }
+    // SAFETY: `daemonize` is called strictly while `aegisd` is single-threaded at startup
+    // (before any background thread spawns), so `fork(2)` cannot inherit locked Rust mutexes.
+    let p1 = unsafe { libc::fork() };
+    if p1 < 0 {
+        return Err("first fork failed".into());
+    }
+    if p1 > 0 {
+        // SAFETY: Parent exits immediately after first fork without running destructors
+        // that could flush shared buffers twice.
+        unsafe { libc::_exit(0) };
+    }
+    crate::sys::setsid().map_err(|_| "setsid failed".to_string())?;
+    // SAFETY: Still strictly single-threaded in the intermediate session leader prior to
+    // spawning any daemon threads; second `fork(2)` ensures daemon cannot reacquire a tty.
+    let p2 = unsafe { libc::fork() };
+    if p2 < 0 {
+        return Err("second fork failed".into());
+    }
+    if p2 > 0 {
+        // SAFETY: Session-leader parent exits immediately without unwinding or double-flushing.
+        unsafe { libc::_exit(0) };
+    }
+    if let Ok(devnull) = crate::sys::open_raw(c"/dev/null", libc::O_RDWR, 0) {
+        let raw = devnull.as_raw_fd();
+        let _ = crate::sys::dup2_raw(raw, 0);
+        let _ = crate::sys::dup2_raw(raw, 1);
+        let _ = crate::sys::dup2_raw(raw, 2);
+        if raw <= 2 {
+            // Preserve stdio descriptor 0/1/2 by releasing ownership without closing it.
+            let _ = devnull.into_raw_fd();
         }
     }
     Ok(())
@@ -254,15 +257,13 @@ fn main() {
     //     (`/data/user/0/<pkg>/files/vault/.aegisd.lock` — immune to Android "Clear Cache" yet
     //     100% erased on uninstall). Uses O_NOFOLLOW + fstat(S_ISREG) + flock + lstat inode
     //     verification loop + fchown(app_uid) + Fail-Closed on ELOOP/error!
-    let _singleton_lock_fd = {
+    let _singleton_lock_fd: OwnedFd = {
         let files_dir = std::path::PathBuf::from(format!("/data/user/0/{pkg_name}/files"));
         let vault_dir = files_dir.join("vault");
         let check_dir_no_symlink = |p: &std::path::Path| -> bool {
-            let Ok(cp) = std::ffi::CString::new(p.to_string_lossy().as_bytes()) else {
-                return false;
-            };
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            unsafe { libc::lstat(cp.as_ptr(), &mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR }
+            fs::symlink_metadata(p)
+                .map(|m| m.file_type().is_dir())
+                .unwrap_or(false)
         };
         if !vault_dir.exists() {
             if let Err(e) = std::fs::create_dir_all(&vault_dir) {
@@ -271,9 +272,7 @@ fn main() {
             }
             if app_uid > 0 {
                 if let Ok(vc) = std::ffi::CString::new(vault_dir.to_string_lossy().as_bytes()) {
-                    unsafe {
-                        let _ = libc::chown(vc.as_ptr(), app_uid, app_uid);
-                    }
+                    let _ = crate::sys::chown_cstr(&vc, app_uid, app_uid);
                 }
                 storage::restore_parent_selinux_context(&vault_dir.to_string_lossy());
             }
@@ -293,34 +292,33 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let mut acquired_fd = -1i32;
+        let mut acquired_fd: Option<OwnedFd> = None;
         for _attempt in 0..8 {
-            let lfd = unsafe {
-                libc::open(
-                    lock_c.as_ptr(),
-                    libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                    0o600,
-                )
+            let lfd = match crate::sys::open_cloexec(
+                &lock_c,
+                libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW,
+                0o600,
+            ) {
+                Ok(fd) => fd,
+                Err(err) => {
+                    eprintln!(
+                        "[aegisd] fail-closed: open({}) failed: {err}",
+                        lock_path.display()
+                    );
+                    std::process::exit(1);
+                }
             };
-            if lfd < 0 {
-                eprintln!(
-                    "[aegisd] fail-closed: open({}) failed: {}",
-                    lock_path.display(),
-                    std::io::Error::last_os_error()
-                );
-                std::process::exit(1);
-            }
-            let mut fst: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(lfd, &mut fst) } != 0
-                || (fst.st_mode & libc::S_IFMT) != libc::S_IFREG
-            {
-                unsafe { libc::close(lfd); }
-                eprintln!("[aegisd] fail-closed: {} is not a regular file", lock_path.display());
-                std::process::exit(1);
-            }
-            if unsafe { libc::flock(lfd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let fst = match crate::sys::fstat(lfd.as_fd()) {
+                Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG => st,
+                _ => {
+                    eprintln!("[aegisd] fail-closed: {} is not a regular file", lock_path.display());
+                    std::process::exit(1);
+                }
+            };
+            // SAFETY: `lfd` is a valid owned file descriptor and `LOCK_EX | LOCK_NB` is a scalar flag mask.
+            if unsafe { libc::flock(lfd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 let err = std::io::Error::last_os_error();
-                unsafe { libc::close(lfd); }
+                drop(lfd);
                 if err.raw_os_error() == Some(libc::EWOULDBLOCK)
                     || err.raw_os_error() == Some(libc::EAGAIN)
                 {
@@ -334,25 +332,22 @@ fn main() {
                 std::process::exit(1);
             }
             // Verify path was not unlinked/swapped between open() and flock()
-            let mut lst: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::lstat(lock_c.as_ptr(), &mut lst) } == 0
-                && lst.st_dev == fst.st_dev
-                && lst.st_ino == fst.st_ino
-            {
-                unsafe {
-                    let _ = libc::fchown(lfd, app_uid, app_uid);
+            if let Ok(lst) = fs::symlink_metadata(&lock_path) {
+                if lst.dev() == fst.st_dev as u64 && lst.ino() == fst.st_ino as u64 {
+                    let _ = crate::sys::fchown(lfd.as_fd(), app_uid, app_uid);
+                    storage::restore_parent_selinux_context(&lock_path.to_string_lossy());
+                    acquired_fd = Some(lfd);
+                    break;
                 }
-                storage::restore_parent_selinux_context(&lock_path.to_string_lossy());
-                acquired_fd = lfd;
-                break;
             }
-            unsafe { libc::close(lfd); }
         }
-        if acquired_fd < 0 {
-            eprintln!("[aegisd] fail-closed: could not stabilize singleton lock inode");
-            std::process::exit(1);
+        match acquired_fd {
+            Some(fd) => fd,
+            None => {
+                eprintln!("[aegisd] fail-closed: could not stabilize singleton lock inode");
+                std::process::exit(1);
+            }
         }
-        acquired_fd
     };
 
     // 1. Dynamic runtime kernel/hardware probe (never infers kernel features from Android SDK!)
@@ -402,6 +397,7 @@ fn main() {
         watchdog::spawn_shutdown_watcher(Arc::clone(&shutdown), move || {
             rt_s.stop_all(2500);
             rt_s.cgroups.cleanup_all_root_slices();
+            // SAFETY: `sync(2)` takes no arguments and safely flushes kernel filesystem buffers.
             unsafe { libc::sync(); }
             sh_s.store(true, Ordering::SeqCst);
         });

@@ -4,9 +4,11 @@
 
 use aegis_proto::PROCFS_HIDEPID_GID;
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::fs;
+use std::os::unix::io::AsFd;
 use std::path::Path;
+
+use crate::sys::{chmod_cstr, mknod_dev, mount, open_cloexec, setns, to_cstr};
 
 pub(super) fn setup_minimal_dev(newroot: &str, enable_gpu: bool) -> Result<(), String> {
     let dev = format!("{newroot}/dev");
@@ -23,29 +25,22 @@ pub(super) fn setup_minimal_dev(newroot: &str, enable_gpu: bool) -> Result<(), S
         ("urandom", 1, 9, 0o666),
         ("tty", 5, 0, 0o666),
     ] {
-        let p = CString::new(format!("{dev}/{name}")).unwrap();
-        let rdev = libc::makedev(major, minor);
-        unsafe {
-            let _ = libc::mknod(p.as_ptr(), (libc::S_IFCHR | mode) as _, rdev);
-            let _ = libc::chmod(p.as_ptr(), mode as _);
-        }
+        let p = to_cstr(&format!("{dev}/{name}"), "dev node path")?;
+        let _ = mknod_dev(&p, (libc::S_IFCHR | mode) as _, major, minor);
+        let _ = chmod_cstr(&p, mode as _);
     }
 
     // Isolated devpts (newinstance) + /dev/ptmx -> pts/ptmx
     let pts = format!("{dev}/pts");
     fs::create_dir_all(&pts).map_err(|e| format!("mkdir /dev/pts: {e}"))?;
-    let pts_c = CString::new(pts.as_str()).unwrap();
-    let fstype = CString::new("devpts").unwrap();
-    let opts = CString::new("newinstance,ptmxmode=0666,mode=0620").unwrap();
-    let _ = unsafe {
-        libc::mount(
-            fstype.as_ptr(),
-            pts_c.as_ptr(),
-            fstype.as_ptr(),
-            libc::MS_NOSUID | libc::MS_NOEXEC,
-            opts.as_ptr() as *const libc::c_void,
-        )
-    };
+    let pts_c = to_cstr(&pts, "/dev/pts path")?;
+    let _ = mount(
+        Some(c"devpts"),
+        &pts_c,
+        Some(c"devpts"),
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+        Some(c"newinstance,ptmxmode=0666,mode=0620"),
+    );
     let _ = std::os::unix::fs::symlink("pts/ptmx", format!("{dev}/ptmx"));
 
     // Standard fd symlinks
@@ -82,29 +77,15 @@ pub(super) fn setup_minimal_dev(newroot: &str, enable_gpu: bool) -> Result<(), S
 /// Mount independent per-superblock procfs with `hidepid=2,gid=65533,nosuid,nodev,noexec`
 /// (explicit non-zero unused gid prevents UID 0 / GID 0 from silently bypassing hidepid=2!).
 pub(super) fn mount_hardened_proc(target: &str, read_only: bool) -> Result<(), String> {
-    let src = CString::new("proc").unwrap();
-    let dst = CString::new(target).unwrap();
-    let opts = CString::new(format!("hidepid=2,gid={PROCFS_HIDEPID_GID}")).unwrap();
+    let dst = to_cstr(target, "procfs target")?;
+    let opts = to_cstr(&format!("hidepid=2,gid={PROCFS_HIDEPID_GID}"), "procfs mount opts")?;
     let mut flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
     if read_only {
         flags |= libc::MS_RDONLY;
     }
 
-    if unsafe {
-        libc::mount(
-            src.as_ptr(),
-            dst.as_ptr(),
-            src.as_ptr(),
-            flags,
-            opts.as_ptr() as *const libc::c_void,
-        )
-    } != 0
-    {
-        return Err(format!(
-            "mount hardened procfs({target}, ro={read_only}) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
+    mount(Some(c"proc"), &dst, Some(c"proc"), flags, Some(&opts))
+        .map_err(|e| format!("mount hardened procfs({target}, ro={read_only}) failed: {e}"))?;
 
     // Mask sensitive kernel files under /proc
     for rel in [
@@ -134,17 +115,14 @@ pub(super) fn mount_hardened_proc(target: &str, read_only: bool) -> Result<(), S
 }
 
 pub(super) fn mount_hardened_sys(target: &str) -> Result<(), String> {
-    let src = CString::new("sysfs").unwrap();
-    let dst = CString::new(target).unwrap();
-    let _ = unsafe {
-        libc::mount(
-            src.as_ptr(),
-            dst.as_ptr(),
-            src.as_ptr(),
-            libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-            std::ptr::null(),
-        )
-    };
+    let dst = to_cstr(target, "sysfs target")?;
+    let _ = mount(
+        Some(c"sysfs"),
+        &dst,
+        Some(c"sysfs"),
+        libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        None,
+    );
     for rel in ["power", "firmware", "fs/selinux", "kernel/debug", "block"] {
         let p = format!("{target}/{rel}");
         if Path::new(&p).is_dir() {
@@ -200,9 +178,8 @@ pub(super) fn mount_tmpfs(
     read_only: bool,
     allow_dev: bool,
 ) -> Result<(), String> {
-    let src = CString::new("tmpfs").unwrap();
-    let dst = CString::new(target).unwrap();
-    let data = CString::new(opts).unwrap();
+    let dst = to_cstr(target, "tmpfs target")?;
+    let data = to_cstr(opts, "tmpfs mount opts")?;
     let mut flags = libc::MS_NOSUID;
     if allow_dev {
         flags |= libc::MS_NOEXEC;
@@ -212,22 +189,8 @@ pub(super) fn mount_tmpfs(
     if read_only {
         flags |= libc::MS_RDONLY;
     }
-    if unsafe {
-        libc::mount(
-            src.as_ptr(),
-            dst.as_ptr(),
-            src.as_ptr(),
-            flags,
-            data.as_ptr() as *const libc::c_void,
-        )
-    } != 0
-    {
-        return Err(format!(
-            "mount tmpfs {target} failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(())
+    mount(Some(c"tmpfs"), &dst, Some(c"tmpfs"), flags, Some(&data))
+        .map_err(|e| format!("mount tmpfs {target} failed: {e}"))
 }
 
 pub(super) fn bind_mount(
@@ -236,58 +199,24 @@ pub(super) fn bind_mount(
     read_only: bool,
     noexec: bool,
 ) -> Result<(), String> {
-    let src_c = CString::new(src).unwrap();
-    let dst_c = CString::new(dst).unwrap();
-    if unsafe {
-        libc::mount(
-            src_c.as_ptr(),
-            dst_c.as_ptr(),
-            std::ptr::null(),
-            libc::MS_BIND | libc::MS_REC,
-            std::ptr::null(),
-        )
-    } != 0
-    {
-        return Err(format!(
-            "bind mount {src} -> {dst} failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
+    let src_c = to_cstr(src, "bind mount src")?;
+    let dst_c = to_cstr(dst, "bind mount dst")?;
+    mount(Some(&src_c), &dst_c, None, libc::MS_BIND | libc::MS_REC, None)
+        .map_err(|e| format!("bind mount {src} -> {dst} failed: {e}"))?;
     if read_only {
         let mut rflags =
             libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV;
         if noexec {
             rflags |= libc::MS_NOEXEC;
         }
-        let _ = unsafe {
-            libc::mount(
-                std::ptr::null(),
-                dst_c.as_ptr(),
-                std::ptr::null(),
-                rflags,
-                std::ptr::null(),
-            )
-        };
+        let _ = mount(None, &dst_c, None, rflags, None);
     }
     Ok(())
 }
 
 pub(super) fn enter_ns(pid: i32, ns_name: &str, nstype: libc::c_int) -> Result<(), String> {
-    let p = CString::new(format!("/proc/{pid}/ns/{ns_name}")).unwrap();
-    let fd = unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(format!(
-            "open /proc/{pid}/ns/{ns_name} failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let rc = unsafe { libc::setns(fd, nstype) };
-    let err = std::io::Error::last_os_error();
-    unsafe {
-        libc::close(fd);
-    }
-    if rc != 0 {
-        return Err(format!("setns({ns_name}) failed: {err}"));
-    }
-    Ok(())
+    let p = to_cstr(&format!("/proc/{pid}/ns/{ns_name}"), "ns path")?;
+    let fd = open_cloexec(&p, libc::O_RDONLY, 0)
+        .map_err(|e| format!("open /proc/{pid}/ns/{ns_name} failed: {e}"))?;
+    setns(fd.as_fd(), nstype).map_err(|e| format!("setns({ns_name}) failed: {e}"))
 }

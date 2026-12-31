@@ -19,7 +19,7 @@ use aegis_proto::OciPortMapping;
 use std::collections::HashSet;
 use std::fs::File;
 use std::net::TcpStream;
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,34 +44,48 @@ struct IfReqFlags {
     _pad: [u8; 22],
 }
 
+impl IfReqFlags {
+    const fn zeroed() -> Self {
+        Self {
+            ifr_name: [0; 16],
+            ifr_flags: 0,
+            _pad: [0; 22],
+        }
+    }
+}
+
 /// Bring up the loopback (`lo`) interface inside a freshly `unshare(CLONE_NEWNET)`'d namespace
 /// via `SIOCGIFFLAGS` / `SIOCSIFFLAGS` (`IFF_UP | IFF_RUNNING`) with zero external `ip` binary!
 pub fn bring_up_loopback() -> Result<(), String> {
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
+    // SAFETY: `socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)` takes scalar constants only.
+    let raw_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if raw_fd < 0 {
         return Err(format!(
             "socket(AF_INET) for loopback setup failed: {}",
             std::io::Error::last_os_error()
         ));
     }
-    let mut ifr: IfReqFlags = unsafe { std::mem::zeroed() };
+    // SAFETY: `libc::socket` succeeded and returned a newly created, exclusively owned FD.
+    let sock_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut ifr = IfReqFlags::zeroed();
     ifr.ifr_name[0] = b'l' as libc::c_char;
     ifr.ifr_name[1] = b'o' as libc::c_char;
 
+    // SAFETY: `sock_fd` is a valid `AF_INET` socket FD and `ifr` is an initialized `#[repr(C)]`
+    // struct matching Linux's `struct ifreq` layout for `SIOCGIFFLAGS` / `SIOCSIFFLAGS`.
     let rc = unsafe {
-        if libc::ioctl(fd, SIOCGIFFLAGS as _, &mut ifr) != 0 {
+        if libc::ioctl(sock_fd.as_raw_fd(), SIOCGIFFLAGS as _, &mut ifr) != 0 {
             -1
         } else {
             ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
-            libc::ioctl(fd, SIOCSIFFLAGS as _, &mut ifr)
+            libc::ioctl(sock_fd.as_raw_fd(), SIOCSIFFLAGS as _, &mut ifr)
         }
     };
-    let err = std::io::Error::last_os_error();
-    unsafe {
-        libc::close(fd);
-    }
     if rc != 0 {
-        return Err(format!("SIOCSIFFLAGS(lo, IFF_UP) failed: {err}"));
+        return Err(format!(
+            "SIOCSIFFLAGS(lo, IFF_UP) failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(())
 }
@@ -148,25 +162,31 @@ pub(crate) fn validate_port_slice(ports: &[OciPortMapping]) -> Result<(), String
 /// Initiate a non-blocking TCP `connect(127.0.0.1:<port>)` inside the caller's current NetNS.
 /// Returns immediately (0 or `EINPROGRESS`) so the single-threaded `oci-netns` loop never stalls.
 pub(super) fn initiate_nonblocking_loopback_connect(port: u16) -> Result<TcpStream, String> {
-    let fd = unsafe {
+    // SAFETY: `socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)` takes scalar constants only.
+    let raw_fd = unsafe {
         libc::socket(
             libc::AF_INET,
             libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
             0,
         )
     };
-    if fd < 0 {
+    if raw_fd < 0 {
         return Err(format!("socket() failed: {}", std::io::Error::last_os_error()));
     }
+    // SAFETY: `libc::socket` succeeded and returned a newly created, exclusively owned FD.
+    let sock_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: `libc::sockaddr_in` is a C POD struct whose all-zero bit pattern is valid.
     let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     sa.sin_family = libc::AF_INET as _;
     sa.sin_port = port.to_be();
     sa.sin_addr = libc::in_addr {
         s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
     };
+    // SAFETY: `sock_fd` is a valid open stream socket and `sa` is an initialized `sockaddr_in`
+    // whose exact byte length is passed as `addrlen`.
     let rc = unsafe {
         libc::connect(
-            fd,
+            sock_fd.as_raw_fd(),
             &sa as *const libc::sockaddr_in as *const libc::sockaddr,
             std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
         )
@@ -174,13 +194,10 @@ pub(super) fn initiate_nonblocking_loopback_connect(port: u16) -> Result<TcpStre
     if rc != 0 {
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() != Some(libc::EINPROGRESS) {
-            unsafe {
-                libc::close(fd);
-            }
             return Err(format!("connect(127.0.0.1:{port}) failed: {err}"));
         }
     }
-    Ok(unsafe { TcpStream::from_raw_fd(fd) })
+    Ok(TcpStream::from(sock_fd))
 }
 
 /// Complete a non-blocking TCP connect outside the `oci-netns` worker thread via `poll(POLLOUT)`
@@ -201,6 +218,7 @@ pub(super) fn finish_nonblocking_connect(
             events: libc::POLLOUT,
             revents: 0,
         };
+        // SAFETY: `pfd` points to 1 initialized `libc::pollfd` entry for the live `stream` FD.
         let rc = unsafe {
             libc::poll(
                 &mut pfd,
@@ -220,6 +238,8 @@ pub(super) fn finish_nonblocking_connect(
         }
         let mut so_err: libc::c_int = 0;
         let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `fd` is owned by `stream`, `so_err` is writable `c_int` storage, and `len`
+        // holds its exact byte size for `getsockopt(SOL_SOCKET, SO_ERROR)`.
         let g = unsafe {
             libc::getsockopt(
                 fd,
@@ -295,6 +315,7 @@ pub(super) fn poll_socket_or_wake(
             revents: 0,
         },
     ];
+    // SAFETY: `pfds` is a stack-allocated array of 2 initialized `libc::pollfd` entries.
     let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
     if stop.load(Ordering::Relaxed) || rc <= 0 {
         return false;

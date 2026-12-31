@@ -46,10 +46,11 @@ pub fn run_reverse_connect_loop(
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
                 // Authenticate daemon -> App with 256-bit token
-                let auth_msg = serde_json::to_string(&ControlRequest::Auth {
-                    token: auth_token.to_string(),
-                })
-                .unwrap();
+                let auth_req = ControlRequest::Auth { token: auth_token.to_string() };
+                let Ok(auth_msg) = serde_json::to_string(&auth_req) else {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                };
                 if stream.write_all(format!("{auth_msg}\n").as_bytes()).is_err() {
                     thread::sleep(Duration::from_millis(250));
                     continue;

@@ -45,14 +45,20 @@ impl ZeroizingToken {
     }
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for slot in buf {
+        // SAFETY: `slot` is a valid, aligned, uniquely borrowed `&mut u8` inside `buf`;
+        // volatile writes prevent dead-store elimination so secret material is scrubbed.
+        unsafe {
+            std::ptr::write_volatile(slot, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 impl Drop for ZeroizingToken {
     fn drop(&mut self) {
-        for slot in &mut self.bytes {
-            unsafe {
-                std::ptr::write_volatile(slot, 0);
-            }
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        zeroize_bytes(&mut self.bytes);
     }
 }
 
@@ -60,8 +66,8 @@ impl Drop for ZeroizingToken {
 /// `SILENCE_SAMPLE_THRESHOLD` (`|s16| > 2`, ~`-84 dBFS`), ignoring resampler/WebAudio dither.
 pub fn is_pcm_audible(pcm: &[u8]) -> bool {
     let aligned_len = pcm.len() & !(AEGIS_FRAME_BYTES - 1);
-    for pair in pcm[..aligned_len].chunks_exact(2) {
-        let sample = i16::from_le_bytes([pair[0], pair[1]]);
+    for &[lo, hi] in pcm[..aligned_len].as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes([lo, hi]);
         if sample.unsigned_abs() > SILENCE_SAMPLE_THRESHOLD {
             return true;
         }
@@ -140,8 +146,9 @@ pub mod unix_bridge {
     use super::*;
     use std::env;
     use std::ffi::CString;
+    use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     const STARTUP_GRACE_MS: u64 = 2500;
     const SOCK_SNDBUF_BYTES: libc::c_int = 16384;
@@ -155,6 +162,10 @@ pub mod unix_bridge {
     }
 
     fn install_bridge_signals() {
+        // SAFETY: `SIG_IGN` is a valid disposition for `SIGPIPE`; `handle_bridge_stop` is a
+        // valid `extern "C" fn(c_int)` performing only an async-signal-safe atomic store.
+        // `libc::sigaction` is a POD C struct valid when zero-initialized, its mask is cleared
+        // via `sigemptyset`, and `oldact` is null.
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
             let mut sa: libc::sigaction = std::mem::zeroed();
@@ -166,36 +177,45 @@ pub mod unix_bridge {
         }
     }
 
-    fn open_fifo_nonblock(path: &str) -> Result<libc::c_int, i32> {
+    fn open_fifo_nonblock(path: &str) -> Result<OwnedFd, i32> {
         let cpath = CString::new(path).map_err(|_| libc::EINVAL)?;
-        let fd = unsafe {
+        // SAFETY: `cpath` is a valid NUL-terminated path string; `open` without `O_CREAT` takes
+        // no variadic mode argument and returns either a newly owned descriptor (`>= 0`) or `-1`.
+        let raw_fd = unsafe {
             libc::open(
                 cpath.as_ptr(),
                 libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
         };
-        if fd < 0 {
+        if raw_fd < 0 {
             return Err(std::io::Error::last_os_error()
                 .raw_os_error()
                 .unwrap_or(libc::ENOENT));
         }
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd, &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFIFO
-        {
-            unsafe {
-                libc::close(fd);
-            }
+        // SAFETY: `raw_fd >= 0` was just returned by `libc::open` and has no other owner;
+        // wrapping it in `OwnedFd` guarantees closing on every exit path.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        // SAFETY: `libc::stat` is a POD C struct valid when zero-initialized; `fd` is a valid
+        // open descriptor and `&mut st` is a writable out-parameter for `fstat`.
+        let (fstat_rc, st_mode) = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            let rc = libc::fstat(fd.as_raw_fd(), &mut st);
+            (rc, st.st_mode)
+        };
+        if fstat_rc != 0 || (st_mode & libc::S_IFMT) != libc::S_IFIFO {
             return Err(libc::EINVAL);
         }
         Ok(fd)
     }
 
-    fn send_all_nosignal(fd: libc::c_int, data: &[u8]) -> Result<(), (i32, usize)> {
+    fn send_all_nosignal(fd: BorrowedFd<'_>, data: &[u8]) -> Result<(), (i32, usize)> {
         let mut off = 0;
         while off < data.len() {
+            // SAFETY: `fd` is a valid borrowed descriptor and `data[off..]` is a valid readable
+            // byte slice of length `data.len() - off`.
             let n = unsafe {
                 libc::send(
-                    fd,
+                    fd.as_raw_fd(),
                     data[off..].as_ptr() as *const libc::c_void,
                     data.len() - off,
                     libc::MSG_NOSIGNAL,
@@ -219,8 +239,10 @@ pub mod unix_bridge {
         Ok(())
     }
 
-    fn connect_host_audio(sock_path: &str, token: &ZeroizingToken) -> Option<libc::c_int> {
+    fn connect_host_audio(sock_path: &str, token: &ZeroizingToken) -> Option<OwnedFd> {
         let path_bytes = sock_path.as_bytes();
+        // SAFETY: `libc::sockaddr_un` is a POD C struct valid when zero-initialized (which also
+        // guarantees NUL termination after copying `path_bytes` of length `< sun_path.len()`).
         let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
         if path_bytes.is_empty() || path_bytes.len() >= addr.sun_path.len() {
             return None;
@@ -230,75 +252,75 @@ pub mod unix_bridge {
             addr.sun_path[i] = b as libc::c_char;
         }
 
-        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-        if fd < 0 {
+        // SAFETY: `socket` with valid `AF_UNIX`/`SOCK_STREAM|SOCK_CLOEXEC` constants dereferences
+        // no pointers and returns either a newly owned fd (`>= 0`) or `-1`.
+        let raw_fd =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        if raw_fd < 0 {
             return None;
         }
+        // SAFETY: `raw_fd >= 0` was just returned by `libc::socket` with no other owner;
+        // `OwnedFd` guarantees automatic closing on every early return.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let sndbuf = SOCK_SNDBUF_BYTES;
         let tv = libc::timeval {
             tv_sec: 0,
             tv_usec: SOCK_SNDTIMEO_US,
         };
-        unsafe {
+        let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+            as libc::socklen_t;
+        // SAFETY: `fd` is an open owned Unix socket; `&sndbuf` and `&tv` point to valid
+        // initialized `c_int` and `timeval` values matching their passed byte lengths; `&addr`
+        // points to an initialized `sockaddr_un` whose valid length is `addr_len`.
+        let connect_rc = unsafe {
             libc::setsockopt(
-                fd,
+                fd.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_SNDBUF,
                 &sndbuf as *const _ as *const libc::c_void,
                 std::mem::size_of_val(&sndbuf) as libc::socklen_t,
             );
             libc::setsockopt(
-                fd,
+                fd.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_SNDTIMEO,
                 &tv as *const _ as *const libc::c_void,
                 std::mem::size_of_val(&tv) as libc::socklen_t,
             );
-        }
-        let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
-            as libc::socklen_t;
-        if unsafe { libc::connect(fd, &addr as *const _ as *const libc::sockaddr, addr_len) } != 0 {
-            unsafe {
-                libc::close(fd);
-            }
+            libc::connect(
+                fd.as_raw_fd(),
+                &addr as *const _ as *const libc::sockaddr,
+                addr_len,
+            )
+        };
+        if connect_rc != 0 {
             return None;
         }
-        if send_all_nosignal(fd, token.as_bytes()).is_err() {
-            unsafe {
-                libc::close(fd);
-            }
+        if send_all_nosignal(fd.as_fd(), token.as_bytes()).is_err() {
             return None;
         }
         Some(fd)
     }
 
-    fn close_sock(sock_fd: &mut libc::c_int, tracker: &mut AudioIdleTracker) {
-        if *sock_fd >= 0 {
-            unsafe {
-                libc::close(*sock_fd);
-            }
-            *sock_fd = -1;
-        }
+    fn close_sock(sock_fd: &mut Option<OwnedFd>, tracker: &mut AudioIdleTracker) {
+        sock_fd.take();
         tracker.on_disconnected();
     }
 
     pub fn run_audio_bridge(fifo_path: &str) -> i32 {
         // Immediately prevent same-UID desktop processes (Firefox/Chromium) from inspecting our memory/environ!
+        // SAFETY: `PR_SET_DUMPABLE` takes only scalar integer arguments (`0`) and dereferences no pointers.
         unsafe {
             let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
         }
         install_bridge_signals();
 
-        let mut raw_token = env::var("AEGIS_AUDIO_TOKEN").unwrap_or_default();
+        let raw_token = env::var("AEGIS_AUDIO_TOKEN").unwrap_or_default();
         env::remove_var("AEGIS_AUDIO_TOKEN");
         let parsed = ZeroizingToken::parse_hex(&raw_token);
-        unsafe {
-            for b in raw_token.as_bytes_mut() {
-                std::ptr::write_volatile(b, 0);
-            }
-        }
-        std::sync::atomic::compiler_fence(Ordering::SeqCst);
-        drop(raw_token);
+        let mut raw_bytes = raw_token.into_bytes();
+        zeroize_bytes(&mut raw_bytes);
+        drop(raw_bytes);
         let token = match parsed {
             Some(t) => t,
             None => {
@@ -313,17 +335,15 @@ pub mod unix_bridge {
             .unwrap_or_else(|| DEFAULT_AUDIO_SOCK.to_string());
 
         let start = Instant::now();
-        let mut fifo_fd: libc::c_int = -1;
+        let mut fifo_fd: Option<OwnedFd> = None;
         while !BRIDGE_STOP.load(Ordering::SeqCst) {
             match open_fifo_nonblock(fifo_path) {
                 Ok(fd) => {
-                    fifo_fd = fd;
+                    fifo_fd = Some(fd);
                     break;
                 }
                 Err(_) if (start.elapsed().as_millis() as u64) < STARTUP_GRACE_MS => {
-                    unsafe {
-                        libc::usleep(25_000);
-                    }
+                    std::thread::sleep(Duration::from_millis(25));
                 }
                 Err(e) => {
                     eprintln!("[aegis-audio-bridge] FIFO '{fifo_path}' not ready (errno={e})");
@@ -331,11 +351,11 @@ pub mod unix_bridge {
                 }
             }
         }
-        if fifo_fd < 0 {
+        if fifo_fd.is_none() {
             return 0;
         }
 
-        let mut sock_fd: libc::c_int = -1;
+        let mut sock_fd: Option<OwnedFd> = None;
         let mut tracker = AudioIdleTracker::default();
         let mut saw_active_writer = false;
         let mut carry = [0u8; AEGIS_FRAME_BYTES];
@@ -344,12 +364,17 @@ pub mod unix_bridge {
         let mut batch = Vec::<u8>::with_capacity(16384);
 
         while !BRIDGE_STOP.load(Ordering::SeqCst) {
+            let Some(raw_fifo) = fifo_fd.as_ref().map(AsRawFd::as_raw_fd) else {
+                break;
+            };
             let timeout_ms = if tracker.connected { 200 } else { -1 };
             let mut pfd = libc::pollfd {
-                fd: fifo_fd,
+                fd: raw_fifo,
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // SAFETY: `&mut pfd` points to a valid initialized `libc::pollfd` of length 1
+            // referencing the open `fifo_fd`.
             let pr = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
             let now_ms = start.elapsed().as_millis() as u64;
 
@@ -379,14 +404,12 @@ pub mod unix_bridge {
 
             if (pfd.revents & libc::POLLHUP) != 0 && (pfd.revents & libc::POLLIN) == 0 {
                 if !saw_active_writer && now_ms < STARTUP_GRACE_MS {
-                    unsafe {
-                        libc::close(fifo_fd);
-                        libc::usleep(25_000);
-                    }
+                    fifo_fd = None;
+                    std::thread::sleep(Duration::from_millis(25));
                     carry_len = 0;
                     match open_fifo_nonblock(fifo_path) {
                         Ok(fd) => {
-                            fifo_fd = fd;
+                            fifo_fd = Some(fd);
                             continue;
                         }
                         Err(_) => break,
@@ -407,9 +430,11 @@ pub mod unix_bridge {
             let max_reads = if tracker.connected { 8 } else { 24 };
             let max_batch = if tracker.connected { 16384 } else { 65536 };
             for _ in 0..max_reads {
+                // SAFETY: `raw_fifo` is the open `fifo_fd` descriptor and `read_buf` is a valid
+                // writable 4096-byte stack buffer.
                 let n = unsafe {
                     libc::read(
-                        fifo_fd,
+                        raw_fifo,
                         read_buf.as_mut_ptr() as *mut libc::c_void,
                         read_buf.len(),
                     )
@@ -452,24 +477,28 @@ pub mod unix_bridge {
                     trim_wake_backlog_aligned(&mut batch, WAKE_BACKLOG_MAX_BYTES);
                     tracker.mark_connect_attempt(now_ms);
                     if let Some(fd) = connect_host_audio(&sock_path, &token) {
-                        sock_fd = fd;
+                        sock_fd = Some(fd);
                         tracker.on_connected(now_ms);
                     }
                 }
 
-                if tracker.connected && sock_fd >= 0 {
-                    match send_all_nosignal(sock_fd, &batch) {
-                        Ok(()) => {}
-                        Err((e, sent))
+                if tracker.connected {
+                    let send_res = sock_fd
+                        .as_ref()
+                        .map(|sock| send_all_nosignal(sock.as_fd(), &batch));
+                    match send_res {
+                        Some(Ok(())) => {}
+                        Some(Err((e, sent)))
                             if (e == libc::EAGAIN || e == libc::EWOULDBLOCK)
                                 && (sent % AEGIS_FRAME_BYTES) == 0 =>
                         {
                             // Slow/backpressured receiver on a clean 4B frame boundary: drop excess
                             // incoming chunk to keep lip-sync tight without swapping L/R channels!
                         }
-                        Err(_) => {
+                        Some(Err(_)) => {
                             close_sock(&mut sock_fd, &mut tracker);
                         }
+                        None => {}
                     }
                 }
             }
@@ -480,14 +509,12 @@ pub mod unix_bridge {
 
             if eof_hit {
                 if !saw_active_writer && now_ms < STARTUP_GRACE_MS {
-                    unsafe {
-                        libc::close(fifo_fd);
-                        libc::usleep(25_000);
-                    }
+                    fifo_fd = None;
+                    std::thread::sleep(Duration::from_millis(25));
                     carry_len = 0;
                     match open_fifo_nonblock(fifo_path) {
                         Ok(fd) => {
-                            fifo_fd = fd;
+                            fifo_fd = Some(fd);
                             continue;
                         }
                         Err(_) => break,
@@ -498,9 +525,7 @@ pub mod unix_bridge {
         }
 
         close_sock(&mut sock_fd, &mut tracker);
-        unsafe {
-            libc::close(fifo_fd);
-        }
+        drop(fifo_fd);
         0
     }
 }

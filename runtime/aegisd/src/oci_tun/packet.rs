@@ -4,7 +4,9 @@
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant as SmolInstant;
 use std::collections::VecDeque;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::BorrowedFd;
+
+use crate::sys::write_fd;
 
 use super::TUN_MTU;
 
@@ -145,13 +147,13 @@ pub fn build_ipv4_udp_packet(
 
 /// `smoltcp::phy::Device` backed by an in-memory RX queue (fed selectively by our IPv4 packet
 /// classifier) and direct non-blocking writes into `tun_fd`!
-pub(super) struct TunSmolDevice {
+pub(super) struct TunSmolDevice<'f> {
     rx_queue: VecDeque<Vec<u8>>,
-    tun_fd: RawFd,
+    tun_fd: BorrowedFd<'f>,
 }
 
-impl TunSmolDevice {
-    pub(super) fn new(tun_fd: RawFd) -> Self {
+impl<'f> TunSmolDevice<'f> {
+    pub(super) fn new(tun_fd: BorrowedFd<'f>) -> Self {
         Self {
             rx_queue: VecDeque::with_capacity(64),
             tun_fd,
@@ -179,10 +181,10 @@ impl RxToken for TunRxToken {
     }
 }
 
-pub(super) struct TunTxToken {
-    tun_fd: RawFd,
+pub(super) struct TunTxToken<'f> {
+    tun_fd: BorrowedFd<'f>,
 }
-impl TxToken for TunTxToken {
+impl TxToken for TunTxToken<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
@@ -190,21 +192,15 @@ impl TxToken for TunTxToken {
         let mut buf = vec![0u8; len];
         let res = f(&mut buf);
         if !buf.is_empty() {
-            unsafe {
-                let _ = libc::write(
-                    self.tun_fd,
-                    buf.as_ptr() as *const libc::c_void,
-                    buf.len(),
-                );
-            }
+            let _ = write_fd(self.tun_fd, &buf);
         }
         res
     }
 }
 
-impl Device for TunSmolDevice {
+impl<'f> Device for TunSmolDevice<'f> {
     type RxToken<'a> = TunRxToken where Self: 'a;
-    type TxToken<'a> = TunTxToken where Self: 'a;
+    type TxToken<'a> = TunTxToken<'f> where Self: 'a;
 
     fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let pkt = self.rx_queue.pop_front()?;

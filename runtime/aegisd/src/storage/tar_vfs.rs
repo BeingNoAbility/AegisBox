@@ -3,15 +3,19 @@
 
 use aegis_proto::instance_uid;
 use std::collections::VecDeque;
-use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 
+use crate::sys::{chmod_cstr, lchown_cstr, open_cloexec, pipe2_cloexec, to_cstr};
+
 use super::ca_certs::{collect_host_ca_bundle, seed_guest_ca_bundle};
-use super::loop_ext4::{attach_loop_autoclear, mount_ext4_loop, SelinuxRestoreGuard};
+use super::loop_ext4::{
+    attach_and_mount_ext4_loop, finish_forked_child, isolate_private_staging_mnt,
+    pivot_into_staging_root, read_child_pipe_result, sync_and_remount_root_ro, SelinuxRestoreGuard,
+};
 use super::overlay::{apply_owner_mode, apply_timestamps, path_to_cstring, remove_existing_target};
 use super::{check_host_data_reserve, check_host_data_reserve_fd};
 
@@ -268,6 +272,7 @@ pub(super) fn unpack_tar_stream<R: Read>(
             tar::EntryType::Fifo => {
                 remove_existing_target(&dst)?;
                 let dst_c = path_to_cstring(&dst)?;
+                // SAFETY: `dst_c` is a valid NUL-terminated C path string and `mode` is masked to 0o7777.
                 if unsafe { libc::mkfifo(dst_c.as_ptr(), mode as _) } == 0 {
                     let _ = apply_owner_mode(&dst, uid, gid, mode, false);
                 }
@@ -372,85 +377,22 @@ pub fn extract_rootfs_into_image(
     };
     let uid = instance_uid(inst_id);
 
-    let mut pipe_fds = [0i32; 2];
-    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err("pipe2 failed".into());
-    }
-
+    let (rd, wr) = pipe2_cloexec().map_err(|e| format!("pipe2 failed: {e}"))?;
+    // SAFETY: Forks an isolated extractor child that enters a private mount namespace,
+    // `pivot_root`s into the ext4 image, unpacks the archive, reports status over `wr`, and `_exit`s.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        unsafe {
-            libc::close(pipe_fds[0]);
-            libc::close(pipe_fds[1]);
-        }
         return Err("fork for extract_rootfs failed".into());
     }
 
     if pid == 0 {
-        unsafe {
-            libc::close(pipe_fds[0]);
-        }
+        drop(rd);
         let res = extract_child_in_private_ns(image_path, tar_path, uid, &user);
-        let msg = match res {
-            Ok(()) => "OK".to_string(),
-            Err(e) => format!("ERR:{e}"),
-        };
-        let _ = unsafe {
-            libc::write(pipe_fds[1], msg.as_ptr() as *const libc::c_void, msg.len())
-        };
-        unsafe {
-            libc::close(pipe_fds[1]);
-            libc::_exit(if msg == "OK" { 0 } else { 1 });
-        }
+        finish_forked_child(wr, res);
     }
 
     let _restore_guard = SelinuxRestoreGuard(image_path.to_string());
-    unsafe {
-        libc::close(pipe_fds[1]);
-    }
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 512];
-    loop {
-        let n = unsafe {
-            libc::read(
-                pipe_fds[0],
-                tmp.as_mut_ptr() as *mut libc::c_void,
-                tmp.len(),
-            )
-        };
-        if n > 0 {
-            buf.extend_from_slice(&tmp[..n as usize]);
-        } else if n == 0 {
-            break;
-        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        } else {
-            break;
-        }
-    }
-    unsafe {
-        libc::close(pipe_fds[0]);
-    }
-
-    let mut status: libc::c_int = 0;
-    unsafe {
-        while libc::waitpid(pid, &mut status, 0) < 0 {
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                break;
-            }
-        }
-    }
-    let msg = String::from_utf8_lossy(&buf).to_string();
-    if msg == "OK" {
-        Ok(())
-    } else if msg.is_empty() && libc::WIFSIGNALED(status) {
-        Err(format!(
-            "extractor child terminated by signal {} (possible decompression OOM bomb)",
-            libc::WTERMSIG(status)
-        ))
-    } else {
-        Err(msg.strip_prefix("ERR:").unwrap_or(&msg).to_string())
-    }
+    read_child_pipe_result(pid, rd, wr, Some("extractor child"))
 }
 
 fn extract_child_in_private_ns(
@@ -462,137 +404,28 @@ fn extract_child_in_private_ns(
     let _ = fs::write("/proc/self/oom_score_adj", "500");
 
     let tar_file = File::open(tar_path).map_err(|e| format!("open archive {tar_path}: {e}"))?;
-    let data_c = CString::new("/data").unwrap();
-    let host_data_fd = unsafe {
-        libc::open(
-            data_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
+    let host_data_fd = open_cloexec(c"/data", libc::O_RDONLY | libc::O_DIRECTORY, 0).ok();
 
-    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
-        if host_data_fd >= 0 {
-            unsafe {
-                libc::close(host_data_fd);
-            }
-        }
-        return Err(format!(
-            "unshare(CLONE_NEWNS) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let root_c = CString::new("/").unwrap();
-    if unsafe {
-        libc::mount(
-            std::ptr::null(),
-            root_c.as_ptr(),
-            std::ptr::null(),
-            libc::MS_REC | libc::MS_PRIVATE,
-            std::ptr::null(),
-        )
-    } != 0
-    {
-        if host_data_fd >= 0 {
-            unsafe {
-                libc::close(host_data_fd);
-            }
-        }
-        return Err("mount MS_PRIVATE failed".into());
-    }
-
-    let tmpfs_c = CString::new("tmpfs").unwrap();
-    let stage_c = CString::new("/mnt").unwrap();
-    if unsafe {
-        libc::mount(
-            tmpfs_c.as_ptr(),
-            stage_c.as_ptr(),
-            tmpfs_c.as_ptr(),
-            0,
-            std::ptr::null(),
-        )
-    } != 0
-    {
-        if host_data_fd >= 0 {
-            unsafe {
-                libc::close(host_data_fd);
-            }
-        }
-        return Err(format!(
-            "mount staging tmpfs failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
+    isolate_private_staging_mnt()?;
 
     let mnt = "/mnt/rootfs";
     fs::create_dir_all(mnt).map_err(|e| format!("mkdir staging rootfs failed: {e}"))?;
+    attach_and_mount_ext4_loop(image_path, mnt, false)?;
 
-    let (loop_fd, dev_path) = attach_loop_autoclear(image_path)?;
-    mount_ext4_loop(&dev_path, mnt)?;
-    unsafe {
-        libc::close(loop_fd);
-    }
-
+    // SAFETY: `sysconf(_SC_PAGESIZE)` takes a valid scalar query constant with no pointer arguments.
     let host_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
     let host_ca_bundle = collect_host_ca_bundle();
 
     // HARD KERNEL BOUNDARY: pivot_root into ext4 image & detach host root BEFORE unpacking a single byte!
-    let put_old = format!("{mnt}/.put_old");
-    fs::create_dir_all(&put_old).map_err(|e| format!("mkdir extract .put_old: {e}"))?;
-    let mnt_c = CString::new(mnt).unwrap();
-    let po_c = CString::new(put_old.as_str()).unwrap();
-    if unsafe { libc::syscall(libc::SYS_pivot_root, mnt_c.as_ptr(), po_c.as_ptr()) } != 0 {
-        if host_data_fd >= 0 {
-            unsafe {
-                libc::close(host_data_fd);
-            }
-        }
-        return Err(format!(
-            "extract pivot_root failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    if unsafe { libc::chdir(root_c.as_ptr()) } != 0 {
-        if host_data_fd >= 0 {
-            unsafe {
-                libc::close(host_data_fd);
-            }
-        }
-        return Err("chdir(/) after extract pivot_root failed".into());
-    }
-    let old_in_new_c = CString::new("/.put_old").unwrap();
-    if unsafe { libc::umount2(old_in_new_c.as_ptr(), libc::MNT_DETACH) } != 0 {
-        if host_data_fd >= 0 {
-            unsafe {
-                libc::close(host_data_fd);
-            }
-        }
-        return Err(format!(
-            "umount2(/.put_old) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let _ = fs::remove_dir("/.put_old");
+    pivot_into_staging_root(mnt, "extract")?;
 
-    let unpack_res = extract_archive_hardened_file(tar_file, Path::new("/"), host_data_fd);
-    if host_data_fd >= 0 {
-        unsafe {
-            libc::close(host_data_fd);
-        }
-    }
+    let raw_data_fd = host_data_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    let unpack_res = extract_archive_hardened_file(tar_file, Path::new("/"), raw_data_fd);
+    drop(host_data_fd);
     unpack_res?;
 
     provision_extracted_rootfs(uid, user, host_page_size, &host_ca_bundle)?;
-
-    unsafe {
-        libc::sync();
-        let _ = libc::mount(
-            std::ptr::null(),
-            root_c.as_ptr(),
-            std::ptr::null(),
-            libc::MS_REMOUNT | libc::MS_RDONLY,
-            std::ptr::null(),
-        );
-    }
+    sync_and_remount_root_ro();
     Ok(())
 }
 
@@ -618,15 +451,10 @@ fn provision_extracted_rootfs(
         let _ = ensure_real_dir(Path::new(rel));
     }
 
-    let tmp_c = CString::new("/tmp").unwrap();
-    unsafe {
-        let _ = libc::chmod(tmp_c.as_ptr(), 0o1777);
-    }
+    let _ = chmod_cstr(c"/tmp", 0o1777);
     for p in [format!("/home/{user}"), format!("/home/{user}/Exchange")] {
-        let c = CString::new(p).unwrap();
-        unsafe {
-            let _ = libc::lchown(c.as_ptr(), uid, uid);
-        }
+        let c = to_cstr(&p, "user home path")?;
+        let _ = lchown_cstr(&c, uid, uid);
     }
 
     write_file_no_symlink(Path::new("/etc/resolv.conf"), b"nameserver 127.0.53.1\n")?;
@@ -696,11 +524,7 @@ fn provision_extracted_rootfs(
         if fs::symlink_metadata(policy_rc).is_err() {
             let _ = ensure_real_dir(Path::new("/usr/sbin"));
             if write_file_no_symlink(policy_rc, b"#!/bin/sh\nexit 101\n").is_ok() {
-                if let Ok(pc) = CString::new("/usr/sbin/policy-rc.d") {
-                    unsafe {
-                        let _ = libc::chmod(pc.as_ptr(), 0o755);
-                    }
-                }
+                let _ = chmod_cstr(c"/usr/sbin/policy-rc.d", 0o755);
             }
         }
     }
@@ -756,6 +580,7 @@ fn provision_extracted_rootfs(
         let mut raw = [0u8; 16];
         let mut filled = 0usize;
         while filled < raw.len() {
+            // SAFETY: `raw[filled..]` provides `raw.len() - filled` writable bytes for `SYS_getrandom`.
             let r = unsafe {
                 libc::syscall(
                     libc::SYS_getrandom,
@@ -773,7 +598,7 @@ fn provision_extracted_rootfs(
             }
         }
         if raw.iter().all(|&b| b == 0) {
-            let pid = unsafe { libc::getpid() } as u64;
+            let pid = std::process::id() as u64;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())

@@ -3,6 +3,8 @@
 //! and delegates execution to aegisd (which authenticates SO_PEERCRED == 60000+inst_id
 //! and spawns a hardened Lane B UID 0 process with Landlock / 4-branch SECCOMP USER_NOTIF).
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::undocumented_unsafe_blocks))]
+
 mod cli;
 
 #[cfg(unix)]
@@ -40,6 +42,10 @@ mod unix_impl {
         SIGINT_RECEIVED.store(false, Ordering::Relaxed);
         SIGWINCH_RECEIVED.store(false, Ordering::Relaxed);
         TERM_SIGNAL.store(0, Ordering::Relaxed);
+        // SAFETY: `SIG_IGN` is valid for `SIGPIPE`/`SIGINT`; `on_sigint`, `on_sigwinch`, and
+        // `on_term_signal` are `extern "C" fn(c_int)` handlers performing only async-signal-safe
+        // atomic stores. Each `libc::sigaction` is a POD C struct zero-initialized with its mask
+        // cleared via `sigemptyset` before installation with a null `oldact` pointer.
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
             if !pty_mode {
@@ -69,8 +75,14 @@ mod unix_impl {
     }
 
     fn get_tty_winsize(fd: i32) -> (u16, u16) {
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+        // SAFETY: `libc::winsize` is a POD C struct valid when zero-initialized; `TIOCGWINSZ`
+        // writes a `winsize` struct to `&mut ws` and returns `-1` if `fd` is not a TTY.
+        let (rc, ws) = unsafe {
+            let mut ws: libc::winsize = std::mem::zeroed();
+            let rc = libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws);
+            (rc, ws)
+        };
+        if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
             (ws.ws_col.clamp(10, 1000), ws.ws_row.clamp(4, 500))
         } else {
             (80, 24)
@@ -87,6 +99,9 @@ mod unix_impl {
 
     impl TermiosGuard {
         fn capture_stdin(activate_immediately: bool) -> Self {
+            // SAFETY: `isatty`, `tcgetpgrp`, `getpgrp`, and `tcgetattr` operate on stdin (fd 0);
+            // `libc::termios` is a POD C struct valid when zero-initialized and `&mut t` is a
+            // valid writable out-parameter for `tcgetattr`.
             let saved = unsafe {
                 if libc::isatty(0) == 1 && libc::tcgetpgrp(0) == libc::getpgrp() {
                     let mut t: libc::termios = std::mem::zeroed();
@@ -106,6 +121,9 @@ mod unix_impl {
         fn enter_raw_mode(&mut self) {
             if let Some(saved) = self.saved {
                 let mut raw = saved;
+                // SAFETY: `raw` is a valid initialized `libc::termios` copied from `tcgetattr(0)`;
+                // `cfmakeraw` mutates only `raw`, and `tcsetattr` applies it to stdin only while
+                // we remain in the foreground process group.
                 unsafe {
                     if libc::tcgetpgrp(0) == libc::getpgrp() {
                         libc::cfmakeraw(&mut raw);
@@ -123,6 +141,8 @@ mod unix_impl {
         fn drop(&mut self) {
             if self.active {
                 if let Some(ref t) = self.saved {
+                    // SAFETY: `t` holds the previously captured `libc::termios` from `tcgetattr(0)`
+                    // and is restored to stdin only while we remain in the foreground process group.
                     unsafe {
                         if libc::tcgetpgrp(0) == libc::getpgrp() {
                             let _ = libc::tcsetattr(0, libc::TCSANOW, t);
@@ -133,37 +153,83 @@ mod unix_impl {
         }
     }
 
+    fn send_nosignal(fd: i32, data: &[u8]) -> isize {
+        // SAFETY: `fd` is an open socket descriptor borrowed from the caller's `UnixStream` and
+        // `data` is a valid readable byte slice for the duration of `send`.
+        unsafe {
+            libc::send(
+                fd,
+                data.as_ptr() as *const libc::c_void,
+                data.len(),
+                libc::MSG_NOSIGNAL,
+            )
+        }
+    }
+
+    fn poll_readable(fd: i32, timeout_ms: libc::c_int) -> (libc::c_int, libc::c_short) {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `&mut pfd` points to a valid initialized `libc::pollfd` of length 1.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        (rc, pfd.revents)
+    }
+
+    fn recv_nonblock(fd: i32, buf: &mut [u8]) -> isize {
+        // SAFETY: `fd` is an open socket descriptor borrowed from the caller's `UnixStream` and
+        // `buf` is a valid writable byte buffer of length `buf.len()`.
+        unsafe {
+            libc::recv(
+                fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        }
+    }
+
     fn send_fds(sock_fd: i32, fds: &[i32; 3], payload: &[u8]) -> io::Result<()> {
         let mut iov = libc::iovec {
             iov_base: payload.as_ptr() as *mut libc::c_void,
             iov_len: payload.len(),
         };
 
-        let cmsg_space =
-            unsafe { libc::CMSG_SPACE(std::mem::size_of::<[i32; 3]>() as u32) } as usize;
-        let mut cmsg_buf = vec![0u8; cmsg_space];
+        let fds_bytes = std::mem::size_of::<[i32; 3]>();
+        // SAFETY: `CMSG_SPACE` performs a pure control-buffer size calculation; `fds_bytes` (12)
+        // fits safely in `u32`.
+        let cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes as u32) } as usize;
+        let cmsg_slots = cmsg_space.div_ceil(std::mem::size_of::<libc::cmsghdr>());
+        // SAFETY: `libc::cmsghdr` is a POD C struct valid when zero-initialized; allocating
+        // `Vec<libc::cmsghdr>` guarantees `align_of::<libc::cmsghdr>()` alignment and at least
+        // `cmsg_space` bytes of storage for `msg_control`.
+        let zero_cmsg: libc::cmsghdr = unsafe { std::mem::zeroed() };
+        let mut cmsg_buf = vec![zero_cmsg; cmsg_slots];
 
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = cmsg_space as _;
-
+        // SAFETY: `libc::msghdr` is a POD C struct valid when zero-initialized. `iov` points to
+        // `payload` (read-only by `sendmsg`), `cmsg_buf` is `cmsghdr`-aligned with at least
+        // `cmsg_space` bytes, `cmsg` is checked non-null before writing header fields,
+        // `CMSG_DATA(cmsg)` has room for `fds_bytes` non-overlapping bytes copied from `fds`,
+        // and all backing buffers remain live across `sendmsg` on the open `sock_fd`.
         unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+            msg.msg_controllen = cmsg_space as _;
+
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             if cmsg.is_null() {
-                return Err(io::Error::new(
-                    ErrorKind::Other,
-                    "CMSG_FIRSTHDR returned null",
-                ));
+                return Err(io::Error::other("CMSG_FIRSTHDR returned null"));
             }
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<[i32; 3]>() as u32) as _;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes as u32) as _;
             std::ptr::copy_nonoverlapping(
-                fds.as_ptr() as *const u8,
+                fds.as_ptr().cast::<u8>(),
                 libc::CMSG_DATA(cmsg),
-                std::mem::size_of::<[i32; 3]>(),
+                fds_bytes,
             );
 
             let sent = libc::sendmsg(sock_fd, &msg, libc::MSG_NOSIGNAL);
@@ -185,28 +251,14 @@ mod unix_impl {
         loop {
             if !pty_mode && SIGINT_RECEIVED.swap(false, Ordering::AcqRel) {
                 let sig_frame = [SIGINT_WIRE_BYTE];
-                let _ = unsafe {
-                    libc::send(
-                        fd,
-                        sig_frame.as_ptr() as *const libc::c_void,
-                        sig_frame.len(),
-                        libc::MSG_NOSIGNAL,
-                    )
-                };
+                let _ = send_nosignal(fd, &sig_frame);
             }
             if pty_mode && SIGWINCH_RECEIVED.swap(false, Ordering::AcqRel) {
                 let (cols, rows) = get_tty_winsize(0);
                 let cb = cols.to_be_bytes();
                 let rb = rows.to_be_bytes();
                 let frame = [SUDO_PTY_RESIZE_TAG, cb[0], cb[1], rb[0], rb[1]];
-                let _ = unsafe {
-                    libc::send(
-                        fd,
-                        frame.as_ptr() as *const libc::c_void,
-                        frame.len(),
-                        libc::MSG_NOSIGNAL,
-                    )
-                };
+                let _ = send_nosignal(fd, &frame);
             }
             let term = TERM_SIGNAL.load(Ordering::Acquire);
             if term != 0 {
@@ -220,12 +272,7 @@ mod unix_impl {
                 break;
             }
 
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
+            let (rc, revents) = poll_readable(fd, 25);
             if rc < 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
@@ -236,15 +283,8 @@ mod unix_impl {
             if rc == 0 {
                 continue;
             }
-            if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-                let n = unsafe {
-                    libc::recv(
-                        fd,
-                        tmp.as_mut_ptr() as *mut libc::c_void,
-                        tmp.len(),
-                        libc::MSG_DONTWAIT,
-                    )
-                };
+            if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                let n = recv_nonblock(fd, &mut tmp);
                 if n < 0 {
                     let err = io::Error::last_os_error();
                     if err.raw_os_error() == Some(libc::EINTR)
@@ -339,12 +379,7 @@ mod unix_impl {
                     error: None,
                 });
             }
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+            let (rc, _) = poll_readable(fd, 50);
             if rc < 0 {
                 if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                     continue;
@@ -354,14 +389,7 @@ mod unix_impl {
             if rc == 0 {
                 continue;
             }
-            let r = unsafe {
-                libc::recv(
-                    fd,
-                    first.as_mut_ptr() as *mut libc::c_void,
-                    first.len(),
-                    libc::MSG_DONTWAIT,
-                )
-            };
+            let r = recv_nonblock(fd, &mut first);
             if r < 0 {
                 let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 if err == libc::EINTR || err == libc::EAGAIN || err == libc::EWOULDBLOCK {
@@ -393,9 +421,8 @@ mod unix_impl {
         let mut all_args = env::args();
         let arg0 = all_args.next().unwrap_or_else(|| "sudo".into());
         let raw_args: Vec<String> = all_args.collect();
-        let has_bash = unsafe {
-            libc::access(b"/bin/bash\0".as_ptr() as *const libc::c_char, libc::X_OK) == 0
-        };
+        // SAFETY: `c"/bin/bash"` is a valid static NUL-terminated C string read by `access`.
+        let has_bash = unsafe { libc::access(c"/bin/bash".as_ptr(), libc::X_OK) == 0 };
 
         let parsed = match parse_invocation(&arg0, &raw_args, has_bash) {
             Ok(p) => p,
@@ -435,6 +462,8 @@ mod unix_impl {
 
         // Foreground interactive TTY check: require all 3 stdio FDs on a TTY AND foreground process group
         // so background jobs (`sudo cmd &`) never trigger SIGTTOU or steal outer shell stdin!
+        // SAFETY: `isatty`, `tcgetpgrp`, and `getpgrp` take integer stdio descriptors (0, 1, 2)
+        // and dereference no pointers.
         let is_fg_tty = unsafe {
             libc::isatty(0) == 1
                 && libc::isatty(1) == 1
@@ -470,8 +499,11 @@ mod unix_impl {
         // until `enter_raw_mode()` succeeds so policy denials never perform redundant `tcsetattr()`.
         let mut termios_guard = TermiosGuard::capture_stdin(!use_pty);
 
-        if !use_pty && parsed.interactive_root_shell && unsafe { libc::isatty(2) == 1 } {
-            eprintln!("[aegis] Root shell via hardened sudo (no password needed; type 'exit' to return)");
+        if !use_pty && parsed.interactive_root_shell {
+            // SAFETY: `isatty(2)` queries stderr's descriptor status and dereferences no pointers.
+            if unsafe { libc::isatty(2) == 1 } {
+                eprintln!("[aegis] Root shell via hardened sudo (no password needed; type 'exit' to return)");
+            }
         }
 
         let mut stream = match UnixStream::connect(SUDO_SOCK_PATH) {

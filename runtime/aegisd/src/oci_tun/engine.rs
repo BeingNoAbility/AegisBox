@@ -7,13 +7,14 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Ad
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::sys::read_fd;
 use crate::unix_util::drain_pipe;
 
 use super::packet::{
@@ -100,7 +101,7 @@ pub(super) fn run_tun_event_loop(
         SmolInstant::from_millis(t.saturating_duration_since(epoch).as_millis() as i64)
     };
 
-    let mut device = TunSmolDevice::new(tun_fd);
+    let mut device = TunSmolDevice::new(tun_file.as_fd());
     let mut cfg = Config::new(HardwareAddress::Ip);
     cfg.random_seed = (std::process::id() as u64)
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -176,7 +177,7 @@ pub(super) fn run_tun_event_loop(
                                         key.guest_port,
                                         syn_seq,
                                     );
-                                    write_tun_raw(tun_fd, &rst);
+                                    write_tun_raw(tun_file.as_fd(), &rst);
                                 }
                             } else {
                                 let rst = build_ipv4_tcp_rst(
@@ -186,7 +187,7 @@ pub(super) fn run_tun_event_loop(
                                     key.guest_port,
                                     syn_seq,
                                 );
-                                write_tun_raw(tun_fd, &rst);
+                                write_tun_raw(tun_file.as_fd(), &rst);
                             }
                         }
                         (TcpTunnelState::Connecting { syn_seq, .. }, Err(code)) => {
@@ -204,7 +205,7 @@ pub(super) fn run_tun_event_loop(
                                 key.guest_port,
                                 syn_seq,
                             );
-                            write_tun_raw(tun_fd, &rst);
+                            write_tun_raw(tun_file.as_fd(), &rst);
                         }
                         _ => {}
                     }
@@ -346,6 +347,8 @@ pub(super) fn run_tun_event_loop(
                 .unwrap_or(1000)
         };
 
+        // SAFETY: `pfds` is a contiguous initialized slice of `pfds.len()` `libc::pollfd` entries
+        // referencing open descriptors owned by this event loop (`tun_file`, pipes, relay sockets).
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if stop.load(Ordering::Relaxed) {
             break;
@@ -456,7 +459,7 @@ pub(super) fn run_tun_event_loop(
                                         key.guest_port,
                                         payload,
                                     ) {
-                                        write_tun_raw(tun_fd, &pkt);
+                                        write_tun_raw(tun_file.as_fd(), &pkt);
                                     }
                                     sess.rx_buf.drain(..2 + dlen);
                                 }
@@ -482,14 +485,12 @@ pub(super) fn run_tun_event_loop(
         if (pfds[0].revents & libc::POLLIN) != 0 {
             let mut burst = 0usize;
             while burst < 64 && !stop.load(Ordering::Relaxed) {
-                let n = unsafe {
-                    libc::read(tun_fd, pkt_buf.as_mut_ptr() as *mut libc::c_void, pkt_buf.len())
+                let n = match read_fd(tun_file.as_fd(), &mut pkt_buf) {
+                    Ok(n) if n > 0 => n,
+                    _ => break,
                 };
-                if n <= 0 {
-                    break;
-                }
                 burst += 1;
-                let pkt = &pkt_buf[..n as usize];
+                let pkt = &pkt_buf[..n];
                 if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
                     continue;
                 }
@@ -525,7 +526,7 @@ pub(super) fn run_tun_event_loop(
                                 guest_port,
                                 seq_num,
                             );
-                            write_tun_raw(tun_fd, &rst);
+                            write_tun_raw(tun_file.as_fd(), &rst);
                         }
                         continue;
                     }
@@ -550,7 +551,7 @@ pub(super) fn run_tun_event_loop(
                                 guest_port,
                                 seq_num,
                             );
-                            write_tun_raw(tun_fd, &rst);
+                            write_tun_raw(tun_file.as_fd(), &rst);
                             continue;
                         }
                         let cfg_opt = relay_cfg.lock().ok().and_then(|g| g.clone());
@@ -562,7 +563,7 @@ pub(super) fn run_tun_event_loop(
                                 guest_port,
                                 seq_num,
                             );
-                            write_tun_raw(tun_fd, &rst);
+                            write_tun_raw(tun_file.as_fd(), &rst);
                             continue;
                         };
                         tcp_tunnels.insert(
@@ -602,7 +603,7 @@ pub(super) fn run_tun_event_loop(
                                 guest_port,
                                 seq_num,
                             );
-                            write_tun_raw(tun_fd, &rst);
+                            write_tun_raw(tun_file.as_fd(), &rst);
                         }
                     } else if matches!(tcp_tunnels.get(&key), Some(TcpTunnelState::Active { .. })) {
                         device.enqueue_rx(pkt.to_vec());

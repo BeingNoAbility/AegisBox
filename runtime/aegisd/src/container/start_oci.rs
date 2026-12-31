@@ -8,7 +8,7 @@ use aegis_proto::{
 };
 use std::ffi::CString;
 use std::fs;
-use std::os::unix::io::{FromRawFd, RawFd};
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 use crate::oci_net::{extract_proxy_port, validate_port_slice, OciNetBridge};
 use crate::seccomp::serve_seccomp_notif;
 use crate::storage::restore_parent_selinux_context;
+use crate::sys::{
+    fchmod, fchown, fstat, lock_or_recover, open_cloexec, to_cstr, waitpid_status, write_fd,
+};
 use crate::trust::{validate_pod_id, validate_service_name};
 use crate::unix_util::{recv_single_fd, zeroize_string};
 
@@ -82,26 +85,17 @@ pub(super) fn prepare_oci_start(
                 "Pod member containers MUST use isolated_net_ns (host network refused)".into(),
             );
         }
-        let pod = rt
-            .pods
-            .lock()
-            .unwrap()
+        let pod = lock_or_recover(&rt.pods)
             .get(raw_pod_id)
             .cloned()
             .ok_or_else(|| format!("pod '{raw_pod_id}' does not exist"))?;
         if pod.stopping.load(Ordering::SeqCst) {
             return Err(format!("pod '{raw_pod_id}' is stopping"));
         }
-        let ns_path = CString::new(format!("/proc/{}/ns/net", pod.holder_pid)).unwrap();
-        let nfd = unsafe { libc::open(ns_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if nfd < 0 {
-            return Err(format!(
-                "open pod '{}' netns failed: {}",
-                raw_pod_id,
-                std::io::Error::last_os_error()
-            ));
-        }
-        pod_net_file = Some(unsafe { fs::File::from_raw_fd(nfd) });
+        let ns_path = to_cstr(&format!("/proc/{}/ns/net", pod.holder_pid), "pod netns path")?;
+        let nfd = open_cloexec(&ns_path, libc::O_RDONLY, 0)
+            .map_err(|e| format!("open pod '{raw_pod_id}' netns failed: {e}"))?;
+        pod_net_file = Some(fs::File::from(nfd));
         pod_state = Some(pod);
         true
     } else if oci.network_mode == OciNetworkMode::IsolatedNetNs {
@@ -148,38 +142,25 @@ pub(super) fn prepare_oci_start(
         }
     }
     let lc = CString::new(oci_log_host.as_str()).map_err(|_| "invalid oci.log path".to_string())?;
-    let log_fd = unsafe {
-        libc::open(
-            lc.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o666,
-        )
-    };
-    if log_fd < 0 {
-        return Err(format!(
-            "open oci.log (O_NOFOLLOW) refused: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let is_reg =
-        unsafe { libc::fstat(log_fd, &mut st) } == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+    let log_fd = open_cloexec(
+        &lc,
+        libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW,
+        0o666,
+    )
+    .map_err(|e| format!("open oci.log (O_NOFOLLOW) refused: {e}"))?;
+    let is_reg = fstat(log_fd.as_fd())
+        .map(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFREG)
+        .unwrap_or(false);
     if !is_reg {
-        unsafe {
-            libc::close(log_fd);
-        }
         return Err("oci.log is not a regular file (symlink/special rejected)".into());
     }
+    let log_file = fs::File::from(log_fd);
     if restart_count == 0 {
-        unsafe {
-            let _ = libc::ftruncate(log_fd, 0);
-        }
+        let _ = log_file.set_len(0);
     }
-    unsafe {
-        let _ = libc::fchown(log_fd, rt.expected_app_uid, rt.expected_app_uid);
-        let _ = libc::fchmod(log_fd, 0o666);
-        libc::close(log_fd);
-    }
+    let _ = fchown(log_file.as_fd(), rt.expected_app_uid, rt.expected_app_uid);
+    let _ = fchmod(log_file.as_fd(), 0o666);
+    drop(log_file);
     restore_parent_selinux_context(&oci_log_host);
 
     // Caller (`StartRollbackGuard`) takes ownership of acquired volume locks upon Ok return!
@@ -209,7 +190,7 @@ pub(super) fn wire_oci_net_bridge(
     service_name: Option<&String>,
     sync_wr: RawFd,
 ) -> Result<(Arc<OciNetBridge>, bool, Option<String>), String> {
-    if let Some(pod) = pod_state {
+    let (bridge, tun_active, pod_id) = if let Some(pod) = pod_state {
         if pod.stopping.load(Ordering::SeqCst) {
             return Err(format!("Pod '{}' is stopping", pod.pod_id));
         }
@@ -217,7 +198,7 @@ pub(super) fn wire_oci_net_bridge(
             .publish_member_ports(inst_id, ports)
             .map_err(|e| format!("Pod '{}' join/port publish failed: {e}", pod.pod_id))?;
         {
-            let mut mguard = pod.members.lock().unwrap();
+            let mut mguard = lock_or_recover(&pod.members);
             if pod.stopping.load(Ordering::SeqCst) {
                 drop(mguard);
                 pod.bridge.unpublish_member_ports(inst_id);
@@ -234,15 +215,10 @@ pub(super) fn wire_oci_net_bridge(
             }
         }
         let tun_active = pod.bridge.tun_active;
-        let eport_bytes = pod.bridge.egress_port.to_ne_bytes();
-        let sync_msg = [eport_bytes[0], eport_bytes[1], if tun_active { 1 } else { 0 }];
-        unsafe {
-            let _ = libc::write(sync_wr, sync_msg.as_ptr() as *const libc::c_void, 3);
-        }
-        Ok((Arc::clone(&pod.bridge), tun_active, Some(pod.pod_id.clone())))
+        (Arc::clone(&pod.bridge), tun_active, Some(pod.pod_id.clone()))
     } else {
         let host_proxy_port = extract_proxy_port(validated_proxy_url).unwrap_or(0);
-        let has_relay = rt.net_relay_cfg.lock().unwrap().is_some();
+        let has_relay = lock_or_recover(&rt.net_relay_cfg).is_some();
         let enable_tun = rt.probe.has_netns_tun && has_relay;
         let bridge = OciNetBridge::start(
             inst_id,
@@ -255,13 +231,15 @@ pub(super) fn wire_oci_net_bridge(
         )
         .map_err(|e| format!("OCI CLONE_NEWNET bridge setup failed: {e}"))?;
         let tun_active = bridge.tun_active;
-        let eport_bytes = bridge.egress_port.to_ne_bytes();
-        let sync_msg = [eport_bytes[0], eport_bytes[1], if tun_active { 1 } else { 0 }];
-        unsafe {
-            let _ = libc::write(sync_wr, sync_msg.as_ptr() as *const libc::c_void, 3);
-        }
-        Ok((Arc::new(bridge), tun_active, None))
+        (Arc::new(bridge), tun_active, None)
+    };
+    let eport_bytes = bridge.egress_port.to_ne_bytes();
+    let sync_msg = [eport_bytes[0], eport_bytes[1], if tun_active { 1 } else { 0 }];
+    if sync_wr >= 0 {
+        // SAFETY: `sync_wr` is a live pipe write FD owned by `lifecycle.rs` for the duration of this call.
+        let _ = write_fd(unsafe { BorrowedFd::borrow_raw(sync_wr) }, &sync_msg);
     }
+    Ok((bridge, tun_active, pod_id))
 }
 
 /// Spawn asynchronous receiver thread for `LaneBOciService` `SECCOMP_RET_USER_NOTIF` listener FD.
@@ -274,16 +252,16 @@ pub(super) fn spawn_oci_seccomp_receiver(
     let cg = Arc::clone(&rt.cgroups);
     let _ = thread::Builder::new()
         .name(format!("seccomp-oci-{inst_id}"))
-        .spawn(move || match recv_single_fd(nfd_sock) {
-            Ok(notif_fd) => {
-                unsafe {
-                    libc::close(nfd_sock);
-                }
+        .spawn(move || {
+            if nfd_sock < 0 {
+                return;
+            }
+            // SAFETY: Caller transfers exclusive ownership of `nfd_sock` to this receiver thread.
+            let sock_fd = unsafe { OwnedFd::from_raw_fd(nfd_sock) };
+            if let Ok(notif_fd) = recv_single_fd(sock_fd.as_raw_fd()) {
+                drop(sock_fd);
                 serve_seccomp_notif(notif_fd, inst_id, cg, range);
             }
-            Err(_) => unsafe {
-                libc::close(nfd_sock);
-            },
         });
 }
 
@@ -317,15 +295,13 @@ pub(super) fn spawn_oci_reaper(
         .name(format!("reap-oci-{inst_id}"))
         .spawn(move || {
             let code = if !use_pid_ns {
-                let mut st: libc::c_int = 0;
-                loop {
-                    let w = unsafe { libc::waitpid(leader_pid, &mut st, 0) };
-                    if w < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-                    {
-                        continue;
+                let st = loop {
+                    match waitpid_status(leader_pid, 0) {
+                        Ok((_, st)) => break st,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break 0,
                     }
-                    break;
-                }
+                };
                 if libc::WIFEXITED(st) {
                     libc::WEXITSTATUS(st)
                 } else if libc::WIFSIGNALED(st) {
@@ -342,10 +318,10 @@ pub(super) fn spawn_oci_reaper(
 
             let pending_restart: Option<(u64, Box<StartInstanceParams>, Arc<AtomicBool>)> = {
                 let lc = rt_reap.lifecycle_mutex(inst_id);
-                let _lc_guard = lc.lock().unwrap();
+                let _lc_guard = lock_or_recover(&lc);
 
                 let removed = {
-                    let mut guard = rt_reap.instances.lock().unwrap();
+                    let mut guard = lock_or_recover(&rt_reap.instances);
                     if guard
                         .get(&inst_id)
                         .map(|i| i.gen == inst_gen && i.leader_pid == leader_pid)
@@ -383,7 +359,7 @@ pub(super) fn spawn_oci_reaper(
                     };
 
                     let record_exit = |restart_count: u32, crash_loop: bool| {
-                        rt_reap.exited_oci_codes.lock().unwrap().insert(
+                        lock_or_recover(&rt_reap.exited_oci_codes).insert(
                             inst_id,
                             ExitedOciRecord {
                                 name: inst.name.clone(),
@@ -432,10 +408,7 @@ pub(super) fn spawn_oci_reaper(
                                 tracker.backoff_step = tracker.backoff_step.saturating_add(1);
                                 record_exit(tracker.restart_count, false);
                                 let cflag = Arc::clone(&inst.cancel_restart);
-                                rt_reap
-                                    .pending_restarts
-                                    .lock()
-                                    .unwrap()
+                                lock_or_recover(&rt_reap.pending_restarts)
                                     .insert(inst_id, Arc::clone(&cflag));
                                 Some((delay_secs, saved_params, cflag))
                             }
@@ -463,7 +436,7 @@ pub(super) fn spawn_oci_reaper(
                     thread::sleep(Duration::from_millis(100));
                 }
                 if cflag.load(Ordering::SeqCst) || rt_reap.shutting_down.load(Ordering::SeqCst) {
-                    let mut pr = rt_reap.pending_restarts.lock().unwrap();
+                    let mut pr = lock_or_recover(&rt_reap.pending_restarts);
                     if pr
                         .get(&inst_id)
                         .map(|f| Arc::ptr_eq(f, &cflag))
@@ -483,7 +456,7 @@ pub(super) fn spawn_oci_reaper(
                     && !cflag.load(Ordering::SeqCst)
                     && !rt_reap.shutting_down.load(Ordering::SeqCst)
                 {
-                    if let Some(rec) = rt_reap.exited_oci_codes.lock().unwrap().get_mut(&inst_id) {
+                    if let Some(rec) = lock_or_recover(&rt_reap.exited_oci_codes).get_mut(&inst_id) {
                         rec.crash_loop = true;
                     }
                 }

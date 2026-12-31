@@ -6,10 +6,8 @@ use aegis_proto::{
     SecurityTier, StartInstanceParams,
 };
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::fs;
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::UnixListener;
+use std::os::unix::io::{AsFd, AsRawFd, IntoRawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +15,10 @@ use std::thread;
 use std::time::Instant;
 
 use crate::storage::{check_host_data_reserve, file_allocated_and_logical_bytes, run_e2fsck};
+use crate::sys::{
+    bind_container_unix_listener, chmod_cstr, lock_or_recover, pipe2_cloexec, read_fd,
+    socketpair_unix_cloexec, to_cstr, unshare, write_all_fd,
+};
 use crate::trust::{
     discover_driver_overlay, resolve_guest_tz_in_root, sanitize_posix_tz_str, sanitize_proxy_url,
     sanitize_timezone_str,
@@ -36,15 +38,47 @@ use super::sudo_srv::serve_sudo_socket;
 use super::teardown::StartRollbackGuard;
 use super::{zeroize_start_params, ContainerRuntime, OciRestartTracker, RunningInstance};
 
-fn bind_world_unix_listener(path: &str, label: &str) -> Result<UnixListener, String> {
-    let _ = fs::remove_file(path);
-    let listener = UnixListener::bind(path).map_err(|e| format!("bind {label} failed: {e}"))?;
-    let c = CString::new(path).unwrap();
-    unsafe {
-        let _ = libc::chmod(c.as_ptr(), 0o666);
+fn make_wake_pair(enabled: bool) -> (Option<fs::File>, Option<fs::File>) {
+    if !enabled {
+        return (None, None);
     }
-    let _ = listener.set_nonblocking(true);
-    Ok(listener)
+    WakePipe::new()
+        .ok()
+        .map(|w| {
+            let (r, wr) = w.into_parts();
+            (Some(r), Some(wr))
+        })
+        .unwrap_or((None, None))
+}
+
+fn parse_ready_signal(ready_str: &str, default_uid: u32) -> Result<(u32, u32), String> {
+    if ready_str == "OK" {
+        Ok((default_uid, default_uid))
+    } else if let Some(ug_str) = ready_str.strip_prefix("OK:") {
+        let mut parts = ug_str.trim().split(':');
+        let u = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(default_uid);
+        let g = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(u);
+        Ok((u, g))
+    } else {
+        Err(format!(
+            "container start failed: {}",
+            ready_str.strip_prefix("ERR:").unwrap_or(ready_str)
+        ))
+    }
+}
+
+/// Write an error message to `ready_wr_fd` in a post-fork leader child, close it, and `_exit(1)`.
+fn fail_leader_child_and_exit(ready_wr_fd: libc::c_int, msg: &str) -> ! {
+    // SAFETY: `ready_wr_fd` is exclusively owned by this post-fork child after `into_raw_fd()`,
+    // `msg` is readable for `msg.len()` bytes, and `_exit(1)` skips parent destructors.
+    unsafe {
+        let _ = libc::write(ready_wr_fd, msg.as_ptr().cast::<libc::c_void>(), msg.len());
+        libc::close(ready_wr_fd);
+        libc::_exit(1);
+    }
 }
 
 impl ContainerRuntime {
@@ -52,7 +86,7 @@ impl ContainerRuntime {
         self: &Arc<Self>,
         params: StartInstanceParams,
     ) -> Result<InstanceSummary, String> {
-        if let Some(flag) = self.pending_restarts.lock().unwrap().remove(&params.id) {
+        if let Some(flag) = lock_or_recover(&self.pending_restarts).remove(&params.id) {
             flag.store(true, Ordering::SeqCst);
         }
         self.start_instance_with_restart(params, OciRestartTracker::default(), None)
@@ -76,14 +110,14 @@ impl ContainerRuntime {
         pending_cancel: Option<Arc<AtomicBool>>,
     ) -> Result<InstanceSummary, String> {
         let lc_mu = self.lifecycle_mutex(params.id);
-        let _lc_guard = lc_mu.lock().unwrap();
+        let _lc_guard = lock_or_recover(&lc_mu);
 
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err("daemon is shutting down".into());
         }
         if let Some(ref cf) = pending_cancel {
             {
-                let mut pr = self.pending_restarts.lock().unwrap();
+                let mut pr = lock_or_recover(&self.pending_restarts);
                 if pr
                     .get(&params.id)
                     .map(|f| Arc::ptr_eq(f, cf))
@@ -95,15 +129,17 @@ impl ContainerRuntime {
             if cf.load(Ordering::SeqCst) {
                 return Err("automatic restart cancelled".into());
             }
-        } else if let Some(flag) = self.pending_restarts.lock().unwrap().remove(&params.id) {
+        } else if let Some(flag) = lock_or_recover(&self.pending_restarts).remove(&params.id) {
             flag.store(true, Ordering::SeqCst);
         }
 
-        if self.instances.lock().unwrap().contains_key(&params.id) {
+        if lock_or_recover(&self.instances).contains_key(&params.id) {
             return Err(format!("instance {} is already running", params.id));
         }
 
         let inst_gen = self.next_inst_gen.fetch_add(1, Ordering::Relaxed);
+        // Declared before all `OwnedFd` pipes/sockets so Rust reverse-drop order always closes
+        // IPC descriptors first before `StartRollbackGuard::drop` tears down virgl/cgroup/reap.
         let mut rollback = StartRollbackGuard::new(self, params.id, inst_gen);
 
         check_host_data_reserve()?;
@@ -131,40 +167,38 @@ impl ContainerRuntime {
         }
 
         let enable_oci_ctl = !is_oci && params.enable_oci_ctl;
-        if enable_oci_ctl {
-            let tok_ok = params
+        if enable_oci_ctl
+            && !params
                 .oci_ctl_token
                 .as_deref()
                 .map(|t| t.len() >= 32)
-                .unwrap_or(false);
-            if !tok_ok {
-                return Err("fail-closed: enable_oci_ctl requires >= 32-char oci_ctl_token".into());
-            }
+                .unwrap_or(false)
+        {
+            return Err("fail-closed: enable_oci_ctl requires >= 32-char oci_ctl_token".into());
         }
 
         fs::create_dir_all(&params.host_socket_dir)
             .map_err(|e| format!("create host_socket_dir failed: {e}"))?;
-        let dir_c = CString::new(params.host_socket_dir.as_str()).unwrap();
-        unsafe {
-            let _ = libc::chmod(dir_c.as_ptr(), 0o755);
-        }
+        let dir_c = to_cstr(&params.host_socket_dir, "host_socket_dir")?;
+        let _ = chmod_cstr(&dir_c, 0o755);
         if !is_oci {
             let x11_dir = format!("{}/X11-unix", params.host_socket_dir);
             let _ = fs::create_dir_all(&x11_dir);
-            if let Ok(xc) = CString::new(x11_dir.as_str()) {
-                unsafe {
-                    let _ = libc::chmod(xc.as_ptr(), 0o1777);
-                }
+            if let Ok(xc) = to_cstr(&x11_dir, "X11-unix") {
+                let _ = chmod_cstr(&xc, 0o1777);
             }
         }
 
         let validated_proxy_url = sanitize_proxy_url(params.proxy_url.clone())?;
         params.timezone = sanitize_timezone_str(params.timezone.as_deref())?;
         params.tz_posix = sanitize_posix_tz_str(params.tz_posix.as_deref())?;
-        let requested_locale = if is_oci { None } else {
-            aegis_proto::locale::normalize_guest_locale(params.locale.as_deref()).map(str::to_string)
+        let requested_locale = if is_oci {
+            None
+        } else {
+            aegis_proto::locale::normalize_guest_locale(params.locale.as_deref())
+                .map(str::to_string)
         };
-        let prepared_oci =
+        let mut prepared_oci =
             prepare_oci_start(self, params, inst_gen, restart_tracker.restart_count)?;
         if prepared_oci.is_some() {
             rollback.volumes_armed = true;
@@ -241,76 +275,44 @@ impl ContainerRuntime {
                 Vec::new()
             };
 
-        let mut oci_net_sync_pipe = [-1i32; 2];
-        if oci_isolated_net {
-            if unsafe { libc::pipe2(oci_net_sync_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-                return Err("pipe2 for OCI netns sync failed".into());
-            }
-            rollback.track_pair(oci_net_sync_pipe);
-        }
-
+        let oci_net_sync_pipe = if oci_isolated_net {
+            Some(pipe2_cloexec().map_err(|_| "pipe2 for OCI netns sync failed".to_string())?)
+        } else {
+            None
+        };
         let need_oci_notif = is_oci
             && !use_pid_ns
             && matches!(
                 self.probe.security_tier,
                 SecurityTier::L1Stock515 | SecurityTier::L2LandlockFs
             );
-        let mut oci_notif_pair = [-1i32; 2];
-        if need_oci_notif {
-            if unsafe {
-                libc::socketpair(
-                    libc::AF_UNIX,
-                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-                    0,
-                    oci_notif_pair.as_mut_ptr(),
-                )
-            } != 0
-            {
-                return Err("socketpair for OCI seccomp user_notif failed".into());
-            }
-            rollback.track_pair(oci_notif_pair);
-        }
-
-        let mut ready_pipe = [-1i32; 2];
-        if unsafe { libc::pipe2(ready_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err("pipe2 failed".into());
-        }
-        rollback.track_pair(ready_pipe);
-
-        let mut anchor_pair = [-1i32; 2];
-        if use_l3_anchor {
-            if unsafe {
-                libc::socketpair(
-                    libc::AF_UNIX,
-                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-                    0,
-                    anchor_pair.as_mut_ptr(),
-                )
-            } != 0
-            {
-                return Err("socketpair for aegis-anchor failed".into());
-            }
-            rollback.track_pair(anchor_pair);
-        }
-
-        let mut ov_fd_pair = [-1i32; 2];
-        if overlay_active
-            && unsafe {
-                libc::socketpair(
-                    libc::AF_UNIX,
-                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-                    0,
-                    ov_fd_pair.as_mut_ptr(),
-                )
-            } == 0
-        {
-            rollback.track_pair(ov_fd_pair);
-        }
+        let oci_notif_pair = if need_oci_notif {
+            Some(
+                socketpair_unix_cloexec(libc::SOCK_STREAM)
+                    .map_err(|_| "socketpair for OCI seccomp user_notif failed".to_string())?,
+            )
+        } else {
+            None
+        };
+        let (ready_rd, ready_wr) = pipe2_cloexec().map_err(|_| "pipe2 failed".to_string())?;
+        let anchor_pair = if use_l3_anchor {
+            Some(
+                socketpair_unix_cloexec(libc::SOCK_STREAM)
+                    .map_err(|_| "socketpair for aegis-anchor failed".to_string())?,
+            )
+        } else {
+            None
+        };
+        let ov_fd_pair = if overlay_active {
+            socketpair_unix_cloexec(libc::SOCK_STREAM).ok()
+        } else {
+            None
+        };
 
         let sudo_sock_host = format!("{}/sudo.sock", params.host_socket_dir);
         let sudo_listener = if !is_oci {
-            let l = bind_world_unix_listener(&sudo_sock_host, "sudo.sock")?;
-            rollback.track_unlink(sudo_sock_host.clone());
+            let l = bind_container_unix_listener(&sudo_sock_host, lane_a_uid, "sudo.sock")?;
+            rollback.track_unlink(sudo_sock_host);
             Some(l)
         } else {
             let _ = fs::remove_file(&sudo_sock_host);
@@ -319,108 +321,89 @@ impl ContainerRuntime {
 
         let oci_ctl_sock_host = format!("{}/oci-ctl.sock", params.host_socket_dir);
         let oci_ctl_listener = if enable_oci_ctl {
-            let l = bind_world_unix_listener(&oci_ctl_sock_host, "oci-ctl.sock")?;
-            rollback.track_unlink(oci_ctl_sock_host.clone());
+            let l = bind_container_unix_listener(&oci_ctl_sock_host, lane_a_uid, "oci-ctl.sock")?;
+            rollback.track_unlink(oci_ctl_sock_host);
             Some(l)
         } else {
             let _ = fs::remove_file(&oci_ctl_sock_host);
             None
         };
 
-        let mut pid_sync_pipe = [-1i32; 2];
-        let mut pid_out_pipe = [-1i32; 2];
-        if use_pid_ns {
-            if unsafe { libc::pipe2(pid_sync_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0
-                || unsafe { libc::pipe2(pid_out_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0
-            {
-                rollback.track_pair(pid_sync_pipe);
-                rollback.track_pair(pid_out_pipe);
-                return Err("pipe2 for Tier 2 PID_NS failed".into());
-            }
-            rollback.track_pair(pid_sync_pipe);
-            rollback.track_pair(pid_out_pipe);
-        }
+        let pid_ns_pipes = if use_pid_ns {
+            let sync = pipe2_cloexec().map_err(|_| "pipe2 for Tier 2 PID_NS failed".to_string())?;
+            let out = pipe2_cloexec().map_err(|_| "pipe2 for Tier 2 PID_NS failed".to_string())?;
+            Some((sync, out))
+        } else {
+            None
+        };
 
+        // SAFETY: Child disarms `StartRollbackGuard`, closes parent IPC ends, converts every
+        // child-owned `OwnedFd` via `into_raw_fd()` before `run_container_leader_child` (which
+        // calls `close_fds_from`), and always terminates via `exec*` or `libc::_exit`.
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             return Err("fork container leader failed".into());
         }
 
         if pid == 0 {
-            // Child never runs parent's StartRollbackGuard Drop (defense-in-depth for debug builds).
             rollback.disarm();
-            unsafe {
-                libc::close(ready_pipe[0]);
-                if anchor_pair[0] >= 0 {
-                    libc::close(anchor_pair[0]);
-                }
-                if ov_fd_pair[0] >= 0 {
-                    libc::close(ov_fd_pair[0]);
-                }
-                if oci_net_sync_pipe[1] >= 0 {
-                    libc::close(oci_net_sync_pipe[1]);
-                }
-                if oci_notif_pair[0] >= 0 {
-                    libc::close(oci_notif_pair[0]);
-                }
-            }
+            drop(ready_rd);
+            let ready_wr_fd = ready_wr.into_raw_fd();
+            let anchor_wr_fd = anchor_pair.map(|(p, c)| {
+                drop(p);
+                c.into_raw_fd()
+            });
+            let ov_wr_fd = ov_fd_pair.map(|(p, c)| {
+                drop(p);
+                c.into_raw_fd()
+            });
+            let oci_net_rd_fd = oci_net_sync_pipe.map(|(r, w)| {
+                drop(w);
+                r.into_raw_fd()
+            });
+            let oci_notif_wr_fd = oci_notif_pair.map(|(p, c)| {
+                drop(p);
+                c.into_raw_fd()
+            });
+            let pod_net_fd = prepared_oci
+                .as_mut()
+                .and_then(|o| o.pod_net_file.take())
+                .map(IntoRawFd::into_raw_fd);
             drop(sudo_listener);
             drop(oci_ctl_listener);
 
-            if use_pid_ns {
-                unsafe {
-                    libc::close(pid_sync_pipe[1]);
-                    libc::close(pid_out_pipe[0]);
-                    let mut b = [0u8; 1];
-                    let _ = libc::read(pid_sync_pipe[0], b.as_mut_ptr() as *mut libc::c_void, 1);
-                    libc::close(pid_sync_pipe[0]);
-                }
-                if unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0 {
-                    let msg = format!(
-                        "ERR:unshare(CLONE_NEWPID) failed: {}",
-                        std::io::Error::last_os_error()
+            if let Some(((sync_rd, sync_wr), (out_rd, out_wr))) = pid_ns_pipes {
+                drop(sync_wr);
+                drop(out_rd);
+                let mut b = [0u8; 1];
+                let _ = read_fd(sync_rd.as_fd(), &mut b);
+                drop(sync_rd);
+
+                if let Err(e) = unshare(libc::CLONE_NEWPID) {
+                    drop(out_wr);
+                    fail_leader_child_and_exit(
+                        ready_wr_fd,
+                        &format!("ERR:unshare(CLONE_NEWPID) failed: {e}"),
                     );
-                    unsafe {
-                        let _ = libc::write(
-                            ready_pipe[1],
-                            msg.as_ptr() as *const libc::c_void,
-                            msg.len(),
-                        );
-                        libc::close(ready_pipe[1]);
-                        libc::close(pid_out_pipe[1]);
-                        libc::_exit(1);
-                    }
                 }
+                // SAFETY: Single-threaded child forks PID 1 leader inside the fresh PID NS;
+                // middle process reports grandchild PID via `out_wr` and exits via `libc::_exit(0)`.
                 let gp = unsafe { libc::fork() };
                 if gp < 0 {
-                    let msg = "ERR:fork PID 1 leader failed";
-                    unsafe {
-                        let _ = libc::write(
-                            ready_pipe[1],
-                            msg.as_ptr() as *const libc::c_void,
-                            msg.len(),
-                        );
-                        libc::close(ready_pipe[1]);
-                        libc::close(pid_out_pipe[1]);
-                        libc::_exit(1);
-                    }
+                    drop(out_wr);
+                    fail_leader_child_and_exit(ready_wr_fd, "ERR:fork PID 1 leader failed");
                 }
                 if gp > 0 {
-                    let gp_bytes = gp.to_ne_bytes();
+                    let _ = write_all_fd(out_wr.as_fd(), &gp.to_ne_bytes());
+                    drop(out_wr);
+                    // SAFETY: Middle process exits cleanly after handing off grandchild PID;
+                    // closing `ready_wr_fd` prevents keeping parent's read end open on error.
                     unsafe {
-                        let _ = libc::write(
-                            pid_out_pipe[1],
-                            gp_bytes.as_ptr() as *const libc::c_void,
-                            4,
-                        );
-                        libc::close(pid_out_pipe[1]);
-                        libc::close(ready_pipe[1]);
+                        libc::close(ready_wr_fd);
                         libc::_exit(0);
                     }
                 }
-                unsafe {
-                    libc::close(pid_out_pipe[1]);
-                }
+                drop(out_wr);
             }
 
             let empty_vols: &[(String, String, bool)] = &[];
@@ -432,17 +415,9 @@ impl ContainerRuntime {
                 effective_gpu_mode,
                 lane_a_uid,
                 use_pid_ns,
-                ready_pipe[1],
-                if use_l3_anchor {
-                    Some(anchor_pair[1])
-                } else {
-                    None
-                },
-                if ov_fd_pair[1] >= 0 {
-                    Some(ov_fd_pair[1])
-                } else {
-                    None
-                },
+                ready_wr_fd,
+                anchor_wr_fd,
+                ov_wr_fd,
                 prepared_oci
                     .as_ref()
                     .map(|o| o.vol_specs.as_slice())
@@ -453,49 +428,45 @@ impl ContainerRuntime {
                     .unwrap_or(empty_argv),
                 &oci_host_root_pids,
                 validated_proxy_url.as_deref(),
-                prepared_oci
-                    .as_ref()
-                    .and_then(|o| o.pod_net_file.as_ref().map(|f| f.as_raw_fd())),
-                if oci_net_sync_pipe[0] >= 0 {
-                    Some(oci_net_sync_pipe[0])
-                } else {
-                    None
-                },
-                if oci_notif_pair[1] >= 0 {
-                    Some(oci_notif_pair[1])
-                } else {
-                    None
-                },
+                pod_net_fd,
+                oci_net_rd_fd,
+                oci_notif_wr_fd,
             );
             if let Err(e) = res {
-                let msg = format!("ERR:{e}");
-                unsafe {
-                    let _ = libc::write(
-                        ready_pipe[1],
-                        msg.as_ptr() as *const libc::c_void,
-                        msg.len(),
-                    );
-                    libc::close(ready_pipe[1]);
-                    libc::_exit(1);
-                }
+                fail_leader_child_and_exit(ready_wr_fd, &format!("ERR:{e}"));
             }
+            // SAFETY: Leader child finished cleanly without running parent destructors.
             unsafe {
                 libc::_exit(0);
             }
         }
 
-        // Parent (aegisd): close child-only pipe/socket ends & arm post-fork rollback tracking!
-        let mut prepared_oci = prepared_oci;
+        // Parent (aegisd): drop child-only pipe/socket ends & arm post-fork rollback tracking!
         if let Some(ref mut po) = prepared_oci {
             po.pod_net_file = None;
         }
-        rollback.close_and_untrack_fd(ready_pipe[1]);
-        rollback.close_and_untrack_fd(anchor_pair[1]);
-        rollback.close_and_untrack_fd(ov_fd_pair[1]);
-        rollback.close_and_untrack_fd(oci_net_sync_pipe[0]);
-        rollback.close_and_untrack_fd(oci_notif_pair[1]);
-        rollback.close_and_untrack_fd(pid_sync_pipe[0]);
-        rollback.close_and_untrack_fd(pid_out_pipe[1]);
+        drop(ready_wr);
+        let anchor_rd = anchor_pair.map(|(p, c)| {
+            drop(c);
+            p
+        });
+        let ov_rd = ov_fd_pair.map(|(p, c)| {
+            drop(c);
+            p
+        });
+        let oci_net_wr = oci_net_sync_pipe.map(|(r, w)| {
+            drop(r);
+            w
+        });
+        let oci_notif_rd = oci_notif_pair.map(|(p, c)| {
+            drop(c);
+            p
+        });
+        let pid_ns_parent = pid_ns_pipes.map(|((sr, sw), (or, ow))| {
+            drop(sr);
+            drop(ow);
+            (sw, or)
+        });
 
         rollback.reap_pid = Some(pid);
         rollback.kill_before_reap = true;
@@ -509,27 +480,20 @@ impl ContainerRuntime {
         self.cgroups.attach_pid(params.id, pid, !mem_active)?;
         rollback.kill_before_reap = false;
 
-        let leader_pid = if use_pid_ns {
-            unsafe {
-                let _ = libc::write(pid_sync_pipe[1], b"G".as_ptr() as *const libc::c_void, 1);
-            }
-            rollback.close_and_untrack_fd(pid_sync_pipe[1]);
+        let leader_pid = if let Some((sync_wr, out_rd)) = pid_ns_parent {
+            let _ = write_all_fd(sync_wr.as_fd(), b"G");
+            drop(sync_wr);
             let mut pb = [0u8; 4];
             let mut off = 0usize;
             while off < 4 {
-                let n = unsafe {
-                    libc::read(
-                        pid_out_pipe[0],
-                        pb[off..].as_mut_ptr() as *mut libc::c_void,
-                        4 - off,
-                    )
-                };
-                if n <= 0 {
-                    break;
+                match read_fd(out_rd.as_fd(), &mut pb[off..]) {
+                    Ok(0) => break,
+                    Ok(n) => off += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
-                off += n as usize;
             }
-            rollback.close_and_untrack_fd(pid_out_pipe[0]);
+            drop(out_rd);
             reap_pid_blocking(pid);
             rollback.reap_pid = None;
             if off == 4 {
@@ -544,59 +508,31 @@ impl ContainerRuntime {
         let mut msg_buf = Vec::new();
         let mut chunk = [0u8; 256];
         loop {
-            let n = unsafe {
-                libc::read(
-                    ready_pipe[0],
-                    chunk.as_mut_ptr() as *mut libc::c_void,
-                    chunk.len(),
-                )
-            };
-            if n <= 0 {
-                break;
+            match read_fd(ready_rd.as_fd(), &mut chunk) {
+                Ok(0) => break,
+                Ok(n) => msg_buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
-            msg_buf.extend_from_slice(&chunk[..n as usize]);
         }
-        rollback.close_and_untrack_fd(ready_pipe[0]);
+        drop(ready_rd);
 
-        let ov_upper_fd = if ov_fd_pair[0] >= 0 {
-            let f = recv_single_fd(ov_fd_pair[0]).ok();
-            rollback.close_and_untrack_fd(ov_fd_pair[0]);
+        let ov_upper_fd = ov_rd.and_then(|rd| {
+            let f = recv_single_fd(rd.as_raw_fd()).ok();
+            drop(rd);
             if let Some(fd) = f {
                 rollback.track_fd(fd);
             }
             f
-        } else {
-            None
-        };
+        });
 
-        let ready_str = String::from_utf8_lossy(&msg_buf).to_string();
-        let (ready_ok, oci_target_uid, oci_target_gid) = if ready_str == "OK" {
-            (true, lane_a_uid, lane_a_uid)
-        } else if let Some(ug_str) = ready_str.strip_prefix("OK:") {
-            let mut parts = ug_str.trim().split(':');
-            let u = parts
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(lane_a_uid);
-            let g = parts
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(u);
-            (true, u, g)
-        } else {
-            (false, lane_a_uid, lane_a_uid)
-        };
-        if !ready_ok {
-            return Err(format!(
-                "container start failed: {}",
-                ready_str.strip_prefix("ERR:").unwrap_or(&ready_str)
-            ));
-        }
+        let ready_str = String::from_utf8_lossy(&msg_buf);
+        let (oci_target_uid, oci_target_gid) = parse_ready_signal(&ready_str, lane_a_uid)?;
 
         let mut oci_net_bridge = None;
         let mut oci_tun_active = false;
         let mut oci_pod_id = None;
-        if oci_isolated_net {
+        if let Some(sync_wr) = oci_net_wr {
             let ports = params
                 .oci
                 .as_ref()
@@ -612,17 +548,16 @@ impl ContainerRuntime {
                 validated_proxy_url.as_deref(),
                 pod_ref,
                 sname_ref,
-                oci_net_sync_pipe[1],
+                sync_wr.as_raw_fd(),
             )?;
-            rollback.close_and_untrack_fd(oci_net_sync_pipe[1]);
+            drop(sync_wr);
             oci_net_bridge = Some(bridge);
             oci_tun_active = tun_active;
             oci_pod_id = pod_id;
         }
 
-        if need_oci_notif && oci_notif_pair[0] >= 0 {
-            rollback.untrack_fd(oci_notif_pair[0]);
-            spawn_oci_seccomp_receiver(self, params.id, oci_notif_pair[0], oci_uid_range);
+        if let Some(notif_rd) = oci_notif_rd {
+            spawn_oci_seccomp_receiver(self, params.id, notif_rd.into_raw_fd(), oci_uid_range);
         }
 
         let oci_network_mode = params.oci.as_ref().map(|o| o.network_mode);
@@ -658,30 +593,10 @@ impl ContainerRuntime {
 
         let sudo_stop = Arc::new(AtomicBool::new(false));
         let sudo_inflight = Arc::new(AtomicUsize::new(0));
-        let (sudo_wake_rd, sudo_wake_wr) = if sudo_listener.is_some() {
-            WakePipe::new()
-                .ok()
-                .map(|w| {
-                    let (r, wr) = w.into_parts();
-                    (Some(r), Some(wr))
-                })
-                .unwrap_or((None, None))
-        } else {
-            (None, None)
-        };
+        let (sudo_wake_rd, sudo_wake_wr) = make_wake_pair(sudo_listener.is_some());
         let oci_ctl_stop = Arc::new(AtomicBool::new(false));
         let oci_ctl_inflight = Arc::new(AtomicUsize::new(0));
-        let (oci_ctl_wake_rd, oci_ctl_wake_wr) = if oci_ctl_listener.is_some() {
-            WakePipe::new()
-                .ok()
-                .map(|w| {
-                    let (r, wr) = w.into_parts();
-                    (Some(r), Some(wr))
-                })
-                .unwrap_or((None, None))
-        } else {
-            (None, None)
-        };
+        let (oci_ctl_wake_rd, oci_ctl_wake_wr) = make_wake_pair(oci_ctl_listener.is_some());
 
         let inst = RunningInstance {
             id: params.id,
@@ -722,9 +637,12 @@ impl ContainerRuntime {
                 params.timezone.as_deref(),
                 params.tz_posix.as_deref(),
             ),
-            guest_locale: if is_oci { Default::default() } else {
+            guest_locale: if is_oci {
+                Default::default()
+            } else {
                 aegis_proto::locale::resolve_guest_locale_in_root(
-                    Path::new(&format!("/proc/{leader_pid}/root")), requested_locale.as_deref(),
+                    Path::new(&format!("/proc/{leader_pid}/root")),
+                    requested_locale.as_deref(),
                 )
             },
             requested_locale,
@@ -734,11 +652,7 @@ impl ContainerRuntime {
             sudo_stop: Arc::clone(&sudo_stop),
             sudo_wake_wr: Mutex::new(sudo_wake_wr),
             ov_upper_fd,
-            anchor_ctrl_fd: if use_l3_anchor {
-                Some(Arc::new(Mutex::new(anchor_pair[0])))
-            } else {
-                None
-            },
+            anchor_ctrl_fd: anchor_rd.map(|fd| Arc::new(Mutex::new(fd.into_raw_fd()))),
             is_oci,
             oci_uid_range,
             oci_target_uid,
@@ -786,8 +700,8 @@ impl ContainerRuntime {
         };
 
         {
-            self.exited_oci_codes.lock().unwrap().remove(&summary_id);
-            let mut guard = self.instances.lock().unwrap();
+            lock_or_recover(&self.exited_oci_codes).remove(&summary_id);
+            let mut guard = lock_or_recover(&self.instances);
             guard.insert(summary_id, inst);
         }
         rollback.disarm();

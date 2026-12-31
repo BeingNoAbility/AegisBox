@@ -21,7 +21,7 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -81,15 +81,13 @@ fn open_confined_vault_image(
     let cpath = CString::new(img_canon.as_os_str().as_bytes())
         .map_err(|_| "NUL in image_path".to_string())?;
     let flags = if writable {
-        libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW
+        libc::O_RDWR | libc::O_NOFOLLOW
     } else {
-        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW
+        libc::O_RDONLY | libc::O_NOFOLLOW
     };
-    let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(format!("open image {} failed: {}", img_canon.display(), io::Error::last_os_error()));
-    }
-    let file = unsafe { File::from_raw_fd(fd) };
+    let owned = crate::sys::open_cloexec(&cpath, flags, 0)
+        .map_err(|e| format!("open image {} failed: {e}", img_canon.display()))?;
+    let file = File::from(owned);
     let fmeta = file.metadata().map_err(|e| format!("fstat image failed: {e}"))?;
     if !fmeta.is_file() {
         return Err("image_path must be a regular file".into());
@@ -138,6 +136,7 @@ fn scan_sparse_extents(file: &File, logical_size: u64) -> Vec<(u64, u64)> {
     let mut pos: u64 = 0;
 
     while pos < logical_size {
+        // SAFETY: `fd` is borrowed from the live `&File` parameter and `lseek64` takes only scalar arguments.
         let data_off = unsafe { libc::lseek64(fd, pos as libc::off64_t, SEEK_DATA) };
         if data_off < 0 {
             let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -156,6 +155,7 @@ fn scan_sparse_extents(file: &File, logical_size: u64) -> Vec<(u64, u64)> {
             return extents;
         }
         let d_start = (data_off as u64).min(logical_size);
+        // SAFETY: `fd` is borrowed from the live `&File` parameter and `lseek64` takes only scalar arguments.
         let hole_off = unsafe { libc::lseek64(fd, d_start as libc::off64_t, SEEK_HOLE) };
         let d_end = if hole_off < 0 {
             logical_size
@@ -236,71 +236,69 @@ impl<'a> Read for AgspStreamReader<'a> {
         if out.is_empty() {
             return Ok(0);
         }
-        loop {
-            match self.phase {
-                0 => {
-                    let rem = 16 - self.header_pos;
-                    let n = rem.min(out.len());
-                    out[..n].copy_from_slice(&self.header_buf[self.header_pos..self.header_pos + n]);
-                    self.hasher.update(&out[..n]);
-                    self.header_pos += n;
-                    if self.header_pos == 16 {
-                        self.phase = if self.extents.is_empty() { 3 } else { 1 };
-                        self.rec_hdr_pos = 0;
-                    }
-                    return Ok(n);
+        match self.phase {
+            0 => {
+                let rem = 16 - self.header_pos;
+                let n = rem.min(out.len());
+                out[..n].copy_from_slice(&self.header_buf[self.header_pos..self.header_pos + n]);
+                self.hasher.update(&out[..n]);
+                self.header_pos += n;
+                if self.header_pos == 16 {
+                    self.phase = if self.extents.is_empty() { 3 } else { 1 };
+                    self.rec_hdr_pos = 0;
                 }
-                1 => {
-                    if self.rec_hdr_pos == 0 {
-                        let (off, len) = self.extents[self.ext_idx];
-                        self.rec_hdr_buf[0..8].copy_from_slice(&off.to_le_bytes());
-                        self.rec_hdr_buf[8..16].copy_from_slice(&len.to_le_bytes());
-                        self.file.seek(SeekFrom::Start(off))?;
-                        self.ext_sent = 0;
-                    }
-                    let rem = 16 - self.rec_hdr_pos;
-                    let n = rem.min(out.len());
-                    out[..n].copy_from_slice(&self.rec_hdr_buf[self.rec_hdr_pos..self.rec_hdr_pos + n]);
-                    self.hasher.update(&out[..n]);
-                    self.rec_hdr_pos += n;
-                    if self.rec_hdr_pos == 16 {
-                        self.phase = 2;
-                    }
-                    return Ok(n);
-                }
-                2 => {
-                    let (_, len) = self.extents[self.ext_idx];
-                    let rem = (len - self.ext_sent) as usize;
-                    let want = rem.min(out.len());
-                    let n = self.file.read(&mut out[..want])?;
-                    if n == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "sparse source file truncated during export",
-                        ));
-                    }
-                    self.hasher.update(&out[..n]);
-                    self.ext_sent += n as u64;
-                    if self.ext_sent >= len {
-                        self.ext_idx += 1;
-                        self.rec_hdr_pos = 0;
-                        self.phase = if self.ext_idx < self.extents.len() { 1 } else { 3 };
-                    }
-                    return Ok(n);
-                }
-                3 => {
-                    let rem = 16 - self.eof_pos;
-                    let n = rem.min(out.len());
-                    out[..n].copy_from_slice(&self.eof_buf[self.eof_pos..self.eof_pos + n]);
-                    self.hasher.update(&out[..n]);
-                    self.eof_pos += n;
-                    if self.eof_pos == 16 {
-                        self.phase = 4;
-                    }
-                    return Ok(n);
-                }
-                _ => return Ok(0),
+                Ok(n)
             }
+            1 => {
+                if self.rec_hdr_pos == 0 {
+                    let (off, len) = self.extents[self.ext_idx];
+                    self.rec_hdr_buf[0..8].copy_from_slice(&off.to_le_bytes());
+                    self.rec_hdr_buf[8..16].copy_from_slice(&len.to_le_bytes());
+                    self.file.seek(SeekFrom::Start(off))?;
+                    self.ext_sent = 0;
+                }
+                let rem = 16 - self.rec_hdr_pos;
+                let n = rem.min(out.len());
+                out[..n].copy_from_slice(&self.rec_hdr_buf[self.rec_hdr_pos..self.rec_hdr_pos + n]);
+                self.hasher.update(&out[..n]);
+                self.rec_hdr_pos += n;
+                if self.rec_hdr_pos == 16 {
+                    self.phase = 2;
+                }
+                Ok(n)
+            }
+            2 => {
+                let (_, len) = self.extents[self.ext_idx];
+                let rem = (len - self.ext_sent) as usize;
+                let want = rem.min(out.len());
+                let n = self.file.read(&mut out[..want])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "sparse source file truncated during export",
+                    ));
+                }
+                self.hasher.update(&out[..n]);
+                self.ext_sent += n as u64;
+                if self.ext_sent >= len {
+                    self.ext_idx += 1;
+                    self.rec_hdr_pos = 0;
+                    self.phase = if self.ext_idx < self.extents.len() { 1 } else { 3 };
+                }
+                Ok(n)
+            }
+            3 => {
+                let rem = 16 - self.eof_pos;
+                let n = rem.min(out.len());
+                out[..n].copy_from_slice(&self.eof_buf[self.eof_pos..self.eof_pos + n]);
+                self.hasher.update(&out[..n]);
+                self.eof_pos += n;
+                if self.eof_pos == 16 {
+                    self.phase = 4;
+                }
+                Ok(n)
+            }
+            _ => Ok(0),
         }
     }
 }
@@ -443,6 +441,20 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
+fn read_u32_le(slice: &[u8]) -> Result<u32, String> {
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| "truncated u32 field in AGSP".to_string())?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+fn read_u64_le(slice: &[u8]) -> Result<u64, String> {
+    let arr: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| "truncated u64 field in AGSP".to_string())?;
+    Ok(u64::from_le_bytes(arr))
+}
+
 /// Decode an `AGSP` v1 sparse stream into `dst_file` (preserving sparse holes via seek + ftruncate!),
 /// returning `(logical_size, sha256_hex)`.
 fn decode_agsp_into_file<R: Read>(
@@ -457,11 +469,11 @@ fn decode_agsp_into_file<R: Read>(
     if &hdr[0..4] != AGSP_MAGIC {
         return Err("invalid AGSP magic in rootfs.simg".into());
     }
-    let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+    let ver = read_u32_le(&hdr[4..8])?;
     if ver != AGSP_VERSION {
         return Err(format!("unsupported AGSP version {ver}"));
     }
-    let logical_size = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    let logical_size = read_u64_le(&hdr[8..16])?;
     if logical_size == 0 || logical_size > MAX_RESTORE_LOGICAL_BYTES || (logical_size % 4096) != 0 {
         return Err(format!("invalid AGSP logical_size {logical_size}"));
     }
@@ -482,8 +494,8 @@ fn decode_agsp_into_file<R: Read>(
         let mut rec = [0u8; 16];
         hr.read_exact(&mut rec)
             .map_err(|e| format!("read AGSP extent header failed: {e}"))?;
-        let offset = u64::from_le_bytes(rec[0..8].try_into().unwrap());
-        let len = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+        let offset = read_u64_le(&rec[0..8])?;
+        let len = read_u64_le(&rec[8..16])?;
         if offset == AGSP_EOF_SENTINEL && len == 0 {
             break;
         }

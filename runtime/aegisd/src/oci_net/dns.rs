@@ -135,7 +135,7 @@ pub(super) fn serve_netns_dns_udp(
                         let mut replied = false;
                         if let Ok(upstream) = UdpSocket::bind("127.0.0.1:0") {
                             let _ = upstream.set_read_timeout(Some(Duration::from_secs(4)));
-                            let dst: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+                            let dst = SocketAddr::from(([127, 0, 0, 1], port));
                             if upstream.send_to(&query, dst).is_ok() {
                                 let mut rbuf = [0u8; 4096];
                                 if let Ok((rn, _)) = upstream.recv_from(&mut rbuf) {
@@ -205,7 +205,7 @@ pub(super) fn serve_netns_dns_tcp(
                 if port == 0 {
                     return;
                 }
-                let dst: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+                let dst = SocketAddr::from(([127, 0, 0, 1], port));
                 if let Ok(mut upstream) = TcpStream::connect_timeout(&dst, Duration::from_secs(4)) {
                     let _ = upstream.set_read_timeout(Some(Duration::from_secs(5)));
                     let _ = upstream.set_write_timeout(Some(Duration::from_secs(5)));

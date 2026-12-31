@@ -148,9 +148,7 @@ impl HybridCgroupManager {
         let killed_via_v2 = kill_file.exists() && fs::write(&kill_file, "1").is_ok();
         if !killed_via_v2 {
             for pid in list_dir_pids() {
-                unsafe {
-                    let _ = libc::kill(pid, libc::SIGKILL);
-                }
+                let _ = crate::sys::kill(pid, libc::SIGKILL);
             }
         }
         let _ = fs::write(v2_dir.join("cgroup.freeze"), "0");
@@ -160,9 +158,7 @@ impl HybridCgroupManager {
                 break;
             }
             for pid in pids {
-                unsafe {
-                    let _ = libc::kill(pid, libc::SIGKILL);
-                }
+                let _ = crate::sys::kill(pid, libc::SIGKILL);
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -448,9 +444,7 @@ impl HybridCgroupManager {
 
             if graceful_ms > 0 {
                 for pid in self.list_pids(inst_id) {
-                    unsafe {
-                        let _ = libc::kill(pid, libc::SIGTERM);
-                    }
+                    let _ = crate::sys::kill(pid, libc::SIGTERM);
                 }
                 let deadline = std::time::Instant::now() + Duration::from_millis(graceful_ms);
                 while std::time::Instant::now() < deadline {
@@ -467,9 +461,7 @@ impl HybridCgroupManager {
             let killed_via_v2 = kill_file.exists() && fs::write(&kill_file, "1").is_ok();
             if !killed_via_v2 {
                 for pid in self.list_pids(inst_id) {
-                    unsafe {
-                        let _ = libc::kill(pid, libc::SIGKILL);
-                    }
+                    let _ = crate::sys::kill(pid, libc::SIGKILL);
                 }
             }
             let _ = self.thaw(inst_id);
@@ -480,9 +472,7 @@ impl HybridCgroupManager {
                     break;
                 }
                 for pid in self.list_pids(inst_id) {
-                    unsafe {
-                        let _ = libc::kill(pid, libc::SIGKILL);
-                    }
+                    let _ = crate::sys::kill(pid, libc::SIGKILL);
                 }
                 thread::sleep(Duration::from_millis(50));
             }

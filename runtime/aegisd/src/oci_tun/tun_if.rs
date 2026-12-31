@@ -1,13 +1,13 @@
 //! Linux `/dev/tun` `aegis0` ioctl setup & authenticated App `0700` `AF_UNIX` net relay handshake.
 
-use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::sys::{open_cloexec, write_fd};
 use crate::unix_util::{constant_time_eq_bytes, verify_peer_uid, volatile_zeroize_bytes};
 
 use super::{
@@ -35,6 +35,16 @@ struct IfReqFlags {
     _pad: [u8; 22],
 }
 
+impl IfReqFlags {
+    const fn zeroed() -> Self {
+        Self {
+            ifr_name: [0; 16],
+            ifr_flags: 0,
+            _pad: [0; 22],
+        }
+    }
+}
+
 #[repr(C)]
 struct IfReqAddr {
     ifr_name: [libc::c_char; 16],
@@ -42,11 +52,33 @@ struct IfReqAddr {
     _pad: [u8; 8],
 }
 
+impl IfReqAddr {
+    fn new_v4(name: &[u8], ip: [u8; 4]) -> Self {
+        let mut ifr_name = [0 as libc::c_char; 16];
+        fill_ifname(&mut ifr_name, name);
+        Self {
+            ifr_name,
+            ifr_addr: sockaddr_in_v4(ip),
+            _pad: [0; 8],
+        }
+    }
+}
+
 #[repr(C)]
 struct IfReqMtu {
     ifr_name: [libc::c_char; 16],
     ifr_mtu: libc::c_int,
     _pad: [u8; 20],
+}
+
+impl IfReqMtu {
+    const fn zeroed() -> Self {
+        Self {
+            ifr_name: [0; 16],
+            ifr_mtu: 0,
+            _pad: [0; 20],
+        }
+    }
 }
 
 #[repr(C)]
@@ -75,6 +107,7 @@ fn fill_ifname(dst: &mut [libc::c_char; 16], name: &[u8]) {
 }
 
 fn sockaddr_in_v4(ip: [u8; 4]) -> libc::sockaddr_in {
+    // SAFETY: `libc::sockaddr_in` is a C POD struct whose all-zero bit pattern is valid.
     let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     sa.sin_family = libc::AF_INET as _;
     sa.sin_port = 0;
@@ -87,31 +120,22 @@ fn sockaddr_in_v4(ip: [u8; 4]) -> libc::sockaddr_in {
 /// Create and configure `aegis0` (`10.88.0.2/24`, MTU 1500, default gw `10.88.0.1`) inside the
 /// CALLER's current `CLONE_NEWNET` via pure kernel ioctls (zero external `ip` binary!).
 pub fn create_netns_tun_aegis0() -> Result<File, String> {
-    let tun_path = if Path::new("/dev/tun").exists() {
-        "/dev/tun"
+    let (tun_path, tun_c) = if Path::new("/dev/tun").exists() {
+        ("/dev/tun", c"/dev/tun")
     } else if Path::new("/dev/net/tun").exists() {
-        "/dev/net/tun"
+        ("/dev/net/tun", c"/dev/net/tun")
     } else {
         return Err("/dev/tun not present on this kernel".into());
     };
-    let tun_c = CString::new(tun_path).unwrap();
-    let tfd = unsafe {
-        libc::open(
-            tun_c.as_ptr(),
-            libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if tfd < 0 {
-        return Err(format!(
-            "open({tun_path}) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let tun_file = unsafe { File::from_raw_fd(tfd) };
+    let tun_fd = open_cloexec(tun_c, libc::O_RDWR | libc::O_NONBLOCK, 0)
+        .map_err(|e| format!("open({tun_path}) failed: {e}"))?;
+    let tun_file = File::from(tun_fd);
 
-    let mut ifr_tun: IfReqFlags = unsafe { std::mem::zeroed() };
+    let mut ifr_tun = IfReqFlags::zeroed();
     fill_ifname(&mut ifr_tun.ifr_name, b"aegis0");
     ifr_tun.ifr_flags = IFF_TUN | IFF_NO_PI;
+    // SAFETY: `tun_file` is an open `/dev/tun` FD and `ifr_tun` is an initialized `#[repr(C)]`
+    // struct matching Linux's `struct ifreq` layout for `TUNSETIFF`.
     if unsafe { libc::ioctl(tun_file.as_raw_fd(), TUNSETIFF as _, &mut ifr_tun) } != 0 {
         return Err(format!(
             "ioctl(TUNSETIFF, aegis0) failed: {}",
@@ -119,6 +143,7 @@ pub fn create_netns_tun_aegis0() -> Result<File, String> {
         ));
     }
 
+    // SAFETY: `socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)` takes scalar constants only.
     let sfd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if sfd < 0 {
         return Err(format!(
@@ -126,13 +151,13 @@ pub fn create_netns_tun_aegis0() -> Result<File, String> {
             std::io::Error::last_os_error()
         ));
     }
-    let sock_guard = unsafe { File::from_raw_fd(sfd) };
+    // SAFETY: `libc::socket` succeeded and returned a newly created, exclusively owned FD.
+    let sock_guard = unsafe { OwnedFd::from_raw_fd(sfd) };
     let sf = sock_guard.as_raw_fd();
 
     // 1. Set IPv4 address 10.88.0.2
-    let mut ifr_addr: IfReqAddr = unsafe { std::mem::zeroed() };
-    fill_ifname(&mut ifr_addr.ifr_name, b"aegis0");
-    ifr_addr.ifr_addr = sockaddr_in_v4(TUN_GUEST_IP);
+    let mut ifr_addr = IfReqAddr::new_v4(b"aegis0", TUN_GUEST_IP);
+    // SAFETY: `sf` is a valid `AF_INET` socket FD and `ifr_addr` matches Linux's `struct ifreq`.
     if unsafe { libc::ioctl(sf, SIOCSIFADDR as _, &mut ifr_addr) } != 0 {
         return Err(format!(
             "SIOCSIFADDR(aegis0) failed: {}",
@@ -141,9 +166,8 @@ pub fn create_netns_tun_aegis0() -> Result<File, String> {
     }
 
     // 2. Set netmask 255.255.255.0
-    let mut ifr_mask: IfReqAddr = unsafe { std::mem::zeroed() };
-    fill_ifname(&mut ifr_mask.ifr_name, b"aegis0");
-    ifr_mask.ifr_addr = sockaddr_in_v4([255, 255, 255, 0]);
+    let mut ifr_mask = IfReqAddr::new_v4(b"aegis0", [255, 255, 255, 0]);
+    // SAFETY: `sf` is a valid `AF_INET` socket FD and `ifr_mask` matches Linux's `struct ifreq`.
     if unsafe { libc::ioctl(sf, SIOCSIFNETMASK as _, &mut ifr_mask) } != 0 {
         return Err(format!(
             "SIOCSIFNETMASK(aegis0) failed: {}",
@@ -152,18 +176,20 @@ pub fn create_netns_tun_aegis0() -> Result<File, String> {
     }
 
     // 3. Set MTU 1500
-    let mut ifr_mtu: IfReqMtu = unsafe { std::mem::zeroed() };
+    let mut ifr_mtu = IfReqMtu::zeroed();
     fill_ifname(&mut ifr_mtu.ifr_name, b"aegis0");
     ifr_mtu.ifr_mtu = TUN_MTU as libc::c_int;
+    // SAFETY: `sf` is a valid `AF_INET` socket FD and `ifr_mtu` matches Linux's `struct ifreq`.
     let _ = unsafe { libc::ioctl(sf, SIOCSIFMTU as _, &mut ifr_mtu) };
 
     // 4. Disable IPv6 on aegis0 before bringing link up (prevents unsolicited IPv6 RS packets!)
     let _ = fs::write("/proc/sys/net/ipv6/conf/aegis0/disable_ipv6", "1");
 
     // 5. Bring link UP
-    let mut ifr_up: IfReqFlags = unsafe { std::mem::zeroed() };
+    let mut ifr_up = IfReqFlags::zeroed();
     fill_ifname(&mut ifr_up.ifr_name, b"aegis0");
     ifr_up.ifr_flags = IFF_UP | IFF_RUNNING;
+    // SAFETY: `sf` is a valid `AF_INET` socket FD and `ifr_up` matches Linux's `struct ifreq`.
     if unsafe { libc::ioctl(sf, SIOCSIFFLAGS as _, &mut ifr_up) } != 0 {
         return Err(format!(
             "SIOCSIFFLAGS(aegis0, UP) failed: {}",
@@ -173,10 +199,16 @@ pub fn create_netns_tun_aegis0() -> Result<File, String> {
 
     // 6. Add IPv4 default route 0.0.0.0/0 via 10.88.0.1 dev aegis0
     let mut dev_name = *b"aegis0\0";
+    // SAFETY: `RtEntry` is a `#[repr(C)]` kernel route struct where all-zero bytes are valid.
     let mut rt: RtEntry = unsafe { std::mem::zeroed() };
     let dst_in = sockaddr_in_v4([0, 0, 0, 0]);
     let mask_in = sockaddr_in_v4([0, 0, 0, 0]);
     let gw_in = sockaddr_in_v4(TUN_GW_IP);
+    const {
+        assert!(std::mem::size_of::<libc::sockaddr_in>() == std::mem::size_of::<libc::sockaddr>());
+    }
+    // SAFETY: Compile-time assertion guarantees `sockaddr_in` and `sockaddr` have identical byte
+    // sizes and all three source/destination stack locals are non-overlapping.
     unsafe {
         std::ptr::copy_nonoverlapping(
             &dst_in as *const libc::sockaddr_in as *const u8,
@@ -196,6 +228,8 @@ pub fn create_netns_tun_aegis0() -> Result<File, String> {
     }
     rt.rt_flags = RTF_UP | RTF_GATEWAY;
     rt.rt_dev = dev_name.as_mut_ptr() as *mut libc::c_char;
+    // SAFETY: `sf` is a valid `AF_INET` socket FD, `rt` matches Linux's `struct rtentry` layout,
+    // and `rt.rt_dev` points to the live NUL-terminated `dev_name` buffer for this ioctl.
     if unsafe { libc::ioctl(sf, SIOCADDRT as _, &mut rt) } != 0 {
         return Err(format!(
             "SIOCADDRT(default gw 10.88.0.1) failed: {}",
@@ -206,11 +240,9 @@ pub fn create_netns_tun_aegis0() -> Result<File, String> {
     Ok(tun_file)
 }
 
-pub(super) fn write_tun_raw(tun_fd: RawFd, pkt: &[u8]) {
+pub(super) fn write_tun_raw(tun_fd: BorrowedFd<'_>, pkt: &[u8]) {
     if !pkt.is_empty() {
-        unsafe {
-            let _ = libc::write(tun_fd, pkt.as_ptr() as *const libc::c_void, pkt.len());
-        }
+        let _ = write_fd(tun_fd, pkt);
     }
 }
 

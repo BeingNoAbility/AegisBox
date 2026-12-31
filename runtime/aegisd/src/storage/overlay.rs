@@ -7,9 +7,11 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::sys::{chmod_cstr, lchown_cstr, lgetxattr, lsetxattr, pipe2_cloexec, statvfs, umount2};
+
 use super::loop_ext4::{
-    attach_loop_autoclear, format_ext4_image, isolate_private_staging_mnt, mount_ext4_loop,
-    mount_ext4_loop_ro, read_child_pipe_result, run_e2fsck, SelinuxRestoreGuard,
+    attach_and_mount_ext4_loop, finish_forked_child, format_ext4_image,
+    isolate_private_staging_mnt, read_child_pipe_result, run_e2fsck, SelinuxRestoreGuard,
 };
 use super::check_host_data_reserve;
 
@@ -18,52 +20,31 @@ use super::check_host_data_reserve;
 pub fn prepare_overlay_delta(delta_path: &str, label: &str) -> Result<(), String> {
     format_ext4_image(delta_path, label)?;
 
-    let mut pipe_fds = [0i32; 2];
-    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err("pipe2 failed".into());
-    }
+    let (rd, wr) = pipe2_cloexec().map_err(|e| format!("pipe2 failed: {e}"))?;
+    // SAFETY: Forks an isolated worker child that creates a private mount namespace, initializes
+    // OverlayFS directories on `delta_path`, reports its result over `wr`, and exits via `_exit`.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        unsafe {
-            libc::close(pipe_fds[0]);
-            libc::close(pipe_fds[1]);
-        }
         return Err("fork prepare_overlay_delta failed".into());
     }
     if pid == 0 {
-        unsafe {
-            libc::close(pipe_fds[0]);
-        }
+        drop(rd);
         let res = (|| -> Result<(), String> {
             isolate_private_staging_mnt()?;
             let mnt = "/mnt/ov_init";
             fs::create_dir_all(mnt).map_err(|e| format!("mkdir ov_init: {e}"))?;
-            let (loop_fd, dev_path) = attach_loop_autoclear(delta_path)?;
-            mount_ext4_loop(&dev_path, mnt)?;
-            unsafe {
-                libc::close(loop_fd);
-            }
+            attach_and_mount_ext4_loop(delta_path, mnt, false)?;
             fs::create_dir_all(format!("{mnt}/upper")).map_err(|e| format!("mkdir upper: {e}"))?;
             fs::create_dir_all(format!("{mnt}/work")).map_err(|e| format!("mkdir work: {e}"))?;
-            unsafe {
-                libc::sync();
-            }
-            let mnt_c = CString::new(mnt).unwrap();
-            let _ = unsafe { libc::umount2(mnt_c.as_ptr(), 0) };
+            // SAFETY: `sync(2)` takes no arguments and flushes dirty ext4 buffers before unmount.
+            unsafe { libc::sync() };
+            let _ = umount2(c"/mnt/ov_init", 0);
             Ok(())
         })();
-        let msg = match res {
-            Ok(()) => "OK".to_string(),
-            Err(e) => format!("ERR:{e}"),
-        };
-        unsafe {
-            let _ = libc::write(pipe_fds[1], msg.as_ptr() as *const libc::c_void, msg.len());
-            libc::close(pipe_fds[1]);
-            libc::_exit(if msg == "OK" { 0 } else { 1 });
-        }
+        finish_forked_child(wr, res);
     }
     let _restore_guard = SelinuxRestoreGuard(delta_path.to_string());
-    read_child_pipe_result(pid, pipe_fds[0], pipe_fds[1])
+    read_child_pipe_result(pid, rd, wr, None)
 }
 
 fn estimate_upper_bytes(dir: &Path) -> u64 {
@@ -85,10 +66,7 @@ fn estimate_upper_bytes(dir: &Path) -> u64 {
 
 fn free_bytes_at_mount(mount_path: &str) -> Option<u64> {
     let c = CString::new(mount_path).ok()?;
-    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut sv) } != 0 {
-        return None;
-    }
+    let sv = statvfs(&c).ok()?;
     Some((sv.f_bavail as u64).saturating_mul(sv.f_frsize as u64))
 }
 
@@ -107,22 +85,15 @@ pub fn commit_overlay_delta(base_image_path: &str, delta_path: &str) -> Result<(
     run_e2fsck(base_image_path)?;
     run_e2fsck(delta_path)?;
 
-    let mut pipe_fds = [0i32; 2];
-    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err("pipe2 failed".into());
-    }
+    let (rd, wr) = pipe2_cloexec().map_err(|e| format!("pipe2 failed: {e}"))?;
+    // SAFETY: Forks an isolated worker child that creates a private mount namespace, cold-merges
+    // `delta_path` into `base_image_path`, reports its result over `wr`, and exits via `_exit`.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        unsafe {
-            libc::close(pipe_fds[0]);
-            libc::close(pipe_fds[1]);
-        }
         return Err("fork commit_overlay_delta failed".into());
     }
     if pid == 0 {
-        unsafe {
-            libc::close(pipe_fds[0]);
-        }
+        drop(rd);
         let res = (|| -> Result<(), String> {
             isolate_private_staging_mnt()?;
             let base_mnt = "/mnt/ov_base";
@@ -130,17 +101,8 @@ pub fn commit_overlay_delta(base_image_path: &str, delta_path: &str) -> Result<(
             fs::create_dir_all(base_mnt).map_err(|e| format!("mkdir ov_base: {e}"))?;
             fs::create_dir_all(delta_mnt).map_err(|e| format!("mkdir ov_delta: {e}"))?;
 
-            let (b_fd, b_dev) = attach_loop_autoclear(base_image_path)?;
-            mount_ext4_loop(&b_dev, base_mnt)?;
-            unsafe {
-                libc::close(b_fd);
-            }
-
-            let (d_fd, d_dev) = attach_loop_autoclear(delta_path)?;
-            mount_ext4_loop_ro(&d_dev, delta_mnt)?;
-            unsafe {
-                libc::close(d_fd);
-            }
+            attach_and_mount_ext4_loop(base_image_path, base_mnt, false)?;
+            attach_and_mount_ext4_loop(delta_path, delta_mnt, true)?;
 
             let upper_root = Path::new(delta_mnt).join("upper");
             let mut hardlinks: HashMap<(u64, u64), PathBuf> = HashMap::new();
@@ -163,47 +125,25 @@ pub fn commit_overlay_delta(base_image_path: &str, delta_path: &str) -> Result<(
                 Ok(())
             };
 
-            unsafe {
-                libc::sync();
-            }
-            let dm_c = CString::new(delta_mnt).unwrap();
-            let bm_c = CString::new(base_mnt).unwrap();
-            let _ = unsafe { libc::umount2(dm_c.as_ptr(), 0) };
-            let _ = unsafe { libc::umount2(bm_c.as_ptr(), 0) };
+            // SAFETY: `sync(2)` takes no arguments and flushes merged ext4 writes before unmount.
+            unsafe { libc::sync() };
+            let _ = umount2(c"/mnt/ov_delta", 0);
+            let _ = umount2(c"/mnt/ov_base", 0);
             merge_res
         })();
-        let msg = match res {
-            Ok(()) => "OK".to_string(),
-            Err(e) => format!("ERR:{e}"),
-        };
-        unsafe {
-            let _ = libc::write(pipe_fds[1], msg.as_ptr() as *const libc::c_void, msg.len());
-            libc::close(pipe_fds[1]);
-            libc::_exit(if msg == "OK" { 0 } else { 1 });
-        }
+        finish_forked_child(wr, res);
     }
     let _guard_base = SelinuxRestoreGuard(base_image_path.to_string());
     let _guard_delta = SelinuxRestoreGuard(delta_path.to_string());
-    read_child_pipe_result(pid, pipe_fds[0], pipe_fds[1])
+    read_child_pipe_result(pid, rd, wr, None)
 }
 
 fn is_opaque_overlay_dir(path: &Path) -> bool {
-    let p = match path.to_str().and_then(|s| CString::new(s).ok()) {
-        Some(c) => c,
-        None => return false,
+    let Some(p) = path.to_str().and_then(|s| CString::new(s).ok()) else {
+        return false;
     };
-    let mut buf = [0u8; 8];
-    for attr in ["trusted.overlay.opaque", "user.overlay.opaque"] {
-        let a = CString::new(attr).unwrap();
-        let n = unsafe {
-            libc::lgetxattr(
-                p.as_ptr(),
-                a.as_ptr(),
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-            )
-        };
-        if n == 1 && buf[0] == b'y' {
+    for attr in [c"trusted.overlay.opaque", c"user.overlay.opaque"] {
+        if lgetxattr(&p, attr).is_ok_and(|val| val.as_slice() == b"y") {
             return true;
         }
     }
@@ -245,6 +185,8 @@ pub(crate) fn apply_timestamps(
                 tv_nsec: mtime_nsec as _,
             },
         ];
+        // SAFETY: `c` is a valid NUL-terminated C path string and `times` is a live 2-element
+        // `libc::timespec` array (`[atime, mtime]`) for `utimensat(2)`.
         unsafe {
             let _ = libc::utimensat(
                 libc::AT_FDCWD,
@@ -264,21 +206,10 @@ pub(crate) fn apply_owner_mode(
     is_symlink: bool,
 ) -> Result<(), String> {
     let c = path_to_cstring(path)?;
-    unsafe {
-        if libc::lchown(c.as_ptr(), uid, gid) != 0 {
-            return Err(format!(
-                "lchown {} failed: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        if !is_symlink && libc::chmod(c.as_ptr(), (mode & 0o7777) as _) != 0 {
-            return Err(format!(
-                "chmod {} failed: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
+    lchown_cstr(&c, uid, gid).map_err(|e| format!("lchown {} failed: {e}", path.display()))?;
+    if !is_symlink {
+        chmod_cstr(&c, (mode & 0o7777) as _)
+            .map_err(|e| format!("chmod {} failed: {e}", path.display()))?;
     }
     Ok(())
 }
@@ -287,11 +218,15 @@ fn copy_xattrs(src: &Path, dst: &Path) -> Result<(), String> {
     let src_c = path_to_cstring(src)?;
     let dst_c = path_to_cstring(dst)?;
 
+    // SAFETY: Passing NULL list buffer with length 0 queries the required xattr list byte size;
+    // `src_c` is a valid NUL-terminated C string.
     let list_len = unsafe { libc::llistxattr(src_c.as_ptr(), std::ptr::null_mut(), 0) };
     if list_len <= 0 {
         return Ok(());
     }
     let mut list_buf = vec![0u8; list_len as usize];
+    // SAFETY: `src_c` is a valid NUL-terminated C string and `list_buf` provides `list_buf.len()`
+    // writable bytes for `llistxattr(2)`.
     let actual_len = unsafe {
         libc::llistxattr(
             src_c.as_ptr(),
@@ -316,39 +251,17 @@ fn copy_xattrs(src: &Path, dst: &Path) -> Result<(), String> {
         let Ok(name_c) = CString::new(name_bytes) else {
             continue;
         };
-        let vlen = unsafe { libc::lgetxattr(src_c.as_ptr(), name_c.as_ptr(), std::ptr::null_mut(), 0) };
-        if vlen < 0 {
+        let Ok(val_buf) = lgetxattr(&src_c, &name_c) else {
             continue;
-        }
-        let mut val_buf = vec![0u8; vlen as usize];
-        let got = unsafe {
-            libc::lgetxattr(
-                src_c.as_ptr(),
-                name_c.as_ptr(),
-                val_buf.as_mut_ptr() as *mut libc::c_void,
-                val_buf.len(),
-            )
         };
-        if got >= 0 {
-            let rc = unsafe {
-                libc::lsetxattr(
-                    dst_c.as_ptr(),
-                    name_c.as_ptr(),
-                    val_buf.as_ptr() as *const libc::c_void,
-                    got as usize,
-                    0,
-                )
-            };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::ENOTSUP)
-                    && err.raw_os_error() != Some(libc::EOPNOTSUPP)
-                {
-                    return Err(format!(
-                        "lsetxattr({name_str}) on {} failed: {err}",
-                        dst.display()
-                    ));
-                }
+        if let Err(err) = lsetxattr(&dst_c, &name_c, &val_buf) {
+            if err.raw_os_error() != Some(libc::ENOTSUP)
+                && err.raw_os_error() != Some(libc::EOPNOTSUPP)
+            {
+                return Err(format!(
+                    "lsetxattr({name_str}) on {} failed: {err}",
+                    dst.display()
+                ));
             }
         }
     }
@@ -415,6 +328,7 @@ fn merge_overlay_dir(
         } else if ft.is_fifo() {
             remove_existing_target(&dst)?;
             let dst_c = path_to_cstring(&dst)?;
+            // SAFETY: `dst_c` is a valid NUL-terminated C path string and mode is masked to 0o7777.
             if unsafe { libc::mkfifo(dst_c.as_ptr(), (meta.mode() & 0o7777) as _) } != 0 {
                 return Err(format!(
                     "mkfifo {} failed: {}",

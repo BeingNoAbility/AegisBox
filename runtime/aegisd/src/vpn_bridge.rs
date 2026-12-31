@@ -19,8 +19,9 @@
 use aegis_proto::InstanceState;
 use std::fs;
 use std::io::{Read, Write};
+use std::mem::MaybeUninit;
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -210,7 +211,7 @@ impl VpnProxyBridge {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         else {
-            *self.target.lock().unwrap() = None;
+            *crate::sys::lock_or_recover(&self.target) = None;
             return Ok(());
         };
         let Some(tok) = token
@@ -243,7 +244,7 @@ impl VpnProxyBridge {
             .ok_or_else(|| "invalid vpn_proxy sock filename".to_string())?;
         let safe_path = parent_canon.join(fname).to_string_lossy().into_owned();
 
-        *self.target.lock().unwrap() = Some(BridgeTarget {
+        *crate::sys::lock_or_recover(&self.target) = Some(BridgeTarget {
             sock_path: safe_path,
             token: tok,
             expected_app_uid,
@@ -270,6 +271,7 @@ fn serve_accept_loop(
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `pfd` is a valid stack-allocated `pollfd` of length 1 referencing live `listener`.
         let prc = unsafe { libc::poll(&mut pfd, 1, 500) };
         if prc <= 0 || (pfd.revents & libc::POLLIN) == 0 {
             continue;
@@ -323,7 +325,7 @@ fn handle_client(
 
     // 2. Snapshot active App unix bridge target (fail-closed if App bridge not yet configured)
     let (sock_path, mut token, expected_app_uid) = {
-        let guard = target_lock.lock().unwrap();
+        let guard = crate::sys::lock_or_recover(target_lock);
         let Some(ref t) = *guard else {
             return;
         };
@@ -451,7 +453,7 @@ fn handle_client(
 /// Explicitly rejects Frozen/Stopped instances, OCI containers, Android apps (10000..19999),
 /// `system (1000)`, `shell (2000)`, and `nobody (65534)`.
 fn is_uid_authorized_for_desktop_proxy(runtime: &ContainerRuntime, uid: u32) -> bool {
-    let guard = runtime.instances.lock().unwrap();
+    let guard = crate::sys::lock_or_recover(&runtime.instances);
     guard.values().any(|inst| {
         !inst.is_oci
             && inst.state == InstanceState::Running
@@ -491,14 +493,15 @@ fn lookup_uid_via_sock_diag(
     local_ip: Ipv4Addr,
     local_port: u16,
 ) -> SockDiagOutcome {
-    let fd = unsafe {
+    // SAFETY: `socket(2)` takes scalar domain/type/protocol constants with no pointer arguments.
+    let raw_fd = unsafe {
         libc::socket(
             libc::AF_NETLINK,
             libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
             NETLINK_SOCK_DIAG,
         )
     };
-    if fd < 0 {
+    if raw_fd < 0 {
         let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         return if matches!(err, libc::EACCES | libc::EPERM | libc::EPROTONOSUPPORT | libc::EAFNOSUPPORT) {
             SockDiagOutcome::DeniedPermanent
@@ -506,24 +509,27 @@ fn lookup_uid_via_sock_diag(
             SockDiagOutcome::NotFound
         };
     }
+    // SAFETY: `libc::socket` succeeded and returned a newly created, exclusively owned socket FD.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
     let tv = libc::timeval {
         tv_sec: 0,
         tv_usec: 250_000,
     };
+    // SAFETY: `fd` is a live owned socket FD and `&tv` is a valid `libc::timeval` matching `socklen_t`.
     unsafe {
         let _ = libc::setsockopt(
-            fd,
+            fd.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_RCVTIMEO,
-            &tv as *const _ as *const libc::c_void,
+            (&tv as *const libc::timeval).cast::<libc::c_void>(),
             std::mem::size_of::<libc::timeval>() as libc::socklen_t,
         );
         let _ = libc::setsockopt(
-            fd,
+            fd.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_SNDTIMEO,
-            &tv as *const _ as *const libc::c_void,
+            (&tv as *const libc::timeval).cast::<libc::c_void>(),
             std::mem::size_of::<libc::timeval>() as libc::socklen_t,
         );
     }
@@ -553,22 +559,24 @@ fn lookup_uid_via_sock_diag(
         },
     };
 
-    let mut nl_addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    // SAFETY: `libc::sockaddr_nl` is a plain C struct of integers for which all-zeroes is valid.
+    let mut nl_addr: libc::sockaddr_nl = unsafe { MaybeUninit::zeroed().assume_init() };
     nl_addr.nl_family = libc::AF_NETLINK as u16;
 
+    // SAFETY: `fd` is a live owned Netlink socket FD, `&query` is a valid `#[repr(C)]` `NlDiagQuery`,
+    // and `&nl_addr` is an initialized `sockaddr_nl` whose length matches `size_of::<sockaddr_nl>()`.
     let sent = unsafe {
         libc::sendto(
-            fd,
-            &query as *const _ as *const libc::c_void,
+            fd.as_raw_fd(),
+            (&query as *const NlDiagQuery).cast::<libc::c_void>(),
             std::mem::size_of::<NlDiagQuery>(),
             0,
-            &nl_addr as *const _ as *const libc::sockaddr,
+            (&nl_addr as *const libc::sockaddr_nl).cast::<libc::sockaddr>(),
             std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
         )
     };
     if sent < 0 {
         let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        unsafe { libc::close(fd); }
         return if matches!(err, libc::EACCES | libc::EPERM | libc::EPROTONOSUPPORT) {
             SockDiagOutcome::DeniedPermanent
         } else {
@@ -577,21 +585,24 @@ fn lookup_uid_via_sock_diag(
     }
 
     let mut resp_buf = [0u8; 512];
+    // SAFETY: `fd` is a live owned socket FD and `resp_buf` provides `resp_buf.len()` writable bytes.
     let n = unsafe {
         libc::recv(
-            fd,
-            resp_buf.as_mut_ptr() as *mut libc::c_void,
+            fd.as_raw_fd(),
+            resp_buf.as_mut_ptr().cast::<libc::c_void>(),
             resp_buf.len(),
             0,
         )
     };
-    unsafe { libc::close(fd); }
+    drop(fd);
     if n < std::mem::size_of::<NlMsgHdr>() as isize {
         return SockDiagOutcome::NotFound;
     }
     let n = n as usize;
 
-    let hdr: NlMsgHdr = unsafe { std::ptr::read_unaligned(resp_buf.as_ptr() as *const NlMsgHdr) };
+    // SAFETY: Verified `n >= size_of::<NlMsgHdr>()`; `NlMsgHdr` is `Copy` plain integers and
+    // `read_unaligned` does not require alignment on the byte buffer.
+    let hdr: NlMsgHdr = unsafe { std::ptr::read_unaligned(resp_buf.as_ptr().cast::<NlMsgHdr>()) };
     let hdr_len = std::mem::size_of::<NlMsgHdr>();
     if hdr.nlmsg_type == libc::NLMSG_ERROR as u16 {
         if n >= hdr_len + 4 {
@@ -611,8 +622,11 @@ fn lookup_uid_via_sock_diag(
 
     let msg_len = std::mem::size_of::<InetDiagMsg>();
     if hdr.nlmsg_type == SOCK_DIAG_BY_FAMILY && n >= hdr_len + msg_len {
-        let msg: InetDiagMsg =
-            unsafe { std::ptr::read_unaligned(resp_buf[hdr_len..].as_ptr() as *const InetDiagMsg) };
+        // SAFETY: Verified `n >= hdr_len + size_of::<InetDiagMsg>()`; `InetDiagMsg` is `Copy`
+        // plain integers and `read_unaligned` avoids alignment assumptions.
+        let msg: InetDiagMsg = unsafe {
+            std::ptr::read_unaligned(resp_buf[hdr_len..].as_ptr().cast::<InetDiagMsg>())
+        };
         if is_allowed_tcp_client_state(msg.idiag_state) {
             return SockDiagOutcome::Found(msg.idiag_uid);
         }

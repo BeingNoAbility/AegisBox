@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::container::ContainerRuntime;
 use crate::probe::statvfs_data;
+use crate::sys::{lock_or_recover, wait_or_recover, wait_timeout_or_recover};
 
 const GUARD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const TIER1_TRIM_COOLDOWN: Duration = Duration::from_secs(60);
@@ -38,13 +39,13 @@ pub fn spawn_storage_guard(runtime: Arc<ContainerRuntime>, shutdown: Arc<AtomicB
                     runtime.host_low_storage.store(low, Ordering::Relaxed);
 
                     let (lock, cvar) = &*runtime.storage_guard_wake;
-                    let mut guard = lock.lock().unwrap();
+                    let mut guard = lock_or_recover(lock);
                     if !shutdown.load(Ordering::Relaxed)
                         && !runtime.has_running_non_frozen_instances()
                     {
                         *guard = false;
                         while !*guard && !shutdown.load(Ordering::Relaxed) {
-                            guard = cvar.wait(guard).unwrap();
+                            guard = wait_or_recover(cvar, guard);
                         }
                     }
                     continue;
@@ -87,9 +88,9 @@ pub fn spawn_storage_guard(runtime: Arc<ContainerRuntime>, shutdown: Arc<AtomicB
                 }
 
                 let (lock, cvar) = &*runtime.storage_guard_wake;
-                let guard = lock.lock().unwrap();
+                let guard = lock_or_recover(lock);
                 if !shutdown.load(Ordering::Relaxed) {
-                    let _ = cvar.wait_timeout(guard, GUARD_POLL_INTERVAL).unwrap();
+                    let _ = wait_timeout_or_recover(cvar, guard, GUARD_POLL_INTERVAL);
                 }
             }
         });

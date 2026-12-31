@@ -1,9 +1,8 @@
 //! Path confinement, PackageManager nativeLibraryDir anchoring, proxy/env sanitization,
 //! Pod/Service naming validation, and external Vulkan driver overlay discovery.
 
-use std::ffi::CString;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Pure mode/ownership predicate: true iff owned by `root(0)` or `system(1000)`, never world-writable,
@@ -18,28 +17,20 @@ pub fn is_trusted_root_or_system_owner_mode(uid: u32, gid: u32, mode: u32) -> bo
 
 /// Verify a directory (non-symlink) is owned by root (0) or system (1000) and unwritable by unprivileged UIDs/GIDs.
 pub fn is_root_or_system_unwritable_dir(dir: &Path) -> bool {
-    let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
         return false;
     };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::lstat(cpath.as_ptr(), &mut st) } != 0 {
-        return false;
-    }
-    (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
-        && is_trusted_root_or_system_owner_mode(st.st_uid, st.st_gid, st.st_mode as u32)
+    meta.file_type().is_dir()
+        && is_trusted_root_or_system_owner_mode(meta.uid(), meta.gid(), meta.mode())
 }
 
 /// Verify a regular file (non-symlink) is owned by root (0) or system (1000) and unwritable by unprivileged UIDs/GIDs.
 pub fn is_root_or_system_unwritable_reg(file: &Path) -> bool {
-    let Ok(cpath) = CString::new(file.as_os_str().as_bytes()) else {
+    let Ok(meta) = fs::symlink_metadata(file) else {
         return false;
     };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::lstat(cpath.as_ptr(), &mut st) } != 0 {
-        return false;
-    }
-    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-        && is_trusted_root_or_system_owner_mode(st.st_uid, st.st_gid, st.st_mode as u32)
+    meta.file_type().is_file()
+        && is_trusted_root_or_system_owner_mode(meta.uid(), meta.gid(), meta.mode())
 }
 
 /// Verify that a canonicalized directory is either `aegisd`'s own startup `nativeLibraryDir`

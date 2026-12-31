@@ -282,6 +282,7 @@ pub(crate) fn apply_single_oci_tar_stream<R: Read>(
             tar::EntryType::Fifo => {
                 remove_existing_target(&dst)?;
                 let dst_c = path_to_cstring(&dst)?;
+                // SAFETY: `dst_c` is a valid NUL-terminated C path string and `mode` is masked to 0o1777.
                 if unsafe { libc::mkfifo(dst_c.as_ptr(), mode as _) } == 0 {
                     let _ = apply_owner_mode(&dst, uid, gid, mode, false);
                     created_in_layer.insert(dst);

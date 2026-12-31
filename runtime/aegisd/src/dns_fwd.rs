@@ -164,7 +164,7 @@ fn serve_udp(
                         let mut replied = false;
                         if let Ok(upstream) = UdpSocket::bind("127.0.0.1:0") {
                             let _ = upstream.set_read_timeout(Some(Duration::from_secs(4)));
-                            let dst: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+                            let dst = SocketAddr::from(([127, 0, 0, 1], port));
                             if upstream.send_to(&query, dst).is_ok() {
                                 let mut rbuf = [0u8; 4096];
                                 if let Ok((rn, _)) = upstream.recv_from(&mut rbuf) {
@@ -199,6 +199,7 @@ fn serve_tcp(
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `pfd` is a valid stack-allocated `pollfd` array of length 1 referencing `listener`.
         let prc = unsafe { libc::poll(&mut pfd, 1, 500) };
         if prc <= 0 || (pfd.revents & libc::POLLIN) == 0 {
             continue;

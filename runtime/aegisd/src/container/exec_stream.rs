@@ -6,19 +6,22 @@
 
 use aegis_proto::{EXEC_STREAM_MSG_EXIT, EXEC_STREAM_MSG_STDERR, EXEC_STREAM_MSG_STDOUT};
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::unix_util::{verify_peer_uid, zeroize_string};
+use crate::sys::{
+    fcntl_set_nonblocking, kill, lock_or_recover, open_cloexec, pipe2_cloexec, read_fd,
+    waitpid_status,
+};
+use crate::unix_util::{verify_peer_uid, volatile_zeroize_bytes, zeroize_string};
 
-use super::{ContainerRuntime, SpawnHandle};
+use super::{wait_status_to_exit_code, ContainerRuntime, SpawnHandle};
 
 const CANCEL_GRACE_MS: u64 = 4000;
 
@@ -29,7 +32,7 @@ struct ExclusiveTaskGuard {
 
 impl Drop for ExclusiveTaskGuard {
     fn drop(&mut self) {
-        self.set.lock().unwrap().remove(&self.id);
+        lock_or_recover(&self.set).remove(&self.id);
     }
 }
 
@@ -71,15 +74,6 @@ fn send_exit_frame(sock: &mut UnixStream, exit_code: i32) {
     let _ = sock.flush();
 }
 
-fn set_nonblocking(fd: RawFd) {
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
-}
-
 fn try_wait_exit_nonblocking(handle: &mut SpawnHandle) -> Option<i32> {
     if let Some(wfd) = handle.wait_fd {
         let mut pfd = libc::pollfd {
@@ -87,27 +81,23 @@ fn try_wait_exit_nonblocking(handle: &mut SpawnHandle) -> Option<i32> {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `pfd` is a valid stack `libc::pollfd` polling the live `wait_fd` with count 1.
         let prc = unsafe { libc::poll(&mut pfd, 1, 0) };
         if prc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            handle.wait_fd = None;
+            // SAFETY: `handle` exclusively owned `wfd` and cleared `handle.wait_fd` above so
+            // `OwnedFd` closes `wfd` exactly once on drop.
+            let wait_fd = unsafe { OwnedFd::from_raw_fd(wfd) };
             let mut buf = [0u8; 4];
             let mut off = 0;
             while off < 4 {
-                let n = unsafe {
-                    libc::read(
-                        wfd,
-                        buf[off..].as_mut_ptr() as *mut libc::c_void,
-                        4 - off,
-                    )
-                };
-                if n <= 0 {
-                    break;
+                match read_fd(wait_fd.as_fd(), &mut buf[off..]) {
+                    Ok(0) => break,
+                    Ok(n) => off += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
-                off += n as usize;
             }
-            unsafe {
-                libc::close(wfd);
-            }
-            handle.wait_fd = None;
             return Some(if off == 4 {
                 i32::from_ne_bytes(buf)
             } else {
@@ -116,21 +106,10 @@ fn try_wait_exit_nonblocking(handle: &mut SpawnHandle) -> Option<i32> {
         }
         None
     } else {
-        let mut st: libc::c_int = 0;
-        let r = unsafe { libc::waitpid(handle.pid, &mut st, libc::WNOHANG) };
-        if r == handle.pid {
-            let code = if libc::WIFEXITED(st) {
-                libc::WEXITSTATUS(st)
-            } else if libc::WIFSIGNALED(st) {
-                128 + libc::WTERMSIG(st)
-            } else {
-                1
-            };
-            Some(code)
-        } else if r < 0 {
-            Some(1)
-        } else {
-            None
+        match waitpid_status(handle.pid, libc::WNOHANG) {
+            Ok((r, st)) if r == handle.pid => Some(wait_status_to_exit_code(st)),
+            Ok(_) => None,
+            Err(_) => Some(1),
         }
     }
 }
@@ -139,18 +118,15 @@ fn pgid_is_empty(pid: i32) -> bool {
     if pid <= 1 {
         return true;
     }
-    let r = unsafe { libc::kill(-pid, 0) };
-    r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    matches!(kill(-pid, 0), Err(e) if e.raw_os_error() == Some(libc::ESRCH))
 }
 
 fn cancel_and_reap(mut handle: SpawnHandle) {
     let pid = handle.pid;
     let mut leader_reaped = false;
     if pid > 1 {
-        unsafe {
-            let _ = libc::kill(-pid, libc::SIGTERM);
-            let _ = libc::kill(pid, libc::SIGTERM);
-        }
+        let _ = kill(-pid, libc::SIGTERM);
+        let _ = kill(pid, libc::SIGTERM);
         let deadline = Instant::now() + Duration::from_millis(CANCEL_GRACE_MS);
         while Instant::now() < deadline {
             if !leader_reaped && try_wait_exit_nonblocking(&mut handle).is_some() {
@@ -162,14 +138,10 @@ fn cancel_and_reap(mut handle: SpawnHandle) {
             thread::sleep(Duration::from_millis(50));
         }
         // Escalate: notify Tier-2 PID_NS wrapper via SIGUSR1 (-> SIGKILL -target) before killing -pid/pid
-        unsafe {
-            let _ = libc::kill(pid, libc::SIGUSR1);
-        }
+        let _ = kill(pid, libc::SIGUSR1);
         thread::sleep(Duration::from_millis(50));
-        unsafe {
-            let _ = libc::kill(-pid, libc::SIGKILL);
-            let _ = libc::kill(pid, libc::SIGKILL);
-        }
+        let _ = kill(-pid, libc::SIGKILL);
+        let _ = kill(pid, libc::SIGKILL);
         let kill_deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < kill_deadline {
             if !leader_reaped && try_wait_exit_nonblocking(&mut handle).is_some() {
@@ -186,23 +158,57 @@ fn cancel_and_reap(mut handle: SpawnHandle) {
     }
 }
 
+/// Drain a non-blocking stdout/stderr pipe into framed messages; returns `false` if the peer closed.
+fn drain_stream_pipe(
+    slot: &mut Option<OwnedFd>,
+    sock: &mut UnixStream,
+    msg_type: u8,
+    buf: &mut [u8],
+) -> bool {
+    loop {
+        let res = match slot.as_ref() {
+            Some(fd) => read_fd(fd.as_fd(), buf),
+            None => return true,
+        };
+        match res {
+            Ok(0) => {
+                *slot = None;
+                return true;
+            }
+            Ok(n) => {
+                if !send_frame(sock, msg_type, &buf[..n]) {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+            Err(_) => {
+                *slot = None;
+                return true;
+            }
+        }
+    }
+}
+
 fn pump_exec_stream(
     mut sock: UnixStream,
-    mut out_fd: RawFd,
-    mut err_fd: RawFd,
+    out_fd: OwnedFd,
+    err_fd: OwnedFd,
     handle: SpawnHandle,
     _exclusive_guard: Option<ExclusiveTaskGuard>,
 ) {
     let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = sock.set_write_timeout(Some(Duration::from_secs(5)));
-    set_nonblocking(out_fd);
-    set_nonblocking(err_fd);
+    let _ = fcntl_set_nonblocking(out_fd.as_fd());
+    let _ = fcntl_set_nonblocking(err_fd.as_fd());
 
+    let mut out_slot = Some(out_fd);
+    let mut err_slot = Some(err_fd);
     let sock_fd = sock.as_raw_fd();
     let mut buf = [0u8; 4096];
     let mut peer_closed = false;
 
-    while !peer_closed && (out_fd >= 0 || err_fd >= 0) {
+    while !peer_closed && (out_slot.is_some() || err_slot.is_some()) {
         let mut pfds = [
             libc::pollfd {
                 fd: sock_fd,
@@ -210,16 +216,18 @@ fn pump_exec_stream(
                 revents: 0,
             },
             libc::pollfd {
-                fd: out_fd,
+                fd: out_slot.as_ref().map_or(-1, AsRawFd::as_raw_fd),
                 events: libc::POLLIN,
                 revents: 0,
             },
             libc::pollfd {
-                fd: err_fd,
+                fd: err_slot.as_ref().map_or(-1, AsRawFd::as_raw_fd),
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
+        // SAFETY: `pfds` is a valid 3-element stack array matching `nfds = 3`; negative FDs are
+        // ignored by `poll(2)`.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 3, 250) };
         if rc < 0 {
             if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -239,97 +247,41 @@ fn pump_exec_stream(
         }
         if (pfds[0].revents & libc::POLLIN) != 0 {
             let mut peek_b = [0u8; 16];
+            // SAFETY: `sock_fd` is the live `UnixStream` descriptor and `peek_b` provides 16
+            // writable stack bytes.
             let n = unsafe {
                 libc::recv(
                     sock_fd,
-                    peek_b.as_mut_ptr() as *mut libc::c_void,
+                    peek_b.as_mut_ptr().cast::<libc::c_void>(),
                     peek_b.len(),
                     libc::MSG_DONTWAIT,
                 )
             };
-            if n == 0 || (n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN)) {
+            if n == 0
+                || (n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN))
+            {
                 peer_closed = true;
                 break;
             }
         }
 
-        // Drain stdout pipe
-        if out_fd >= 0 && (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-            loop {
-                let n = unsafe { libc::read(out_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-                if n > 0 {
-                    if !send_frame(&mut sock, EXEC_STREAM_MSG_STDOUT, &buf[..n as usize]) {
-                        peer_closed = true;
-                        break;
-                    }
-                } else if n == 0 {
-                    unsafe {
-                        libc::close(out_fd);
-                    }
-                    out_fd = -1;
-                    break;
-                } else {
-                    let err = std::io::Error::last_os_error().raw_os_error();
-                    if err == Some(libc::EINTR) {
-                        continue;
-                    }
-                    if err != Some(libc::EAGAIN) && err != Some(libc::EWOULDBLOCK) {
-                        unsafe {
-                            libc::close(out_fd);
-                        }
-                        out_fd = -1;
-                    }
-                    break;
-                }
-            }
-        }
-
-        if peer_closed {
+        if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+            && !drain_stream_pipe(&mut out_slot, &mut sock, EXEC_STREAM_MSG_STDOUT, &mut buf)
+        {
+            peer_closed = true;
             break;
         }
 
-        // Drain stderr pipe
-        if err_fd >= 0 && (pfds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-            loop {
-                let n = unsafe { libc::read(err_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-                if n > 0 {
-                    if !send_frame(&mut sock, EXEC_STREAM_MSG_STDERR, &buf[..n as usize]) {
-                        peer_closed = true;
-                        break;
-                    }
-                } else if n == 0 {
-                    unsafe {
-                        libc::close(err_fd);
-                    }
-                    err_fd = -1;
-                    break;
-                } else {
-                    let err = std::io::Error::last_os_error().raw_os_error();
-                    if err == Some(libc::EINTR) {
-                        continue;
-                    }
-                    if err != Some(libc::EAGAIN) && err != Some(libc::EWOULDBLOCK) {
-                        unsafe {
-                            libc::close(err_fd);
-                        }
-                        err_fd = -1;
-                    }
-                    break;
-                }
-            }
+        if (pfds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+            && !drain_stream_pipe(&mut err_slot, &mut sock, EXEC_STREAM_MSG_STDERR, &mut buf)
+        {
+            peer_closed = true;
+            break;
         }
     }
 
-    if out_fd >= 0 {
-        unsafe {
-            libc::close(out_fd);
-        }
-    }
-    if err_fd >= 0 {
-        unsafe {
-            libc::close(err_fd);
-        }
-    }
+    drop(out_slot);
+    drop(err_slot);
 
     if peer_closed {
         cancel_and_reap(handle);
@@ -360,7 +312,8 @@ impl ContainerRuntime {
             zeroize_string(&mut token);
             return Err("invalid exec_stream token (must be 64-char hex)".into());
         }
-        let safe_sock = match validate_confined_stream_sock(&self.app_data_dir, &stream_socket_path) {
+        let safe_sock = match validate_confined_stream_sock(&self.app_data_dir, &stream_socket_path)
+        {
             Ok(p) => p,
             Err(e) => {
                 zeroize_string(&mut token);
@@ -369,7 +322,7 @@ impl ContainerRuntime {
         };
 
         let exclusive_guard = if exclusive {
-            let mut active = self.active_exclusive_tasks.lock().unwrap();
+            let mut active = lock_or_recover(&self.active_exclusive_tasks);
             if active.contains(&id) {
                 zeroize_string(&mut token);
                 return Err(format!(
@@ -409,12 +362,7 @@ impl ContainerRuntime {
             let wr = sock
                 .write_all(&line)
                 .map_err(|e| format!("exec_stream send token failed: {e}"));
-            for b in &mut line {
-                unsafe {
-                    std::ptr::write_volatile(b, 0);
-                }
-            }
-            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            volatile_zeroize_bytes(&mut line);
             wr?;
             let mut ack = [0u8; 3];
             sock.read_exact(&mut ack)
@@ -428,21 +376,12 @@ impl ContainerRuntime {
         auth_res?;
 
         // Prepare pipes and spawn child in isolated setsid() session/PGID
-        let mut out_pipe = [0i32; 2];
-        let mut err_pipe = [0i32; 2];
-        let devnull_c = CString::new("/dev/null").unwrap();
-        let devnull_fd = unsafe { libc::open(devnull_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if devnull_fd < 0
-            || unsafe { libc::pipe2(out_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0
-            || unsafe { libc::pipe2(err_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0
-        {
-            if devnull_fd >= 0 {
-                unsafe {
-                    libc::close(devnull_fd);
-                }
-            }
-            return Err("exec_stream pipe creation failed".into());
-        }
+        let devnull = open_cloexec(c"/dev/null", libc::O_RDONLY, 0)
+            .map_err(|_| "exec_stream pipe creation failed".to_string())?;
+        let (out_rd, out_wr) =
+            pipe2_cloexec().map_err(|_| "exec_stream pipe creation failed".to_string())?;
+        let (err_rd, err_wr) =
+            pipe2_cloexec().map_err(|_| "exec_stream pipe creation failed".to_string())?;
 
         let spawn_res = self.spawn_in_container(
             id,
@@ -450,30 +389,18 @@ impl ContainerRuntime {
             &argv,
             cwd.as_deref().unwrap_or("/"),
             &[],
-            [devnull_fd, out_pipe[1], err_pipe[1]],
+            [devnull.as_raw_fd(), out_wr.as_raw_fd(), err_wr.as_raw_fd()],
             false,
         );
-        unsafe {
-            libc::close(devnull_fd);
-            libc::close(out_pipe[1]);
-            libc::close(err_pipe[1]);
-        }
-
-        let handle = match spawn_res {
-            Ok(h) => h,
-            Err(e) => {
-                unsafe {
-                    libc::close(out_pipe[0]);
-                    libc::close(err_pipe[0]);
-                }
-                return Err(e);
-            }
-        };
+        drop(devnull);
+        drop(out_wr);
+        drop(err_wr);
+        let handle = spawn_res?;
 
         let _ = thread::Builder::new()
             .name(format!("exec-stream-{id}"))
             .spawn(move || {
-                pump_exec_stream(sock, out_pipe[0], err_pipe[0], handle, exclusive_guard);
+                pump_exec_stream(sock, out_rd, err_rd, handle, exclusive_guard);
             });
 
         Ok(())

@@ -4,6 +4,8 @@
 //! operations: `ps`, `inspect`, `health`, `logs`, `stop`, `restart`.
 //! ZERO `docker build`, ZERO host mounts, ZERO privilege escalation, ZERO secret env disclosure!
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::undocumented_unsafe_blocks))]
+
 #[cfg(unix)]
 mod unix_impl {
     use aegis_proto::{OciCtlRequest, OciCtlResponse};

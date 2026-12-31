@@ -150,8 +150,10 @@ pub fn install_seccomp(profile: SeccompProfile) -> Result<Option<RawFd>, String>
         }
     }
     let filter = bpf::build_filter(profile);
+    let len = u16::try_from(filter.len())
+        .map_err(|_| "seccomp filter length exceeds u16::MAX".to_string())?;
     let prog = SockFprog {
-        len: filter.len() as u16,
+        len,
         filter: filter.as_ptr(),
     };
     let flags = if profile.needs_listener() {
@@ -159,6 +161,8 @@ pub fn install_seccomp(profile: SeccompProfile) -> Result<Option<RawFd>, String>
     } else {
         0
     };
+    // SAFETY: `prog` is a valid `#[repr(C)] struct sock_fprog` whose `filter` pointer remains
+    // live and readable for `prog.len` `SockFilter` instructions throughout `SYS_seccomp`.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_seccomp,

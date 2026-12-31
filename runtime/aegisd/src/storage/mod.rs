@@ -18,7 +18,10 @@ pub use loop_ext4::{
     mount_ext4_loop, mount_ext4_loop_ro, offline_trim_ext4_image, offline_trim_ext4_image_minlen,
     restore_parent_selinux_context, run_e2fsck, SelinuxRestoreGuard,
 };
-pub(crate) use loop_ext4::{isolate_private_staging_mnt, read_child_pipe_result};
+pub(crate) use loop_ext4::{
+    attach_and_mount_ext4_loop, finish_forked_child, isolate_private_staging_mnt,
+    pivot_into_staging_root, read_child_pipe_result, sync_and_remount_root_ro,
+};
 pub use overlay::{commit_overlay_delta, prepare_overlay_delta};
 pub(crate) use overlay::{
     apply_owner_mode, apply_timestamps, path_to_cstring, remove_existing_target,
@@ -28,25 +31,20 @@ pub use tar_vfs::extract_rootfs_into_image;
 pub(crate) use tar_vfs::{ensure_real_dir, resolve_confined_dest, write_file_no_symlink};
 
 use aegis_proto::host_data_reserve_bytes;
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
+use std::mem::MaybeUninit;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::RawFd;
-use std::path::Path;
 
 use crate::probe::statvfs_data;
 
 /// Query real physical allocated bytes (`st_blocks * 512`) and logical size (`st_size`) of a file.
 /// Returns `(0, 0)` if the file does not exist or cannot be stat'd.
 pub fn file_allocated_and_logical_bytes(path: &str) -> (u64, u64) {
-    let Ok(cpath) = CString::new(Path::new(path).as_os_str().as_bytes()) else {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return (0, 0);
     };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::lstat(cpath.as_ptr(), &mut st) } != 0 {
-        return (0, 0);
-    }
-    let allocated = (st.st_blocks.max(0) as u64).saturating_mul(512);
-    let logical = st.st_size.max(0) as u64;
+    let allocated = meta.blocks().saturating_mul(512);
+    let logical = meta.size();
     (allocated, logical)
 }
 
@@ -77,10 +75,15 @@ pub fn check_host_data_reserve_fd(data_fd: RawFd) -> Result<(), String> {
     if data_fd < 0 {
         return Ok(());
     }
-    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatvfs(data_fd, &mut sv) } != 0 {
-        return Ok(());
-    }
+    // SAFETY: `data_fd` is verified `>= 0` (invalid descriptors return `EBADF`) and `sv` points to
+    // stack-allocated `libc::statvfs` storage initialized by the kernel when `fstatvfs` returns 0.
+    let sv = unsafe {
+        let mut sv = MaybeUninit::<libc::statvfs>::uninit();
+        if libc::fstatvfs(data_fd, sv.as_mut_ptr()) != 0 {
+            return Ok(());
+        }
+        sv.assume_init()
+    };
     let frsize = if sv.f_frsize > 0 {
         sv.f_frsize as u64
     } else {
