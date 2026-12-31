@@ -184,7 +184,10 @@ object DesktopProfiles {
      * - `ca-certificates` + lightweight low-inode icon themes (NEVER `papirus-icon-theme`!)
      * - Strictly zero Display Managers (`lightdm`/`sddm`/`gdm`) and zero screen lockers
      */
-    fun installProfileScript(profileId: String): String {
+    fun installProfileScript(
+        profileId: String,
+        guestLocale: String = DistroLocaleScripts.LOCALE_EN,
+    ): String {
         val pid = normalizeId(profileId)
         val apkPkgs = when (pid) {
             ID_XFCE -> "ca-certificates xfce4 xfce4-terminal thunar adwaita-icon-theme dbus pulseaudio xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles"
@@ -253,6 +256,8 @@ object DesktopProfiles {
             } else {
                 appendLine("  apk add --no-cache font-wqy-zenhei 2>/dev/null || apk add --no-cache font-noto-cjk 2>/dev/null || true")
             }
+            val apkPostLocale = DistroLocaleScripts.alpineDesktopPostLocaleLines(guestLocale, pid, indent = "  ")
+            if (apkPostLocale.isNotEmpty()) appendLine(apkPostLocale)
             appendLine("elif command -v apt-get >/dev/null 2>&1; then")
             appendLine("  export DEBIAN_FRONTEND=noninteractive")
             appendLine("  if [ ! -x /usr/sbin/policy-rc.d ]; then")
@@ -268,6 +273,8 @@ object DesktopProfiles {
             appendLine("  fi")
             appendLine("  echo 'AEGIS_STAGE:UPDATING_INDEX'")
             appendLine("  apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update")
+            val aptPreLocale = DistroLocaleScripts.aptDesktopPreLocaleLines(guestLocale, pid, indent = "  ", quietInstall = true)
+            if (aptPreLocale.isNotEmpty()) appendLine(aptPreLocale)
             appendLine("  echo 'AEGIS_STAGE:DOWNLOADING'")
             appendLine("  apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends $aptPkgs")
             DesktopAudioScripts.aptBestEffortAlsaLines().forEach(::appendLine)
@@ -292,6 +299,8 @@ object DesktopProfiles {
             appendLine("  fi")
             appendLine("  echo 'AEGIS_STAGE:UPDATING_INDEX'")
             appendLine("  pacman -Syu --noconfirm")
+            val archPreLocale = DistroLocaleScripts.archDesktopPreLocaleLines(guestLocale, indent = "  ")
+            if (archPreLocale.isNotEmpty()) appendLine(archPreLocale)
             appendLine("  echo 'AEGIS_STAGE:DOWNLOADING'")
             DesktopAudioScripts.archInstallWithAudioLines(pacmanPkgs).forEach(::appendLine)
             appendLine("  echo 'AEGIS_STAGE:CONFIGURING'")

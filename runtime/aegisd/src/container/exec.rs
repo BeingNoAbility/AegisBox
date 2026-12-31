@@ -1,6 +1,7 @@
 //! Container command execution (`exec_command`, `spawn_in_container`, `PreparedExec`),
 //! pre-fork CString preparation, and hardened SAF Exchange file copy (`copy_exchange_file`).
 
+use aegis_proto::locale::{normalize_guest_locale, resolve_guest_locale_in_root, DEFAULT_LOCALE};
 use aegis_proto::{ExecResult, GpuMode, OciNetworkMode, SecurityTier};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -8,6 +9,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{FromRawFd, RawFd};
+use std::path::PathBuf;
 use std::thread;
 
 use crate::caps::drop_to_lane_a;
@@ -159,6 +161,44 @@ pub(super) fn do_execve_prepared(prep: &PreparedExec) -> Result<(), String> {
 }
 
 impl ContainerRuntime {
+    /// Update requested Linux host locale (`"C.UTF-8"` or `"zh_CN.UTF-8"`) for a running desktop
+    /// instance and re-probe the container rootfs immediately for subsequent spawns.
+    pub fn update_instance_locale(
+        &self,
+        id: u32,
+        raw_locale: Option<String>,
+    ) -> Result<(), String> {
+        let normalized: Option<&'static str> = match raw_locale.as_deref().map(str::trim) {
+            None | Some("") => Some(DEFAULT_LOCALE),
+            Some(s) => match normalize_guest_locale(Some(s)) {
+                Some(valid) => Some(valid),
+                None => return Err(format!("unsupported locale: {s}")),
+            },
+        };
+        let (leader_pid, inst_gen) = {
+            let guard = self.instances.lock().unwrap();
+            let inst = guard
+                .get(&id)
+                .ok_or_else(|| format!("instance {id} is not running"))?;
+            if inst.is_oci {
+                return Err("locale override is not supported for OCI containers".into());
+            }
+            (inst.leader_pid, inst.gen)
+        };
+        let resolved = resolve_guest_locale_in_root(
+            &PathBuf::from(format!("/proc/{leader_pid}/root")),
+            normalized,
+        );
+        let mut guard = self.instances.lock().unwrap();
+        let inst = guard
+            .get_mut(&id)
+            .filter(|i| i.gen == inst_gen)
+            .ok_or_else(|| format!("instance {id} is not running"))?;
+        inst.requested_locale = normalized.map(str::to_string);
+        inst.guest_locale = resolved;
+        Ok(())
+    }
+
     /// Execute a command inside Lane A (UID 60000+id) or Lane B (UID 0) capturing stdout & stderr.
     pub fn exec_command(
         self: &std::sync::Arc<Self>,
@@ -250,6 +290,7 @@ impl ContainerRuntime {
         set_ctty: bool,
     ) -> Result<SpawnHandle, String> {
         let (
+            inst_gen,
             leader_pid,
             lane_a_uid,
             mem_active,
@@ -261,6 +302,8 @@ impl ContainerRuntime {
             has_sysvshm_shim,
             proxy_url,
             guest_tz,
+            requested_locale,
+            mut guest_locale,
             pid_ns_active,
             is_oci,
             oci_uid_range,
@@ -283,6 +326,7 @@ impl ContainerRuntime {
                 ));
             }
             (
+                inst.gen,
                 inst.leader_pid,
                 inst.lane_a_uid,
                 inst.mem_controller_active,
@@ -294,6 +338,8 @@ impl ContainerRuntime {
                 inst.has_sysvshm_shim,
                 inst.proxy_url.clone(),
                 inst.guest_tz.clone(),
+                inst.requested_locale.clone(),
+                inst.guest_locale,
                 inst.pid_ns_active,
                 inst.is_oci,
                 inst.oci_uid_range,
@@ -307,6 +353,25 @@ impl ContainerRuntime {
                 inst.oci_ctl_token.clone(),
             )
         };
+
+        if !is_oci && guest_locale.degraded && requested_locale.is_some() {
+            let reprobed = resolve_guest_locale_in_root(
+                &PathBuf::from(format!("/proc/{leader_pid}/root")),
+                requested_locale.as_deref(),
+            );
+            if !reprobed.degraded {
+                guest_locale = reprobed;
+                if let Some(inst) = self
+                    .instances
+                    .lock()
+                    .unwrap()
+                    .get_mut(&id)
+                    .filter(|i| i.gen == inst_gen)
+                {
+                    inst.guest_locale = reprobed;
+                }
+            }
+        }
 
         let mut merged_env: Vec<String> = Vec::new();
         let effective_proxy = match (
@@ -357,6 +422,15 @@ impl ContainerRuntime {
                     .any(|kv| kv.split_once('=').map(|(k, _)| k == "TZ").unwrap_or(false));
             if !oci_has_tz {
                 merged_env.push(format!("TZ={tz}"));
+            }
+        }
+        if !is_oci {
+            merged_env.push(format!("LANG={}", guest_locale.lang));
+            if let Some(lang_chain) = guest_locale.language {
+                merged_env.push(format!("LANGUAGE={lang_chain}"));
+            }
+            if let Some(mloc) = guest_locale.musl_locpath {
+                merged_env.push(format!("MUSL_LOCPATH={mloc}"));
             }
         }
         merged_env.extend(extra_env.iter().cloned());

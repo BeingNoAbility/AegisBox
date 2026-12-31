@@ -221,6 +221,14 @@ pub fn sanitize_sudo_env(raw_env: &[String]) -> Vec<String> {
             if entry.len() > 4096 || k.contains('\0') || v.contains('\0') {
                 return None;
             }
+            if k == "LANGUAGE" {
+                let ok = !v.is_empty()
+                    && v.len() <= 64
+                    && v.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-')
+                    });
+                return ok.then(|| entry.clone());
+            }
             if matches!(
                 k,
                 "TERM"
@@ -519,6 +527,11 @@ mod tests {
             "AEGIS_SUDO_TOKEN=leak".into(),
             "TERM=xterm-256color".into(),
             "LANG=C.UTF-8".into(),
+            "LANGUAGE=zh_CN:zh".into(),
+            "LANGUAGE=zh_CN;id".into(),
+            "LANGUAGE=".into(),
+            format!("LANGUAGE={}", "a".repeat(65)),
+            "MUSL_LOCPATH=/tmp/evil".into(),
             "DEBIAN_FRONTEND=noninteractive".into(),
             "HTTP_PROXY=http://127.0.0.1:8080".into(),
             "TZ=UTC\0bad".into(),
@@ -529,6 +542,7 @@ mod tests {
             vec![
                 "TERM=xterm-256color",
                 "LANG=C.UTF-8",
+                "LANGUAGE=zh_CN:zh",
                 "DEBIAN_FRONTEND=noninteractive",
                 "HTTP_PROXY=http://127.0.0.1:8080",
             ]

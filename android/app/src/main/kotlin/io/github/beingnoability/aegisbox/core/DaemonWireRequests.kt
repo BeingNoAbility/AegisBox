@@ -124,6 +124,7 @@ internal data class StartInstanceRpc(
     @SerialName("oci_ctl_token") val ociCtlToken: String? = null,
     val timezone: String? = null,
     @SerialName("tz_posix") val tzPosix: String? = null,
+    val locale: String? = null,
 )
 
 @Serializable
@@ -214,6 +215,13 @@ internal data class UpdateProxyUrlRpc(
     val op: String = "update_proxy_url",
     val id: Int,
     @SerialName("proxy_url") val proxyUrl: String? = null,
+)
+
+@Serializable
+internal data class UpdateInstanceLocaleRpc(
+    val op: String = "update_instance_locale",
+    val id: Int,
+    val locale: String? = null,
 )
 
 @Serializable

@@ -94,6 +94,8 @@ class VaultManager(
         instanceVault.updateInstanceSsh(id, ssh)
     override fun updateInstanceClipboardSync(id: Int, enabled: Boolean): InstanceConfig? =
         instanceVault.updateInstanceClipboardSync(id, enabled)
+    override fun updateInstanceGuestLocale(id: Int, guestLocale: String): InstanceConfig? =
+        instanceVault.updateInstanceGuestLocale(id, guestLocale)
     override fun listDriverProfiles(): List<String> = instanceVault.listDriverProfiles()
     override fun driverProfileDir(profile: String): File? = instanceVault.driverProfileDir(profile)
     override fun importDriverProfile(fileName: String, input: InputStream): String =
@@ -108,6 +110,7 @@ class VaultManager(
         packageMirrorId: String,
         customMirrorUrl: String,
         sshEnabled: Boolean,
+        guestLocale: String,
     ): InstanceConfig = instanceVault.allocateSparseInstance(
         name = name,
         distro = distro,
@@ -117,6 +120,7 @@ class VaultManager(
         packageMirrorId = packageMirrorId,
         customMirrorUrl = customMirrorUrl,
         sshEnabled = sshEnabled,
+        guestLocale = guestLocale,
     )
     override fun prepareRestoreSlot(): Pair<Int, File> = instanceVault.prepareRestoreSlot()
     override fun commitRestoredSlot(id: Int, manifest: BackupManifestDto): InstanceConfig =

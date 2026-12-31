@@ -6,6 +6,7 @@ import io.github.beingnoability.aegisbox.core.DesktopInstallProgress
 import io.github.beingnoability.aegisbox.core.DesktopInstallStage
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.DistroLocaleScripts
 import io.github.beingnoability.aegisbox.core.DistroMirrorApplier
 import io.github.beingnoability.aegisbox.core.ExecStreamHandle
 import io.github.beingnoability.aegisbox.core.GuestDesktopProbe
@@ -219,11 +220,15 @@ class DesktopInstallController(
             }
 
             // Ensure configured first-party package mirror is synced before downloading desktop packages
+            val instanceCfg = runCatching {
+                vault.listConfigs().firstOrNull { it.id == instId }
+            }.getOrNull()
             runCatching {
-                vault.listConfigs().firstOrNull { it.id == instId }?.let { cfg ->
+                instanceCfg?.let { cfg ->
                     DistroMirrorApplier.syncInstanceMirrorIfNeeded(daemon, vault, cfg)
                 }
             }
+            val guestLocale = DistroLocaleScripts.normalizeLocale(instanceCfg?.guestLocale)
 
             updateDesktop { cur ->
                 cur.copy(
@@ -243,7 +248,7 @@ class DesktopInstallController(
             handle = daemon.openExecStream(
                 id = instId,
                 laneB = true,
-                argv = listOf("/bin/sh", "-c", DesktopProfiles.installProfileScript(pid)),
+                argv = listOf("/bin/sh", "-c", DesktopProfiles.installProfileScript(pid, guestLocale)),
                 cwd = "/",
                 exclusive = true,
                 onLine = { rawLine, _ ->
@@ -311,6 +316,9 @@ class DesktopInstallController(
                 )
             }
             runCatching { daemon.trimInstance(instId) }
+            if (guestLocale != DistroLocaleScripts.LOCALE_EN) {
+                runCatching { daemon.updateInstanceLocale(instId, guestLocale) }
+            }
             val xlorieRestarted = runCatching { daemon.refreshXlorieXkb(instId) }.getOrDefault(false)
             vault.updateInstanceDesktopProfile(instId, pid)
             onConfigsMutated()

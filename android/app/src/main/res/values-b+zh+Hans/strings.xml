@@ -997,4 +997,19 @@
     <string name="msg_exchange_batch_progress">正在发送到 ~/Exchange (%1$d/%2$d)：%3$s…</string>
     <string name="msg_exchange_batch_done">已发送 %1$d 个文件（%2$s）至 %3$s 的 ~/Exchange</string>
     <string name="msg_exchange_batch_partial">已发送 %1$d/%2$d 个文件至 %3$s 的 ~/Exchange（%4$d 个失败）</string>
+
+    <!-- Container System Language (guestLocale) -->
+    <string name="guest_locale_title">系统语言</string>
+    <string name="guest_locale_en">English (C.UTF-8)</string>
+    <string name="guest_locale_zh_cn">简体中文 (zh_CN.UTF-8)</string>
+    <string name="guest_locale_apply_note">对新开终端与重启后的桌面会话生效。</string>
+    <string name="guest_locale_install_zh_btn">安装或刷新中文语言包</string>
+    <string name="guest_locale_installing_btn">正在安装中文语言包…</string>
+    <string name="guest_locale_start_first_hint">请先启动主机后再安装语言包。</string>
+    <string name="guest_locale_custom_rootfs_hint">自定义系统：请手动安装 zh_CN.UTF-8，AegisBox 会自动检测且不修改您的系统。</string>
+    <string name="msg_guest_locale_updated">系统语言已更新，重开终端或重启桌面后生效。</string>
+    <string name="msg_guest_locale_busy">请等待“%1$s”的当前维护任务完成后再操作。</string>
+    <string name="msg_guest_locale_packages_applied">已为“%1$s”安装中文语言包，重开终端或重启桌面后生效。</string>
+    <string name="msg_guest_locale_packages_failed">安装语言包失败：%1$s</string>
+    <string name="msg_guest_locale_unsupported_distro">此自定义系统不支持自动安装语言包，请在 Linux 内手动安装 zh_CN.UTF-8。</string>
 </resources>

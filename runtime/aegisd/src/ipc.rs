@@ -620,6 +620,10 @@ pub fn handle_request(
                 },
             }
         }
+        ControlRequest::UpdateInstanceLocale { id, locale } => match runtime.update_instance_locale(id, locale) {
+            Ok(()) => ok_msg("locale updated"),
+            Err(e) => ControlResponse::Err { code: "LOCALE_ERR".into(), message: e },
+        },
         ControlRequest::SetPowerProfile { id, profile } => {
             match runtime.set_power_profile(id, profile) {
                 Ok(()) => ok_msg(format!("power profile set to {profile:?}")),

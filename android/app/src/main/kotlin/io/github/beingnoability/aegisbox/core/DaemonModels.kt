@@ -194,6 +194,7 @@ interface DaemonGateway {
         tzPosix: String? = null,
     )
     fun updateProxyUrl(id: Int, proxyUrl: String?)
+    fun updateInstanceLocale(id: Int, locale: String?): Boolean = false
     fun setPowerProfile(id: Int, profile: String)
     fun exportBackupToStream(cfg: InstanceConfig, output: OutputStream, onBytes: (Long) -> Unit = {}): BackupManifestDto
     fun importBackupFromStream(imagePath: String, input: InputStream, onBytes: (Long) -> Unit = {}): BackupManifestDto

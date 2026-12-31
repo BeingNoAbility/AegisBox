@@ -350,6 +350,16 @@ class VaultStateMachineTest {
 
         assertTrue(vault.deleteCheckpointDelta(cfg.id))
         assertFalse(vault.listConfigs().single().hasCheckpoint)
+
+        // Guest locale defaults, allocation, update & normalization
+        assertEquals(DistroLocaleScripts.LOCALE_EN, reloaded.guestLocale)
+        val updatedZh = vault.updateInstanceGuestLocale(cfg.id, DistroLocaleScripts.LOCALE_ZH_CN)
+        assertEquals(DistroLocaleScripts.LOCALE_ZH_CN, updatedZh?.guestLocale)
+        assertEquals(DistroLocaleScripts.LOCALE_ZH_CN, vault.listConfigs().single().guestLocale)
+        val normalizedBad = vault.updateInstanceGuestLocale(cfg.id, "invalid_locale")
+        assertEquals(DistroLocaleScripts.LOCALE_EN, normalizedBad?.guestLocale)
+        val cfgZh = vault.allocateSparseInstance("zh-host", "Ubuntu 24.04.5 LTS", 1, guestLocale = DistroLocaleScripts.LOCALE_ZH_CN)
+        assertEquals(DistroLocaleScripts.LOCALE_ZH_CN, cfgZh.guestLocale)
     }
 
     @Test

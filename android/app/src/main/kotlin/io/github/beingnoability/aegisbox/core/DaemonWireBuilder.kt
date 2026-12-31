@@ -96,6 +96,7 @@ object DaemonWireBuilder {
         ociCtlToken: String? = null,
         timezone: String? = null,
         tzPosix: String? = null,
+        locale: String? = DistroLocaleScripts.normalizeLocale(cfg.guestLocale),
     ): String {
         val enableOciCtl = cfg.enableOciCtl && !ociCtlToken.isNullOrBlank()
         return DaemonJson.encodeToString(
@@ -118,6 +119,7 @@ object DaemonWireBuilder {
                 ociCtlToken = if (enableOciCtl) ociCtlToken else null,
                 timezone = timezone?.takeIf { it.isNotBlank() },
                 tzPosix = tzPosix?.takeIf { it.isNotBlank() },
+                locale = locale?.takeIf { it.isNotBlank() },
             )
         )
     }
@@ -228,6 +230,9 @@ object DaemonWireBuilder {
 
     fun updateProxyUrl(id: Int, proxyUrl: String?): String =
         DaemonJson.encodeToString(UpdateProxyUrlRpc(id = id, proxyUrl = proxyUrl?.takeIf { it.isNotBlank() }))
+
+    fun updateInstanceLocale(id: Int, locale: String?): String =
+        DaemonJson.encodeToString(UpdateInstanceLocaleRpc(id = id, locale = locale?.takeIf { it.isNotBlank() }))
 
     fun setPowerProfile(id: Int, profile: String): String =
         DaemonJson.encodeToString(SetPowerProfileRpc(id = id, profile = profile))

@@ -6,10 +6,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -17,7 +19,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -37,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.DistroLocaleScripts
 import io.github.beingnoability.aegisbox.core.DistroMirrorCatalog
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.GeneratedSshKeyPair
@@ -62,6 +67,68 @@ import io.github.beingnoability.aegisbox.ui.theme.tabular
 @Composable
 internal fun localizedDistroLabel(distro: String): String =
     if (distro == "SAF Custom Rootfs") stringResource(R.string.distro_saf_custom_label) else distro
+
+@Composable
+internal fun InstanceLanguageSection(
+    cfg: InstanceConfig,
+    resolvedDistroId: String?,
+    running: Boolean,
+    busy: Boolean,
+    isMaintaining: Boolean,
+    applyingLocale: Boolean,
+    onSelectLocale: (String) -> Unit,
+    onApplyLocalePackages: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val normalizedLocale = DistroLocaleScripts.normalizeLocale(cfg.guestLocale)
+    val controlsEnabled = !busy && !isMaintaining
+    val supportsOfficial = resolvedDistroId != null && DistroLocaleScripts.isFirstPartyLocaleSupported(resolvedDistroId)
+    Column(
+        modifier = Modifier.fillMaxWidth().testTag("detail_language_section")
+            .padding(horizontal = AegisSpacing.lg, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(stringResource(R.string.guest_locale_title), style = MaterialTheme.typography.bodyLarge, color = cs.onSurface, fontWeight = FontWeight.Medium)
+        GuestLocaleSegmentedPicker(normalizedLocale, controlsEnabled, onSelectLocale, testTagPrefix = "detail_locale")
+        Text(stringResource(R.string.guest_locale_apply_note), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+        if (normalizedLocale == DistroLocaleScripts.LOCALE_ZH_CN) {
+            if (supportsOfficial) {
+                FilledTonalButton(
+                    modifier = Modifier.testTag("detail_locale_install_btn"),
+                    onClick = onApplyLocalePackages,
+                    enabled = running && controlsEnabled,
+                    shape = RoundedCornerShape(AegisRadius.control),
+                    colors = ButtonDefaults.filledTonalButtonColors(cs.secondaryContainer, cs.onSecondaryContainer),
+                ) {
+                    if (applyingLocale) {
+                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = cs.onSecondaryContainer)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        stringResource(if (applyingLocale) R.string.guest_locale_installing_btn else R.string.guest_locale_install_zh_btn),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (!running) {
+                    Text(
+                        stringResource(R.string.guest_locale_start_first_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.testTag("detail_locale_start_hint"),
+                    )
+                }
+            } else {
+                Text(
+                    stringResource(R.string.guest_locale_custom_rootfs_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant,
+                    modifier = Modifier.testTag("detail_locale_custom_hint"),
+                )
+            }
+        }
+    }
+}
 
 @Composable
 internal fun InstanceSshSummaryRow(

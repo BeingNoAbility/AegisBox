@@ -416,6 +416,7 @@ mod unix_impl {
                     "TERM"
                         | "COLORTERM"
                         | "LANG"
+                        | "LANGUAGE"
                         | "LC_ALL"
                         | "TZ"
                         | "HTTP_PROXY"

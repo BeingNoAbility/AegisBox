@@ -272,6 +272,17 @@ class InstanceVault(private val paths: VaultPaths) {
         return target
     }
 
+    @Synchronized
+    fun updateInstanceGuestLocale(id: Int, guestLocale: String): InstanceConfig? {
+        val safe = DistroLocaleScripts.normalizeLocale(guestLocale)
+        var target: InstanceConfig? = null
+        val updated = listConfigs().map { cfg ->
+            if (cfg.id == id) cfg.copy(guestLocale = safe).also { target = it } else cfg
+        }
+        if (target != null) saveConfigs(updated)
+        return target
+    }
+
     /* ==================== External GPU Driver Profiles ==================== */
 
     fun listDriverProfiles(): List<String> =
@@ -417,6 +428,7 @@ class InstanceVault(private val paths: VaultPaths) {
         packageMirrorId: String = "",
         customMirrorUrl: String = "",
         sshEnabled: Boolean = false,
+        guestLocale: String = DistroLocaleScripts.LOCALE_EN,
     ): InstanceConfig {
         val existing = listConfigs()
         val nextId = (existing.maxOfOrNull { it.id } ?: 0) + 1
@@ -455,6 +467,7 @@ class InstanceVault(private val paths: VaultPaths) {
             customMirrorUrl = safeCustomUrl,
             appliedMirrorKey = "",
             ssh = InstanceSshConfig(enabled = sshEnabled),
+            guestLocale = DistroLocaleScripts.normalizeLocale(guestLocale),
         )
         saveConfigs(existing + cfg)
         return cfg

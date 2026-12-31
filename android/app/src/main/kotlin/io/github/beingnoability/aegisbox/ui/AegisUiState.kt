@@ -176,6 +176,7 @@ data class AegisUiState(
     val volumeAllocatedBytes: Map<String, Long> = emptyMap(),
     val commitNeedsBaseExpandIds: Set<Int> = emptySet(),
     val configs: List<InstanceConfig> = emptyList(),
+    val localeApplyingInstanceIds: Set<Int> = emptySet(),
     val driverProfiles: List<String> = emptyList(),
     val liveStatuses: Map<Int, LiveInstanceStatus> = emptyMap(),
     val exchangeFilesByInstance: Map<Int, List<ExchangeFileEntry>> = emptyMap(),

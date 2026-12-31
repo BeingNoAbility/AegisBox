@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 
 pub mod desktop_env;
+pub mod locale;
 
 /// Base UID for Lane A container users (AOSP unallocated 60000..89999).
 pub const CONTAINER_UID_BASE: u32 = 60000;
 /// Monotonic daemon RPC/feature protocol revision checked by the Android app after in-place APK upgrades.
-pub const DAEMON_PROTOCOL_REV: u32 = 4;
+pub const DAEMON_PROTOCOL_REV: u32 = 5;
 /// Explicit unused GID for procfs hidepid=2 so UID 0 / GID 0 cannot silently bypass it.
 pub const PROCFS_HIDEPID_GID: u32 = 65533;
 /// Nobody/nogroup standard unprivileged sentinel UID/GID.
@@ -535,6 +536,9 @@ pub struct StartInstanceParams {
     /// Optional POSIX TZ fallback string for `tzdata`-less containers (e.g. `UTC-8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tz_posix: Option<String>,
+    /// Optional requested Linux host locale (`"C.UTF-8"` or `"zh_CN.UTF-8"`, ignored for OCI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -668,6 +672,12 @@ pub enum ControlRequest {
         id: u32,
         #[serde(default)]
         proxy_url: Option<String>,
+    },
+    /// Update requested Linux host locale (`"C.UTF-8"` or `"zh_CN.UTF-8"`) for a running desktop instance.
+    UpdateInstanceLocale {
+        id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
     },
     /// Dynamically adjust CPU scheduling / affinity power profile for a running instance
     SetPowerProfile {

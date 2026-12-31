@@ -14,8 +14,10 @@ import io.github.beingnoability.aegisbox.core.AegisForegroundService
 import io.github.beingnoability.aegisbox.core.DaemonGateway
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.DistroLocaleScripts
 import io.github.beingnoability.aegisbox.core.DistroMirrorApplier
 import io.github.beingnoability.aegisbox.core.DistroMirrorCatalog
+import io.github.beingnoability.aegisbox.core.ExecStreamHandle
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.GuestScripts
 import io.github.beingnoability.aegisbox.core.HostTimezoneHelper
@@ -92,6 +94,7 @@ class InstancesController(
         packageMirrorId: String = "",
         customMirrorUrl: String = "",
         sshEnabled: Boolean = false,
+        guestLocale: String = DistroLocaleScripts.LOCALE_EN,
     ) {
         if (!daemon.isConnected) {
             stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
@@ -135,6 +138,7 @@ class InstancesController(
                     packageMirrorId = packageMirrorId,
                     customMirrorUrl = customMirrorUrl,
                     sshEnabled = sshEnabled,
+                    guestLocale = DistroLocaleScripts.normalizeLocale(guestLocale),
                 )
                 createdId = cfg.id
                 stateFlow.update {
@@ -170,6 +174,7 @@ class InstancesController(
         name: String = "custom-linux",
         sizeGb: Int = 32,
         desktopProfile: String = DesktopProfiles.DEFAULT_ID,
+        guestLocale: String = DistroLocaleScripts.LOCALE_EN,
     ) {
         if (!daemon.isConnected) {
             stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
@@ -185,7 +190,13 @@ class InstancesController(
                 tarFile = vault.copySafTarballToCache(inp, "saf_${System.currentTimeMillis()}.tar.gz")
                 val safeCap = stateFlow.value.hostStorage.safeMaxLinuxGb.coerceAtLeast(DiskStorageStats.LINUX_MIN_GB)
                 val safeSizeGb = sizeGb.coerceIn(DiskStorageStats.LINUX_MIN_GB, safeCap)
-                val cfg = vault.allocateSparseInstance(name, "SAF Custom Rootfs", safeSizeGb, desktopProfile)
+                val cfg = vault.allocateSparseInstance(
+                    name = name,
+                    distro = "SAF Custom Rootfs",
+                    sizeGb = safeSizeGb,
+                    desktopProfile = desktopProfile,
+                    guestLocale = DistroLocaleScripts.normalizeLocale(guestLocale),
+                )
                 createdId = cfg.id
                 stateFlow.update { it.withBusy(UiText.Res(R.string.msg_deploy_formatting, cfg.name)) }
                 daemon.formatExt4(cfg.imagePath, cfg.name)
@@ -398,6 +409,115 @@ class InstancesController(
             }
             stateFlow.update {
                 it.withBanner(UiText.Res(R.string.msg_power_profile_set, cfg.name, UiMessageMapper.powerProfileLabel(profile)))
+            }
+        }
+    }
+
+    fun setInstanceGuestLocale(cfg: InstanceConfig, locale: String) {
+        val normalized = DistroLocaleScripts.normalizeLocale(locale)
+        if (DistroLocaleScripts.normalizeLocale(cfg.guestLocale) == normalized) return
+        if (cfg.id in container.activeMaintenanceIds) {
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_guest_locale_busy, cfg.name)) }
+            return
+        }
+        vault.updateInstanceGuestLocale(cfg.id, normalized)
+        refreshConfigs()
+        scope.launch(Dispatchers.IO) {
+            val live = stateFlow.value.liveStatuses[cfg.id]
+            val running = live != null && live.state.equals("Running", ignoreCase = true)
+            if (daemon.isConnected && running) {
+                runCatching { daemon.updateInstanceLocale(cfg.id, normalized) }
+            }
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_guest_locale_updated)) }
+        }
+    }
+
+    fun applyInstanceLocalePackages(cfg: InstanceConfig) {
+        if (!daemon.isConnected) {
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
+            return
+        }
+        val live = stateFlow.value.liveStatuses[cfg.id]
+        if (live == null || !live.state.equals("Running", ignoreCase = true)) {
+            stateFlow.update { it.withBanner(UiText.Res(R.string.guest_locale_start_first_hint)) }
+            return
+        }
+        val resolvedDistroId = DistroMirrorCatalog.resolveDistroId(cfg.distroId, cfg.distro)
+        if (resolvedDistroId == null || !DistroLocaleScripts.isFirstPartyLocaleSupported(resolvedDistroId)) {
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_guest_locale_unsupported_distro)) }
+            return
+        }
+        if (!container.activeMaintenanceIds.add(cfg.id)) {
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_guest_locale_busy, cfg.name)) }
+            return
+        }
+        stateFlow.update { it.copy(localeApplyingInstanceIds = it.localeApplyingInstanceIds + cfg.id) }
+        scope.launch(Dispatchers.IO) {
+            var handle: ExecStreamHandle? = null
+            try {
+                val fresh = runCatching { vault.listConfigs().firstOrNull { it.id == cfg.id } }.getOrNull() ?: cfg
+                runCatching { DistroMirrorApplier.syncInstanceMirrorIfNeeded(daemon, vault, fresh) }
+                val targetLocale = DistroLocaleScripts.normalizeLocale(fresh.guestLocale)
+                val probedProfiles = desktopController.desktopState.value.installedDesktopProfilesByInstance[fresh.id]
+                val includeDesktopLang = probedProfiles == null || probedProfiles.isNotEmpty()
+                val script = DistroLocaleScripts.applyLocaleScript(
+                    locale = targetLocale,
+                    includeDesktopLang = includeDesktopLang,
+                    desktopProfileId = fresh.desktopProfile,
+                )
+                var sawOk = false
+                var sawUnsupported = false
+                var lastLine = ""
+                handle = daemon.openExecStream(
+                    id = fresh.id,
+                    laneB = true,
+                    argv = listOf("/bin/sh", "-c", script),
+                    cwd = "/",
+                    exclusive = true,
+                    onLine = { rawLine, _ ->
+                        val cleaned = rawLine.trim()
+                        if (cleaned.isEmpty()) return@openExecStream
+                        when {
+                            cleaned.startsWith(DistroLocaleScripts.SENTINEL_OK_PREFIX) -> sawOk = true
+                            cleaned.contains(DistroLocaleScripts.SENTINEL_UNSUPPORTED) -> sawUnsupported = true
+                            else -> lastLine = cleaned
+                        }
+                    },
+                )
+                val exitCode = runInterruptible(Dispatchers.IO) { handle.awaitExit(600_000L) }
+                when {
+                    sawUnsupported -> {
+                        stateFlow.update { it.withBanner(UiText.Res(R.string.msg_guest_locale_unsupported_distro)) }
+                    }
+                    exitCode == 0 && sawOk -> {
+                        runCatching { daemon.updateInstanceLocale(fresh.id, targetLocale) }
+                        runCatching { daemon.trimInstance(fresh.id) }
+                        stateFlow.update {
+                            it.withBanner(UiText.Res(R.string.msg_guest_locale_packages_applied, fresh.name))
+                        }
+                    }
+                    else -> {
+                        val detail = lastLine.take(140).ifBlank { "exit $exitCode" }
+                        stateFlow.update {
+                            it.withBanner(UiText.Res(R.string.msg_guest_locale_packages_failed, detail))
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                runCatching { handle?.cancel() }
+                throw e
+            } catch (e: Exception) {
+                val raw = e.message.orEmpty()
+                val msg = if (raw.contains("TASK_BUSY")) {
+                    UiText.Res(R.string.msg_guest_locale_busy, cfg.name)
+                } else {
+                    UiText.Res(R.string.msg_guest_locale_packages_failed, raw.take(140).ifBlank { "unexpected error" })
+                }
+                stateFlow.update { it.withBanner(msg) }
+            } finally {
+                runCatching { handle?.close() }
+                container.activeMaintenanceIds.remove(cfg.id)
+                stateFlow.update { it.copy(localeApplyingInstanceIds = it.localeApplyingInstanceIds - cfg.id) }
             }
         }
     }

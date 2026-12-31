@@ -34,6 +34,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +45,7 @@ import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.DistroLocaleScripts
 import io.github.beingnoability.aegisbox.core.DistroMirrorCatalog
 import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.VaultManager
@@ -81,11 +83,17 @@ internal fun CreateLinuxHostSheet(
         mirrorId: String,
         customMirrorUrl: String,
         sshEnabled: Boolean,
+        guestLocale: String,
     ) -> Unit,
     onPickBackup: () -> Unit,
-    onPickTarball: (name: String, sizeGb: Int, desktopProfile: String) -> Unit,
+    onPickTarball: (name: String, sizeGb: Int, desktopProfile: String, guestLocale: String) -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val configLocales = LocalConfiguration.current.locales
+    val effectiveLangTag = if (!configLocales.isEmpty) configLocales[0]?.toLanguageTag() else null
+    val smartOfficialLocale = remember(effectiveLangTag) {
+        DistroLocaleScripts.defaultLocaleForLanguageTag(effectiveLangTag)
+    }
     var mode by remember { mutableIntStateOf(0) } // 0=Distro, 1=Backup, 2=Tarball
     var selectedDistroId by remember { mutableStateOf("ubuntu_24_04") }
     val selectedSpec = VaultManager.DISTRO_CATALOG.first { it.id == selectedDistroId }
@@ -94,6 +102,8 @@ internal fun CreateLinuxHostSheet(
     var customMirrorUrl by remember(selectedDistroId) { mutableStateOf("") }
     var showMirrorSheet by remember { mutableStateOf(false) }
     var sshEnabled by remember { mutableStateOf(false) }
+    var selectedGuestLocale by remember(smartOfficialLocale) { mutableStateOf(smartOfficialLocale) }
+    var guestLocaleUserTouched by remember { mutableStateOf(false) }
     var tarName by remember { mutableStateOf("custom-linux") }
     var selectedDesktopProfile by remember { mutableStateOf(DesktopProfiles.DEFAULT_ID) }
     var sizeGb by remember(hostStorage.defaultLinuxDiskGb) { mutableIntStateOf(hostStorage.defaultLinuxDiskGb) }
@@ -143,7 +153,12 @@ internal fun CreateLinuxHostSheet(
                 modes.forEachIndexed { idx, label ->
                     SegmentedButton(
                         selected = mode == idx,
-                        onClick = { mode = idx },
+                        onClick = {
+                            mode = idx
+                            if (!guestLocaleUserTouched) {
+                                selectedGuestLocale = if (idx == 2) DistroLocaleScripts.LOCALE_EN else smartOfficialLocale
+                            }
+                        },
                         shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
                         icon = {},
                     ) {
@@ -259,6 +274,15 @@ internal fun CreateLinuxHostSheet(
                         onSelect = { selectedDesktopProfile = it },
                         testTagPrefix = "linux_de",
                     )
+                    GuestLocaleCreateField(
+                        selectedLocale = selectedGuestLocale,
+                        enabled = !busy,
+                        onSelect = {
+                            selectedGuestLocale = it
+                            guestLocaleUserTouched = true
+                        },
+                        testTagPrefix = "create_linux_locale",
+                    )
                     DiskCapacitySelector(
                         sizeGb = sizeGb,
                         minGb = DiskStorageStats.LINUX_MIN_GB,
@@ -279,6 +303,7 @@ internal fun CreateLinuxHostSheet(
                                 selectedMirrorId,
                                 customMirrorUrl,
                                 sshEnabled,
+                                selectedGuestLocale,
                             )
                         },
                         enabled = daemonConnected && !busy && diskSizeValid,
@@ -312,6 +337,15 @@ internal fun CreateLinuxHostSheet(
                         onSelect = { selectedDesktopProfile = it },
                         testTagPrefix = "tar_de",
                     )
+                    GuestLocaleCreateField(
+                        selectedLocale = selectedGuestLocale,
+                        enabled = !busy,
+                        onSelect = {
+                            selectedGuestLocale = it
+                            guestLocaleUserTouched = true
+                        },
+                        testTagPrefix = "create_tar_locale",
+                    )
                     DiskCapacitySelector(
                         sizeGb = sizeGb,
                         minGb = DiskStorageStats.LINUX_MIN_GB,
@@ -323,7 +357,7 @@ internal fun CreateLinuxHostSheet(
                         onValidityChanged = { diskSizeValid = it },
                     )
                     Button(
-                        onClick = { onPickTarball(tarName, sizeGb, selectedDesktopProfile) },
+                        onClick = { onPickTarball(tarName, sizeGb, selectedDesktopProfile, selectedGuestLocale) },
                         enabled = daemonConnected && !busy && diskSizeValid,
                         modifier = Modifier.fillMaxWidth().testTag("linux_tarball_submit"),
                         shape = RoundedCornerShape(AegisRadius.control),
@@ -332,5 +366,59 @@ internal fun CreateLinuxHostSheet(
             }
             Spacer(Modifier.height(16.dp))
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun GuestLocaleSegmentedPicker(
+    selectedLocale: String,
+    enabled: Boolean = true,
+    onSelect: (String) -> Unit,
+    testTagPrefix: String = "guest_locale",
+) {
+    val cs = MaterialTheme.colorScheme
+    val normalized = DistroLocaleScripts.normalizeLocale(selectedLocale)
+    val options = listOf(
+        Triple(DistroLocaleScripts.LOCALE_EN, stringResource(R.string.guest_locale_en), "${testTagPrefix}_en"),
+        Triple(DistroLocaleScripts.LOCALE_ZH_CN, stringResource(R.string.guest_locale_zh_cn), "${testTagPrefix}_zh_cn"),
+    )
+    val segColors = SegmentedButtonDefaults.colors(
+        activeContainerColor = cs.secondaryContainer,
+        activeContentColor = cs.onSecondaryContainer,
+        inactiveContainerColor = cs.surfaceContainerLow,
+        inactiveContentColor = cs.onSurfaceVariant,
+        activeBorderColor = cs.outlineVariant,
+        inactiveBorderColor = cs.outlineVariant,
+    )
+    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+        options.forEachIndexed { idx, (code, label, tag) ->
+            SegmentedButton(
+                modifier = Modifier.testTag(tag),
+                selected = normalized == code,
+                onClick = { onSelect(code) },
+                enabled = enabled,
+                shape = SegmentedButtonDefaults.itemShape(idx, options.size),
+                colors = segColors,
+                icon = {},
+            ) { Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+        }
+    }
+}
+
+@Composable
+private fun GuestLocaleCreateField(
+    selectedLocale: String,
+    enabled: Boolean,
+    onSelect: (String) -> Unit,
+    testTagPrefix: String,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = stringResource(R.string.guest_locale_title),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        GuestLocaleSegmentedPicker(selectedLocale, enabled, onSelect, testTagPrefix)
     }
 }

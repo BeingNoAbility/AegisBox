@@ -33,10 +33,13 @@ AegisBox targets stock OEM Android GKI **5.15 – 6.12+** (Android 13 – 16+, i
 
 All session and compatibility variables below are injected in process memory by `aegisd` for Linux hosts (`!is_oci`). The five **Desktop Runtime Compatibility** variables below (and conditional `LD_PRELOAD`) use `push_env_if_absent` so explicit caller-supplied values are never overwritten, and none of the Lane A desktop or compatibility variables leak into Lane B (`aegis-sudo`, `UID 0`) or OCI containers (`is_oci`).
 
-### Session, Display, Audio & Networking
+### Session, Locale, Display, Audio & Networking
 
 | Variable | Value / Condition | Purpose |
 | :--- | :--- | :--- |
+| `LANG` | `C.UTF-8` (default) or `zh_CN.UTF-8` (`!is_oci`, host-wide) | Managed at the Linux host level (`StartInstanceParams.locale` / `UpdateInstanceLocale`) across terminals, `exec`, desktop sessions, `dropbear` SSH, and `aegis-sudo`. **Never sets `LC_ALL`**, so developers can always run `LANG=C <cmd>` or `LC_ALL=C <cmd>` for English CLI output. Strictly excluded from OCI containers (`is_oci`) |
+| `LANGUAGE` | `zh_CN:zh` (`!is_oci`, when `zh_CN.UTF-8` is active) | Paired with `LANG=zh_CN.UTF-8` for GNU `gettext`/GTK/Qt fallback chains |
+| `MUSL_LOCPATH` | `/usr/share/i18n/locales/musl` (`!is_oci`, musl/Alpine hosts when directory exists) | Injected strictly by `aegisd` itself (never accepted from unprivileged `sudo.sock` clients) |
 | `DISPLAY` | `:0` (`!is_oci`) | Targets AegisBox headless `Xlorie` X11 display server |
 | `XDG_SESSION_TYPE`, `GDK_BACKEND` | `x11` (Lane A) | Forces X11 backend on GTK2/3/4 and session-aware toolkits |
 | `QT_QPA_PLATFORM`, `CLUTTER_BACKEND` | `xcb` / `x11` (Lane A) | Forces X11 backend on Qt5/6 and Clutter apps |
@@ -49,6 +52,12 @@ All session and compatibility variables below are injected in process memory by 
 | `LD_PRELOAD` | `/run/aegis/bin/libaegis-sysvshm.so` | Conditional (Lane A, `!has_sysvipc` and unset): zero-`libc` SysV SHM shim |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | `http://127.0.53.1:<port>` (and lowercase) | Conditional (when VPN proxy bridge is active); routes through Android `VpnService` |
 | `AEGIS_PAGE_SIZE` | `4096` or `16384` | Exposes live host kernel page size |
+
+#### Zero-Warning Safe Probing (Container System Language)
+
+- **glibc hosts (Ubuntu, Debian, Arch, custom glibc rootfs)**: Before injecting `LANG=zh_CN.UTF-8`, `aegisd` inspects `/usr/lib/locale/{zh_CN.utf8,zh_CN.UTF-8}/LC_CTYPE` and the bounded string table of `/usr/lib/locale/locale-archive`. If `zh_CN.UTF-8` is not yet generated, `aegisd` safely falls back to `C.UTF-8`—avoiding `perl`/`apt`/`bash` locale warnings and ASCII fallback—and automatically re-probes on subsequent spawns once generated.
+- **musl hosts (Alpine)**: `musl` natively handles UTF-8 without glibc locale errors (and upstream `musl-locales` only ships European locales, not `zh_CN`), so `aegisd` passes `LANG=zh_CN.UTF-8` + `LANGUAGE=zh_CN:zh` directly for GTK/Qt/`gettext` `.mo` catalogs. Alpine uses targeted desktop `-lang` subpackages rather than the global `apk add lang` meta-package to avoid pulling 50+ languages across every package.
+- **Custom rootfs hosts**: AegisBox never invokes an unknown package manager; once you generate `zh_CN.UTF-8` inside your rootfs (e.g., via `locale-gen`), AegisBox detects and activates it automatically on the next terminal or desktop session.
 
 ### Desktop Runtime Compatibility (Lane A Only)
 
@@ -83,6 +92,46 @@ Verify Lane A vs. Lane B scoping at any time with `env | grep -E 'ELECTRON|QTWEB
   mkdir -p ~/.config && printf '%s\n' '--no-sandbox' >> ~/.config/chromium-flags.conf
   ```
   Running Chromium with `--no-sandbox` carries the same in-container renderer boundary warning as Electron above.
+
+### Ubuntu 24.04 Snap Transitional Packages (`firefox` / `chromium-browser`)
+
+In Ubuntu 24.04, the stock `firefox` and `chromium-browser` APT packages are Snap transitional stubs, and `snapd` cannot run on stock Android kernels without `systemd`, `CONFIG_USER_NS`, and `/dev/fuse`.
+
+- **Why Ubuntu's stock APT repositories stay pure**: AegisBox never pre-installs third-party PPAs or Mozilla repo GPG keys and never writes an `/etc/apt/preferences.d/` `nosnap` pin that breaks standard APT error clarity or violates zero-mutation principles—keeping `apt update` fast and reliable with domestic mirrors.
+- **Zero-setup native alternatives**: **Debian 13 (`firefox-esr`)**, **Arch Linux (`firefox`)**, and **Alpine Linux (`firefox`)** ship native non-Snap browser packages directly in their official mirrors with zero extra setup.
+
+To install native Firefox on Ubuntu 24.04 (`arm64` & `amd64`), opt in explicitly to the **Mozilla Official `.deb` APT Repository** (`deb822` + `Pin-Priority: 1001/-1`):
+
+```bash
+# 1. Ensure HTTPS tools exist and import Mozilla's official signing key
+sudo apt update && sudo apt install -y ca-certificates wget
+sudo install -d -m 0755 /etc/apt/keyrings
+wget -qO- https://packages.mozilla.org/apt/repo-signing-key.gpg \
+  | sudo tee /etc/apt/keyrings/packages.mozilla.org.asc > /dev/null
+
+# 2. Add Mozilla's APT repository in deb822 format (supports arm64 & amd64)
+sudo tee /etc/apt/sources.list.d/mozilla.sources > /dev/null <<'EOF'
+Types: deb
+URIs: https://packages.mozilla.org/apt
+Suites: mozilla
+Components: main
+Signed-By: /etc/apt/keyrings/packages.mozilla.org.asc
+EOF
+
+# 3. Prioritize Mozilla's .deb builds (1001) and block Ubuntu's Snap stub (-1)
+sudo tee /etc/apt/preferences.d/mozilla > /dev/null <<'EOF'
+Package: *
+Pin: origin packages.mozilla.org
+Pin-Priority: 1001
+
+Package: firefox*
+Pin: release o=Ubuntu
+Pin-Priority: -1
+EOF
+
+# 4. Update package lists and install native Firefox
+sudo apt update && sudo apt install firefox
+```
 
 ### WebKitGTK & Tauri Versioned Recipes
 

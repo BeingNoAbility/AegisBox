@@ -64,6 +64,7 @@ import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.DiskUsageInfo
+import io.github.beingnoability.aegisbox.core.DistroLocaleScripts
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.ui.AegisUiState
@@ -94,8 +95,9 @@ fun LinuxTab(
         mirrorId: String,
         customMirrorUrl: String,
         sshEnabled: Boolean,
+        guestLocale: String,
     ) -> Unit,
-    onImportTarball: (uri: Uri, name: String, sizeGb: Int, desktopProfile: String) -> Unit,
+    onImportTarball: (uri: Uri, name: String, sizeGb: Int, desktopProfile: String, guestLocale: String) -> Unit,
     onImportBackup: (uri: Uri) -> Unit,
     onStart: (InstanceConfig) -> Unit,
     onStop: (Int) -> Unit,
@@ -118,6 +120,7 @@ fun LinuxTab(
     var pendingTarName by remember { mutableStateOf("custom-linux") }
     var pendingTarSizeGb by remember { mutableIntStateOf(8) }
     var pendingTarDesktopProfile by remember { mutableStateOf(DesktopProfiles.DEFAULT_ID) }
+    var pendingTarGuestLocale by remember { mutableStateOf(DistroLocaleScripts.LOCALE_EN) }
     var exchangeTargetId by remember { mutableStateOf<Int?>(null) }
     var exportExchangeHostId by remember { mutableStateOf<Int?>(null) }
     var pendingExportHostId by remember { mutableStateOf<Int?>(null) }
@@ -132,7 +135,7 @@ fun LinuxTab(
     }
 
     val safTarPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) onImportTarball(uri, pendingTarName, pendingTarSizeGb, pendingTarDesktopProfile)
+        if (uri != null) onImportTarball(uri, pendingTarName, pendingTarSizeGb, pendingTarDesktopProfile, pendingTarGuestLocale)
     }
     val safBackupPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onImportBackup(uri)
@@ -179,18 +182,19 @@ fun LinuxTab(
             onRunMirrorSpeedTest = onRunMirrorSpeedTest,
             onCancelMirrorSpeedTest = onCancelMirrorSpeedTest,
             onDismiss = { showCreateSheet = false },
-            onDeployDistro = { distroId, name, sizeGb, deProfile, mId, customUrl, ssh ->
+            onDeployDistro = { distroId, name, sizeGb, deProfile, mId, customUrl, ssh, guestLocale ->
                 showCreateSheet = false
-                onDeployDistro(distroId, name, sizeGb, deProfile, mId, customUrl, ssh)
+                onDeployDistro(distroId, name, sizeGb, deProfile, mId, customUrl, ssh, guestLocale)
             },
             onPickBackup = {
                 showCreateSheet = false
                 safBackupPicker.launch(arrayOf("*/*"))
             },
-            onPickTarball = { name, sizeGb, deProfile ->
+            onPickTarball = { name, sizeGb, deProfile, guestLocale ->
                 pendingTarName = name.ifBlank { "custom-linux" }
                 pendingTarSizeGb = sizeGb
                 pendingTarDesktopProfile = deProfile
+                pendingTarGuestLocale = guestLocale
                 showCreateSheet = false
                 safTarPicker.launch(arrayOf("*/*"))
             },

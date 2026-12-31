@@ -66,6 +66,7 @@ data class InstanceConfig(
     val appliedMirrorKey: String = "",
     val ssh: InstanceSshConfig = InstanceSshConfig(),
     val clipboardSync: Boolean = false,
+    val guestLocale: String = DistroLocaleScripts.LOCALE_EN,
 )
 
 @Serializable

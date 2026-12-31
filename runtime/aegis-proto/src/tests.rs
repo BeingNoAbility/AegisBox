@@ -24,6 +24,7 @@ fn sample_start_params() -> StartInstanceParams {
         oci_ctl_token: Some("c".repeat(64)),
         timezone: Some("Asia/Shanghai".into()),
         tz_posix: Some("UTC-8".into()),
+        locale: Some("zh_CN.UTF-8".into()),
     }
 }
 
@@ -303,6 +304,10 @@ fn control_rpc_backup_presenter_checkpoint_and_oci_variants_roundtrip() {
             id: 1,
             proxy_url: Some("http://127.0.0.1:8080".into()),
         },
+        ControlRequest::UpdateInstanceLocale {
+            id: 1,
+            locale: Some("zh_CN.UTF-8".into()),
+        },
         ControlRequest::SetPowerProfile {
             id: 1,
             profile: PowerProfile::Server,
@@ -371,6 +376,7 @@ fn start_instance_params_full_roundtrip() {
             assert_eq!(p.memory_limit_mb, Some(2048));
             assert_eq!(p.timezone.as_deref(), Some("Asia/Shanghai"));
             assert_eq!(p.tz_posix.as_deref(), Some("UTC-8"));
+            assert_eq!(p.locale.as_deref(), Some("zh_CN.UTF-8"));
         }
         _ => panic!("expected StartInstance"),
     }

@@ -128,6 +128,9 @@ fun InstanceDetailScreen(
     onSaveAndApplySsh: (InstanceSshConfig) -> Unit = {},
     onStopSsh: () -> Unit = {},
     onToggleClipboardSync: (Boolean) -> Unit = {},
+    localeApplying: Boolean = false,
+    onSetGuestLocale: (String) -> Unit = {},
+    onApplyLocalePackages: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -320,7 +323,7 @@ fun InstanceDetailScreen(
                             customMirrorUrl = cfg.customMirrorUrl,
                             globalDefaultId = defaultDistroMirrorId,
                         ),
-                        enabled = !busy && desktopState.desktopInstallInstanceId != cfg.id,
+                        enabled = !busy && !localeApplying && desktopState.desktopInstallInstanceId != cfg.id,
                         testTag = "detail_mirror_row",
                         onClick = { showMirrorSheet = true },
                     )
@@ -329,9 +332,14 @@ fun InstanceDetailScreen(
                 InstanceSshSummaryRow(
                     cfg = cfg,
                     sshState = sshState,
-                    enabled = !busy && desktopState.desktopInstallInstanceId != cfg.id,
+                    enabled = !busy && !localeApplying && desktopState.desktopInstallInstanceId != cfg.id,
                     onClick = { showSshSheet = true },
                 )
+                SettingsHairlineDivider()
+                InstanceLanguageSection(
+                    cfg, resolvedDistroId, activeRunning, busy,
+                    desktopState.desktopInstallInstanceId == cfg.id || sshState.busy || localeApplying,
+                    localeApplying, onSetGuestLocale, onApplyLocalePackages)
                 SettingsHairlineDivider()
                 Column(modifier = Modifier.padding(AegisSpacing.lg), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (running) {

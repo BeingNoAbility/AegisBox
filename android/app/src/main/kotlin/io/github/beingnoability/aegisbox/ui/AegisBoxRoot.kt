@@ -240,6 +240,9 @@ fun AegisBoxRoot(
                         onGenerateSshKeyPair = { vm.generateSshKeyPair() },
                         onSaveAndApplySsh = { ssh -> vm.saveAndApplyInstanceSsh(cfg, ssh) },
                         onStopSsh = { vm.stopInstanceSsh(cfg) },
+                        localeApplying = cfg.id in state.localeApplyingInstanceIds,
+                        onSetGuestLocale = { vm.setInstanceGuestLocale(cfg, it) },
+                        onApplyLocalePackages = { vm.applyInstanceLocalePackages(cfg) },
                     )
                 }
             }
@@ -447,13 +450,13 @@ fun AegisBoxRoot(
                             mirrorSpeedState = mirrorSpeedState,
                             onConnect = { connectWithPermission() },
                             onRefresh = { vm.refreshDaemonState() },
-                            onDeployDistro = { d, n, gb, de, mId, customUrl, ssh ->
-                                vm.deployDistro(d, n, gb, de, mId, customUrl, ssh)
+                            onDeployDistro = { d, n, gb, de, mId, customUrl, ssh, loc ->
+                                vm.deployDistro(d, n, gb, de, mId, customUrl, ssh, loc)
                             },
                             onLoadCachedMirrorSpeeds = { vm.loadCachedMirrorSpeeds(it) },
                             onRunMirrorSpeedTest = { d, custom -> vm.runMirrorSpeedTest(d, custom) },
                             onCancelMirrorSpeedTest = { vm.cancelMirrorSpeedTest() },
-                            onImportTarball = { uri, n, gb, de -> vm.importSafTarball(uri, n, gb, de) },
+                            onImportTarball = { uri, n, gb, de, loc -> vm.importSafTarball(uri, n, gb, de, loc) },
                             onImportBackup = { uri -> vm.importBackupViaSaf(uri) },
                             onStart = { vm.startInstance(it) },
                             onStop = { vm.stopInstance(it) },

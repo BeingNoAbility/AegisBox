@@ -505,6 +505,38 @@ class DesktopProfilesTest {
         assertFalse("Raw X11 must not fail if no WM/daemon stays resident", raw.contains("session exited immediately"))
     }
 
+    @Test
+    fun installProfileScriptWiresZhCnLocaleSetupAndOmitsItForDefaultCUtf8() {
+        val expectedAlpineLang = mapOf(
+            DesktopProfiles.ID_OPENBOX to "openbox-lang",
+            DesktopProfiles.ID_XFCE to "xfce4-panel-lang",
+            DesktopProfiles.ID_LXQT to "lxqt-panel-lang",
+        )
+        for (spec in DesktopProfiles.ALL) {
+            val enScript = DesktopProfiles.installProfileScript(spec.id)
+            assertFalse("Default C.UTF-8 must omit dpkg locale guard for ${spec.id}", enScript.contains("99-aegis-locale-include"))
+            assertFalse("Default C.UTF-8 must omit Ubuntu langpacks for ${spec.id}", enScript.contains("language-pack-zh-hans"))
+            assertFalse("Default C.UTF-8 must omit zh_CN.UTF-8 for ${spec.id}", enScript.contains("zh_CN.UTF-8"))
+            assertFalse("Default C.UTF-8 must omit Alpine musl-locales for ${spec.id}", enScript.contains("musl-locales"))
+            assertFalse("Default C.UTF-8 must omit Alpine DE -lang for ${spec.id}", enScript.contains(expectedAlpineLang.getValue(spec.id)))
+
+            val zhScript = DesktopProfiles.installProfileScript(spec.id, DistroLocaleScripts.LOCALE_ZH_CN)
+            assertTrue("zh_CN must include dpkg locale guard for ${spec.id}", zhScript.contains("99-aegis-locale-include"))
+            assertTrue("zh_CN must include Ubuntu langpacks for ${spec.id}", zhScript.contains("language-pack-zh-hans language-pack-gnome-zh-hans"))
+            assertTrue("zh_CN must run locale-gen for ${spec.id}", zhScript.contains("locale-gen zh_CN.UTF-8 || locale-gen"))
+            assertTrue("zh_CN must install Alpine musl-locales for ${spec.id}", zhScript.contains("musl-locales"))
+            assertTrue("zh_CN must install targeted Alpine -lang for ${spec.id}", zhScript.contains(expectedAlpineLang.getValue(spec.id)))
+            assertFalse("zh_CN must NEVER run apk add lang for ${spec.id}", zhScript.contains("apk add lang"))
+            assertFalse("zh_CN must NEVER run apk add --no-cache lang for ${spec.id}", zhScript.contains("apk add --no-cache lang"))
+
+            val aptUpdateCount = Regex("apt-get [^\\n]* update").findAll(zhScript).count()
+            assertEquals("apt-get update must not run twice for ${spec.id}", 1, aptUpdateCount)
+            val dpkgGuardIdx = zhScript.indexOf("99-aegis-locale-include")
+            val mainAptInstallIdx = zhScript.indexOf("install -y --no-install-recommends ca-certificates")
+            assertTrue("dpkg locale include guard must precede desktop apt install for ${spec.id}", dpkgGuardIdx in 0 until mainAptInstallIdx)
+        }
+    }
+
     private open class StubDaemonForDe : DaemonGateway {
         override val isConnected: Boolean = true
         override fun clearStatusListener(expected: ((Boolean, String) -> Unit)?) {}
@@ -526,6 +558,7 @@ class DesktopProfilesTest {
         override fun startOciContainer(cfg: OciContainerConfig, dnsPort: Int, proxyUrl: String?, vaultMgr: VaultStore, resolvedEnv: List<String>, netRelaySockPath: String?, netRelayToken: String?, timezone: String?, tzPosix: String?) {}
         override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?, timezone: String?, tzPosix: String?) {}
         override fun updateProxyUrl(id: Int, proxyUrl: String?) {}
+        override fun updateInstanceLocale(id: Int, locale: String?): Boolean = true
         override fun setPowerProfile(id: Int, profile: String) {}
         override fun exportBackupToStream(cfg: InstanceConfig, output: OutputStream, onBytes: (Long) -> Unit): BackupManifestDto = BackupManifestDto()
         override fun importBackupFromStream(imagePath: String, input: InputStream, onBytes: (Long) -> Unit): BackupManifestDto = BackupManifestDto()

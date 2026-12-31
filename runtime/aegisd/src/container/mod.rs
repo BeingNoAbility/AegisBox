@@ -185,6 +185,8 @@ pub struct RunningInstance {
     pub sudo_token: Option<String>,
     pub proxy_url: Option<String>,
     pub guest_tz: Option<String>,
+    pub requested_locale: Option<String>,
+    pub guest_locale: aegis_proto::locale::ResolvedGuestLocale,
     pub power_profile: PowerProfile,
     pub pid_ns_active: bool,
     pub sudo_inflight: Arc<AtomicUsize>,

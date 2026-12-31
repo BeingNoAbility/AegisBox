@@ -38,13 +38,14 @@ class DaemonUpgradeHandoffTest {
         // v1.0.0 / v1.1.0 probe JSON lacks daemon_protocol_rev -> MUST be detected as stale!
         assertTrue(isStaleDaemonProbe(JSONObject("""{"kernel_release":"5.15.167"}""")))
         assertTrue(isStaleDaemonProbe(JSONObject("""{"daemon_protocol_rev":1,"daemon_exe_deleted":false}""")))
-        // v1.1.1 (rev 2) & v1.1.2 (rev 3) daemons upgraded in-place to v1.1.3 (rev 4) -> MUST be detected as stale!
+        // v1.1.1 (rev 2), v1.1.2 (rev 3), v1.1.3 (rev 4) daemons upgraded in-place to rev 5 -> MUST be detected as stale!
         assertTrue(isStaleDaemonProbe(JSONObject("""{"daemon_protocol_rev":2,"daemon_exe_deleted":false}""")))
         assertTrue(isStaleDaemonProbe(JSONObject("""{"daemon_protocol_rev":3,"daemon_exe_deleted":false}""")))
+        assertTrue(isStaleDaemonProbe(JSONObject("""{"daemon_protocol_rev":4,"daemon_exe_deleted":false}""")))
         // Current rev daemon with deleted exe -> MUST be detected as stale!
-        assertTrue(isStaleDaemonProbe(JSONObject("""{"daemon_protocol_rev":4,"daemon_exe_deleted":true}""")))
+        assertTrue(isStaleDaemonProbe(JSONObject("""{"daemon_protocol_rev":5,"daemon_exe_deleted":true}""")))
         // Fresh current daemon -> NOT stale
-        assertFalse(isStaleDaemonProbe(JSONObject("""{"daemon_protocol_rev":4,"daemon_exe_deleted":false}""")))
+        assertFalse(isStaleDaemonProbe(JSONObject("""{"daemon_protocol_rev":5,"daemon_exe_deleted":false}""")))
     }
 
     @Test
@@ -63,16 +64,16 @@ class DaemonUpgradeHandoffTest {
         assertEquals(DaemonUpgradeDecision.UPGRADE_NOW, coord.evaluate(staleProbe, emptyMap(), emptyMap()))
 
         // Once fresh daemon connects, coordinator returns CURRENT and resets cleanly for future upgrades
-        val freshProbe = JSONObject("""{"daemon_protocol_rev":4,"daemon_exe_deleted":false}""")
+        val freshProbe = JSONObject("""{"daemon_protocol_rev":5,"daemon_exe_deleted":false}""")
         assertEquals(DaemonUpgradeDecision.CURRENT, coord.evaluate(freshProbe, emptyMap(), emptyMap()))
-        val laterDeleted = JSONObject("""{"daemon_protocol_rev":4,"daemon_exe_deleted":true}""")
+        val laterDeleted = JSONObject("""{"daemon_protocol_rev":5,"daemon_exe_deleted":true}""")
         assertEquals(DaemonUpgradeDecision.UPGRADE_NOW, coord.evaluate(laterDeleted, emptyMap(), emptyMap()))
     }
 
     @Test
     fun runningContainersOrPodsNeverTriggerShutdownAndAutoUpgradeOnceStopped() {
         val coord = DaemonUpgradeCoordinator()
-        val deletedProbe = JSONObject("""{"daemon_protocol_rev":4,"daemon_exe_deleted":true}""")
+        val deletedProbe = JSONObject("""{"daemon_protocol_rev":5,"daemon_exe_deleted":true}""")
 
         // Running Linux host -> show calm pending banner ONCE, never shutdown!
         assertEquals(

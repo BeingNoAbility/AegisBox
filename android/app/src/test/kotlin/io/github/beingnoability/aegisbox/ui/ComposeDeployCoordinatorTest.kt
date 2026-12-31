@@ -161,6 +161,7 @@ class ComposeDeployCoordinatorTest {
         override fun extractRootfs(imagePath: String, tarPath: String, instId: Int, username: String) {}
         override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?, timezone: String?, tzPosix: String?) {}
         override fun updateProxyUrl(id: Int, proxyUrl: String?) {}
+        override fun updateInstanceLocale(id: Int, locale: String?): Boolean = true
         override fun setPowerProfile(id: Int, profile: String) {}
         override fun exportBackupToStream(cfg: InstanceConfig, output: OutputStream, onBytes: (Long) -> Unit): BackupManifestDto = BackupManifestDto()
         override fun importBackupFromStream(imagePath: String, input: InputStream, onBytes: (Long) -> Unit): BackupManifestDto = BackupManifestDto()

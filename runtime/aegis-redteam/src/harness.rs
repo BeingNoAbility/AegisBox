@@ -154,6 +154,7 @@ impl RedTeamCtx {
             oci_ctl_token: None,
             timezone: None,
             tz_posix: None,
+            locale: None,
             oci: None,
         }
     }
@@ -188,6 +189,7 @@ impl RedTeamCtx {
             oci_ctl_token: None,
             timezone: None,
             tz_posix: None,
+            locale: None,
             oci: Some(oci),
         }
     }

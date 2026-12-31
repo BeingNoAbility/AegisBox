@@ -164,6 +164,7 @@ fn zeroize_start_params_clears_all_secret_fields() {
         oci_ctl_token: Some("ctl_secret".into()),
         timezone: Some("Asia/Shanghai".into()),
         tz_posix: Some("UTC-8".into()),
+        locale: Some("zh_CN.UTF-8".into()),
     };
     zeroize_start_params(&mut params);
     assert!(params.audio_token.as_deref().unwrap().is_empty());
@@ -310,4 +311,44 @@ fn prepare_exec_with_desktop_compat_env_preserves_caller_overrides() {
     assert!(envs.iter().any(|e| e == "GVFS_DISABLE_FUSE=1"));
     assert!(envs.iter().any(|e| e == "QTWEBENGINE_DISABLE_SANDBOX=1"));
     assert!(!envs.iter().any(|e| e.starts_with("WEBKIT_")));
+}
+
+#[test]
+fn prepare_exec_locale_override_leaves_lc_all_unset_and_respects_caller_lang() {
+    // 1. Instance locale overrides prepare_exec's default LANG=C.UTF-8 and leaves LC_ALL unset
+    let base_locale = vec![
+        "LANG=zh_CN.UTF-8".to_string(),
+        "LANGUAGE=zh_CN:zh".to_string(),
+        "MUSL_LOCPATH=/usr/share/i18n/locales/musl".to_string(),
+    ];
+    let prep = prepare_exec(&["/bin/sh".into()], "/home/aegis", &base_locale, false, 60001).unwrap();
+    let envs: Vec<String> = prep
+        .c_envs
+        .iter()
+        .map(|c| c.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        envs.iter().filter(|e| e.starts_with("LANG=")).count(),
+        1,
+        "LANG must be deduplicated"
+    );
+    assert!(envs.iter().any(|e| e == "LANG=zh_CN.UTF-8"));
+    assert!(envs.iter().any(|e| e == "LANGUAGE=zh_CN:zh"));
+    assert!(envs.iter().any(|e| e == "MUSL_LOCPATH=/usr/share/i18n/locales/musl"));
+    assert!(!envs.iter().any(|e| e.starts_with("LC_ALL=")));
+
+    // 2. Explicit later caller extra_env (e.g. LANG=C) takes precedence over instance locale
+    let mut with_caller = base_locale.clone();
+    with_caller.push("LANG=C".to_string());
+    let prep2 =
+        prepare_exec(&["/bin/sh".into()], "/home/aegis", &with_caller, true, 60001).unwrap();
+    let envs2: Vec<String> = prep2
+        .c_envs
+        .iter()
+        .map(|c| c.to_string_lossy().into_owned())
+        .collect();
+    assert!(envs2.iter().any(|e| e == "LANG=C"));
+    assert!(!envs2.iter().any(|e| e == "LANG=zh_CN.UTF-8"));
+    assert!(envs2.iter().any(|e| e == "LANGUAGE=zh_CN:zh"));
+    assert!(!envs2.iter().any(|e| e.starts_with("LC_ALL=")));
 }

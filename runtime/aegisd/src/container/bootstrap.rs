@@ -2,6 +2,7 @@
 //! mounting, Named Volume mounting, `pivot_root` + old root detach, and launching either
 //! OCI `aegis-init`, L3 shared-domain `aegis-anchor`, or L1/L2 Lane A `aegis-init`.
 
+use aegis_proto::locale::{resolve_guest_locale_in_root, ResolvedGuestLocale};
 use aegis_proto::{
     is_allowed_oci_gid, is_allowed_oci_uid, GpuMode, OciNetworkMode, OciRunSpec, ProbeReport,
     SecurityTier, StartInstanceParams, AID_INET_GID, OCI_UID_BLOCK_SIZE,
@@ -40,6 +41,7 @@ use super::RLIMIT_NPROC_DEFAULT;
 pub(super) fn run_container_leader_child(
     probe: &ProbeReport,
     params: &StartInstanceParams,
+    requested_locale: Option<&str>,
     effective_gpu_mode: GpuMode,
     lane_a_uid: u32,
     use_pid_ns: bool,
@@ -395,6 +397,11 @@ pub(super) fn run_container_leader_child(
         params.timezone.as_deref(),
         params.tz_posix.as_deref(),
     );
+    let guest_locale = if oci_spec.is_none() {
+        resolve_guest_locale_in_root(Path::new("/"), requested_locale)
+    } else {
+        ResolvedGuestLocale::default()
+    };
 
     if oci_spec.is_none() {
         let oci_link = Path::new("/usr/local/bin/aegis-oci");
@@ -513,7 +520,7 @@ pub(super) fn run_container_leader_child(
             unsafe {
                 libc::close(3);
             }
-            let _ = exec_lane_a_init(lane_a_uid, guest_tz.as_deref());
+            let _ = exec_lane_a_init(lane_a_uid, guest_tz.as_deref(), guest_locale);
             unsafe {
                 libc::_exit(1);
             }
@@ -530,7 +537,7 @@ pub(super) fn run_container_leader_child(
 
     // 9B. L1/L2 (GKI 5.15-6.6): drop directly into unprivileged Lane A aegis-init
     close_fds_from(3);
-    exec_lane_a_init(lane_a_uid, guest_tz.as_deref())
+    exec_lane_a_init(lane_a_uid, guest_tz.as_deref(), guest_locale)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -777,16 +784,39 @@ fn exec_oci_leader(
     ))
 }
 
-pub(super) fn exec_lane_a_init(lane_a_uid: u32, guest_tz: Option<&str>) -> Result<(), String> {
+pub(super) fn exec_lane_a_init(
+    lane_a_uid: u32,
+    guest_tz: Option<&str>,
+    guest_locale: ResolvedGuestLocale,
+) -> Result<(), String> {
     drop_to_lane_a(lane_a_uid, &[lane_a_uid, 3003])?;
     install_seccomp(SeccompProfile::LaneA)?;
 
-    if let Some(tz) = guest_tz {
-        if let (Ok(k), Ok(v)) = (CString::new("TZ"), CString::new(tz)) {
+    let set_env = |k: &str, v: &str| {
+        if let (Ok(ck), Ok(cv)) = (CString::new(k), CString::new(v)) {
             unsafe {
-                let _ = libc::setenv(k.as_ptr(), v.as_ptr(), 1);
+                let _ = libc::setenv(ck.as_ptr(), cv.as_ptr(), 1);
             }
         }
+    };
+    let unset_env = |k: &str| {
+        if let Ok(ck) = CString::new(k) {
+            unsafe {
+                let _ = libc::unsetenv(ck.as_ptr());
+            }
+        }
+    };
+    if let Some(tz) = guest_tz {
+        set_env("TZ", tz);
+    }
+    set_env("LANG", guest_locale.lang);
+    match guest_locale.language {
+        Some(lang_chain) => set_env("LANGUAGE", lang_chain),
+        None => unset_env("LANGUAGE"),
+    }
+    match guest_locale.musl_locpath {
+        Some(mloc) => set_env("MUSL_LOCPATH", mloc),
+        None => unset_env("MUSL_LOCPATH"),
     }
 
     const INIT_BIN: &str = "/run/aegis/bin/aegis-init";

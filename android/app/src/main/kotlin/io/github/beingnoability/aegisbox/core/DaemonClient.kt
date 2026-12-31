@@ -216,6 +216,7 @@ class DaemonClient(
             ociCtlToken = ociCtlToken,
             timezone = timezone ?: defaultTz,
             tzPosix = tzPosix ?: defaultPosix,
+            locale = DistroLocaleScripts.normalizeLocale(cfg.guestLocale),
         )
         requireOk(transport.sendRpc(payload), "start_instance failed")
     }
@@ -225,6 +226,11 @@ class DaemonClient(
             transport.sendRpc(DaemonWireBuilder.updateProxyUrl(id, proxyUrl)),
             "update_proxy_url failed",
         )
+    }
+
+    override fun updateInstanceLocale(id: Int, locale: String?): Boolean {
+        val resp = transport.sendRpc(DaemonWireBuilder.updateInstanceLocale(id, locale))
+        return resp.status == "ok"
     }
 
     override fun setPowerProfile(id: Int, profile: String) {

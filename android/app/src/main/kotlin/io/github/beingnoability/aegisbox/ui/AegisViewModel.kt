@@ -21,6 +21,7 @@ import io.github.beingnoability.aegisbox.core.AegisRuntimeHolder
 import io.github.beingnoability.aegisbox.core.AppLanguageMode
 import io.github.beingnoability.aegisbox.core.AppLocaleHelper
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
+import io.github.beingnoability.aegisbox.core.DistroLocaleScripts
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.GeneratedSshKeyPair
 import io.github.beingnoability.aegisbox.core.IncomingShareParseResult
@@ -435,7 +436,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         packageMirrorId: String = "",
         customMirrorUrl: String = "",
         sshEnabled: Boolean = false,
-    ) = instancesController.deployDistro(distroId, name, sizeGb, desktopProfile, packageMirrorId, customMirrorUrl, sshEnabled)
+        guestLocale: String = DistroLocaleScripts.LOCALE_EN,
+    ) = instancesController.deployDistro(distroId, name, sizeGb, desktopProfile, packageMirrorId, customMirrorUrl, sshEnabled, guestLocale)
     fun checkForUpdates() = updateController.checkForUpdates()
     private fun isInstanceActiveRunning(id: Int): Boolean {
         val st = _state.value.liveStatuses[id]?.state
@@ -463,7 +465,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         name: String = "custom-linux",
         sizeGb: Int = 32,
         desktopProfile: String = DesktopProfiles.DEFAULT_ID,
-    ) = instancesController.importSafTarball(uri, name, sizeGb, desktopProfile)
+        guestLocale: String = DistroLocaleScripts.LOCALE_EN,
+    ) = instancesController.importSafTarball(uri, name, sizeGb, desktopProfile, guestLocale)
     fun startInstance(cfg: InstanceConfig) = instancesController.startInstance(cfg)
     fun stopInstance(id: Int) = instancesController.stopInstance(id)
     fun deleteInstance(id: Int) = instancesController.deleteInstance(id)
@@ -477,6 +480,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         instancesController.setInstanceSudoPolicy(cfg, policy)
     fun setInstancePowerProfile(cfg: InstanceConfig, profile: String) =
         instancesController.setInstancePowerProfile(cfg, profile)
+    fun setInstanceGuestLocale(cfg: InstanceConfig, locale: String) =
+        instancesController.setInstanceGuestLocale(cfg, locale)
+    fun applyInstanceLocalePackages(cfg: InstanceConfig) =
+        instancesController.applyInstanceLocalePackages(cfg)
     fun toggleInstanceAutoStart(cfg: InstanceConfig) = instancesController.toggleInstanceAutoStart(cfg)
     fun toggleInstanceOciCtl(cfg: InstanceConfig) = instancesController.toggleInstanceOciCtl(cfg)
     fun updateInstanceClipboardSync(id: Int, enabled: Boolean) =

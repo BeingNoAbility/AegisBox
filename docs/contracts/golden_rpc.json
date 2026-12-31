@@ -18,6 +18,11 @@
       "sock_path": "/data/user/0/io.github.beingnoability.aegisbox/cache/run/vpn_proxy.sock",
       "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     },
+    "update_instance_locale": {
+      "op": "update_instance_locale",
+      "id": 1,
+      "locale": "zh_CN.UTF-8"
+    },
     "exec_stream": {
       "op": "exec_stream",
       "id": 1,
@@ -101,7 +106,8 @@
       "enable_oci_ctl": true,
       "oci_ctl_token": "ctl_tok",
       "timezone": "Asia/Shanghai",
-      "tz_posix": "<+08>-8"
+      "tz_posix": "<+08>-8",
+      "locale": "zh_CN.UTF-8"
     },
     "start_oci": {
       "op": "start_instance",

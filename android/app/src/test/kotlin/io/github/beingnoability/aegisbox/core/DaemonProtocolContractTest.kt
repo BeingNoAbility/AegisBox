@@ -91,6 +91,7 @@ class DaemonProtocolContractTest {
         assertEquals("http://aegis:pw@127.0.0.1:44444", obj["proxy_url"]?.jsonPrimitive?.content)
         assertEquals(true, obj["enable_oci_ctl"]?.jsonPrimitive?.boolean)
         assertEquals("ctl_tok", obj["oci_ctl_token"]?.jsonPrimitive?.content)
+        assertEquals("C.UTF-8", obj["locale"]?.jsonPrimitive?.content)
         // Legacy removed fields MUST NEVER appear on the wire!
         assertFalse(obj.containsKey("enable_gpu_passthrough"))
         assertFalse(obj.containsKey("enable_systemd"))
@@ -147,6 +148,7 @@ class DaemonProtocolContractTest {
         assertEquals(256L, obj["memory_limit_mb"]?.jsonPrimitive?.long)
         assertEquals("/cache/run/net_relay.sock", obj["net_relay_sock_path"]?.jsonPrimitive?.content)
         assertEquals("relay_tok", obj["net_relay_token"]?.jsonPrimitive?.content)
+        assertFalse("OCI start_instance must NEVER send locale", obj.containsKey("locale"))
 
         val oci = obj["oci"]!!.jsonObject
         assertEquals(200_008_000, oci["oci_uid_base"]?.jsonPrimitive?.int)
@@ -455,6 +457,18 @@ class DaemonProtocolContractTest {
             )
         )
         assertEquals(
+            reqs["update_instance_locale"]!!.jsonObject,
+            parse(DaemonWireBuilder.updateInstanceLocale(1, DistroLocaleScripts.LOCALE_ZH_CN)),
+        )
+        assertEquals(
+            reqs["start_desktop"]!!.jsonObject["locale"]?.jsonPrimitive?.content,
+            DistroLocaleScripts.LOCALE_ZH_CN,
+        )
+        assertFalse(
+            "Golden start_oci fixture must not contain locale",
+            reqs["start_oci"]!!.jsonObject.containsKey("locale"),
+        )
+        assertEquals(
             reqs["create_pod"]!!.jsonObject,
             parse(
                 DaemonWireBuilder.createPod(
@@ -645,5 +659,30 @@ class DaemonProtocolContractTest {
         val ptyAuto = parse(DaemonWireBuilder.openPty(1, "/cache/pty_1.sock", 100, 30))
         assertEquals("open_pty", ptyAuto["op"]?.jsonPrimitive?.content)
         assertFalse("Default openPty must omit shell so pty.rs auto-detects /etc/passwd", ptyAuto.containsKey("shell"))
+    }
+
+    @Test
+    fun serializesUpdateInstanceLocaleAndDesktopLocaleExactWireKeys() {
+        val updZh = parse(DaemonWireBuilder.updateInstanceLocale(1, DistroLocaleScripts.LOCALE_ZH_CN))
+        assertEquals("update_instance_locale", updZh["op"]?.jsonPrimitive?.content)
+        assertEquals(1, updZh["id"]?.jsonPrimitive?.int)
+        assertEquals("zh_CN.UTF-8", updZh["locale"]?.jsonPrimitive?.content)
+
+        val updNull = parse(DaemonWireBuilder.updateInstanceLocale(2, null))
+        assertEquals("update_instance_locale", updNull["op"]?.jsonPrimitive?.content)
+        assertEquals(2, updNull["id"]?.jsonPrimitive?.int)
+        assertFalse("Null locale must be omitted on wire", updNull.containsKey("locale"))
+
+        val zhCfg = InstanceConfig(
+            id = 1,
+            name = "ubuntu-zh",
+            distro = "Ubuntu 24.04.5 LTS",
+            sizeGb = 8,
+            imagePath = "/v/r.img",
+            hostSocketDir = "/c/ct_1",
+            guestLocale = DistroLocaleScripts.LOCALE_ZH_CN,
+        )
+        val startZh = parse(DaemonWireBuilder.startInstance(zhCfg, dnsPort = 53000, helperBinDir = "/lib/arm64"))
+        assertEquals("zh_CN.UTF-8", startZh["locale"]?.jsonPrimitive?.content)
     }
 }

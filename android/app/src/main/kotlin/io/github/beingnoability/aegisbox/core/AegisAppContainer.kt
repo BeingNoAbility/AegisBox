@@ -67,6 +67,7 @@ interface VaultStore {
     fun updateInstanceAppliedMirrorKey(id: Int, appliedMirrorKey: String)
     fun updateInstanceSsh(id: Int, ssh: InstanceSshConfig): InstanceConfig? = null
     fun updateInstanceClipboardSync(id: Int, enabled: Boolean): InstanceConfig? = null
+    fun updateInstanceGuestLocale(id: Int, guestLocale: String): InstanceConfig? = null
     fun listDriverProfiles(): List<String>
     fun driverProfileDir(profile: String): File?
     fun importDriverProfile(fileName: String, input: InputStream): String
@@ -80,6 +81,7 @@ interface VaultStore {
         packageMirrorId: String = "",
         customMirrorUrl: String = "",
         sshEnabled: Boolean = false,
+        guestLocale: String = DistroLocaleScripts.LOCALE_EN,
     ): InstanceConfig
     fun prepareRestoreSlot(): Pair<Int, File>
     fun commitRestoredSlot(id: Int, manifest: BackupManifestDto): InstanceConfig

@@ -997,4 +997,19 @@
     <string name="msg_exchange_batch_progress">Sending %1$d/%2$d to ~/Exchange: %3$s…</string>
     <string name="msg_exchange_batch_done">Sent %1$d file(s) (%2$s) to %3$s ~/Exchange</string>
     <string name="msg_exchange_batch_partial">Sent %1$d/%2$d files to %3$s ~/Exchange (%4$d failed)</string>
+
+    <!-- Container System Language (guestLocale) -->
+    <string name="guest_locale_title">System Language</string>
+    <string name="guest_locale_en">English (C.UTF-8)</string>
+    <string name="guest_locale_zh_cn">简体中文 (zh_CN.UTF-8)</string>
+    <string name="guest_locale_apply_note">Applies to new terminals and restarted desktop sessions.</string>
+    <string name="guest_locale_install_zh_btn">Install / Refresh Chinese Locale</string>
+    <string name="guest_locale_installing_btn">Installing Chinese locale…</string>
+    <string name="guest_locale_start_first_hint">Start host first to install language packages.</string>
+    <string name="guest_locale_custom_rootfs_hint">Custom rootfs: install zh_CN.UTF-8 manually; AegisBox auto-detects it without modifying your system.</string>
+    <string name="msg_guest_locale_updated">Language updated. Reopen terminal or restart desktop to apply.</string>
+    <string name="msg_guest_locale_busy">Wait for the current maintenance task on \'%1$s\' to finish first.</string>
+    <string name="msg_guest_locale_packages_applied">Chinese locale installed for \'%1$s\'. Reopen terminal or restart desktop to apply.</string>
+    <string name="msg_guest_locale_packages_failed">Locale package install failed: %1$s</string>
+    <string name="msg_guest_locale_unsupported_distro">Automatic locale install is not supported for this custom rootfs. Install zh_CN.UTF-8 manually inside Linux.</string>
 </resources>

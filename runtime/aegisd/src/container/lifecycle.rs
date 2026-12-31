@@ -161,6 +161,9 @@ impl ContainerRuntime {
         let validated_proxy_url = sanitize_proxy_url(params.proxy_url.clone())?;
         params.timezone = sanitize_timezone_str(params.timezone.as_deref())?;
         params.tz_posix = sanitize_posix_tz_str(params.tz_posix.as_deref())?;
+        let requested_locale = if is_oci { None } else {
+            aegis_proto::locale::normalize_guest_locale(params.locale.as_deref()).map(str::to_string)
+        };
         let prepared_oci =
             prepare_oci_start(self, params, inst_gen, restart_tracker.restart_count)?;
         if prepared_oci.is_some() {
@@ -425,6 +428,7 @@ impl ContainerRuntime {
             let res = run_container_leader_child(
                 &self.probe,
                 params,
+                requested_locale.as_deref(),
                 effective_gpu_mode,
                 lane_a_uid,
                 use_pid_ns,
@@ -718,6 +722,12 @@ impl ContainerRuntime {
                 params.timezone.as_deref(),
                 params.tz_posix.as_deref(),
             ),
+            guest_locale: if is_oci { Default::default() } else {
+                aegis_proto::locale::resolve_guest_locale_in_root(
+                    Path::new(&format!("/proc/{leader_pid}/root")), requested_locale.as_deref(),
+                )
+            },
+            requested_locale,
             power_profile: params.power_profile,
             pid_ns_active: use_pid_ns,
             sudo_inflight: Arc::clone(&sudo_inflight),
