@@ -396,8 +396,10 @@ class AegisForegroundService : Service() {
 
     private fun runBootAutoStart() {
         val vault = AegisRuntimeHolder.vault
-        val targets = vault.listConfigs().filter { it.autoStart }
-        val ociTargets = vault.listOciContainers()
+        val allLinuxConfigs = vault.listConfigs()
+        val allOciContainers = vault.listOciContainers()
+        val targets = allLinuxConfigs.filter { it.autoStart }
+        val ociTargets = allOciContainers
             .filter { it.restartPolicy == "unless_stopped" && !it.manuallyStopped }
         if (targets.isEmpty() && ociTargets.isEmpty()) {
             vault.markBootHealthy()
@@ -455,6 +457,35 @@ class AegisForegroundService : Service() {
                     ociCtlToken = ociCtlTok,
                 )
                 runCatching { DistroMirrorApplier.syncInstanceMirrorIfNeeded(AegisRuntimeHolder.daemon, vault, cfg) }
+                val validSshKeys = SshKeyTools.sanitizeAuthorizedKeys(cfg.ssh.authorizedKeys)
+                val usedPorts = SshKeyTools.collectUsedTcpPortsExcluding(cfg.id, allLinuxConfigs, allOciContainers)
+                val effPort = SshKeyTools.resolveEffectivePort(cfg.id, cfg.ssh.port)
+                if (cfg.ssh.enabled && validSshKeys.isNotEmpty() && effPort !in usedPorts) {
+                    runCatching {
+                        val probeRes = AegisRuntimeHolder.daemon.execCommand(
+                            id = cfg.id,
+                            laneB = false,
+                            argv = listOf("/bin/sh", "-c", DistroSshProfiles.buildProbeScript()),
+                        )
+                        val probe = if (probeRes.exitCode == 0) DistroSshProfiles.parseProbeOutput(probeRes.stdout) else null
+                        if (probe != null && probe.installed) {
+                            AegisRuntimeHolder.daemon.execCommand(
+                                id = cfg.id,
+                                laneB = false,
+                                argv = listOf("/bin/sh", "-c", DistroSshProfiles.buildSyncAuthorizedKeysScript(validSshKeys)),
+                            )
+                            if (!probe.running) {
+                                DistroSshProfiles.buildStartDropbearScript(cfg.id, effPort, cfg.ssh.bindLan, validSshKeys)?.let { script ->
+                                    AegisRuntimeHolder.daemon.execCommand(
+                                        id = cfg.id,
+                                        laneB = false,
+                                        argv = listOf("/bin/sh", "-c", script),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 started++
             }
         }

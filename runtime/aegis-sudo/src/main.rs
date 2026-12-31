@@ -7,7 +7,7 @@ mod cli;
 
 #[cfg(unix)]
 mod unix_impl {
-    use super::cli::parse_invocation;
+    use super::cli::{parse_invocation, should_use_nested_pty};
     use aegis_proto::{SudoProxyRequest, SudoProxyResponse};
     use std::env;
     use std::io::{self, ErrorKind, Write};
@@ -434,12 +434,17 @@ mod unix_impl {
 
         // Foreground interactive TTY check: require all 3 stdio FDs on a TTY AND foreground process group
         // so background jobs (`sudo cmd &`) never trigger SIGTTOU or steal outer shell stdin!
-        let use_pty = unsafe {
+        let is_fg_tty = unsafe {
             libc::isatty(0) == 1
                 && libc::isatty(1) == 1
                 && libc::isatty(2) == 1
                 && libc::tcgetpgrp(0) == libc::getpgrp()
         };
+        // Only allocate a nested PTY for interactive shells, fullscreen TUIs, or explicit
+        // `AEGIS_SUDO_PTY` opt-in; regular commands use direct FD passthrough (`use_pty = false`)
+        // so multi-line terminal pastes never have subsequent commands drained from outer stdin.
+        let pty_override = env::var("AEGIS_SUDO_PTY").ok();
+        let use_pty = is_fg_tty && should_use_nested_pty(&parsed, pty_override.as_deref());
         let (cols, rows) = if use_pty { get_tty_winsize(0) } else { (0, 0) };
 
         let req = SudoProxyRequest {
@@ -599,6 +604,60 @@ mod unix_impl {
             let deferred = TermiosGuard::capture_stdin(false);
             assert!(!deferred.active);
             drop(deferred);
+        }
+
+        #[test]
+        fn non_pty_exchange_preserves_unread_stdin_bytes() {
+            use std::io::Read;
+
+            let mut pipe_fds = [-1i32; 2];
+            assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+            let pasted = b"echo LINE2\nsudo whoami\necho LINE4\n";
+            let written = unsafe {
+                libc::write(
+                    pipe_fds[1],
+                    pasted.as_ptr() as *const libc::c_void,
+                    pasted.len(),
+                )
+            };
+            assert_eq!(written, pasted.len() as isize);
+
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let srv_t = std::thread::spawn(move || {
+                let mut hdr = [0u8; 1];
+                server.read_exact(&mut hdr).unwrap();
+                let mut req_bytes = [0u8; 3];
+                server.read_exact(&mut req_bytes).unwrap();
+                let ok_resp = SudoProxyResponse {
+                    ok: true,
+                    exit_code: 0,
+                    error: None,
+                };
+                let mut line = serde_json::to_string(&ok_resp).unwrap();
+                line.push('\n');
+                server.write_all(line.as_bytes()).unwrap();
+            });
+
+            let resp =
+                perform_sudo_exchange(&mut client, &[pipe_fds[0], 1, 2], b"{}\n").unwrap();
+            srv_t.join().unwrap();
+            assert!(resp.ok);
+            assert_eq!(resp.exit_code, 0);
+
+            let mut remaining = vec![0u8; pasted.len()];
+            let n = unsafe {
+                libc::read(
+                    pipe_fds[0],
+                    remaining.as_mut_ptr() as *mut libc::c_void,
+                    remaining.len(),
+                )
+            };
+            unsafe {
+                libc::close(pipe_fds[0]);
+                libc::close(pipe_fds[1]);
+            }
+            assert_eq!(n, pasted.len() as isize);
+            assert_eq!(remaining.as_slice(), pasted);
         }
     }
 }

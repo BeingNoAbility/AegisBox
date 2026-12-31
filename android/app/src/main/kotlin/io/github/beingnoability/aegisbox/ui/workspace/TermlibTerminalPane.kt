@@ -4,38 +4,19 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Typeface
-import androidx.compose.foundation.BorderStroke
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Keyboard
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.RestartAlt
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -51,12 +32,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -65,34 +51,85 @@ import io.github.beingnoability.aegisbox.ui.AegisUiState
 import io.github.beingnoability.aegisbox.ui.AegisViewModel
 import io.github.beingnoability.aegisbox.ui.theme.AegisTheme
 import kotlinx.coroutines.flow.onSubscription
+import org.connectbot.terminal.SelectionController
 import org.connectbot.terminal.Terminal
 import org.connectbot.terminal.TerminalEmulator
 import org.connectbot.terminal.TerminalEmulatorFactory
 
 /** Calm low-glare studio precision ANSI-16 palette calibrated for `#101215` matte graphite canvas. */
 internal val AEGIS_ANSI_16_PALETTE = intArrayOf(
-    0xFF1B1F26.toInt(), // 0 Black
-    0xFFC96862.toInt(), // 1 Red
-    0xFF63A683.toInt(), // 2 Green
-    0xFFC89B52.toInt(), // 3 Yellow
-    0xFF6F95C4.toInt(), // 4 Blue
-    0xFF9E82B8.toInt(), // 5 Magenta
-    0xFF629EA4.toInt(), // 6 Cyan
-    0xFFCFD5DE.toInt(), // 7 White
-    0xFF5C6573.toInt(), // 8 Bright Black
-    0xFFDC7D76.toInt(), // 9 Bright Red
-    0xFF78BE98.toInt(), // 10 Bright Green
-    0xFFDAAE66.toInt(), // 11 Bright Yellow
-    0xFF86ACE0.toInt(), // 12 Bright Blue
-    0xFFB69BD0.toInt(), // 13 Bright Magenta
-    0xFF79B6BC.toInt(), // 14 Bright Cyan
-    0xFFF2F4F7.toInt(), // 15 Bright White
+    0xFF1B1F26.toInt(), 0xFFC96862.toInt(), 0xFF63A683.toInt(), 0xFFC89B52.toInt(), // 0-3 Black..Yellow
+    0xFF6F95C4.toInt(), 0xFF9E82B8.toInt(), 0xFF629EA4.toInt(), 0xFFCFD5DE.toInt(), // 4-7 Blue..White
+    0xFF5C6573.toInt(), 0xFFDC7D76.toInt(), 0xFF78BE98.toInt(), 0xFFDAAE66.toInt(), // 8-11 Bright Black..Yellow
+    0xFF86ACE0.toInt(), 0xFFB69BD0.toInt(), 0xFF79B6BC.toInt(), 0xFFF2F4F7.toInt(), // 12-15 Bright Blue..White
 )
 
 internal const val STUDIO_TERM_FG_ARGB = 0xFFE5E7EB.toInt()
 internal const val STUDIO_TERM_BG_ARGB = 0xFF101215.toInt()
-private const val MIN_TERM_FONT_SP = 10
-private const val MAX_TERM_FONT_SP = 22
+internal const val MIN_TERM_FONT_SP = 10
+internal const val MAX_TERM_FONT_SP = 22
+
+internal enum class TerminalImeAction { NONE, FOCUS_ONLY, FOCUS_AND_SHOW, HIDE }
+
+internal data class TerminalImeTransition(val imeAllowed: Boolean, val action: TerminalImeAction)
+
+/**
+ * Pure state-transition rules strictly decoupling observed IME visibility (`imeVisible`)
+ * from command/intent state (`imeAllowed`) without timers (preserving floating keyboards).
+ */
+internal object TerminalImePolicy {
+    fun onTerminalTap(imeVisible: Boolean): TerminalImeTransition =
+        TerminalImeTransition(true, if (imeVisible) TerminalImeAction.FOCUS_ONLY else TerminalImeAction.FOCUS_AND_SHOW)
+
+    fun onToggleIme(imeVisible: Boolean): TerminalImeTransition =
+        if (imeVisible) TerminalImeTransition(false, TerminalImeAction.HIDE)
+        else TerminalImeTransition(true, TerminalImeAction.FOCUS_AND_SHOW)
+
+    /** Sync command intent to observed visibility before `key(activeId, fontSizeSp)` rebuilds. */
+    fun syncForRebuild(imeVisible: Boolean): Boolean = imeVisible
+}
+
+internal class TerminalImeController(
+    initialImeAllowed: Boolean = false,
+    initialImeVisible: Boolean = false,
+    private val onRequestFocus: () -> Unit = {},
+    private val onShowKeyboard: () -> Unit = {},
+    private val onHideKeyboard: () -> Unit = {},
+) {
+    var imeAllowed: Boolean = initialImeAllowed
+        private set
+    var imeVisible: Boolean = initialImeVisible
+        private set
+
+    fun onImeVisibilityChanged(visible: Boolean) { imeVisible = visible }
+    fun onTerminalTap() = apply(TerminalImePolicy.onTerminalTap(imeVisible))
+    fun onToggleIme() = apply(TerminalImePolicy.onToggleIme(imeVisible))
+    fun syncForRebuild() { imeAllowed = TerminalImePolicy.syncForRebuild(imeVisible) }
+    fun onDisposed() { imeVisible = false }
+
+    private fun apply(transition: TerminalImeTransition) {
+        imeAllowed = transition.imeAllowed
+        when (transition.action) {
+            TerminalImeAction.NONE -> Unit
+            TerminalImeAction.FOCUS_ONLY -> onRequestFocus()
+            TerminalImeAction.FOCUS_AND_SHOW -> { onRequestFocus(); onShowKeyboard() }
+            TerminalImeAction.HIDE -> onHideKeyboard()
+        }
+    }
+}
+
+/**
+ * Returns `true` when [event] is an Enter key-down during an active selection so we can clear
+ * stale selection BEFORE `termlib`'s `KeyboardHandler` swallows Enter via `finishSelection()`.
+ */
+internal fun shouldClearSelectionOnKeyIntercept(selectionActive: Boolean, event: KeyEvent): Boolean =
+    selectionActive && event.type == KeyEventType.KeyDown && (event.key == Key.Enter || event.key == Key.NumPadEnter)
+
+internal fun interceptTerminalKey(selectionController: SelectionController?, event: KeyEvent): Boolean {
+    val sc = selectionController
+    if (sc != null && shouldClearSelectionOnKeyIntercept(sc.isSelectionActive, event)) sc.clearSelection()
+    return false
+}
 
 @Composable
 internal fun TermlibTerminalPane(
@@ -104,10 +141,13 @@ internal fun TermlibTerminalPane(
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
     val context = LocalContext.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val openSessions by vm.terminalSessions.collectAsStateWithLifecycle()
     val activeId = state.activePtyInstanceId
     var fontSizeSp by rememberSaveable { mutableIntStateOf(13) }
-    var showSoftKeyboard by remember { mutableStateOf(false) }
+    var imeVisible by remember { mutableStateOf(false) }
+    var imeAllowed by remember { mutableStateOf(false) }
+    var selectionController by remember(activeId, fontSizeSp) { mutableStateOf<SelectionController?>(null) }
     var modifiers by remember { mutableStateOf(ExtraKeyModifiers()) }
     var lastCols by remember(activeId) { mutableIntStateOf(80) }
     var lastRows by remember(activeId) { mutableIntStateOf(24) }
@@ -116,48 +156,44 @@ internal fun TermlibTerminalPane(
     modifiersRef.value = modifiers
 
     val terminalExtraKeys = remember(state.terminalExtraKeysJson) { state.resolvedTerminalExtraKeys() }
-
     val sessionTargets = remember(state.liveStatuses, state.configs, state.ociContainers, openSessions) {
         val linuxNames = state.configs.associate { it.id to it.name }
         val ociNames = state.ociContainers.associate { it.id to it.name }
         val runningIds = state.liveStatuses.values.filter { it.state == "Running" }.map { it.id }
         (runningIds + openSessions).distinct().sorted().map { id ->
-            val name = linuxNames[id] ?: ociNames[id] ?: state.liveStatuses[id]?.name ?: "#$id"
-            id to name
+            id to (linuxNames[id] ?: ociNames[id] ?: state.liveStatuses[id]?.name ?: "#$id")
         }
     }
 
     val emulatorHolder = remember(activeId) {
-        if (activeId == null) {
-            null
-        } else {
-            runCatching {
-                TerminalEmulatorFactory.create(
-                    initialRows = lastRows,
-                    initialCols = lastCols,
-                    defaultForeground = semantic.terminalInk,
-                    defaultBackground = semantic.terminalCanvas,
-                    onKeyboardInput = { rawBytes ->
-                        val (encoded, nextMods) = encodeTerminalInputBytes(rawBytes, modifiersRef.value)
-                        modifiers = nextMods
-                        modifiersRef.value = nextMods
-                        vm.sendRawTerminalBytes(encoded, activeId)
-                    },
-                    onResize = { dims ->
-                        lastCols = dims.columns
-                        lastRows = dims.rows
-                        vm.resizeTerminal(activeId, dims.columns, dims.rows)
-                    },
-                    onClipboardCopy = { text ->
+        if (activeId == null) null else runCatching {
+            TerminalEmulatorFactory.create(
+                initialRows = lastRows,
+                initialCols = lastCols,
+                defaultForeground = semantic.terminalInk,
+                defaultBackground = semantic.terminalCanvas,
+                onKeyboardInput = { rawBytes ->
+                    val (encoded, nextMods) = encodeTerminalInputBytes(rawBytes, modifiersRef.value)
+                    modifiers = nextMods
+                    modifiersRef.value = nextMods
+                    vm.sendRawTerminalBytes(encoded, activeId)
+                },
+                onResize = { dims ->
+                    lastCols = dims.columns
+                    lastRows = dims.rows
+                    vm.resizeTerminal(activeId, dims.columns, dims.rows)
+                },
+                onClipboardCopy = { text ->
+                    runCatching {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText("AegisBox Terminal", text))
-                    },
-                    autoDetectUrls = true,
-                    boldAsBright = true,
-                    maxScrollbackLines = 4000,
-                ).also { emu ->
-                    emu.applyColorScheme(AEGIS_ANSI_16_PALETTE, STUDIO_TERM_FG_ARGB, STUDIO_TERM_BG_ARGB)
-                }
+                    }
+                },
+                autoDetectUrls = true,
+                boldAsBright = true,
+                maxScrollbackLines = 4000,
+            ).also { emu ->
+                emu.applyColorScheme(AEGIS_ANSI_16_PALETTE, STUDIO_TERM_FG_ARGB, STUDIO_TERM_BG_ARGB)
             }
         }
     }
@@ -165,9 +201,10 @@ internal fun TermlibTerminalPane(
     val emulator: TerminalEmulator? = emulatorHolder?.getOrNull()
     var jvmFallbackText by remember(activeId) { mutableStateOf("") }
 
-    DisposableEffect(emulator) {
-        onDispose { runCatching { emulator?.close() } }
-    }
+    DisposableEffect(Unit) { onDispose { imeVisible = false } }
+    DisposableEffect(activeId, fontSizeSp) { onDispose { selectionController = null } }
+    DisposableEffect(emulator) { onDispose { runCatching { emulator?.close() } } }
+    LaunchedEffect(activeId) { if (activeId == null) imeVisible = false }
 
     LaunchedEffect(activeId, emulator) {
         if (activeId == null) return@LaunchedEffect
@@ -188,52 +225,93 @@ internal fun TermlibTerminalPane(
                 if (snap.isNotEmpty()) feed(snap)
             }
             .collect { chunk ->
-                if (chunk.instanceId == activeId && chunk.seq > maxReplayedSeq) {
-                    feed(chunk.bytes)
-                }
+                if (chunk.instanceId == activeId && chunk.seq > maxReplayedSeq) feed(chunk.bytes)
             }
+    }
+
+    fun applyImeTransition(transition: TerminalImeTransition) {
+        imeAllowed = transition.imeAllowed
+        when (transition.action) {
+            TerminalImeAction.NONE -> Unit
+            TerminalImeAction.FOCUS_ONLY -> runCatching { focusRequester.requestFocus() }
+            TerminalImeAction.FOCUS_AND_SHOW -> {
+                runCatching { focusRequester.requestFocus() }
+                keyboardController?.show()
+            }
+            TerminalImeAction.HIDE -> keyboardController?.hide()
+        }
+    }
+
+    fun pasteFromClipboard() {
+        if (activeId == null) return
+        selectionController?.clearSelection()
+        val clip = runCatching {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+        }.getOrNull()
+        if (clip.isNullOrEmpty()) {
+            runCatching { Toast.makeText(context, R.string.terminal_clipboard_empty, Toast.LENGTH_SHORT).show() }
+            return
+        }
+        if (emulator != null) emulator.pasteText(clip) else vm.sendTerminalBytes(clip)
+    }
+
+    fun copyActiveSelection() {
+        val sc = selectionController ?: return
+        val copied = runCatching { sc.copySelection() }.getOrElse { sc.clearSelection(); "" }
+        if (copied.isNotEmpty()) {
+            runCatching { Toast.makeText(context, R.string.terminal_copied, Toast.LENGTH_SHORT).show() }
+        }
     }
 
     fun handleExtraKey(keyId: ExtraKeyId) {
         val targetId = activeId ?: return
         when (keyId) {
-            ExtraKeyId.PASTE -> {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                if (!clip.isNullOrEmpty()) {
-                    if (emulator != null) emulator.pasteText(clip) else vm.sendTerminalBytes(clip)
-                }
-            }
-            ExtraKeyId.KEYBOARD -> {
-                showSoftKeyboard = !showSoftKeyboard
-                if (showSoftKeyboard) runCatching { focusRequester.requestFocus() }
-            }
-            else -> {
-                encodeTerminalExtraKey(keyId, modifiers)?.let { bytes ->
-                    vm.sendRawTerminalBytes(bytes, targetId)
-                    modifiers = modifiers.consumeLatched()
-                    modifiersRef.value = modifiers
-                }
+            ExtraKeyId.PASTE -> pasteFromClipboard()
+            ExtraKeyId.KEYBOARD -> applyImeTransition(TerminalImePolicy.onToggleIme(imeVisible))
+            else -> encodeTerminalExtraKey(keyId, modifiers)?.let { bytes ->
+                selectionController?.clearSelection()
+                vm.sendRawTerminalBytes(bytes, targetId)
+                modifiers = modifiers.consumeLatched()
+                modifiersRef.value = modifiers
             }
         }
     }
 
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        TerminalSessionToolbar(
+        TerminalToolbar(
             sessionTargets = sessionTargets,
             activeId = activeId,
             fontSizeSp = fontSizeSp,
-            showSoftKeyboard = showSoftKeyboard,
-            onSelectSession = { vm.attachTerminal(it, lastCols, lastRows) },
-            onDecreaseFont = { fontSizeSp = (fontSizeSp - 1).coerceAtLeast(MIN_TERM_FONT_SP) },
-            onIncreaseFont = { fontSizeSp = (fontSizeSp + 1).coerceAtMost(MAX_TERM_FONT_SP) },
-            onToggleKeyboard = {
-                showSoftKeyboard = !showSoftKeyboard
-                if (showSoftKeyboard) runCatching { focusRequester.requestFocus() }
+            imeVisible = imeVisible,
+            selectionActive = selectionController?.isSelectionActive == true,
+            onSelectSession = { id ->
+                imeAllowed = TerminalImePolicy.syncForRebuild(imeVisible)
+                vm.attachTerminal(id, lastCols, lastRows)
             },
+            onDecreaseFont = {
+                imeAllowed = TerminalImePolicy.syncForRebuild(imeVisible)
+                fontSizeSp = (fontSizeSp - 1).coerceAtLeast(MIN_TERM_FONT_SP)
+            },
+            onIncreaseFont = {
+                imeAllowed = TerminalImePolicy.syncForRebuild(imeVisible)
+                fontSizeSp = (fontSizeSp + 1).coerceAtMost(MAX_TERM_FONT_SP)
+            },
+            onPaste = { pasteFromClipboard() },
+            onToggleKeyboard = { applyImeTransition(TerminalImePolicy.onToggleIme(imeVisible)) },
             onResetTty = { activeId?.let { vm.resetTerminalTty(it) } },
-            onReconnect = { activeId?.let { vm.attachTerminal(it, lastCols, lastRows, forceReconnect = true) } },
-            onCloseSession = { activeId?.let { vm.closePty(it) } },
+            onReconnect = {
+                imeAllowed = TerminalImePolicy.syncForRebuild(imeVisible)
+                activeId?.let { vm.attachTerminal(it, lastCols, lastRows, forceReconnect = true) }
+            },
+            onCloseSession = {
+                imeAllowed = TerminalImePolicy.syncForRebuild(imeVisible)
+                activeId?.let { vm.closePty(it) }
+            },
+            onSelectionPaste = { pasteFromClipboard() },
+            onSelectionCopy = { copyActiveSelection() },
+            onSelectionSelectScreen = { selectionController?.selectAllVisible() },
+            onSelectionClear = { selectionController?.clearSelection() },
         )
 
         val terminalShape = RoundedCornerShape(12.dp)
@@ -247,70 +325,58 @@ internal fun TermlibTerminalPane(
                 .padding(horizontal = 8.dp, vertical = 6.dp),
         ) {
             when {
-                activeId == null -> {
-                    Box(
-                        modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 16.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        val emptyHintRes = if (sessionTargets.isNotEmpty()) {
-                            R.string.terminal_select_running_host_hint
-                        } else {
-                            R.string.workspace_no_sessions
-                        }
-                        Text(
-                            text = stringResource(emptyHintRes),
-                            color = semantic.terminalInk.copy(alpha = 0.68f),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            textAlign = TextAlign.Center,
-                        )
+                activeId == null -> Box(
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 16.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val emptyHintRes = if (sessionTargets.isNotEmpty()) {
+                        R.string.terminal_select_running_host_hint
+                    } else {
+                        R.string.workspace_no_sessions
                     }
+                    Text(
+                        text = stringResource(emptyHintRes),
+                        color = semantic.terminalInk.copy(alpha = 0.68f),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center,
+                    )
                 }
-                emulator != null -> {
-                    key(activeId, fontSizeSp) {
-                        Terminal(
-                            terminalEmulator = emulator,
-                            modifier = Modifier.fillMaxSize().testTag("termlib_canvas"),
-                            typeface = Typeface.MONOSPACE,
-                            initialFontSize = fontSizeSp.sp,
-                            minFontSize = MIN_TERM_FONT_SP.sp,
-                            maxFontSize = MAX_TERM_FONT_SP.sp,
-                            backgroundColor = semantic.terminalCanvas,
-                            foregroundColor = semantic.terminalInk,
-                            selectionBackgroundColor = cs.primary.copy(alpha = 0.30f),
-                            selectionForegroundColor = semantic.terminalInk,
-                            keyboardEnabled = true,
-                            showSoftKeyboard = showSoftKeyboard,
-                            focusRequester = focusRequester,
-                            onTerminalTap = {
-                                showSoftKeyboard = true
-                                runCatching { focusRequester.requestFocus() }
-                            },
-                            onImeVisibilityChanged = { visible -> showSoftKeyboard = visible },
-                            onPasteRequest = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                                if (!clip.isNullOrEmpty()) emulator.pasteText(clip)
-                            },
-                        )
-                    }
+                emulator != null -> key(activeId, fontSizeSp) {
+                    Terminal(
+                        terminalEmulator = emulator,
+                        modifier = Modifier.fillMaxSize().testTag("termlib_canvas"),
+                        typeface = Typeface.MONOSPACE,
+                        initialFontSize = fontSizeSp.sp,
+                        minFontSize = MIN_TERM_FONT_SP.sp,
+                        maxFontSize = MAX_TERM_FONT_SP.sp,
+                        backgroundColor = semantic.terminalCanvas,
+                        foregroundColor = semantic.terminalInk,
+                        selectionBackgroundColor = cs.primary.copy(alpha = 0.30f),
+                        selectionForegroundColor = semantic.terminalInk,
+                        keyboardEnabled = true,
+                        showSoftKeyboard = imeAllowed,
+                        focusRequester = focusRequester,
+                        onTerminalTap = { applyImeTransition(TerminalImePolicy.onTerminalTap(imeVisible)) },
+                        onImeVisibilityChanged = { visible -> imeVisible = visible },
+                        onSelectionControllerAvailable = { controller -> selectionController = controller },
+                        onPasteRequest = { pasteFromClipboard() },
+                        onInterceptKey = { event -> interceptTerminalKey(selectionController, event) },
+                    )
                 }
-                else -> {
-                    val scroll = rememberScrollState()
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .testTag("termlib_jvm_fallback")
-                            .padding(8.dp)
-                            .verticalScroll(scroll),
-                    ) {
-                        Text(
-                            text = jvmFallbackText.ifBlank { stringResource(R.string.workspace_terminal_session_active, activeId) },
-                            color = semantic.terminalInk,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = fontSizeSp.sp,
-                        )
-                    }
+                else -> Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("termlib_jvm_fallback")
+                        .padding(8.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        text = jvmFallbackText.ifBlank { stringResource(R.string.workspace_terminal_session_active, activeId) },
+                        color = semantic.terminalInk,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = fontSizeSp.sp,
+                    )
                 }
             }
         }
@@ -318,132 +384,12 @@ internal fun TermlibTerminalPane(
         AegisExtraKeysBar(
             layout = terminalExtraKeys,
             modifiers = modifiers,
-            onModifiersChange = {
-                modifiers = it
-                modifiersRef.value = it
-            },
-            onKeyTriggered = ::handleExtraKey,
+            onModifiersChange = { modifiers = it; modifiersRef.value = it },
+            onKeyTriggered = { handleExtraKey(it) },
             enabled = activeId != null,
             respectCutout = true,
             onOpenCustomize = { onOpenExtraKeyEditor("terminal") },
             modifier = Modifier.testTag("terminal_extra_keys_bar"),
         )
-    }
-}
-
-@Composable
-internal fun TerminalSessionToolbar(
-    sessionTargets: List<Pair<Int, String>>,
-    activeId: Int?,
-    fontSizeSp: Int,
-    showSoftKeyboard: Boolean,
-    onSelectSession: (Int) -> Unit,
-    onDecreaseFont: () -> Unit,
-    onIncreaseFont: () -> Unit,
-    onToggleKeyboard: () -> Unit,
-    onResetTty: () -> Unit,
-    onReconnect: () -> Unit,
-    onCloseSession: () -> Unit,
-) {
-    val cs = MaterialTheme.colorScheme
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (sessionTargets.isEmpty()) {
-            Text(
-                modifier = Modifier.weight(1f),
-                text = stringResource(R.string.terminal_no_session_short),
-                color = cs.onSurfaceVariant,
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        } else {
-            Row(
-                modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                sessionTargets.forEach { (id, label) ->
-                    val selected = activeId == id
-                    FilterChip(
-                        modifier = Modifier.testTag("pty_tab_$id"),
-                        selected = selected,
-                        onClick = { onSelectSession(id) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = cs.surfaceContainerLow,
-                            labelColor = cs.onSurface,
-                            iconColor = cs.onSurfaceVariant,
-                            selectedContainerColor = cs.primary,
-                            selectedLabelColor = cs.onPrimary,
-                            selectedLeadingIconColor = cs.onPrimary,
-                        ),
-                        border = FilterChipDefaults.filterChipBorder(
-                            enabled = true,
-                            selected = selected,
-                            borderColor = cs.outlineVariant,
-                            selectedBorderColor = cs.primary,
-                            borderWidth = 0.75.dp,
-                        ),
-                        leadingIcon = {
-                            Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(14.dp))
-                        },
-                        label = {
-                            Text(text = label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        },
-                    )
-                }
-            }
-        }
-        OutlinedButton(
-            onClick = onDecreaseFont,
-            enabled = fontSizeSp > MIN_TERM_FONT_SP,
-            modifier = Modifier.defaultMinSize(minWidth = 34.dp, minHeight = 30.dp),
-            border = BorderStroke(0.75.dp, cs.outlineVariant),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
-            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-        ) { Text("A-", fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
-        OutlinedButton(
-            onClick = onIncreaseFont,
-            enabled = fontSizeSp < MAX_TERM_FONT_SP,
-            modifier = Modifier.defaultMinSize(minWidth = 34.dp, minHeight = 30.dp),
-            border = BorderStroke(0.75.dp, cs.outlineVariant),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
-            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-        ) { Text("A+", fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
-        Spacer(Modifier.width(4.dp))
-        IconButton(
-            onClick = onToggleKeyboard,
-            enabled = activeId != null,
-            modifier = Modifier.size(32.dp),
-        ) {
-            Icon(
-                Icons.Rounded.Keyboard,
-                contentDescription = stringResource(R.string.workspace_keyboard),
-                tint = if (showSoftKeyboard) cs.onSurface else cs.onSurfaceVariant,
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        if (activeId != null) {
-            IconButton(
-                onClick = onResetTty,
-                modifier = Modifier.size(32.dp).testTag("terminal_reset_tty_btn"),
-            ) {
-                Icon(
-                    Icons.Rounded.RestartAlt,
-                    contentDescription = stringResource(R.string.terminal_reset_tty),
-                    tint = cs.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-            IconButton(onClick = onReconnect, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Rounded.Refresh, stringResource(R.string.action_reconnect), tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
-            }
-            IconButton(onClick = onCloseSession, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Rounded.Close, stringResource(R.string.workspace_close_session), tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
-            }
-        }
     }
 }

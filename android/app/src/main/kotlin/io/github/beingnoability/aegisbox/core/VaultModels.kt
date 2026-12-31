@@ -36,6 +36,14 @@ data class DistroSpec(
 )
 
 @Serializable
+data class InstanceSshConfig(
+    val enabled: Boolean = false,
+    val port: Int = 0, // 0 => auto (2200 + id)
+    val bindLan: Boolean = false, // false => 127.0.0.1, true => 0.0.0.0 (opt-in)
+    val authorizedKeys: List<String> = emptyList(),
+)
+
+@Serializable
 data class InstanceConfig(
     val id: Int,
     val name: String,
@@ -56,6 +64,7 @@ data class InstanceConfig(
     val packageMirrorId: String = "",
     val customMirrorUrl: String = "",
     val appliedMirrorKey: String = "",
+    val ssh: InstanceSshConfig = InstanceSshConfig(),
 )
 
 @Serializable

@@ -55,6 +55,8 @@ class InstancesController(
     private val effectiveProxyUrlProvider: () -> String?,
     private val refreshConfigs: () -> Unit,
     private val refreshDaemonState: () -> Unit,
+    private val onInstanceStarted: (InstanceConfig) -> Unit = {},
+    private val onInstanceStopped: (Int) -> Unit = {},
 ) {
     @Volatile
     private var activeDeployJob: Job? = null
@@ -88,6 +90,7 @@ class InstancesController(
         desktopProfile: String = DesktopProfiles.DEFAULT_ID,
         packageMirrorId: String = "",
         customMirrorUrl: String = "",
+        sshEnabled: Boolean = false,
     ) {
         if (!daemon.isConnected) {
             stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
@@ -130,6 +133,7 @@ class InstancesController(
                     distroId = spec.id,
                     packageMirrorId = packageMirrorId,
                     customMirrorUrl = customMirrorUrl,
+                    sshEnabled = sshEnabled,
                 )
                 createdId = cfg.id
                 stateFlow.update {
@@ -222,10 +226,11 @@ class InstancesController(
                 timezone = tzId,
                 tzPosix = tzPosix,
             )
+            val fresh = runCatching { vault.listConfigs().firstOrNull { it.id == cfg.id } }.getOrNull() ?: cfg
             runCatching {
-                val fresh = vault.listConfigs().firstOrNull { it.id == cfg.id } ?: cfg
                 DistroMirrorApplier.syncInstanceMirrorIfNeeded(daemon, vault, fresh)
             }
+            runCatching { onInstanceStarted(fresh) }
             stateFlow.update { it.withBanner(UiText.Res(R.string.msg_instance_running, cfg.name), busy = false) }
             refreshDaemonState()
             true
@@ -519,5 +524,6 @@ class InstancesController(
         if (terminalController.hasOpenSession(id)) terminalController.closePty(id)
         if (desktopController.desktopState.value.desktopInstanceId == id) desktopController.detachDesktopSurfaceSync()
         desktopController.stopAudioBridgeForInstance(id)
+        runCatching { onInstanceStopped(id) }
     }
 }

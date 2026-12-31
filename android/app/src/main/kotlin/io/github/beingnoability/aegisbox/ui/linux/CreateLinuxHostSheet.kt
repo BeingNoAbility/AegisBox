@@ -23,6 +23,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -52,8 +53,10 @@ import io.github.beingnoability.aegisbox.ui.UiMessageMapper
 import io.github.beingnoability.aegisbox.ui.components.AegisCard
 import io.github.beingnoability.aegisbox.ui.components.DiskCapacitySelector
 import io.github.beingnoability.aegisbox.ui.components.GroupedSettingsCard
+import io.github.beingnoability.aegisbox.ui.components.SettingsHairlineDivider
 import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
+import io.github.beingnoability.aegisbox.ui.theme.AegisSpacing
 import io.github.beingnoability.aegisbox.ui.theme.aegisTextFieldColors
 import io.github.beingnoability.aegisbox.ui.theme.tabular
 
@@ -77,6 +80,7 @@ internal fun CreateLinuxHostSheet(
         desktopProfile: String,
         mirrorId: String,
         customMirrorUrl: String,
+        sshEnabled: Boolean,
     ) -> Unit,
     onPickBackup: () -> Unit,
     onPickTarball: (name: String, sizeGb: Int, desktopProfile: String) -> Unit,
@@ -89,6 +93,7 @@ internal fun CreateLinuxHostSheet(
     var selectedMirrorId by remember(selectedDistroId) { mutableStateOf("") }
     var customMirrorUrl by remember(selectedDistroId) { mutableStateOf("") }
     var showMirrorSheet by remember { mutableStateOf(false) }
+    var sshEnabled by remember { mutableStateOf(false) }
     var tarName by remember { mutableStateOf("custom-linux") }
     var selectedDesktopProfile by remember { mutableStateOf(DesktopProfiles.DEFAULT_ID) }
     var sizeGb by remember(hostStorage.defaultLinuxDiskGb) { mutableIntStateOf(hostStorage.defaultLinuxDiskGb) }
@@ -210,6 +215,34 @@ internal fun CreateLinuxHostSheet(
                             testTag = "create_linux_mirror_row",
                             onClick = { showMirrorSheet = true },
                         )
+                        SettingsHairlineDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = AegisSpacing.lg, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    stringResource(R.string.ssh_create_toggle_title),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = cs.onSurface,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    stringResource(R.string.ssh_create_toggle_desc),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = cs.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                modifier = Modifier.testTag("create_linux_ssh_toggle"),
+                                checked = sshEnabled,
+                                onCheckedChange = { sshEnabled = it },
+                                enabled = !busy,
+                            )
+                        }
                     }
                     OutlinedTextField(
                         value = customName,
@@ -245,6 +278,7 @@ internal fun CreateLinuxHostSheet(
                                 selectedDesktopProfile,
                                 selectedMirrorId,
                                 customMirrorUrl,
+                                sshEnabled,
                             )
                         },
                         enabled = daemonConnected && !busy && diskSizeValid,

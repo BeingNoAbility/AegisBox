@@ -214,9 +214,20 @@ internal object AegisVpnProxyHttp {
         }
     }
 
-    fun sendHttpStatus(out: OutputStream, status: String) {
+    fun sendHttpStatus(
+        out: OutputStream,
+        status: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ) {
         try {
-            out.write("HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+            val head = buildString {
+                append("HTTP/1.1 ").append(status).append("\r\n")
+                for ((name, value) in extraHeaders) {
+                    append(name).append(": ").append(value).append("\r\n")
+                }
+                append("Content-Length: 0\r\nConnection: close\r\n\r\n")
+            }
+            out.write(head.toByteArray(Charsets.ISO_8859_1))
             out.flush()
         } catch (_: Exception) {
         }

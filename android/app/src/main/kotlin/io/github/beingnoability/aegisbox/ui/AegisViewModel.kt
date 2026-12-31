@@ -22,7 +22,9 @@ import io.github.beingnoability.aegisbox.core.AppLanguageMode
 import io.github.beingnoability.aegisbox.core.AppLocaleHelper
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
+import io.github.beingnoability.aegisbox.core.GeneratedSshKeyPair
 import io.github.beingnoability.aegisbox.core.InstanceConfig
+import io.github.beingnoability.aegisbox.core.InstanceSshConfig
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciImageRecord
 import io.github.beingnoability.aegisbox.core.OciPortConfig
@@ -132,6 +134,23 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         refreshDaemonState = { refreshDaemonState() },
     )
 
+    private val sshController: InstanceSshController = InstanceSshController(
+        scope = viewModelScope,
+        daemon = container.daemonGateway,
+        vault = container.vaultStore,
+        activeMaintenanceIds = container.activeMaintenanceIds,
+        isInstanceMaintenanceBusy = { id ->
+            id in container.activeMaintenanceIds ||
+                desktopController.desktopState.value.desktopInstallInstanceId == id
+        },
+        onConfigsMutated = { refreshConfigs() },
+        onStatusBanner = { msg -> _state.update { it.withBanner(msg) } },
+    )
+
+    private val updateController: AppUpdateController = AppUpdateController(
+        scope = viewModelScope,
+    )
+
     private val instancesController: InstancesController = InstancesController(
         app = application,
         scope = viewModelScope,
@@ -145,6 +164,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         effectiveProxyUrlProvider = { effectiveProxyUrl() },
         refreshConfigs = { refreshConfigs() },
         refreshDaemonState = { refreshDaemonState() },
+        onInstanceStarted = { sshController.autoStartSshIfReady(it) },
+        onInstanceStopped = { sshController.onInstanceStopped(it) },
     )
 
     private val distroMirrorController: DistroMirrorController = DistroMirrorController(
@@ -159,6 +180,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     val desktopState: StateFlow<DesktopUiState> get() = desktopController.desktopState
     val mirrorSpeedState: StateFlow<DistroMirrorSpeedUiState> get() = distroMirrorController.speedState
+    val sshStates: StateFlow<Map<Int, InstanceSshLiveState>> get() = sshController.sshStates
+    val updateState: StateFlow<AppUpdateUiState> get() = updateController.state
     val terminalSessions: StateFlow<List<Int>> get() = terminalController.sessions
     val terminalChunks: SharedFlow<PtyChunk> get() = terminalController.terminalChunks
     val terminalBytes: SharedFlow<ByteArray> get() = terminalController.terminalBytes
@@ -170,6 +193,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     private val runtimeEventListener: (Boolean) -> Unit = { stoppedAll ->
         if (stoppedAll) {
+            _state.value.configs.forEach { sshController.onInstanceStopped(it.id) }
             cleanupExecutor.execute {
                 runCatching { terminalController.closeAllPtys() }
                 runCatching { desktopController.detachDesktopSurfaceSync() }
@@ -404,7 +428,23 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         desktopProfile: String = DesktopProfiles.DEFAULT_ID,
         packageMirrorId: String = "",
         customMirrorUrl: String = "",
-    ) = instancesController.deployDistro(distroId, name, sizeGb, desktopProfile, packageMirrorId, customMirrorUrl)
+        sshEnabled: Boolean = false,
+    ) = instancesController.deployDistro(distroId, name, sizeGb, desktopProfile, packageMirrorId, customMirrorUrl, sshEnabled)
+    fun checkForUpdates() = updateController.checkForUpdates()
+    private fun isInstanceActiveRunning(id: Int): Boolean {
+        val st = _state.value.liveStatuses[id]?.state
+        return st != null && !st.equals("Stopped", ignoreCase = true) && !st.equals("frozen", ignoreCase = true)
+    }
+    fun probeInstanceSsh(cfg: InstanceConfig) = sshController.probeInstanceSsh(cfg, isInstanceActiveRunning(cfg.id))
+    fun saveAndApplyInstanceSsh(cfg: InstanceConfig, ssh: InstanceSshConfig) {
+        val live = _state.value.liveStatuses[cfg.id]
+        val frozen = live?.state.equals("frozen", ignoreCase = true)
+        val running = live != null && !live.state.equals("Stopped", ignoreCase = true)
+        sshController.saveAndApplySsh(cfg, ssh, running, frozen)
+    }
+    fun stopInstanceSsh(cfg: InstanceConfig) = sshController.stopInstanceSsh(cfg, isInstanceActiveRunning(cfg.id))
+    fun usedSshPortsExcluding(instanceId: Int): Set<Int> = sshController.usedPortsExcluding(instanceId)
+    fun generateSshKeyPair(): GeneratedSshKeyPair = sshController.generateKeyPair()
     fun loadCachedMirrorSpeeds(distroId: String?) = distroMirrorController.loadCachedSpeedResults(distroId)
     fun runMirrorSpeedTest(distroId: String?, customUrl: String = "") =
         distroMirrorController.runSpeedTest(distroId, customUrl)

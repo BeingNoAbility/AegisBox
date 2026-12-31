@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,12 +54,16 @@ import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.DiskUsageInfo
 import io.github.beingnoability.aegisbox.core.DistroMirrorCatalog
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
+import io.github.beingnoability.aegisbox.core.GeneratedSshKeyPair
 import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.InstanceConfig
+import io.github.beingnoability.aegisbox.core.InstanceSshConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
+import io.github.beingnoability.aegisbox.core.SshKeyTools
 import io.github.beingnoability.aegisbox.core.VaultPaths
 import io.github.beingnoability.aegisbox.ui.DesktopUiState
 import io.github.beingnoability.aegisbox.ui.DistroMirrorSpeedUiState
+import io.github.beingnoability.aegisbox.ui.InstanceSshLiveState
 import io.github.beingnoability.aegisbox.ui.UiMessageMapper
 import io.github.beingnoability.aegisbox.ui.UiText
 import io.github.beingnoability.aegisbox.ui.asString
@@ -116,6 +121,12 @@ fun InstanceDetailScreen(
     onRunMirrorSpeedTest: (String, String) -> Unit = { _, _ -> },
     onCancelMirrorSpeedTest: () -> Unit = {},
     onSetInstanceMirror: (String, String) -> Unit = { _, _ -> },
+    sshState: InstanceSshLiveState = InstanceSshLiveState(),
+    usedSshPorts: Set<Int> = emptySet(),
+    onProbeSsh: () -> Unit = {},
+    onGenerateSshKeyPair: () -> GeneratedSshKeyPair = { SshKeyTools.generateEcdsaP256KeyPair() },
+    onSaveAndApplySsh: (InstanceSshConfig) -> Unit = {},
+    onStopSsh: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -130,8 +141,10 @@ fun InstanceDetailScreen(
     var showResizeDialog by remember { mutableStateOf(false) }
     var showDesktopEnvSheet by remember { mutableStateOf(false) }
     var showMirrorSheet by remember { mutableStateOf(false) }
+    var showSshSheet by remember { mutableStateOf(false) }
     var showExchangeExportDialog by remember { mutableStateOf(false) }
     var pendingExportFilename by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(cfg.id, activeRunning, cfg.ssh.enabled) { if (activeRunning && cfg.ssh.enabled) onProbeSsh() }
     val resolvedDistroId = remember(cfg.distroId, cfg.distro) {
         DistroMirrorCatalog.resolveDistroId(cfg.distroId, cfg.distro)
     }
@@ -180,6 +193,9 @@ fun InstanceDetailScreen(
         onRunMirrorSpeedTest = onRunMirrorSpeedTest,
         onCancelMirrorSpeedTest = onCancelMirrorSpeedTest,
         onSetInstanceMirror = onSetInstanceMirror,
+        showSshSheet = showSshSheet, sshState = sshState, usedSshPorts = usedSshPorts,
+        onDismissSsh = { showSshSheet = false }, onProbeSsh = onProbeSsh,
+        onGenerateSshKeyPair = onGenerateSshKeyPair, onSaveAndApplySsh = onSaveAndApplySsh, onStopSsh = onStopSsh,
     )
 
     if (showExchangeExportDialog) {
@@ -308,6 +324,13 @@ fun InstanceDetailScreen(
                         onClick = { showMirrorSheet = true },
                     )
                 }
+                SettingsHairlineDivider()
+                InstanceSshSummaryRow(
+                    cfg = cfg,
+                    sshState = sshState,
+                    enabled = !busy && desktopState.desktopInstallInstanceId != cfg.id,
+                    onClick = { showSshSheet = true },
+                )
                 SettingsHairlineDivider()
                 Column(modifier = Modifier.padding(AegisSpacing.lg), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (running) {

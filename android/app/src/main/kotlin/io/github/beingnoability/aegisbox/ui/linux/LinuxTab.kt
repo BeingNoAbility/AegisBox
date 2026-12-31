@@ -93,6 +93,7 @@ fun LinuxTab(
         desktopProfile: String,
         mirrorId: String,
         customMirrorUrl: String,
+        sshEnabled: Boolean,
     ) -> Unit,
     onImportTarball: (uri: Uri, name: String, sizeGb: Int, desktopProfile: String) -> Unit,
     onImportBackup: (uri: Uri) -> Unit,
@@ -178,9 +179,9 @@ fun LinuxTab(
             onRunMirrorSpeedTest = onRunMirrorSpeedTest,
             onCancelMirrorSpeedTest = onCancelMirrorSpeedTest,
             onDismiss = { showCreateSheet = false },
-            onDeployDistro = { distroId, name, sizeGb, deProfile, mId, customUrl ->
+            onDeployDistro = { distroId, name, sizeGb, deProfile, mId, customUrl, ssh ->
                 showCreateSheet = false
-                onDeployDistro(distroId, name, sizeGb, deProfile, mId, customUrl)
+                onDeployDistro(distroId, name, sizeGb, deProfile, mId, customUrl, ssh)
             },
             onPickBackup = {
                 showCreateSheet = false

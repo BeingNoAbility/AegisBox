@@ -2,18 +2,14 @@ package io.github.beingnoability.aegisbox.core
 
 import android.content.Context
 import android.net.ConnectivityManager
-import android.net.Network
 import android.net.NetworkCapabilities
 import android.system.Os
 import java.io.BufferedInputStream
 import java.io.EOFException
 import java.io.File
-import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
@@ -36,7 +32,8 @@ internal data class ParsedSocks5Connect(val host: String, val port: Int)
  *    Firefox/Electron infinite `407` prompts while keeping credentials out of `/proc/<pid>/environ`).
  * 3. Strict RFC 9112 §5.1/§6.3 HTTP header & framing parsing ([AegisVpnProxyHttp]); plain-HTTP
  *    forwards strictly Request #1 (zero pipeline leakage, never half-closing upstream).
- * 4. Anti-SSRF destination validation via [LocalNetworkGuard] AFTER DNS resolution via `activeNetwork`.
+ * 4. Concurrent Happy Eyeballs dialing ([AegisVpnProxyDialer]) with anti-SSRF batch validation
+ *    via [LocalNetworkGuard] (including Aegis TUN subnet protection) AFTER DNS resolution.
  * 5. Isolated bounded concurrency (`64` TCP + `64` Unix), `SO_RCVTIMEO` anti-Slowloris, and sync join.
  */
 class AegisVpnProxy(
@@ -47,7 +44,6 @@ class AegisVpnProxy(
     companion object {
         const val PROXY_USER = "aegis"
         private const val MAX_CONCURRENT_TUNNELS = 64
-        private const val CONNECT_TIMEOUT_MS = 10_000
         private const val HANDSHAKE_TIMEOUT_MS = 5_000
         private const val REQUEST_HEAD_TIMEOUT_MS = 15_000
         private const val TUNNEL_POLL_TIMEOUT_MS = 20_000
@@ -161,6 +157,9 @@ class AegisVpnProxy(
     private var unixServerSocket: UnixServerSocket? = null
 
     @Volatile
+    private var dialer: AegisVpnProxyDialer? = null
+
+    @Volatile
     var boundPort: Int = 0
         private set
 
@@ -186,6 +185,9 @@ class AegisVpnProxy(
             serverSocket = ss
             boundPort = ss.localPort
             running.set(true)
+            if (dialer == null || dialer?.isClosed() == true) {
+                dialer = AegisVpnProxyDialer(context, running, activeSockets)
+            }
             acceptExec.execute { acceptLoop(ss) }
         }
         startUnixBridgeLocked(masterToken)
@@ -224,6 +226,8 @@ class AegisVpnProxy(
         boundPort = 0
         unixSockPath = ""
         unixBridgeToken = ""
+        closeQuietly(dialer)
+        dialer = null
         closeQuietly(serverSocket)
         serverSocket = null
         closeQuietly(unixServerSocket)
@@ -369,50 +373,12 @@ class AegisVpnProxy(
         }
     }
 
-    private fun dialExternal(host: String, port: Int): Socket {
-        if (!running.get()) throw IOException("Proxy stopped")
-        if (port !in 1..65535) throw SecurityException("Invalid port $port")
-        val cleanHost = host.trim().removePrefix("[").removeSuffix("]")
-        if (cleanHost.isEmpty()) throw SecurityException("Empty host")
-
-        val activeNet: Network? = context.getSystemService(ConnectivityManager::class.java)?.activeNetwork
-        val addrs: Array<InetAddress> = try {
-            activeNet?.getAllByName(cleanHost) ?: InetAddress.getAllByName(cleanHost)
-        } catch (_: Exception) {
-            InetAddress.getAllByName(cleanHost)
+    private fun dialExternal(host: String, port: Int, protocol: String): Socket {
+        val activeDialer = dialer
+        if (!running.get() || activeDialer == null) {
+            throw ProxyDialException(DialFailureKind.PROXY_STOPPED, "Proxy stopped")
         }
-        if (addrs.isEmpty()) throw IOException("Unresolvable host: $cleanHost")
-
-        for (a in addrs) {
-            if (LocalNetworkGuard.isDisallowedAddress(a, blockPrivate = false, checkLocalInterfaces = true)) {
-                throw SecurityException("SSRF blocked: $cleanHost -> ${a.hostAddress}")
-            }
-        }
-
-        val ordered = addrs.sortedBy { if (it is Inet4Address) 0 else 1 }
-        var lastErr: Exception? = null
-        for (target in ordered) {
-            val sock = Socket()
-            try {
-                if (activeNet != null) {
-                    try { activeNet.bindSocket(sock) } catch (_: Exception) {}
-                }
-                sock.tcpNoDelay = true
-                sock.connect(InetSocketAddress(target, port), CONNECT_TIMEOUT_MS)
-                activeSockets.add(sock)
-                if (!running.get()) {
-                    activeSockets.remove(sock)
-                    closeQuietly(sock)
-                    throw IOException("Proxy stopped during connect")
-                }
-                return sock
-            } catch (e: Exception) {
-                activeSockets.remove(sock)
-                closeQuietly(sock)
-                lastErr = e
-            }
-        }
-        throw lastErr ?: IOException("Connect failed to $cleanHost:$port")
+        return activeDialer.dial(host, port, protocol)
     }
 
     private fun handleHttp(
@@ -439,7 +405,7 @@ class AegisVpnProxy(
             val (host, port) = parseHostPort(req.target, 443) ?: run {
                 AegisVpnProxyHttp.sendHttpStatus(out, "400 Bad Request"); return
             }
-            val upstream = dialForHttpOrRespond(host, port, out) ?: return
+            val upstream = dialForHttpOrRespond(host, port, "http_connect", out) ?: return
             try {
                 out.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                 out.flush()
@@ -463,7 +429,7 @@ class AegisVpnProxy(
                 append(uri.rawPath.takeIf { !it.isNullOrEmpty() } ?: "/")
                 if (!uri.rawQuery.isNullOrEmpty()) append("?").append(uri.rawQuery)
             }
-            val upstream = dialForHttpOrRespond(host, port, out) ?: return
+            val upstream = dialForHttpOrRespond(host, port, "http_forward", out) ?: return
             try {
                 setClientTimeoutMs(TUNNEL_POLL_TIMEOUT_MS)
                 upstream.soTimeout = TUNNEL_POLL_TIMEOUT_MS
@@ -479,12 +445,23 @@ class AegisVpnProxy(
         }
     }
 
-    private fun dialForHttpOrRespond(host: String, port: Int, out: OutputStream): Socket? = try {
-        dialExternal(host, port)
-    } catch (_: SecurityException) {
-        AegisVpnProxyHttp.sendHttpStatus(out, "403 Forbidden"); null
+    private fun dialForHttpOrRespond(
+        host: String,
+        port: Int,
+        protocol: String,
+        out: OutputStream,
+    ): Socket? = try {
+        dialExternal(host, port, protocol)
+    } catch (e: ProxyDialException) {
+        AegisVpnProxyDialer.writeHttpDialFailure(out, e)
+        null
     } catch (_: Exception) {
-        AegisVpnProxyHttp.sendHttpStatus(out, "502 Bad Gateway"); null
+        AegisVpnProxyHttp.sendHttpStatus(
+            out,
+            DialFailureKind.IO_ERROR.httpStatus,
+            mapOf(AegisVpnProxyDialer.ERROR_HEADER_NAME to DialFailureKind.IO_ERROR.token),
+        )
+        null
     }
 
     private fun handleSocks5(
@@ -496,11 +473,11 @@ class AegisVpnProxy(
     ) {
         val target = performSocks5HandshakeAndParseConnect(inp, out, sessionPassword, requireAuth) ?: return
         val upstream = try {
-            dialExternal(target.host, target.port)
-        } catch (_: SecurityException) {
-            sendSocks5Reply(out, 0x02); return
+            dialExternal(target.host, target.port, "socks5")
+        } catch (e: ProxyDialException) {
+            sendSocks5Reply(out, e.kind.socks5Reply); return
         } catch (_: Exception) {
-            sendSocks5Reply(out, 0x05); return
+            sendSocks5Reply(out, DialFailureKind.IO_ERROR.socks5Reply); return
         }
         try {
             sendSocks5Reply(out, 0x00)

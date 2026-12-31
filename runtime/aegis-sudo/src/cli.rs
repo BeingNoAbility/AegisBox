@@ -9,6 +9,133 @@ pub(crate) struct ParsedInvocation {
     pub(crate) interactive_root_shell: bool,
 }
 
+const INTERACTIVE_SHELLS: &[&str] = &["sh", "bash", "ash", "dash", "zsh", "fish", "ksh", "mksh"];
+
+const INTERACTIVE_TUI_COMMANDS: &[&str] = &[
+    "vi",
+    "vim",
+    "nvim",
+    "nano",
+    "less",
+    "more",
+    "top",
+    "htop",
+    "btop",
+    "man",
+    "passwd",
+    "tmux",
+    "screen",
+    "mc",
+    "visudo",
+    "dpkg-reconfigure",
+];
+
+fn command_basename(cmd: &str) -> &str {
+    cmd.rsplit('/').next().unwrap_or(cmd)
+}
+
+fn is_interactive_shell_invocation(basename: &str, args: &[String]) -> bool {
+    let mut end_of_opts = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if end_of_opts {
+            // Any positional argument after `--` or `-` is a script file (non-interactive).
+            return false;
+        }
+        match arg {
+            "--" | "-" => {
+                end_of_opts = true;
+                i += 1;
+            }
+            "-c" | "--command" | "--version" | "--help" => {
+                return false;
+            }
+            s if s.starts_with("--command=") => {
+                return false;
+            }
+            "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file" | "--init-command" => {
+                i += 2;
+            }
+            "-C" if basename == "fish" => {
+                i += 2;
+            }
+            s if s.starts_with("--") => {
+                i += 1;
+            }
+            s if (s.starts_with('-') || s.starts_with('+')) && s.len() > 1 => {
+                let flags = &s[1..];
+                if s.starts_with('-') && flags.contains('c') {
+                    return false;
+                }
+                let takes_arg = flags.ends_with('o')
+                    || flags.ends_with('O')
+                    || (basename == "fish" && s.starts_with('-') && flags.ends_with('C'));
+                i += if takes_arg { 2 } else { 1 };
+            }
+            _ => {
+                // Any non-option positional argument indicates a script file (non-interactive).
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+/// Decide whether `aegis-sudo` should request a nested PTY from `aegisd` when attached to a
+/// foreground TTY.
+///
+/// Regular non-interactive commands (`sudo id`, `sudo apt update`, `su -c ...`, etc.) MUST use
+/// direct FD passthrough (`false`) so `aegisd`'s nested PTY pump does not eagerly drain subsequent
+/// lines from outer stdin during multi-line terminal pastes.
+pub(crate) fn should_use_nested_pty(
+    parsed: &ParsedInvocation,
+    env_override: Option<&str>,
+) -> bool {
+    // Rule 1: Explicit `AEGIS_SUDO_PTY` environment override.
+    if let Some(raw) = env_override {
+        let normalized = raw.trim();
+        if normalized.eq_ignore_ascii_case("1")
+            || normalized.eq_ignore_ascii_case("true")
+            || normalized.eq_ignore_ascii_case("yes")
+        {
+            return true;
+        }
+        if normalized.eq_ignore_ascii_case("0")
+            || normalized.eq_ignore_ascii_case("false")
+            || normalized.eq_ignore_ascii_case("no")
+        {
+            return false;
+        }
+    }
+
+    // Rule 2: Explicit interactive root shell (`su`, `su -`, `sudo -i`, `sudo -s`).
+    if parsed.interactive_root_shell {
+        return true;
+    }
+
+    let Some(cmd) = parsed.argv.first() else {
+        return false;
+    };
+    let basename = command_basename(cmd);
+
+    // Rule 3: Bare interactive shell command (`sudo bash`, `sudo /bin/bash -l`, `sudo sh -i`)
+    // without `-c`/`--command`/combined `-*c*` or a positional script file argument.
+    if INTERACTIVE_SHELLS.contains(&basename) {
+        return is_interactive_shell_invocation(basename, &parsed.argv[1..]);
+    }
+
+    // Rule 4: Compact fullscreen interactive TUI / `/dev/tty` whitelist.
+    if INTERACTIVE_TUI_COMMANDS.contains(&basename) {
+        return true;
+    }
+
+    // Rule 5: Everything else runs with direct FD passthrough.
+    false
+}
+
 fn default_root_shell(has_bash: bool) -> String {
     if has_bash {
         "/bin/bash".into()
@@ -311,5 +438,182 @@ mod parse_tests {
         assert!(!cmd.interactive_root_shell);
 
         assert_eq!(parse_invocation("sudo", &vec_s(&[]), true).unwrap_err().0, 2);
+    }
+
+    fn parsed_sudo(args: &[&str]) -> ParsedInvocation {
+        parse_invocation("sudo", &vec_s(args), true).unwrap()
+    }
+
+    fn parsed_su(args: &[&str]) -> ParsedInvocation {
+        parse_invocation("su", &vec_s(args), true).unwrap()
+    }
+
+    #[test]
+    fn nested_pty_enabled_for_explicit_interactive_root_shells() {
+        for parsed in [
+            parsed_su(&[]),
+            parsed_su(&["-"]),
+            parsed_su(&["-l", "root"]),
+            parsed_su(&["-s", "/bin/ash", "root"]),
+            parsed_sudo(&["-i"]),
+            parsed_sudo(&["-s"]),
+            parsed_sudo(&["-E", "-i"]),
+        ] {
+            assert!(
+                should_use_nested_pty(&parsed, None),
+                "expected nested PTY for {:?}",
+                parsed
+            );
+        }
+    }
+
+    #[test]
+    fn nested_pty_disabled_for_ordinary_non_interactive_commands() {
+        for parsed in [
+            parsed_sudo(&["id"]),
+            parsed_sudo(&["whoami"]),
+            parsed_sudo(&["apt", "update"]),
+            parsed_sudo(&["-E", "env"]),
+            parsed_sudo(&["chmod", "600", "/etc/hosts"]),
+            parsed_sudo(&["tee", "/tmp/out"]),
+            parsed_sudo(&["--", "id"]),
+            parsed_su(&["-c", "echo hi"]),
+            parsed_su(&["-", "root", "-c", "id"]),
+            parsed_su(&["-s", "/bin/ash", "-c", "whoami"]),
+        ] {
+            assert!(
+                !should_use_nested_pty(&parsed, None),
+                "expected direct FD passthrough (use_pty=false) for {:?}",
+                parsed
+            );
+        }
+    }
+
+    #[test]
+    fn nested_pty_shell_command_distinguishes_interactive_vs_non_interactive() {
+        // Bare / flag-only interactive shells -> true
+        for args in [
+            &["bash"][..],
+            &["/bin/bash", "-l"][..],
+            &["/usr/bin/zsh", "-l"][..],
+            &["sh", "-i"][..],
+            &["ash"][..],
+            &["dash", "-i"][..],
+            &["fish"][..],
+            &["ksh", "-l"][..],
+            &["mksh"][..],
+            &["bash", "--norc", "--noprofile"][..],
+            &["bash", "-o", "vi"][..],
+            &["bash", "+o", "history"][..],
+            &["bash", "-lo", "vi"][..],
+            &["bash", "--rcfile", "/etc/bash.bashrc"][..],
+            &["bash", "--init-file", "/tmp/rc"][..],
+            &["fish", "-C", "set foo bar"][..],
+            &["sh", "--"][..],
+        ] {
+            let parsed = parsed_sudo(args);
+            assert!(
+                should_use_nested_pty(&parsed, None),
+                "expected nested PTY for interactive shell {:?}",
+                args
+            );
+        }
+
+        // Command-string (`-c` / `--command` / `-*c*`), `--version`/`--help`, or script file -> false
+        for args in [
+            &["bash", "-c", "id"][..],
+            &["bash", "-c", "echo hi"][..],
+            &["sh", "-lc", "apt update"][..],
+            &["bash", "-ic", "echo"][..],
+            &["bash", "-xc", "id"][..],
+            &["bash", "-l", "-c", "id"][..],
+            &["bash", "--command", "id"][..],
+            &["bash", "--command=id"][..],
+            &["bash", "--version"][..],
+            &["bash", "--help"][..],
+            &["bash", "script.sh"][..],
+            &["sh", "/tmp/script.sh"][..],
+            &["sh", "--", "script.sh"][..],
+            &["sh", "--", "-i"][..],
+            &["sh", "-", "script.sh"][..],
+            &["sh", "-C", "/tmp/script.sh"][..],
+            &["bash", "-o", "errexit", "/tmp/script.sh"][..],
+            &["bash", "+o", "history", "script.sh"][..],
+            &["bash", "-lo", "vi", "script.sh"][..],
+            &["bash", "--rcfile", "/etc/bash.bashrc", "script.sh"][..],
+            &["fish", "-C", "set foo bar", "script.fish"][..],
+        ] {
+            let parsed = parsed_sudo(args);
+            assert!(
+                !should_use_nested_pty(&parsed, None),
+                "expected direct FD passthrough for non-interactive shell {:?}",
+                args
+            );
+        }
+    }
+
+    #[test]
+    fn nested_pty_enabled_for_fullscreen_tui_whitelist() {
+        for args in [
+            &["vi", "/etc/hosts"][..],
+            &["vim", "/etc/hosts"][..],
+            &["nvim", "init.lua"][..],
+            &["/usr/bin/nano", "foo"][..],
+            &["less", "/var/log/syslog"][..],
+            &["more", "/etc/os-release"][..],
+            &["top"][..],
+            &["htop"][..],
+            &["btop"][..],
+            &["man", "ls"][..],
+            &["passwd"][..],
+            &["tmux", "attach"][..],
+            &["screen", "-r"][..],
+            &["mc"][..],
+            &["/usr/sbin/visudo"][..],
+            &["dpkg-reconfigure", "tzdata"][..],
+        ] {
+            let parsed = parsed_sudo(args);
+            assert!(
+                should_use_nested_pty(&parsed, None),
+                "expected nested PTY for TUI command {:?}",
+                args
+            );
+        }
+    }
+
+    #[test]
+    fn nested_pty_env_override_takes_precedence_and_unknown_falls_through() {
+        let sudo_id = parsed_sudo(&["id"]);
+        let sudo_bash_c = parsed_sudo(&["bash", "-c", "id"]);
+        let su_root = parsed_su(&[]);
+        let sudo_vim = parsed_sudo(&["vim", "/etc/hosts"]);
+        let sudo_bash = parsed_sudo(&["bash"]);
+
+        for truthy in ["1", "true", "TRUE", "True", "yes", "YES", "  yes  "] {
+            assert!(should_use_nested_pty(&sudo_id, Some(truthy)));
+            assert!(should_use_nested_pty(&sudo_bash_c, Some(truthy)));
+        }
+
+        for falsy in ["0", "false", "FALSE", "False", "no", "NO", "  0  "] {
+            assert!(!should_use_nested_pty(&su_root, Some(falsy)));
+            assert!(!should_use_nested_pty(&sudo_vim, Some(falsy)));
+            assert!(!should_use_nested_pty(&sudo_bash, Some(falsy)));
+        }
+
+        for unknown in ["", "   ", "auto", "2", "invalid"] {
+            assert!(!should_use_nested_pty(&sudo_id, Some(unknown)));
+            assert!(!should_use_nested_pty(&sudo_bash_c, Some(unknown)));
+            assert!(should_use_nested_pty(&su_root, Some(unknown)));
+            assert!(should_use_nested_pty(&sudo_vim, Some(unknown)));
+            assert!(should_use_nested_pty(&sudo_bash, Some(unknown)));
+        }
+
+        // Defensive check: empty argv without interactive_root_shell returns false.
+        let empty = ParsedInvocation {
+            argv: Vec::new(),
+            interactive_root_shell: false,
+        };
+        assert!(!should_use_nested_pty(&empty, None));
+        assert!(should_use_nested_pty(&empty, Some("1")));
     }
 }

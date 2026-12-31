@@ -166,9 +166,13 @@ class DesktopInstallController(
         if (!inFlightInstalls.add(instId)) {
             return DesktopInstallOutcome.Busy
         }
+        val claimedMaintenance = activeMaintenanceIds.add(instId)
+        if (!claimedMaintenance) {
+            inFlightInstalls.remove(instId)
+            return DesktopInstallOutcome.Busy
+        }
 
         cancelledIds.remove(instId)
-        activeMaintenanceIds.add(instId)
         val logRing = ArrayDeque<String>(MAX_LOG_LINES + 1)
         val progressRef = AtomicReference(DesktopInstallProgress(DesktopInstallStage.PREPARING, 0.06f, ""))
         var lastUiEmitMs = 0L
@@ -351,7 +355,7 @@ class DesktopInstallController(
         } finally {
             if (handle != null) activeHandles.remove(instId, handle)
             inFlightInstalls.remove(instId)
-            activeMaintenanceIds.remove(instId)
+            if (claimedMaintenance) activeMaintenanceIds.remove(instId)
             updateDesktop { cur ->
                 if (cur.desktopInstallInstanceId == instId) {
                     cur.copy(

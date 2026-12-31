@@ -28,6 +28,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonColors
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
@@ -49,10 +50,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.github.beingnoability.aegisbox.BuildConfig
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.AppLanguageMode
 import io.github.beingnoability.aegisbox.ui.AegisUiState
+import io.github.beingnoability.aegisbox.ui.AppUpdateUiState
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
 import io.github.beingnoability.aegisbox.ui.components.GroupedSettingsCard
 import io.github.beingnoability.aegisbox.ui.components.SettingsHairlineDivider
@@ -83,9 +84,11 @@ fun SettingsTab(
     onSetDesktopZeroLatencyTap: (Boolean) -> Unit = {},
     onSetDesktopThreeFingerTap: (String) -> Unit = {},
     onSetDesktopCutoutSafeArea: (Boolean) -> Unit = {},
+    updateState: AppUpdateUiState = AppUpdateUiState.Idle,
+    onCheckForUpdates: () -> Unit = {},
+    onOpenReleasePage: (String) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
-    val haptics = LocalHapticFeedback.current
     var pendingDeleteDriver by remember { mutableStateOf<String?>(null) }
     var showUninstallConfirm by remember { mutableStateOf(false) }
 
@@ -124,72 +127,41 @@ fun SettingsTab(
         inactiveBorderColor = cs.outlineVariant,
     )
     val btnShape = RoundedCornerShape(AegisRadius.control)
-    val tonalColors = ButtonDefaults.filledTonalButtonColors(
-        containerColor = cs.secondaryContainer,
-        contentColor = cs.onSecondaryContainer,
-    )
+    val tonalColors = ButtonDefaults.filledTonalButtonColors(containerColor = cs.secondaryContainer, contentColor = cs.onSecondaryContainer)
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = AegisSpacing.lg, vertical = AegisSpacing.md),
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = AegisSpacing.lg, vertical = AegisSpacing.md),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         // 1. Appearance (Theme + Language)
         GroupedSettingsCard(title = stringResource(R.string.settings_appearance_title)) {
-            val themes = listOf(
-                Triple(AegisThemeMode.SYSTEM, stringResource(R.string.settings_theme_system), "settings_theme_system"),
-                Triple(AegisThemeMode.LIGHT, stringResource(R.string.settings_theme_light), "settings_theme_light"),
-                Triple(AegisThemeMode.DARK, stringResource(R.string.settings_theme_dark), "settings_theme_dark"),
-            )
-            SingleChoiceSegmentedButtonRow(
+            SettingsSegmentedRow(
+                options = listOf(
+                    Triple(AegisThemeMode.SYSTEM, stringResource(R.string.settings_theme_system), "settings_theme_system"),
+                    Triple(AegisThemeMode.LIGHT, stringResource(R.string.settings_theme_light), "settings_theme_light"),
+                    Triple(AegisThemeMode.DARK, stringResource(R.string.settings_theme_dark), "settings_theme_dark"),
+                ),
+                selectedValue = state.themeMode,
+                colors = segColors,
+                onSelect = onSetThemeMode,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-            ) {
-                themes.forEachIndexed { idx, (mode, label, tag) ->
-                    SegmentedButton(
-                        modifier = Modifier.testTag(tag),
-                        selected = state.themeMode == mode,
-                        onClick = {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSetThemeMode(mode)
-                        },
-                        shape = SegmentedButtonDefaults.itemShape(idx, themes.size),
-                        colors = segColors,
-                        icon = {},
-                    ) {
-                        Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
+            )
             SettingsHairlineDivider()
             Column(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(stringResource(R.string.settings_language_label), style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
-                val langs = listOf(
-                    Triple(AppLanguageMode.SYSTEM, stringResource(R.string.settings_language_system), "settings_lang_system"),
-                    Triple(AppLanguageMode.ENGLISH, stringResource(R.string.settings_language_en), "settings_lang_en"),
-                    Triple(AppLanguageMode.SIMPLIFIED_CHINESE, stringResource(R.string.settings_language_zh), "settings_lang_zh"),
+                SettingsSegmentedRow(
+                    options = listOf(
+                        Triple(AppLanguageMode.SYSTEM, stringResource(R.string.settings_language_system), "settings_lang_system"),
+                        Triple(AppLanguageMode.ENGLISH, stringResource(R.string.settings_language_en), "settings_lang_en"),
+                        Triple(AppLanguageMode.SIMPLIFIED_CHINESE, stringResource(R.string.settings_language_zh), "settings_lang_zh"),
+                    ),
+                    selectedValue = state.appLanguageMode,
+                    colors = segColors,
+                    onSelect = onSetAppLanguage,
                 )
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    langs.forEachIndexed { idx, (mode, label, tag) ->
-                        SegmentedButton(
-                            modifier = Modifier.testTag(tag),
-                            selected = state.appLanguageMode == mode,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onSetAppLanguage(mode)
-                            },
-                            shape = SegmentedButtonDefaults.itemShape(idx, langs.size),
-                            colors = segColors,
-                            icon = {},
-                        ) {
-                            Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
             }
         }
 
@@ -200,27 +172,16 @@ fun SettingsTab(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(stringResource(R.string.settings_vpn_mode_label), style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
-                val modes = listOf(
-                    "auto" to stringResource(R.string.settings_vpn_auto),
-                    "on" to stringResource(R.string.settings_vpn_on),
-                    "off" to stringResource(R.string.settings_vpn_off),
+                SettingsSegmentedRow(
+                    options = listOf(
+                        Triple("auto", stringResource(R.string.settings_vpn_auto), null),
+                        Triple("on", stringResource(R.string.settings_vpn_on), null),
+                        Triple("off", stringResource(R.string.settings_vpn_off), null),
+                    ),
+                    selectedValue = state.vpnProxyMode,
+                    colors = segColors,
+                    onSelect = onSetVpnProxyMode,
                 )
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    modes.forEachIndexed { idx, (mode, label) ->
-                        SegmentedButton(
-                            selected = state.vpnProxyMode == mode,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onSetVpnProxyMode(mode)
-                            },
-                            shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
-                            colors = segColors,
-                            icon = {},
-                        ) {
-                            Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
                 Text(stringResource(R.string.settings_vpn_desc), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
             }
         }
@@ -232,28 +193,17 @@ fun SettingsTab(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(stringResource(R.string.settings_freeze_label), style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
-                val delays = listOf(
-                    15 to "15s",
-                    60 to "60s",
-                    300 to "5m",
-                    0 to stringResource(R.string.settings_freeze_off),
+                SettingsSegmentedRow(
+                    options = listOf(
+                        Triple(15, "15s", null),
+                        Triple(60, "60s", null),
+                        Triple(300, "5m", null),
+                        Triple(0, stringResource(R.string.settings_freeze_off), null),
+                    ),
+                    selectedValue = state.screenOffFreezeDelaySec,
+                    colors = segColors,
+                    onSelect = onSetScreenOffFreezeDelay,
                 )
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    delays.forEachIndexed { idx, (sec, label) ->
-                        SegmentedButton(
-                            selected = state.screenOffFreezeDelaySec == sec,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onSetScreenOffFreezeDelay(sec)
-                            },
-                            shape = SegmentedButtonDefaults.itemShape(idx, delays.size),
-                            colors = segColors,
-                            icon = {},
-                        ) {
-                            Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
             }
             SettingsHairlineDivider()
             Row(
@@ -358,21 +308,7 @@ fun SettingsTab(
                 onClick = onOpenDiagnostics,
             )
             SettingsHairlineDivider()
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(stringResource(R.string.settings_about_title), style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
-                    Text(stringResource(R.string.settings_about_subtitle), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                }
-                Text(
-                    text = "v${BuildConfig.VERSION_NAME}",
-                    style = MaterialTheme.typography.labelMedium.tabular(),
-                    color = cs.onSurfaceVariant,
-                )
-            }
+            SettingsAboutSection(updateState = updateState, onCheckForUpdates = onCheckForUpdates, onOpenReleasePage = onOpenReleasePage)
         }
 
         // 6. Calm Uninstall Entry (still guarded by strict P0 DangerConfirmDialog)
@@ -424,5 +360,34 @@ private fun SettingsGroupRow(
             Text(trailingText, style = MaterialTheme.typography.labelMedium.tabular(), color = cs.onSurfaceVariant)
         }
         Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = cs.onSurfaceVariant)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun <T> SettingsSegmentedRow(
+    options: List<Triple<T, String, String?>>,
+    selectedValue: T,
+    colors: SegmentedButtonColors,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier.fillMaxWidth(),
+) {
+    val haptics = LocalHapticFeedback.current
+    SingleChoiceSegmentedButtonRow(modifier = modifier) {
+        options.forEachIndexed { idx, (value, label, tag) ->
+            SegmentedButton(
+                modifier = if (tag != null) Modifier.testTag(tag) else Modifier,
+                selected = selectedValue == value,
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSelect(value)
+                },
+                shape = SegmentedButtonDefaults.itemShape(idx, options.size),
+                colors = colors,
+                icon = {},
+            ) {
+                Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
     }
 }

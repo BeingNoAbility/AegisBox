@@ -1,5 +1,7 @@
 package io.github.beingnoability.aegisbox.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
@@ -36,6 +38,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.AppUpdateChecker
 import io.github.beingnoability.aegisbox.ui.components.HostOverviewSheet
 import io.github.beingnoability.aegisbox.ui.linux.InstanceDetailScreen
 import io.github.beingnoability.aegisbox.ui.linux.LinuxTab
@@ -74,6 +77,8 @@ fun AegisBoxRoot(
     val state by vm.state.collectAsStateWithLifecycle()
     val desktopState by vm.desktopState.collectAsStateWithLifecycle()
     val mirrorSpeedState by vm.mirrorSpeedState.collectAsStateWithLifecycle()
+    val sshStates by vm.sshStates.collectAsStateWithLifecycle()
+    val updateState by vm.updateState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val rootScope = rememberCoroutineScope()
@@ -226,6 +231,12 @@ fun AegisBoxRoot(
                         onRunMirrorSpeedTest = { d, custom -> vm.runMirrorSpeedTest(d, custom) },
                         onCancelMirrorSpeedTest = { vm.cancelMirrorSpeedTest() },
                         onSetInstanceMirror = { mId, custom -> vm.setInstanceMirror(cfg, mId, custom) },
+                        sshState = sshStates[cfg.id] ?: InstanceSshLiveState(),
+                        usedSshPorts = remember(cfg.id, state.configs, state.ociContainers) { vm.usedSshPortsExcluding(cfg.id) },
+                        onProbeSsh = { vm.probeInstanceSsh(cfg) },
+                        onGenerateSshKeyPair = { vm.generateSshKeyPair() },
+                        onSaveAndApplySsh = { ssh -> vm.saveAndApplyInstanceSsh(cfg, ssh) },
+                        onStopSsh = { vm.stopInstanceSsh(cfg) },
                     )
                 }
             }
@@ -433,8 +444,8 @@ fun AegisBoxRoot(
                             mirrorSpeedState = mirrorSpeedState,
                             onConnect = { connectWithPermission() },
                             onRefresh = { vm.refreshDaemonState() },
-                            onDeployDistro = { d, n, gb, de, mId, customUrl ->
-                                vm.deployDistro(d, n, gb, de, mId, customUrl)
+                            onDeployDistro = { d, n, gb, de, mId, customUrl, ssh ->
+                                vm.deployDistro(d, n, gb, de, mId, customUrl, ssh)
                             },
                             onLoadCachedMirrorSpeeds = { vm.loadCachedMirrorSpeeds(it) },
                             onRunMirrorSpeedTest = { d, custom -> vm.runMirrorSpeedTest(d, custom) },
@@ -487,31 +498,44 @@ fun AegisBoxRoot(
                             onSelectMode = { vm.selectWorkspaceMode(it) },
                             onOpenExtraKeyEditor = { target -> route = AegisRoute.ExtraKeyEditor(target) },
                         )
-                        else -> SettingsTab(
-                            state = state,
-                            onSetThemeMode = { vm.setThemeMode(it) },
-                            onSetAppLanguage = { vm.setAppLanguage(it) },
-                            onSetVpnProxyMode = { vm.setVpnProxyMode(it) },
-                            onSetScreenOffFreezeDelay = { vm.setScreenOffFreezeDelay(it) },
-                            onToggleBootAutoStart = { vm.toggleBootAutoStartGlobal() },
-                            onResetBootBreaker = { vm.resetBootCircuitBreaker() },
-                            onImportDriver = { vm.importDriverOverlayViaSaf(it) },
-                            onDeleteDriver = { vm.deleteDriverProfile(it) },
-                            onOpenRegistries = { route = AegisRoute.RegistrySettings },
-                            onOpenDiagnostics = { route = AegisRoute.SystemDiagnostics },
-                            onTracelessUninstall = {
-                                vm.prepareTracelessUninstall { delIntent ->
-                                    context.startActivity(delIntent)
-                                }
-                            },
-                            onOpenExtraKeyEditor = { target -> route = AegisRoute.ExtraKeyEditor(target) },
-                            onSetDesktopInputMode = { vm.setDesktopInputMode(it) },
-                            onSetDesktopTouchSensitivity = { vm.setDesktopTouchSensitivity(it) },
-                            onSetDesktopNaturalScroll = { vm.setDesktopNaturalScroll(it) },
-                            onSetDesktopZeroLatencyTap = { vm.setDesktopZeroLatencyTap(it) },
-                            onSetDesktopThreeFingerTap = { vm.setDesktopThreeFingerTap(it) },
-                            onSetDesktopCutoutSafeArea = { vm.setDesktopCutoutSafeArea(it) },
-                        )
+                        else -> {
+                            val browserErrText = stringResource(R.string.settings_update_browser_error)
+                            SettingsTab(
+                                state = state,
+                                onSetThemeMode = { vm.setThemeMode(it) },
+                                onSetAppLanguage = { vm.setAppLanguage(it) },
+                                onSetVpnProxyMode = { vm.setVpnProxyMode(it) },
+                                onSetScreenOffFreezeDelay = { vm.setScreenOffFreezeDelay(it) },
+                                onToggleBootAutoStart = { vm.toggleBootAutoStartGlobal() },
+                                onResetBootBreaker = { vm.resetBootCircuitBreaker() },
+                                onImportDriver = { vm.importDriverOverlayViaSaf(it) },
+                                onDeleteDriver = { vm.deleteDriverProfile(it) },
+                                onOpenRegistries = { route = AegisRoute.RegistrySettings },
+                                onOpenDiagnostics = { route = AegisRoute.SystemDiagnostics },
+                                onTracelessUninstall = {
+                                    vm.prepareTracelessUninstall { delIntent ->
+                                        context.startActivity(delIntent)
+                                    }
+                                },
+                                onOpenExtraKeyEditor = { target -> route = AegisRoute.ExtraKeyEditor(target) },
+                                onSetDesktopInputMode = { vm.setDesktopInputMode(it) },
+                                onSetDesktopTouchSensitivity = { vm.setDesktopTouchSensitivity(it) },
+                                onSetDesktopNaturalScroll = { vm.setDesktopNaturalScroll(it) },
+                                onSetDesktopZeroLatencyTap = { vm.setDesktopZeroLatencyTap(it) },
+                                onSetDesktopThreeFingerTap = { vm.setDesktopThreeFingerTap(it) },
+                                onSetDesktopCutoutSafeArea = { vm.setDesktopCutoutSafeArea(it) },
+                                updateState = updateState,
+                                onCheckForUpdates = { vm.checkForUpdates() },
+                                onOpenReleasePage = { url ->
+                                    if (AppUpdateChecker.isTrustedReleaseUrl(url)) {
+                                        val ok = runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }.isSuccess
+                                        if (!ok) {
+                                            rootScope.launch { snackbarHostState.showSnackbar(browserErrText) }
+                                        }
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
             }

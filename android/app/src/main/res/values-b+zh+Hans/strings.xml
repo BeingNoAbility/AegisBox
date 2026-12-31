@@ -892,4 +892,84 @@
     <string name="msg_mirror_saved_next_start">已保存 %1$s 的镜像源（下次启动时自动生效）</string>
     <string name="msg_mirror_saved_on_resume">已保存 %1$s 的镜像源（恢复运行时自动生效）</string>
     <string name="msg_mirror_busy_installing">请等待 %1$s 的桌面环境安装完成后再切换软件源</string>
+
+    <!-- Terminal Selection Action Bar & Instant Paste -->
+    <string name="terminal_paste">粘贴</string>
+    <string name="terminal_copy">复制</string>
+    <string name="terminal_select_screen">选当前屏</string>
+    <string name="terminal_clear_selection">清除选区</string>
+    <string name="terminal_clipboard_empty">剪贴板为空</string>
+    <string name="terminal_copied">已复制选中内容</string>
+
+    <!-- Out-of-the-Box Dropbear SSH Access -->
+    <string name="ssh_row_title">SSH 访问</string>
+    <string name="ssh_create_toggle_title">启用 SSH 访问 (Dropbear)</string>
+    <string name="ssh_create_toggle_desc">仅限公钥登录并默认仅绑定 127.0.0.1；创建后在主机详情中添加或一键生成密钥。</string>
+    <string name="ssh_status_off">已关闭</string>
+    <string name="ssh_status_running">运行中</string>
+    <string name="ssh_status_running_fmt">运行中 · %1$s:%2$d</string>
+    <string name="ssh_status_stopped">已停止</string>
+    <string name="ssh_status_installing">正在安装 Dropbear…</string>
+    <string name="ssh_status_starting">正在启动 SSH…</string>
+    <string name="ssh_status_needs_key">已启用 · 请添加公钥</string>
+    <string name="ssh_status_not_installed">未安装</string>
+    <string name="ssh_sheet_title">SSH 访问 (Dropbear)</string>
+    <string name="ssh_sheet_subtitle">在“%1$s”内以无特权用户运行，严格仅支持公钥认证（禁用密码登录）。</string>
+    <string name="ssh_enable_switch_title">启用 SSH 服务</string>
+    <string name="ssh_enable_switch_desc">已配置至少一把授权公钥时，随主机启动自动运行。</string>
+    <string name="ssh_port_label">SSH 端口（1024–65535）</string>
+    <string name="ssh_port_default_hint">默认：%1$d</string>
+    <string name="ssh_port_err_range">请输入 1024–65535 之间的端口。</string>
+    <string name="ssh_port_err_collision">端口 %1$d 已被其他主机或容器占用。</string>
+    <string name="ssh_bind_lan_title">允许局域网访问（0.0.0.0）</string>
+    <string name="ssh_bind_lan_desc">默认关闭（仅监听 127.0.0.1，供本机与 USB adb forward 使用）。</string>
+    <string name="ssh_bind_lan_warning">开启后将监听局域网网卡，仅授权公钥可登录，请勿在不可信公共网络长期开启。</string>
+    <string name="ssh_keys_section_title">授权公钥（%1$d/%2$d）</string>
+    <string name="ssh_keys_empty_hint">启动 SSH 前请先粘贴已有公钥或一键生成密钥对。</string>
+    <string name="ssh_add_key_btn">粘贴公钥</string>
+    <string name="ssh_generate_key_btn">一键生成密钥</string>
+    <string name="ssh_remove_key_cd">移除公钥</string>
+    <string name="ssh_paste_key_label">OpenSSH 公钥</string>
+    <string name="ssh_paste_key_placeholder">ssh-ed25519 AAAA… user@host</string>
+    <string name="ssh_paste_key_save">添加公钥</string>
+    <string name="ssh_key_err_invalid">公钥格式无效。请粘贴单行 ssh-ed25519 / ecdsa-sha2-nistp* / ssh-rsa 公钥，禁止换行或前置选项。</string>
+    <string name="ssh_key_err_duplicate">该公钥已存在。</string>
+    <string name="ssh_key_err_limit">最多支持 %1$d 把授权公钥。</string>
+    <string name="ssh_private_key_dialog_title">请立即保存私钥</string>
+    <string name="ssh_private_key_dialog_warning">此私钥仅展示这一次，AegisBox 绝不落盘保存。关闭前请立即导出或复制。</string>
+    <string name="ssh_private_key_copy">复制私钥</string>
+    <string name="ssh_private_key_export">保存 .pem 文件</string>
+    <string name="ssh_private_key_copied">私钥已复制到剪贴板（已标记敏感内容）</string>
+    <string name="ssh_private_key_exported">私钥已保存到所选文件</string>
+    <string name="ssh_private_key_export_failed">保存私钥失败：%1$s</string>
+    <string name="ssh_connect_section_title">快捷连接命令</string>
+    <string name="ssh_connect_usb_label">USB 直连（adb forward，无需局域网）</string>
+    <string name="ssh_connect_local_label">本机直连</string>
+    <string name="ssh_connect_lan_label">局域网连接（请替换为手机 IP）</string>
+    <string name="ssh_copy_cmd_cd">复制命令</string>
+    <string name="ssh_cmd_copied">已复制 SSH 命令</string>
+    <string name="ssh_save_apply_btn">保存并应用</string>
+    <string name="ssh_install_start_btn">安装 Dropbear 并启动</string>
+    <string name="ssh_stop_now_btn">停止 SSH</string>
+    <string name="ssh_stopped_host_hint">主机未运行。设置将保存，待主机运行并完成 Dropbear 安装后自动生效。</string>
+    <string name="ssh_frozen_host_hint">主机已暂停，恢复运行后可安装或启停 SSH。</string>
+    <string name="ssh_custom_rootfs_hint">自定义系统：若无法自动识别包管理器，请在 Linux 内手动安装 dropbear 后在此一键启停。</string>
+    <string name="ssh_busy_maintenance">请等待当前维护任务完成后再操作 SSH。</string>
+    <string name="ssh_msg_started">SSH 已在 %1$s:%2$d 启动</string>
+    <string name="ssh_msg_stopped">已停止“%1$s”的 SSH 服务</string>
+    <string name="ssh_msg_saved">已保存“%1$s”的 SSH 设置</string>
+    <string name="ssh_msg_key_added">已添加 SSH 公钥</string>
+    <string name="ssh_msg_failed">SSH 操作失败：%1$s</string>
+    <string name="ssh_err_no_keys">请至少添加一把 SSH 公钥后再启动。</string>
+    <string name="ssh_err_unsupported_pm">未检测到 apk、apt-get 或 pacman。请在 Linux 内手动安装 dropbear 后重新启用。</string>
+
+    <!-- Zero-Telemetry Manual Update Check -->
+    <string name="settings_update_check_btn">检查更新</string>
+    <string name="settings_update_checking">正在查询 GitHub Releases…</string>
+    <string name="settings_update_up_to_date">已是最新版本（v%1$s）</string>
+    <string name="settings_update_available">发现新版本 v%1$s</string>
+    <string name="settings_update_open_release">打开发布页</string>
+    <string name="settings_update_error">检查更新失败：%1$s</string>
+    <string name="settings_update_privacy_note">仅在手动点击时请求 GitHub Releases 跳转，无后台轮询、无任何设备遥测。</string>
+    <string name="settings_update_browser_error">未找到可打开发布页的浏览器</string>
 </resources>

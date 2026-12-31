@@ -25,11 +25,11 @@ function Step-Header($title) {
 
 try {
     # 1. Rust Host Unit Tests
-    Step-Header "1/5 Rust Host Unit Tests (aegis-proto + aegis-init)"
+    Step-Header "1/5 Rust Host Unit Tests (aegis-proto + aegis-init + aegis-sudo)"
     Push-Location (Join-Path $RepoRoot "runtime")
     try {
-        cargo test -p aegis-proto -p aegis-init
-        if ($LASTEXITCODE -ne 0) { $failures.Add("cargo test -p aegis-proto -p aegis-init failed ($LASTEXITCODE)") }
+        cargo test -p aegis-proto -p aegis-init -p aegis-sudo
+        if ($LASTEXITCODE -ne 0) { $failures.Add("cargo test -p aegis-proto -p aegis-init -p aegis-sudo failed ($LASTEXITCODE)") }
     } finally {
         Pop-Location
     }

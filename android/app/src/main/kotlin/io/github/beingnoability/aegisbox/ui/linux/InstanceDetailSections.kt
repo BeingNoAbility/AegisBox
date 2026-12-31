@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -38,12 +39,17 @@ import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.DistroMirrorCatalog
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
+import io.github.beingnoability.aegisbox.core.GeneratedSshKeyPair
 import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.InstanceConfig
+import io.github.beingnoability.aegisbox.core.InstanceSshConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
+import io.github.beingnoability.aegisbox.core.SshKeyTools
 import io.github.beingnoability.aegisbox.core.VaultPaths
 import io.github.beingnoability.aegisbox.ui.DesktopUiState
 import io.github.beingnoability.aegisbox.ui.DistroMirrorSpeedUiState
+import io.github.beingnoability.aegisbox.ui.InstanceSshLiveState
+import io.github.beingnoability.aegisbox.ui.SshBusyStage
 import io.github.beingnoability.aegisbox.ui.UiText
 import io.github.beingnoability.aegisbox.ui.asString
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
@@ -56,6 +62,58 @@ import io.github.beingnoability.aegisbox.ui.theme.tabular
 @Composable
 internal fun localizedDistroLabel(distro: String): String =
     if (distro == "SAF Custom Rootfs") stringResource(R.string.distro_saf_custom_label) else distro
+
+@Composable
+internal fun InstanceSshSummaryRow(
+    cfg: InstanceConfig,
+    sshState: InstanceSshLiveState,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val effectivePort = SshKeyTools.resolveEffectivePort(cfg.id, cfg.ssh.port)
+    val activeBind = sshState.activeBind.ifBlank { if (cfg.ssh.bindLan) "0.0.0.0" else "127.0.0.1" }
+    val summary = when {
+        sshState.stage == SshBusyStage.INSTALLING -> stringResource(R.string.ssh_status_installing)
+        sshState.stage == SshBusyStage.STARTING -> stringResource(R.string.ssh_status_starting)
+        sshState.running -> stringResource(
+            R.string.ssh_status_running_fmt,
+            activeBind,
+            if (sshState.activePort > 0) sshState.activePort else effectivePort,
+        )
+        cfg.ssh.enabled && cfg.ssh.authorizedKeys.isEmpty() -> stringResource(R.string.ssh_status_needs_key)
+        cfg.ssh.enabled -> stringResource(R.string.ssh_status_stopped)
+        else -> stringResource(R.string.ssh_status_off)
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("detail_ssh_row")
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = AegisSpacing.lg, vertical = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = stringResource(R.string.ssh_row_title),
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (enabled) cs.onSurface else cs.onSurfaceVariant,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = summary,
+                style = MaterialTheme.typography.bodySmall.tabular(),
+                color = cs.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = cs.onSurfaceVariant)
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -262,6 +320,14 @@ internal fun InstanceDetailDialogs(
     onRunMirrorSpeedTest: (String, String) -> Unit = { _, _ -> },
     onCancelMirrorSpeedTest: () -> Unit = {},
     onSetInstanceMirror: (String, String) -> Unit = { _, _ -> },
+    showSshSheet: Boolean = false,
+    sshState: InstanceSshLiveState = InstanceSshLiveState(),
+    usedSshPorts: Set<Int> = emptySet(),
+    onDismissSsh: () -> Unit = {},
+    onProbeSsh: () -> Unit = {},
+    onGenerateSshKeyPair: () -> GeneratedSshKeyPair = { SshKeyTools.generateEcdsaP256KeyPair() },
+    onSaveAndApplySsh: (InstanceSshConfig) -> Unit = {},
+    onStopSsh: () -> Unit = {},
 ) {
     val semantic = AegisTheme.semantic
     if (showOciCtlConfirm) {
@@ -358,6 +424,24 @@ internal fun InstanceDetailDialogs(
             onCancelSpeedTest = onCancelMirrorSpeedTest,
             onSelectMirror = onSetInstanceMirror,
             onDismiss = onDismissMirror,
+        )
+    }
+    if (showSshSheet) {
+        val isRunning = live != null && !live.state.equals("Stopped", ignoreCase = true)
+        val isFrozen = live?.state.equals("frozen", ignoreCase = true) == true
+        InstanceSshSheet(
+            cfg = cfg,
+            liveState = sshState,
+            isHostRunning = isRunning,
+            isHostFrozen = isFrozen,
+            daemonConnected = daemonConnected,
+            maintenanceBusy = busy || desktopState.desktopInstallInstanceId == cfg.id,
+            usedPorts = usedSshPorts,
+            onProbe = onProbeSsh,
+            onGenerateKeyPair = onGenerateSshKeyPair,
+            onSaveAndApply = onSaveAndApplySsh,
+            onStopSsh = onStopSsh,
+            onDismiss = onDismissSsh,
         )
     }
 }

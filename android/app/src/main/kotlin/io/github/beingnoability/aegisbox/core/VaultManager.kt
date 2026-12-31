@@ -90,6 +90,8 @@ class VaultManager(
     ) = instanceVault.updateInstanceMirror(id, packageMirrorId, customMirrorUrl, appliedMirrorKey)
     override fun updateInstanceAppliedMirrorKey(id: Int, appliedMirrorKey: String) =
         instanceVault.updateInstanceAppliedMirrorKey(id, appliedMirrorKey)
+    override fun updateInstanceSsh(id: Int, ssh: InstanceSshConfig): InstanceConfig? =
+        instanceVault.updateInstanceSsh(id, ssh)
     override fun listDriverProfiles(): List<String> = instanceVault.listDriverProfiles()
     override fun driverProfileDir(profile: String): File? = instanceVault.driverProfileDir(profile)
     override fun importDriverProfile(fileName: String, input: InputStream): String =
@@ -103,6 +105,7 @@ class VaultManager(
         distroId: String,
         packageMirrorId: String,
         customMirrorUrl: String,
+        sshEnabled: Boolean,
     ): InstanceConfig = instanceVault.allocateSparseInstance(
         name = name,
         distro = distro,
@@ -111,6 +114,7 @@ class VaultManager(
         distroId = distroId,
         packageMirrorId = packageMirrorId,
         customMirrorUrl = customMirrorUrl,
+        sshEnabled = sshEnabled,
     )
     override fun prepareRestoreSlot(): Pair<Int, File> = instanceVault.prepareRestoreSlot()
     override fun commitRestoredSlot(id: Int, manifest: BackupManifestDto): InstanceConfig =

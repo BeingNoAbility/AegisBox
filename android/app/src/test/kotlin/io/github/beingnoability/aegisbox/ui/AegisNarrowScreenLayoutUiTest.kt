@@ -27,12 +27,14 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import io.github.beingnoability.aegisbox.core.InstanceConfig
+import io.github.beingnoability.aegisbox.core.InstanceSshConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.LivePodStatus
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciPodRecord
 import io.github.beingnoability.aegisbox.core.OciPortConfig
 import io.github.beingnoability.aegisbox.ui.components.HostOverviewSheet
+import io.github.beingnoability.aegisbox.ui.linux.InstanceDetailScreen
 import io.github.beingnoability.aegisbox.ui.linux.LinuxInstanceCard
 import io.github.beingnoability.aegisbox.ui.linux.LinuxTab
 import io.github.beingnoability.aegisbox.ui.oci.ContainersTab
@@ -271,7 +273,7 @@ class AegisNarrowScreenLayoutUiTest {
                 state = AegisUiState(daemonConnected = true),
                 onConnect = {},
                 onRefresh = {},
-                onDeployDistro = { _, _, _, _, _, _ -> },
+                onDeployDistro = { _, _, _, _, _, _, _ -> },
                 onImportTarball = { _, _, _, _ -> },
                 onImportBackup = {},
                 onStart = {},
@@ -680,5 +682,50 @@ class AegisNarrowScreenLayoutUiTest {
         assertEquals(1, refreshed)
         assertEquals("Refresh must keep HostOverviewSheet open", 0, dismissed)
         rule.onNodeWithTag("host_overview_refreshed_notice").assertIsDisplayed()
+    }
+
+    @Test
+    fun instanceDetailSshRowAndSettingsUpdateButtonFitInside360dpAt130Percent() {
+        val activeView = mutableStateOf(0)
+        val cfg = InstanceConfig(
+            id = 1,
+            name = "ubuntu-dev",
+            distro = "Ubuntu 24.04",
+            sizeGb = 16,
+            ssh = InstanceSshConfig(enabled = true, port = 2201, bindLan = false),
+        )
+        setNarrowContent {
+            if (activeView.value == 0) {
+                InstanceDetailScreen(
+                    cfg = cfg,
+                    live = null,
+                    driverProfiles = emptyList(),
+                    daemonConnected = true,
+                    busy = false,
+                    onBack = {},
+                    onSetGpuMode = {}, onSetDriverProfile = {}, onSetSudoPolicy = {}, onCopySudoToken = {},
+                    onSetPowerProfile = {}, onToggleAutoStart = {}, onToggleOciCtl = {},
+                    onCreateCheckpoint = {}, onRollbackCheckpoint = {}, onCommitCheckpoint = {},
+                    onSendSafFile = {}, onTrim = {}, onExportBackup = {}, onDelete = {},
+                    sshState = InstanceSshLiveState(installed = true, running = true, activePort = 2201, activeBind = "127.0.0.1"),
+                )
+            } else {
+                SettingsTab(
+                    state = AegisUiState(daemonConnected = true),
+                    onSetVpnProxyMode = {}, onSetScreenOffFreezeDelay = {}, onToggleBootAutoStart = {},
+                    onResetBootBreaker = {}, onImportDriver = {}, onDeleteDriver = {},
+                    onOpenRegistries = {}, onOpenDiagnostics = {}, onTracelessUninstall = {},
+                )
+            }
+        }
+
+        val rootBounds = rule.onNodeWithTag("narrow_viewport").getUnclippedBoundsInRoot()
+        val sshBounds = rule.onNodeWithTag("detail_ssh_row").performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("detail_ssh_row right ${sshBounds.right} exceeds 360dp root ${rootBounds.right}", sshBounds.right <= rootBounds.right + 1.dp)
+
+        rule.runOnIdle { activeView.value = 1 }
+        rule.waitForIdle()
+        val updateBounds = rule.onNodeWithTag("settings_check_updates_btn").performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("settings_check_updates_btn right ${updateBounds.right} exceeds 360dp root ${rootBounds.right}", updateBounds.right <= rootBounds.right + 1.dp)
     }
 }

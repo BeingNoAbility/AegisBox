@@ -892,4 +892,84 @@
     <string name="msg_mirror_saved_next_start">Saved mirror for %1$s (will apply automatically on next start)</string>
     <string name="msg_mirror_saved_on_resume">Saved mirror for %1$s (will apply automatically when resumed)</string>
     <string name="msg_mirror_busy_installing">Wait for desktop installation on %1$s to finish before changing mirrors</string>
+
+    <!-- Terminal Selection Action Bar & Instant Paste -->
+    <string name="terminal_paste">Paste</string>
+    <string name="terminal_copy">Copy</string>
+    <string name="terminal_select_screen">Screen</string>
+    <string name="terminal_clear_selection">Clear selection</string>
+    <string name="terminal_clipboard_empty">Clipboard is empty</string>
+    <string name="terminal_copied">Copied selection</string>
+
+    <!-- Out-of-the-Box Dropbear SSH Access -->
+    <string name="ssh_row_title">SSH Access</string>
+    <string name="ssh_create_toggle_title">Enable SSH Access (Dropbear)</string>
+    <string name="ssh_create_toggle_desc">Key-only local SSH on 127.0.0.1. Add or generate an SSH key in host details after creation.</string>
+    <string name="ssh_status_off">Off</string>
+    <string name="ssh_status_running">Running</string>
+    <string name="ssh_status_running_fmt">Running · %1$s:%2$d</string>
+    <string name="ssh_status_stopped">Stopped</string>
+    <string name="ssh_status_installing">Installing Dropbear…</string>
+    <string name="ssh_status_starting">Starting SSH…</string>
+    <string name="ssh_status_needs_key">Enabled · Add SSH key</string>
+    <string name="ssh_status_not_installed">Not installed</string>
+    <string name="ssh_sheet_title">SSH Access (Dropbear)</string>
+    <string name="ssh_sheet_subtitle">Runs unprivileged inside \'%1$s\' with key-only authentication (passwords disabled).</string>
+    <string name="ssh_enable_switch_title">Enable SSH Server</string>
+    <string name="ssh_enable_switch_desc">Starts automatically with this host when at least one authorized key is configured.</string>
+    <string name="ssh_port_label">SSH Port (1024–65535)</string>
+    <string name="ssh_port_default_hint">Default: %1$d</string>
+    <string name="ssh_port_err_range">Enter a port between 1024 and 65535.</string>
+    <string name="ssh_port_err_collision">Port %1$d is already used by another host or container.</string>
+    <string name="ssh_bind_lan_title">Allow LAN Connections (0.0.0.0)</string>
+    <string name="ssh_bind_lan_desc">Off by default (localhost 127.0.0.1 only for USB adb forward).</string>
+    <string name="ssh_bind_lan_warning">LAN access exposes this port on your local Wi-Fi network. Only trusted public keys can log in.</string>
+    <string name="ssh_keys_section_title">Authorized Public Keys (%1$d/%2$d)</string>
+    <string name="ssh_keys_empty_hint">Add an existing public key or generate a new key pair before starting SSH.</string>
+    <string name="ssh_add_key_btn">Paste Key</string>
+    <string name="ssh_generate_key_btn">Generate Key Pair</string>
+    <string name="ssh_remove_key_cd">Remove key</string>
+    <string name="ssh_paste_key_label">OpenSSH Public Key</string>
+    <string name="ssh_paste_key_placeholder">ssh-ed25519 AAAA… user@host</string>
+    <string name="ssh_paste_key_save">Add Key</string>
+    <string name="ssh_key_err_invalid">Invalid OpenSSH public key. Paste a single ssh-ed25519, ecdsa-sha2-nistp*, or ssh-rsa line without prefix options.</string>
+    <string name="ssh_key_err_duplicate">This public key is already authorized.</string>
+    <string name="ssh_key_err_limit">Maximum of %1$d authorized keys reached.</string>
+    <string name="ssh_private_key_dialog_title">Save Private Key Now</string>
+    <string name="ssh_private_key_dialog_warning">Shown once only. AegisBox never stores private keys on disk — export or copy it now before closing.</string>
+    <string name="ssh_private_key_copy">Copy Private Key</string>
+    <string name="ssh_private_key_export">Save .pem File</string>
+    <string name="ssh_private_key_copied">Private key copied to clipboard (marked sensitive)</string>
+    <string name="ssh_private_key_exported">Saved private key to selected file</string>
+    <string name="ssh_private_key_export_failed">Could not save private key: %1$s</string>
+    <string name="ssh_connect_section_title">Quick Connect Commands</string>
+    <string name="ssh_connect_usb_label">USB (adb forward, no LAN needed)</string>
+    <string name="ssh_connect_local_label">Local (on device)</string>
+    <string name="ssh_connect_lan_label">LAN (replace with phone IP)</string>
+    <string name="ssh_copy_cmd_cd">Copy command</string>
+    <string name="ssh_cmd_copied">SSH command copied</string>
+    <string name="ssh_save_apply_btn">Save &amp; Apply</string>
+    <string name="ssh_install_start_btn">Install Dropbear &amp; Start</string>
+    <string name="ssh_stop_now_btn">Stop SSH</string>
+    <string name="ssh_stopped_host_hint">Host is stopped. Settings are saved and SSH will start automatically when you boot this host (install Dropbear while running first).</string>
+    <string name="ssh_frozen_host_hint">Host is paused. Resume it to start or install Dropbear SSH.</string>
+    <string name="ssh_custom_rootfs_hint">Custom rootfs: if dropbear is not installed automatically, install dropbear manually inside Linux and enable it here.</string>
+    <string name="ssh_busy_maintenance">Wait for the current maintenance task to finish before changing SSH.</string>
+    <string name="ssh_msg_started">SSH running on %1$s:%2$d</string>
+    <string name="ssh_msg_stopped">SSH stopped on \'%1$s\'</string>
+    <string name="ssh_msg_saved">SSH settings saved for \'%1$s\'</string>
+    <string name="ssh_msg_key_added">Added SSH public key</string>
+    <string name="ssh_msg_failed">SSH error: %1$s</string>
+    <string name="ssh_err_no_keys">Add at least one SSH public key before starting SSH.</string>
+    <string name="ssh_err_unsupported_pm">Could not detect apk, apt-get, or pacman. Install dropbear manually inside Linux, then enable SSH again.</string>
+
+    <!-- Zero-Telemetry Manual Update Check -->
+    <string name="settings_update_check_btn">Check for Updates</string>
+    <string name="settings_update_checking">Checking GitHub Releases…</string>
+    <string name="settings_update_up_to_date">Up to date (v%1$s)</string>
+    <string name="settings_update_available">New version v%1$s available</string>
+    <string name="settings_update_open_release">Open Release Page</string>
+    <string name="settings_update_error">Update check failed: %1$s</string>
+    <string name="settings_update_privacy_note">On-demand check via GitHub Releases redirect only — zero background requests or device telemetry.</string>
+    <string name="settings_update_browser_error">No browser available to open the release page</string>
 </resources>

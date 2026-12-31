@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -83,6 +84,7 @@ fun AegisExtraKeysBar(
     val cs = MaterialTheme.colorScheme
     var fnLayerState by remember { mutableStateOf(ModifierLatchState.OFF) }
     val lastModTapTimes = remember { mutableStateMapOf<ExtraKeyId, Long>() }
+    val latestEnabled by rememberUpdatedState(enabled)
     val latestModifiers by rememberUpdatedState(modifiers)
     val latestOnModifiersChange by rememberUpdatedState(onModifiersChange)
     val latestOnKeyTriggered by rememberUpdatedState(onKeyTriggered)
@@ -117,7 +119,7 @@ fun AegisExtraKeysBar(
     }
 
     fun handleKeyActivation(keyId: ExtraKeyId) {
-        if (!enabled) return
+        if (!latestEnabled) return
         if (keyId == ExtraKeyId.FN) {
             fnLayerState = nextLatchOnTap(ExtraKeyId.FN, fnLayerState)
             return
@@ -182,7 +184,7 @@ fun AegisExtraKeysBar(
                                 slot = slot,
                                 latchState = latchState,
                                 enabled = enabled,
-                                onActivate = ::handleKeyActivation,
+                                onActivate = { handleKeyActivation(it) },
                                 modifier = if (useScroll) Modifier.width(scrollCellWidth) else Modifier.weight(1f),
                             )
                         }
@@ -216,13 +218,14 @@ private fun ExtraKeysSideButtons(
     onCollapse: (() -> Unit)?,
 ) {
     val cs = MaterialTheme.colorScheme
+    val noFocus = Modifier.focusProperties { canFocus = false }
     if (onOpenCustomize != null) {
-        IconButton(onClick = onOpenCustomize, modifier = Modifier.size(30.dp).testTag("extra_keys_customize_btn")) {
+        IconButton(onClick = onOpenCustomize, modifier = noFocus.size(30.dp).testTag("extra_keys_customize_btn")) {
             Icon(Icons.Rounded.Tune, contentDescription = "Customize extra keys", tint = cs.onSurfaceVariant, modifier = Modifier.size(16.dp))
         }
     }
     if (onCollapse != null) {
-        IconButton(onClick = onCollapse, modifier = Modifier.size(30.dp).testTag("extra_keys_collapse_btn")) {
+        IconButton(onClick = onCollapse, modifier = noFocus.size(30.dp).testTag("extra_keys_collapse_btn")) {
             Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Collapse extra keys", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
         }
     }
@@ -277,6 +280,7 @@ private fun ExtraKeyCell(
 
     Box(
         modifier = modifier
+            .focusProperties { canFocus = false }
             .height(KEY_ROW_HEIGHT)
             .clip(shape)
             .background(containerColor, shape)
@@ -303,22 +307,25 @@ private fun ExtraKeyCell(
                     swipeUpPreview = false
                     var cancelled = false
                     var triggeredSwipe = false
-                    while (true) {
-                        val ev = awaitPointerEvent(PointerEventPass.Main)
-                        val change = ev.changes.firstOrNull { it.id == down.id }
-                        if (change == null || change.isConsumed) {
-                            cancelled = true
-                            break
+                    try {
+                        while (true) {
+                            val ev = awaitPointerEvent(PointerEventPass.Main)
+                            val change = ev.changes.firstOrNull { it.id == down.id }
+                            if (change == null || change.isConsumed) {
+                                cancelled = true
+                                break
+                            }
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            triggeredSwipe = latestSlot.swipeUp != null && (change.position.y - downY) < -swipeUpPx
+                            swipeUpPreview = triggeredSwipe
                         }
-                        if (!change.pressed) {
-                            change.consume()
-                            break
-                        }
-                        triggeredSwipe = latestSlot.swipeUp != null && (change.position.y - downY) < -swipeUpPx
-                        swipeUpPreview = triggeredSwipe
+                    } finally {
+                        pressed = false
+                        swipeUpPreview = false
                     }
-                    pressed = false
-                    swipeUpPreview = false
                     if (!cancelled && latestEnabled) {
                         latestOnActivate(if (triggeredSwipe && latestSlot.swipeUp != null) latestSlot.swipeUp!! else latestSlot.primary)
                     }

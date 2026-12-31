@@ -245,6 +245,23 @@ class InstanceVault(private val paths: VaultPaths) {
         saveConfigs(updated)
     }
 
+    @Synchronized
+    fun updateInstanceSsh(id: Int, ssh: InstanceSshConfig): InstanceConfig? {
+        val safePort = if (ssh.port in SshKeyTools.MIN_PORT..SshKeyTools.MAX_PORT) ssh.port else 0
+        val sanitized = InstanceSshConfig(
+            enabled = ssh.enabled,
+            port = safePort,
+            bindLan = ssh.bindLan,
+            authorizedKeys = SshKeyTools.sanitizeAuthorizedKeys(ssh.authorizedKeys),
+        )
+        var target: InstanceConfig? = null
+        val updated = listConfigs().map { cfg ->
+            if (cfg.id == id) cfg.copy(ssh = sanitized).also { target = it } else cfg
+        }
+        if (target != null) saveConfigs(updated)
+        return target
+    }
+
     /* ==================== External GPU Driver Profiles ==================== */
 
     fun listDriverProfiles(): List<String> =
@@ -389,6 +406,7 @@ class InstanceVault(private val paths: VaultPaths) {
         distroId: String = "",
         packageMirrorId: String = "",
         customMirrorUrl: String = "",
+        sshEnabled: Boolean = false,
     ): InstanceConfig {
         val existing = listConfigs()
         val nextId = (existing.maxOfOrNull { it.id } ?: 0) + 1
@@ -426,6 +444,7 @@ class InstanceVault(private val paths: VaultPaths) {
             packageMirrorId = safeMirrorId,
             customMirrorUrl = safeCustomUrl,
             appliedMirrorKey = "",
+            ssh = InstanceSshConfig(enabled = sshEnabled),
         )
         saveConfigs(existing + cfg)
         return cfg
@@ -477,6 +496,7 @@ class InstanceVault(private val paths: VaultPaths) {
             sudoPolicy = safeSudo,
             distroId = DistroMirrorCatalog.resolveDistroId("", rawDistro).orEmpty(),
             appliedMirrorKey = "",
+            ssh = InstanceSshConfig(),
         )
         saveConfigs(existing + cfg)
         return cfg
