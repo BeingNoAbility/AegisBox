@@ -66,6 +66,7 @@ interface VaultStore {
     )
     fun updateInstanceAppliedMirrorKey(id: Int, appliedMirrorKey: String)
     fun updateInstanceSsh(id: Int, ssh: InstanceSshConfig): InstanceConfig? = null
+    fun updateInstanceClipboardSync(id: Int, enabled: Boolean): InstanceConfig? = null
     fun listDriverProfiles(): List<String>
     fun driverProfileDir(profile: String): File?
     fun importDriverProfile(fileName: String, input: InputStream): String

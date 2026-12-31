@@ -127,6 +127,7 @@ fun InstanceDetailScreen(
     onGenerateSshKeyPair: () -> GeneratedSshKeyPair = { SshKeyTools.generateEcdsaP256KeyPair() },
     onSaveAndApplySsh: (InstanceSshConfig) -> Unit = {},
     onStopSsh: () -> Unit = {},
+    onToggleClipboardSync: (Boolean) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -410,6 +411,12 @@ fun InstanceDetailScreen(
                     checked = cfg.autoStart,
                     enabled = !busy,
                     onCheckedChange = { onToggleAutoStart() },
+                )
+                SettingsHairlineDivider()
+                InstanceClipboardSyncRow(
+                    checked = cfg.clipboardSync,
+                    enabled = !busy,
+                    onCheckedChange = onToggleClipboardSync,
                 )
                 SettingsHairlineDivider()
                 ToggleRow(

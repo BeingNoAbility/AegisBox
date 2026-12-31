@@ -30,50 +30,12 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "aegis_display_proto.h"
+#include "aegis_display_session.h"
 
 #define DLOGI(...) __android_log_print(ANDROID_LOG_INFO, "AegisDisplayJNI", __VA_ARGS__)
 #define DLOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AegisDisplayJNI", __VA_ARGS__)
 
 #define MAX_DISP_SESSIONS 16
-
-typedef struct {
-    uint64_t handle_id;
-    JavaVM *jvm;
-    jobject callback_ref;
-    jmethodID on_gpu_status_mid;
-    jmethodID on_frame_stats_mid;
-    jmethodID on_error_mid;
-
-    ANativeWindow *window;
-    ASurfaceControl *surface_ctrl;
-    AHardwareBuffer *buffers[AEGIS_SWAPCHAIN_MAX_BUFFERS];
-    uint32_t width;
-    uint32_t height;
-    atomic_uint view_width;
-    atomic_uint view_height;
-    uint32_t buf_count;
-    int32_t presented_buf_idx;
-
-    int server_fd;
-    int client_fd;
-    char sock_path[108];
-    char token[AEGIS_DISPLAY_TOKEN_LEN + 1];
-
-    pthread_t worker;
-    pthread_mutex_t write_mtx;
-    pthread_mutex_t viewport_mtx;
-    int32_t vp_crop_l;
-    int32_t vp_crop_t;
-    int32_t vp_crop_r;
-    int32_t vp_crop_b;
-    float vp_scale_x;
-    float vp_scale_y;
-    int32_t vp_pos_x;
-    int32_t vp_pos_y;
-    int vp_has_custom;
-    atomic_int running;
-} AegisDisplaySession;
 
 typedef struct {
     uint64_t id;
@@ -107,7 +69,7 @@ static uint64_t register_display_session(AegisDisplaySession *s) {
     return 0;
 }
 
-static AegisDisplaySession *acquire_display_session(uint64_t handle_id, int *out_slot) {
+AegisDisplaySession *aegis_acquire_display_session(uint64_t handle_id, int *out_slot) {
     if (handle_id == 0) return NULL;
     pthread_mutex_lock(&g_disp_mtx);
     for (int i = 0; i < MAX_DISP_SESSIONS; i++) {
@@ -123,7 +85,7 @@ static AegisDisplaySession *acquire_display_session(uint64_t handle_id, int *out
     return NULL;
 }
 
-static void release_display_session(int slot_idx) {
+void aegis_release_display_session(int slot_idx) {
     if (slot_idx < 0 || slot_idx >= MAX_DISP_SESSIONS) return;
     pthread_mutex_lock(&g_disp_mtx);
     if (g_disp_slots[slot_idx].refcount > 0) {
@@ -173,7 +135,7 @@ static int ct_eq_64(const char *a, const char *b) {
     return d == 0;
 }
 
-static int send_display_msg(AegisDisplaySession *s, uint32_t type, const void *payload, uint32_t len) {
+int aegis_send_display_msg(AegisDisplaySession *s, uint32_t type, const void *payload, uint32_t len) {
     pthread_mutex_lock(&s->write_mtx);
     int fd = s->client_fd;
     if (fd < 0) {
@@ -292,7 +254,7 @@ static void on_tx_complete(void *context, ASurfaceTransactionStats *stats) {
     TxCompleteCtx *ctx = (TxCompleteCtx *)context;
     if (!ctx) return;
     int slot_idx = -1;
-    AegisDisplaySession *s = acquire_display_session(ctx->handle_id, &slot_idx);
+    AegisDisplaySession *s = aegis_acquire_display_session(ctx->handle_id, &slot_idx);
     if (s) {
         if (ctx->prev_buf_idx >= 0 && s->surface_ctrl && stats) {
             int rel_fd = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, s->surface_ctrl);
@@ -302,9 +264,9 @@ static void on_tx_complete(void *context, ASurfaceTransactionStats *stats) {
                 close(rel_fd);
             }
             AegisFrameToken tok = {(uint32_t)ctx->prev_buf_idx, ctx->seq};
-            send_display_msg(s, AEGIS_DMSG_FRAME_CONSUMED, &tok, sizeof(tok));
+            aegis_send_display_msg(s, AEGIS_DMSG_FRAME_CONSUMED, &tok, sizeof(tok));
         }
-        release_display_session(slot_idx);
+        aegis_release_display_session(slot_idx);
     }
     free(ctx);
 }
@@ -351,7 +313,7 @@ static void *display_worker_thread(void *arg) {
 
     /* Send SWAPCHAIN_INIT + 3x App-owned AHardwareBuffer handles via NDK API */
     AegisSwapchainInit init_msg = {s->width, s->height, s->buf_count};
-    if (!send_display_msg(s, AEGIS_DMSG_SWAPCHAIN_INIT, &init_msg, sizeof(init_msg))) {
+    if (!aegis_send_display_msg(s, AEGIS_DMSG_SWAPCHAIN_INIT, &init_msg, sizeof(init_msg))) {
         notify_error(env, s, "failed sending SWAPCHAIN_INIT");
         goto done;
     }
@@ -440,6 +402,33 @@ static void *display_worker_thread(void *arg) {
                         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
                     }
                 }
+            }
+        } else if (hdr.type == AEGIS_DMSG_CLIPBOARD_CHANGED &&
+                   hdr.payload_len >= 1u && hdr.payload_len <= AEGIS_CLIPBOARD_MAX_BYTES) {
+            uint8_t *cbuf = (uint8_t *)malloc(hdr.payload_len);
+            if (!cbuf) {
+                uint8_t discard[256];
+                uint32_t rem = hdr.payload_len;
+                while (rem > 0) {
+                    uint32_t chunk = rem > sizeof(discard) ? sizeof(discard) : rem;
+                    if (!read_exact_fd(cfd, discard, chunk)) {
+                        aegis_scrub_memory(discard, sizeof(discard));
+                        if (atomic_load(&s->running)) unexpected_disconnect = 1;
+                        goto done;
+                    }
+                    rem -= chunk;
+                }
+                aegis_scrub_memory(discard, sizeof(discard));
+            } else {
+                if (!read_exact_fd(cfd, cbuf, hdr.payload_len)) {
+                    aegis_scrub_memory(cbuf, hdr.payload_len);
+                    free(cbuf);
+                    if (atomic_load(&s->running)) unexpected_disconnect = 1;
+                    break;
+                }
+                aegis_display_dispatch_remote_clipboard(s, env, cbuf, hdr.payload_len);
+                aegis_scrub_memory(cbuf, hdr.payload_len);
+                free(cbuf);
             }
         } else {
             uint8_t discard[256];
@@ -541,6 +530,7 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeCreateSess
                 s->on_gpu_status_mid = lookup_cb_method(env, cb_cls, "onGpuStatus", "(IZLjava/lang/String;)V");
                 s->on_frame_stats_mid = lookup_cb_method(env, cb_cls, "onFrameStats", "(II)V");
                 s->on_error_mid = lookup_cb_method(env, cb_cls, "onError", "(Ljava/lang/String;)V");
+                s->on_remote_clipboard_mid = lookup_cb_method(env, cb_cls, "onRemoteClipboardChanged", "([B)V");
                 (*env)->DeleteLocalRef(env, cb_cls);
             }
         }
@@ -651,7 +641,7 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeUpdateSurf
     (void)clazz;
     if (viewWidth <= 0 || viewHeight <= 0) return;
     int slot = -1;
-    AegisDisplaySession *s = acquire_display_session((uint64_t)handle, &slot);
+    AegisDisplaySession *s = aegis_acquire_display_session((uint64_t)handle, &slot);
     if (!s) return;
     atomic_store(&s->view_width, (uint32_t)viewWidth);
     atomic_store(&s->view_height, (uint32_t)viewHeight);
@@ -663,7 +653,7 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeUpdateSurf
             ASurfaceTransaction_delete(tx);
         }
     }
-    release_display_session(slot);
+    aegis_release_display_session(slot);
 }
 
 JNIEXPORT void JNICALL
@@ -675,7 +665,7 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeUpdateView
     (void)clazz;
     if (!isfinite(scaleX) || scaleX <= 0.0f || !isfinite(scaleY) || scaleY <= 0.0f) return;
     int slot = -1;
-    AegisDisplaySession *s = acquire_display_session((uint64_t)handle, &slot);
+    AegisDisplaySession *s = aegis_acquire_display_session((uint64_t)handle, &slot);
     if (!s) return;
 
     pthread_mutex_lock(&s->viewport_mtx);
@@ -705,7 +695,7 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeUpdateView
             ASurfaceTransaction_delete(tx);
         }
     }
-    release_display_session(slot);
+    aegis_release_display_session(slot);
 }
 
 JNIEXPORT void JNICALL
@@ -714,11 +704,11 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeSendPointe
     (void)env;
     (void)clazz;
     int slot = -1;
-    AegisDisplaySession *s = acquire_display_session((uint64_t)handle, &slot);
+    AegisDisplaySession *s = aegis_acquire_display_session((uint64_t)handle, &slot);
     if (!s) return;
     AegisPointerMove mv = {(int32_t)x, (int32_t)y};
-    send_display_msg(s, AEGIS_DMSG_POINTER_MOVE, &mv, sizeof(mv));
-    release_display_session(slot);
+    aegis_send_display_msg(s, AEGIS_DMSG_POINTER_MOVE, &mv, sizeof(mv));
+    aegis_release_display_session(slot);
 }
 
 JNIEXPORT void JNICALL
@@ -727,11 +717,11 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeSendPointe
     (void)env;
     (void)clazz;
     int slot = -1;
-    AegisDisplaySession *s = acquire_display_session((uint64_t)handle, &slot);
+    AegisDisplaySession *s = aegis_acquire_display_session((uint64_t)handle, &slot);
     if (!s) return;
     AegisPointerButton btn = {(uint32_t)button, pressed ? 1u : 0u};
-    send_display_msg(s, AEGIS_DMSG_POINTER_BUTTON, &btn, sizeof(btn));
-    release_display_session(slot);
+    aegis_send_display_msg(s, AEGIS_DMSG_POINTER_BUTTON, &btn, sizeof(btn));
+    aegis_release_display_session(slot);
 }
 
 JNIEXPORT void JNICALL
@@ -740,64 +730,11 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeSendKeyEve
     (void)env;
     (void)clazz;
     int slot = -1;
-    AegisDisplaySession *s = acquire_display_session((uint64_t)handle, &slot);
+    AegisDisplaySession *s = aegis_acquire_display_session((uint64_t)handle, &slot);
     if (!s) return;
     AegisKeyEvent kev = {(uint32_t)code, pressed ? 1u : 0u, isKeysym ? 1u : 0u};
-    send_display_msg(s, AEGIS_DMSG_KEY_EVENT, &kev, sizeof(kev));
-    release_display_session(slot);
-}
-
-JNIEXPORT jboolean JNICALL
-Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeSetClipboard(
-        JNIEnv *env, jclass clazz, jlong handle, jbyteArray utf8_bytes) {
-    (void)clazz;
-    if (!env || handle == 0 || !utf8_bytes) return JNI_FALSE;
-
-    jsize len = (*env)->GetArrayLength(env, utf8_bytes);
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
-        return JNI_FALSE;
-    }
-    if (len < 0 || (uint32_t)len > AEGIS_CLIPBOARD_MAX_BYTES) {
-        return JNI_FALSE;
-    }
-
-    int slot = -1;
-    AegisDisplaySession *s = acquire_display_session((uint64_t)handle, &slot);
-    if (!s) return JNI_FALSE;
-
-    if (len == 0) {
-        int ok = send_display_msg(s, AEGIS_DMSG_SET_CLIPBOARD, NULL, 0);
-        release_display_session(slot);
-        return ok ? JNI_TRUE : JNI_FALSE;
-    }
-
-    jbyte *elems = (*env)->GetByteArrayElements(env, utf8_bytes, NULL);
-    if (!elems || (*env)->ExceptionCheck(env)) {
-        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-        if (elems) (*env)->ReleaseByteArrayElements(env, utf8_bytes, elems, JNI_ABORT);
-        release_display_session(slot);
-        return JNI_FALSE;
-    }
-
-    uint8_t *copy = (uint8_t *)malloc((size_t)len);
-    if (!copy) {
-        (*env)->ReleaseByteArrayElements(env, utf8_bytes, elems, JNI_ABORT);
-        release_display_session(slot);
-        return JNI_FALSE;
-    }
-    memcpy(copy, elems, (size_t)len);
-    (*env)->ReleaseByteArrayElements(env, utf8_bytes, elems, JNI_ABORT);
-
-    int ok = send_display_msg(s, AEGIS_DMSG_SET_CLIPBOARD, copy, (uint32_t)len);
-    /* Scrub transient clipboard copy before freeing (may contain pasted passwords/tokens). */
-    volatile uint8_t *vp = copy;
-    for (jsize i = 0; i < len; i++) {
-        vp[i] = 0;
-    }
-    free(copy);
-    release_display_session(slot);
-    return ok ? JNI_TRUE : JNI_FALSE;
+    aegis_send_display_msg(s, AEGIS_DMSG_KEY_EVENT, &kev, sizeof(kev));
+    aegis_release_display_session(slot);
 }
 
 JNIEXPORT void JNICALL
@@ -821,7 +758,7 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeDestroySes
     if (!s) return;
 
     atomic_store(&s->running, 0);
-    send_display_msg(s, AEGIS_DMSG_SHUTDOWN, NULL, 0);
+    aegis_send_display_msg(s, AEGIS_DMSG_SHUTDOWN, NULL, 0);
 
     if (s->server_fd >= 0) {
         shutdown(s->server_fd, SHUT_RDWR);

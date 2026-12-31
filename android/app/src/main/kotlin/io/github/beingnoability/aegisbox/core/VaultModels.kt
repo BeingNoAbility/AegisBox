@@ -65,6 +65,7 @@ data class InstanceConfig(
     val customMirrorUrl: String = "",
     val appliedMirrorKey: String = "",
     val ssh: InstanceSshConfig = InstanceSshConfig(),
+    val clipboardSync: Boolean = false,
 )
 
 @Serializable

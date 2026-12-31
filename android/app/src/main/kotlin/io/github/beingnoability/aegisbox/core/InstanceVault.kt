@@ -262,6 +262,16 @@ class InstanceVault(private val paths: VaultPaths) {
         return target
     }
 
+    @Synchronized
+    fun updateInstanceClipboardSync(id: Int, enabled: Boolean): InstanceConfig? {
+        var target: InstanceConfig? = null
+        val updated = listConfigs().map { cfg ->
+            if (cfg.id == id) cfg.copy(clipboardSync = enabled).also { target = it } else cfg
+        }
+        if (target != null) saveConfigs(updated)
+        return target
+    }
+
     /* ==================== External GPU Driver Profiles ==================== */
 
     fun listDriverProfiles(): List<String> =
@@ -497,6 +507,7 @@ class InstanceVault(private val paths: VaultPaths) {
             distroId = DistroMirrorCatalog.resolveDistroId("", rawDistro).orEmpty(),
             appliedMirrorKey = "",
             ssh = InstanceSshConfig(),
+            clipboardSync = false,
         )
         saveConfigs(existing + cfg)
         return cfg

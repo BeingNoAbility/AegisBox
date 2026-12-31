@@ -8,13 +8,17 @@ import android.system.OsConstants
 import android.view.Display
 import android.view.Surface
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.AndroidClipMeta
+import io.github.beingnoability.aegisbox.core.AndroidToLinuxAction
 import io.github.beingnoability.aegisbox.core.AudioBridgeRegistry
 import io.github.beingnoability.aegisbox.core.DaemonGateway
+import io.github.beingnoability.aegisbox.core.DesktopClipboardSyncEngine
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.DisplaySessionCallback
 import io.github.beingnoability.aegisbox.core.HostStorageSnapshot
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.KeystoreTokenManager
+import io.github.beingnoability.aegisbox.core.LinuxToAndroidAction
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.NativeDisplayBridge
 import io.github.beingnoability.aegisbox.core.VaultStore
@@ -28,8 +32,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -63,6 +70,10 @@ class DesktopSessionController(
 ) {
     private val _desktopState = MutableStateFlow(buildInitialDesktopState())
     val desktopState: StateFlow<DesktopUiState> = _desktopState.asStateFlow()
+
+    private val clipboardSyncEngine = DesktopClipboardSyncEngine()
+    private val _remoteClipboardEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val remoteClipboardEvents: SharedFlow<String> = _remoteClipboardEvents.asSharedFlow()
 
     private val displayOpLock = Any()
     private val attachGeneration = AtomicLong(0L)
@@ -99,7 +110,12 @@ class DesktopSessionController(
     }
 
     private val inputController = DesktopInputController(
-        scope, { displayHandle }, { _desktopState.value }, ::updateDesktop, onStatusBanner,
+        scope = scope,
+        displayHandleProvider = { displayHandle },
+        desktopStateProvider = { _desktopState.value },
+        updateDesktop = ::updateDesktop,
+        onStatusBanner = onStatusBanner,
+        onManualPasteRecorded = { clipboardSyncEngine.onManualPasteToLinux(it) },
     )
 
     private val installController = DesktopInstallController(
@@ -301,6 +317,13 @@ class DesktopSessionController(
         val prevInst = _desktopState.value.desktopInstanceId
         if (prevInst != null && prevInst != instId) autoFullscreenAppliedForSession = false
         detachDesktopSurfaceLocked(resetFullscreen = false)
+        if (prevInst != null && prevInst != instId) {
+            clipboardSyncEngine.resetSession(keepEnabled = false)
+        }
+        val savedClipSync = runCatching {
+            vault.listConfigs().firstOrNull { it.id == instId }?.clipboardSync == true
+        }.getOrDefault(false)
+        clipboardSyncEngine.setSyncEnabled(savedClipSync)
         val (targetW, targetH) = clampDisplayGeometry(width, height)
         val safeDpi = dpi.coerceIn(72, 240)
         val safeCursor = cursorSize.coerceIn(16, 64)
@@ -336,15 +359,27 @@ class DesktopSessionController(
                         return
                     }
                 }
+                val shouldResyncAndroidClip = clipboardSyncEngine.onPresenterReconnected()
                 updateDesktop {
                     it.copy(
                         desktopConnected = true,
                         gpuTrackLabel = label,
                         gpuName = gpuName,
                         desktopStatus = UiText.Res(R.string.desktop_status_connected, label, gpuName, targetW, targetH),
+                        clipboardResyncEpoch = if (shouldResyncAndroidClip) it.clipboardResyncEpoch + 1L else it.clipboardResyncEpoch,
                     )
                 }
+                inputController.enqueueClipboardSyncState { clipboardSyncEngine.isActive() }
                 if (displayId == Display.DEFAULT_DISPLAY) maybeAutoEnterFullscreen()
+            }
+
+            override fun onRemoteClipboardChanged(utf8Bytes: ByteArray) {
+                when (val act = clipboardSyncEngine.onRemoteLinuxClipboard(utf8Bytes)) {
+                    is LinuxToAndroidAction.WriteToAndroid -> {
+                        _remoteClipboardEvents.tryEmit(act.text)
+                    }
+                    LinuxToAndroidAction.Skip -> Unit
+                }
             }
 
             override fun onFrameStats(fps: Int, totalFrames: Int) {
@@ -491,6 +526,7 @@ class DesktopSessionController(
         audioExternalBridge.clearExternalSurfaceRef()
         attachedViewW = 0; attachedViewH = 0
         autoFullscreenAppliedForSession = false
+        clipboardSyncEngine.resetSession(keepEnabled = false)
         synchronized(displayOpLock) {
             detachDesktopSurfaceLocked(resetFullscreen = true)
             updateDesktop {
@@ -536,6 +572,34 @@ class DesktopSessionController(
     fun sendDesktopText(text: String) = inputController.sendDesktopText(text)
     fun syncDesktopClipboard(text: String): Boolean = inputController.syncDesktopClipboard(text)
     fun pasteClipboardToDesktop(text: String) = inputController.pasteClipboardToDesktop(text)
+
+    fun setClipboardSyncPreference(enabled: Boolean) {
+        clipboardSyncEngine.setSyncEnabled(enabled)
+        inputController.enqueueClipboardSyncState { clipboardSyncEngine.isActive() }
+    }
+
+    fun onDesktopClipboardFocusChanged(focused: Boolean) {
+        clipboardSyncEngine.setDesktopFocused(focused)
+        inputController.enqueueClipboardSyncState { clipboardSyncEngine.isActive() }
+    }
+
+    fun onAndroidClipboardInspect(
+        timestampMs: Long,
+        isSensitive: Boolean,
+        isText: Boolean,
+        isAegisOrigin: Boolean,
+        readText: () -> String?,
+    ) {
+        val meta = AndroidClipMeta(timestampMs, isSensitive, isText, isAegisOrigin)
+        when (val act = clipboardSyncEngine.onAndroidClipboardEvent(meta, readText)) {
+            is AndroidToLinuxAction.PushToLinux -> {
+                scope.launch(Dispatchers.IO) { inputController.syncDesktopClipboard(act.text) }
+            }
+            AndroidToLinuxAction.Skip -> Unit
+        }
+    }
+
+    fun onAndroidClipboardWritten(timestampMs: Long) = clipboardSyncEngine.recordAndroidClipWritten(timestampMs)
 
     // Boot, profile switch & GPU smoke delegates
     fun openDesktopTab(instId: Int) = bootController.openDesktopTab(instId)

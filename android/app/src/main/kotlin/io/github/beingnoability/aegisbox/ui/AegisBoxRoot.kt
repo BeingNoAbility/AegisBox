@@ -42,6 +42,7 @@ import io.github.beingnoability.aegisbox.core.AppUpdateChecker
 import io.github.beingnoability.aegisbox.ui.components.HostOverviewSheet
 import io.github.beingnoability.aegisbox.ui.linux.InstanceDetailScreen
 import io.github.beingnoability.aegisbox.ui.linux.LinuxTab
+import io.github.beingnoability.aegisbox.ui.linux.ShareToExchangeSheetHost
 import io.github.beingnoability.aegisbox.ui.oci.ComposeEditorScreen
 import io.github.beingnoability.aegisbox.ui.oci.ContainersTab
 import io.github.beingnoability.aegisbox.ui.oci.OciContainerDetailScreen
@@ -167,6 +168,7 @@ fun AegisBoxRoot(
             onRestoreConsumed = { vm.consumeOrientationRestore(it) },
         )
         Box(modifier = Modifier.fillMaxSize()) {
+        ShareToExchangeSheetHost(vm = vm, state = state, onConnect = { connectWithPermission() })
         if (showHostOverview) {
             HostOverviewSheet(
                 state = state,
@@ -195,6 +197,7 @@ fun AegisBoxRoot(
                         onCopySudoToken = { vm.copySudoTokenToClipboard(context, cfg.id) },
                         onSetPowerProfile = { vm.setInstancePowerProfile(cfg, it) },
                         onToggleAutoStart = { vm.toggleInstanceAutoStart(cfg) },
+                        onToggleClipboardSync = { enabled -> vm.updateInstanceClipboardSync(cfg.id, enabled) },
                         onToggleOciCtl = { vm.toggleInstanceOciCtl(cfg) },
                         onCreateCheckpoint = { vm.createCheckpoint(cfg) },
                         onRollbackCheckpoint = { vm.rollbackCheckpoint(cfg) },

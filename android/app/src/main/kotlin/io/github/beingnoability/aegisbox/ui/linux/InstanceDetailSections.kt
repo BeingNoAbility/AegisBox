@@ -151,19 +151,51 @@ internal fun ToggleRow(
     checked: Boolean,
     enabled: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    rowTestTag: String? = null,
+    switchTestTag: String? = null,
 ) {
     val cs = MaterialTheme.colorScheme
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = AegisSpacing.lg, vertical = 12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .let { if (rowTestTag != null) it.testTag(rowTestTag) else it }
+            .padding(horizontal = AegisSpacing.lg, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, color = cs.onSurface, fontWeight = FontWeight.Medium)
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (enabled) cs.onSurface else cs.onSurfaceVariant,
+                fontWeight = FontWeight.Medium,
+            )
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled,
+            modifier = if (switchTestTag != null) Modifier.testTag(switchTestTag) else Modifier,
+        )
     }
+}
+
+@Composable
+internal fun InstanceClipboardSyncRow(
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    ToggleRow(
+        title = stringResource(R.string.detail_clipboard_sync_title),
+        subtitle = stringResource(R.string.detail_clipboard_sync_subtitle),
+        checked = checked,
+        enabled = enabled,
+        onCheckedChange = onCheckedChange,
+        rowTestTag = "detail_clipboard_sync_row",
+        switchTestTag = "detail_clipboard_sync_toggle",
+    )
 }
 
 @Composable

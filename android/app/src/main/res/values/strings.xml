@@ -972,4 +972,29 @@
     <string name="settings_update_error">Update check failed: %1$s</string>
     <string name="settings_update_privacy_note">On-demand check via GitHub Releases redirect only — zero background requests or device telemetry.</string>
     <string name="settings_update_browser_error">No browser available to open the release page</string>
+
+    <!-- Desktop Clipboard Sync, Floating Exchange Shortcuts & Inbound Share -->
+    <string name="detail_clipboard_sync_title">Desktop Clipboard Sync</string>
+    <string name="detail_clipboard_sync_subtitle">Sync plain text while desktop is focused (skips passwords &amp; sensitive clips)</string>
+    <string name="desktop_hud_section_transfer">Clipboard &amp; Files</string>
+    <string name="desktop_hud_clipboard_sync">Clip Sync</string>
+    <string name="msg_clipboard_sync_enabled">Clipboard sync enabled for %1$s</string>
+    <string name="msg_clipboard_sync_disabled">Clipboard sync disabled for %1$s</string>
+    <string name="desktop_hud_exchange_send">Send File</string>
+    <string name="desktop_hud_exchange_export">Export File</string>
+    <string name="share_sheet_title">Send to Linux ~/Exchange</string>
+    <string name="share_sheet_file_count_one">%1$d file ready</string>
+    <string name="share_sheet_file_count_other">%1$d files ready</string>
+    <string name="share_sheet_target_label">Choose Running Linux Host</string>
+    <string name="share_sheet_send_btn">Send to %1$s</string>
+    <string name="share_sheet_no_running_hosts">No Linux host is running. Start a host below to receive shared files.</string>
+    <string name="share_sheet_no_hosts">No Linux hosts created yet. Create and start a Linux host first.</string>
+    <string name="share_sheet_connect_hint">Background service is offline. Connect to deliver shared files.</string>
+    <string name="share_warning_truncated">Only the first %1$d files can be sent at once (%2$d extra skipped).</string>
+    <string name="share_warning_skipped_unsafe">Skipped %1$d unsupported or blocked URI(s).</string>
+    <string name="share_err_text_only">AegisBox only accepts shared files. Use Desktop Clipboard Sync or Paste for text.</string>
+    <string name="share_err_blocked_uri">Blocked unsupported or unsafe shared file URI.</string>
+    <string name="msg_exchange_batch_progress">Sending %1$d/%2$d to ~/Exchange: %3$s…</string>
+    <string name="msg_exchange_batch_done">Sent %1$d file(s) (%2$s) to %3$s ~/Exchange</string>
+    <string name="msg_exchange_batch_partial">Sent %1$d/%2$d files to %3$s ~/Exchange (%4$d failed)</string>
 </resources>

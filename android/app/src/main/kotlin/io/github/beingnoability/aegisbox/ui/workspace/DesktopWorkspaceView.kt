@@ -84,6 +84,11 @@ internal fun DesktopWorkspaceView(
     val density = LocalDensity.current
     val instId = desktop.desktopInstanceId?.takeIf { state.liveStatuses[it]?.state == "Running" }
         ?: state.liveStatuses.values.firstOrNull { !it.isOci && it.state == "Running" }?.id
+    val activeCfg = state.configs.firstOrNull { it.id == (instId ?: desktop.desktopInstanceId) }
+    val clipboardSyncEnabled = activeCfg?.clipboardSync == true
+    val canToggleClipboardSync = activeCfg != null && !state.busy
+    val canExchangeFiles = activeCfg != null && state.daemonConnected && !state.busy &&
+        state.liveStatuses[activeCfg.id]?.state.equals("Running", ignoreCase = true)
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     var showIme by remember { mutableStateOf(false) }
@@ -167,6 +172,18 @@ internal fun DesktopWorkspaceView(
         DesktopGestureGuideDialog(onDismiss = { showGestureGuide = false })
     }
 
+    DesktopClipboardSyncEffect(
+        desktopVisible = instId != null && desktop.desktopConnected,
+        syncEnabled = clipboardSyncEnabled,
+        remoteClipEvents = vm.remoteClipboardEvents,
+        onActiveFocusChanged = { vm.onDesktopClipboardFocusChanged(it) },
+        onAndroidClipInspect = { ts, sensitive, isText, isAegis, readText ->
+            vm.onAndroidClipboardInspect(ts, sensitive, isText, isAegis, readText)
+        },
+        onAndroidClipWritten = { vm.onAndroidClipboardWritten(it) },
+        resyncEpoch = desktop.clipboardResyncEpoch,
+    )
+
     val shape = if (desktop.desktopFullscreen) RoundedCornerShape(0.dp) else RoundedCornerShape(12.dp)
     val showPreWarm = instId != null && desktop.desktopBootPhase != DesktopBootPhase.IDLE &&
         desktop.desktopBootPhase != DesktopBootPhase.READY
@@ -183,6 +200,14 @@ internal fun DesktopWorkspaceView(
         state.shareExtraKeysLayout,
     ) { state.resolvedDesktopExtraKeys() }
 
+    DesktopExchangeBridgeHost(
+        exchangeFilesByInstance = state.exchangeFilesByInstance,
+        exchangeFilesLoadingInstanceId = state.exchangeFilesLoadingInstanceId,
+        exchangeFilesErrorByInstance = state.exchangeFilesErrorByInstance,
+        onListExchangeFiles = { vm.listExchangeFiles(it) },
+        onSendFile = { targetId, uri -> vm.sendSafFileToExchange(targetId, uri) },
+        onExportFile = { targetId, name, uri -> vm.exportExchangeFileToUri(targetId, name, uri) },
+    ) { exchangeActions ->
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
@@ -410,6 +435,18 @@ internal fun DesktopWorkspaceView(
                 onPasteClipboard = { vm.pasteClipboardToDesktop(readAndroidClipboardText()) },
                 onToggleExternalMonitor = { displayId -> vm.toggleExternalMonitor(context, displayId) },
                 onReconnect = { vm.reconnectDesktopPresenter() },
+                clipboardSyncEnabled = clipboardSyncEnabled,
+                canToggleClipboardSync = canToggleClipboardSync,
+                canExchangeFiles = canExchangeFiles,
+                onToggleClipboardSync = {
+                    activeCfg?.let { vm.updateInstanceClipboardSync(it.id, !it.clipboardSync) }
+                },
+                onSendExchangeFile = {
+                    activeCfg?.let { exchangeActions.onSendFile(it.id) }
+                },
+                onExportExchangeFile = {
+                    activeCfg?.let { exchangeActions.onExportFile(it.id) }
+                },
             )
 
             DesktopModeHintPill(
@@ -459,6 +496,7 @@ internal fun DesktopWorkspaceView(
                     .testTag("desktop_extra_keys_bar"),
             )
         }
+    }
     }
 }
 

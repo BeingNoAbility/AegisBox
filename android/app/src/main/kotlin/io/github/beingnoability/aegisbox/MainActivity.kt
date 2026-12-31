@@ -1,6 +1,7 @@
 package io.github.beingnoability.aegisbox
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Bundle
@@ -34,12 +35,33 @@ class MainActivity : ComponentActivity() {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         }
         viewModel.syncAppLanguageFromSystem()
+        if (savedInstanceState == null &&
+            ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+        ) {
+            handleIncomingShareIntent(intent)
+        }
 
         setContent {
             AegisBoxRoot(
                 vm = viewModel,
                 onRequestNotificationPermission = ::requestNotificationPermissionIfNeeded,
             )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(incoming: Intent?) {
+        if (incoming == null) return
+        if ((incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        val action = incoming.action
+        if (action == Intent.ACTION_SEND || action == Intent.ACTION_SEND_MULTIPLE) {
+            viewModel.handleIncomingShareIntent(incoming)
+            setIntent(Intent(Intent.ACTION_MAIN))
         }
     }
 

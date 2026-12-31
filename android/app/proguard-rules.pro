@@ -9,6 +9,7 @@
     public void onGpuStatus(int, boolean, java.lang.String);
     public void onFrameStats(int, int);
     public void onError(java.lang.String);
+    public void onRemoteClipboardChanged(byte[]);
 }
 -keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;

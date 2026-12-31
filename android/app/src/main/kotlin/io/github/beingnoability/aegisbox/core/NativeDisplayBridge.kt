@@ -12,10 +12,13 @@ interface DisplaySessionCallback {
     fun onFrameStats(fps: Int, totalFrames: Int)
     @Keep
     fun onError(message: String)
+    @Keep
+    fun onRemoteClipboardChanged(utf8Bytes: ByteArray) {}
 }
 
 object NativeDisplayBridge {
     const val MAX_CLIPBOARD_BYTES: Int = 256 * 1024
+    const val CLIPBOARD_ORIGIN_EXTRA: String = "io.github.beingnoability.aegisbox.CLIP_ORIGIN"
 
     init {
         System.loadLibrary("aegis_ipc")
@@ -63,6 +66,9 @@ object NativeDisplayBridge {
     private external fun nativeSetClipboard(handle: Long, utf8Bytes: ByteArray): Boolean
 
     @JvmStatic
+    private external fun nativeSetClipboardSyncEnabled(handle: Long, enabled: Boolean): Boolean
+
+    @JvmStatic
     external fun nativeDestroySession(handle: Long)
 
     /**
@@ -74,6 +80,15 @@ object NativeDisplayBridge {
         val bytes = text.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_CLIPBOARD_BYTES) return false
         return runCatching { nativeSetClipboard(handle, bytes) }.getOrDefault(false)
+    }
+
+    /**
+     * Toggle live Linux `CLIPBOARD` -> Android plain-text sync in `aegis-presenter`.
+     * Presenter starts with sync disabled (`false`) on every connect/reconnect.
+     */
+    fun setClipboardSyncEnabled(handle: Long, enabled: Boolean): Boolean {
+        if (handle == 0L) return false
+        return runCatching { nativeSetClipboardSyncEnabled(handle, enabled) }.getOrDefault(false)
     }
 
     /** Map Android KeyCodes & Unicode chars (including CJK / non-ASCII via 0x01000000 | codepoint) to X11 KeySyms. */

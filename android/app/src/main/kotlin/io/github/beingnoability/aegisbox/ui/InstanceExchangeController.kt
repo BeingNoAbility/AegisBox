@@ -8,14 +8,22 @@ import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DaemonGateway
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
+import io.github.beingnoability.aegisbox.core.IncomingShareParser
 import io.github.beingnoability.aegisbox.core.InstanceConfig
+import io.github.beingnoability.aegisbox.core.SharedExchangeItem
 import io.github.beingnoability.aegisbox.core.VaultStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InterruptedIOException
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Owns OverlayFS checkpoints, bidirectional `~/Exchange` SAF file transfer (including
@@ -33,6 +41,13 @@ internal class InstanceExchangeController(
     private val refreshConfigs: () -> Unit,
     private val refreshDaemonState: () -> Unit,
 ) {
+    private val exchangeTransferActive = AtomicBoolean(false)
+
+    companion object {
+        private const val STAGING_BUFFER_BYTES = 64 * 1024
+        private const val FALLBACK_MAX_STAGED_BYTES = 2L * DiskStorageStats.GIB
+    }
+
     fun createCheckpoint(cfg: InstanceConfig) {
         scope.launch(Dispatchers.IO) {
             stateFlow.update { it.withBusy(UiText.Res(R.string.msg_checkpoint_creating, cfg.name)) }
@@ -106,33 +121,118 @@ internal class InstanceExchangeController(
     }
 
     fun sendSafFileToExchange(instId: Int, uri: Uri) {
+        if (!daemon.isConnected) {
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
+            return
+        }
+        if (!exchangeTransferActive.compareAndSet(false, true)) return
         scope.launch(Dispatchers.IO) {
             stateFlow.update { it.withBusy(UiText.Res(R.string.msg_exchange_copying)) }
+            val staged = newStagingFile()
             try {
-                val cr = app.contentResolver
-                val displayName = resolveSafDisplayName(uri, "shared_${System.currentTimeMillis()}.bin")
-                val inp = cr.openInputStream(uri) ?: throw IllegalStateException("Cannot open SAF URI")
-                val staged = vault.copySafTarballToCache(inp, "xchg_$displayName")
-                val stagedSize = staged.length()
+                val rawName = resolveSafDisplayName(uri, "shared_${System.currentTimeMillis()}.bin")
+                val displayName = IncomingShareParser.sanitizeExchangeFilename(rawName)
+                val daemonName = IncomingShareParser.toDaemonExchangeFilename(displayName, index = 1)
                 val hostName = resolveHostName(instId)
-                try {
-                    daemon.copyExchangeFile(instId, staged.absolutePath, displayName)
-                    stateFlow.update {
-                        it.withBanner(
-                            UiText.Res(
-                                R.string.msg_exchange_copied,
-                                displayName,
-                                DiskStorageStats.formatFileSize(stagedSize),
-                                hostName,
-                            ),
-                            busy = false,
-                        )
-                    }
-                } finally {
-                    staged.delete()
+                val stagedSize = copyUriToStagedFileBounded(uri, staged, computeMaxStagedFileBytes())
+                daemon.copyExchangeFile(instId, staged.absolutePath, daemonName)
+                stateFlow.update {
+                    it.withBanner(
+                        UiText.Res(
+                            R.string.msg_exchange_copied,
+                            displayName,
+                            DiskStorageStats.formatFileSize(stagedSize),
+                            hostName,
+                        ),
+                        busy = false,
+                    )
                 }
+            } catch (ce: CancellationException) {
+                stateFlow.update { it.copy(busy = false, busyProgress = null, busyLabel = null) }
+                throw ce
             } catch (e: Exception) {
                 stateFlow.update { it.withBanner(UiText.Res(R.string.msg_exchange_failed, e.message.orEmpty()), busy = false) }
+            } finally {
+                runCatching { staged.delete() }
+                exchangeTransferActive.set(false)
+            }
+        }
+    }
+
+    fun sendSafFilesToExchange(instId: Int, items: List<SharedExchangeItem>) {
+        val boundedItems = items.take(IncomingShareParser.MAX_SHARED_FILES)
+        if (boundedItems.isEmpty()) return
+        if (!daemon.isConnected) {
+            stateFlow.update { it.withBanner(UiText.Res(R.string.msg_connect_first), busy = false) }
+            return
+        }
+        if (!exchangeTransferActive.compareAndSet(false, true)) return
+        val uniqueDisplayNames = IncomingShareParser.disambiguateFilenames(
+            boundedItems.mapIndexed { idx, item ->
+                IncomingShareParser.sanitizeExchangeFilename(item.displayName, index = idx + 1)
+            },
+        )
+        val daemonNames = IncomingShareParser.disambiguateDaemonFilenames(uniqueDisplayNames)
+        scope.launch(Dispatchers.IO) {
+            val total = boundedItems.size
+            val hostName = resolveHostName(instId)
+            var succeeded = 0
+            var failed = 0
+            var totalBytes = 0L
+            var firstError: String? = null
+            try {
+                for (idx in boundedItems.indices) {
+                    val item = boundedItems[idx]
+                    val displayName = uniqueDisplayNames[idx]
+                    val daemonName = daemonNames[idx]
+                    stateFlow.update {
+                        it.withBusy(
+                            label = UiText.Res(R.string.msg_exchange_batch_progress, idx + 1, total, displayName),
+                            progress = (idx.toFloat() / total.toFloat()).coerceIn(0.02f, 0.99f),
+                        )
+                    }
+                    if (!IncomingShareParser.isAllowedShareUri(item.uri, app.packageName)) {
+                        failed++
+                        if (firstError == null) firstError = app.getString(R.string.share_err_blocked_uri)
+                        continue
+                    }
+                    val staged = newStagingFile()
+                    try {
+                        val written = copyUriToStagedFileBounded(item.uri, staged, computeMaxStagedFileBytes())
+                        daemon.copyExchangeFile(instId, staged.absolutePath, daemonName)
+                        succeeded++
+                        totalBytes += written
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        failed++
+                        if (firstError == null) firstError = e.message.orEmpty()
+                    } finally {
+                        runCatching { staged.delete() }
+                    }
+                }
+                val banner = when {
+                    succeeded == total -> UiText.Res(
+                        R.string.msg_exchange_batch_done,
+                        succeeded,
+                        DiskStorageStats.formatFileSize(totalBytes),
+                        hostName,
+                    )
+                    succeeded > 0 -> UiText.Res(
+                        R.string.msg_exchange_batch_partial,
+                        succeeded,
+                        total,
+                        hostName,
+                        failed,
+                    )
+                    else -> UiText.Res(R.string.msg_exchange_failed, firstError.orEmpty())
+                }
+                stateFlow.update { it.withBanner(banner, busy = false) }
+            } catch (ce: CancellationException) {
+                stateFlow.update { it.copy(busy = false, busyProgress = null, busyLabel = null) }
+                throw ce
+            } finally {
+                exchangeTransferActive.set(false)
             }
         }
     }
@@ -316,6 +416,52 @@ internal class InstanceExchangeController(
         vault.deleteDriverProfile(profile)
         refreshConfigs()
         stateFlow.update { it.withBanner(UiText.Res(R.string.msg_driver_removed, profile)) }
+    }
+
+    private fun newStagingFile(): File {
+        val dir = vault.cacheRoot.apply { mkdirs() }
+        return File(dir, "xchg_${UUID.randomUUID()}.tmp")
+    }
+
+    private fun computeMaxStagedFileBytes(): Long {
+        val dir = vault.cacheRoot.apply { mkdirs() }
+        val live = DiskStorageStats.fromProbeOrFallback(probeJson = null, fallbackDir = dir)
+        val total = if (live.totalBytes > 0L) live.totalBytes else stateFlow.value.hostStorage.totalBytes
+        val avail = if (live.totalBytes > 0L) live.availBytes else stateFlow.value.hostStorage.availBytes
+        if (total <= 0L) return FALLBACK_MAX_STAGED_BYTES
+        val reserve = DiskStorageStats.hostReserveBytes(total)
+        return (avail - reserve).coerceAtLeast(0L)
+    }
+
+    private fun copyUriToStagedFileBounded(uri: Uri, staged: File, maxBytes: Long): Long {
+        if (maxBytes <= 0L) {
+            throw IllegalStateException("Insufficient host storage space (safety reserve active)")
+        }
+        val inp = app.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Cannot open SAF URI")
+        var total = 0L
+        val buf = ByteArray(STAGING_BUFFER_BYTES)
+        inp.use { stream ->
+            FileOutputStream(staged).use { out ->
+                while (true) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw InterruptedIOException("Exchange file transfer cancelled")
+                    }
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    total += n
+                    if (total > maxBytes) {
+                        throw IllegalStateException(
+                            "Shared file exceeds available storage safety margin (${DiskStorageStats.formatFileSize(maxBytes)})",
+                        )
+                    }
+                    out.write(buf, 0, n)
+                }
+                out.flush()
+            }
+        }
+        return total
     }
 
     private fun resolveSafDisplayName(uri: Uri, fallback: String): String {

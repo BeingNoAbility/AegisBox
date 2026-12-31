@@ -155,7 +155,7 @@ try {
                 foreach ($line in Get-Content $uFile) {
                     if ($line -notmatch '^\s') {
                         $inCb = ($line -match 'DisplaySessionCallback|DesktopSessionController\$attachDesktopSurfaceLocked\$cb')
-                    } elseif ($inCb -and $line -match '\b(onGpuStatus|onFrameStats|onError)\(') {
+                    } elseif ($inCb -and $line -match '\b(onGpuStatus|onFrameStats|onError|onRemoteClipboardChanged)\(') {
                         $failures.Add("R8 gate ($($_.Name)): JNI callback stripped in usage.txt: $($line.Trim())")
                     }
                 }

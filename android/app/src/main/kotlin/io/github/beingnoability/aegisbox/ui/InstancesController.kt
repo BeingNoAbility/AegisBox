@@ -21,6 +21,7 @@ import io.github.beingnoability.aegisbox.core.GuestScripts
 import io.github.beingnoability.aegisbox.core.HostTimezoneHelper
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.KeystoreTokenManager
+import io.github.beingnoability.aegisbox.core.SharedExchangeItem
 import io.github.beingnoability.aegisbox.core.TokenDeriver
 import io.github.beingnoability.aegisbox.core.VaultStore
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
@@ -421,6 +422,20 @@ class InstancesController(
         stateFlow.update { it.withBanner(UiText.Res(resId, cfg.name)) }
     }
 
+    fun updateInstanceClipboardSync(
+        id: Int,
+        enabled: Boolean,
+        onApplied: (Int, Boolean) -> Unit = { _, _ -> },
+    ) {
+        scope.launch(Dispatchers.IO) {
+            val updated = vault.updateInstanceClipboardSync(id, enabled) ?: return@launch
+            onApplied(id, enabled)
+            refreshConfigs()
+            val resId = if (enabled) R.string.msg_clipboard_sync_enabled else R.string.msg_clipboard_sync_disabled
+            stateFlow.update { it.withBanner(UiText.Res(resId, updated.name)) }
+        }
+    }
+
     fun setScreenOffFreezeDelay(sec: Int) {
         vault.setScreenOffFreezeDelaySec(sec)
         refreshConfigs()
@@ -453,6 +468,8 @@ class InstancesController(
     fun rollbackCheckpoint(cfg: InstanceConfig) = exchangeController.rollbackCheckpoint(cfg)
     fun commitCheckpoint(cfg: InstanceConfig) = exchangeController.commitCheckpoint(cfg)
     fun sendSafFileToExchange(instId: Int, uri: Uri) = exchangeController.sendSafFileToExchange(instId, uri)
+    fun sendSafFilesToExchange(instId: Int, items: List<SharedExchangeItem>) =
+        exchangeController.sendSafFilesToExchange(instId, items)
     fun listExchangeFiles(id: Int, onResult: ((Result<List<ExchangeFileEntry>>) -> Unit)? = null) =
         exchangeController.listExchangeFiles(id, onResult)
     fun exportExchangeFileToUri(id: Int, guestFilename: String, uri: Uri) =

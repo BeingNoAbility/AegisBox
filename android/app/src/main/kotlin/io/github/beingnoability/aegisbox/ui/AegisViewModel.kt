@@ -23,6 +23,8 @@ import io.github.beingnoability.aegisbox.core.AppLocaleHelper
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.GeneratedSshKeyPair
+import io.github.beingnoability.aegisbox.core.IncomingShareParseResult
+import io.github.beingnoability.aegisbox.core.IncomingShareParser
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.InstanceSshConfig
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
@@ -30,11 +32,13 @@ import io.github.beingnoability.aegisbox.core.OciImageRecord
 import io.github.beingnoability.aegisbox.core.OciPortConfig
 import io.github.beingnoability.aegisbox.core.OciVolumeConfig
 import io.github.beingnoability.aegisbox.core.OciVolumeMountConfig
+import io.github.beingnoability.aegisbox.core.PendingShareBatch
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopInputMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopViewportState
 import io.github.beingnoability.aegisbox.ui.workspace.ExtraKeyLayoutConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -179,6 +183,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     val desktopState: StateFlow<DesktopUiState> get() = desktopController.desktopState
+    val remoteClipboardEvents: SharedFlow<String> get() = desktopController.remoteClipboardEvents
     val mirrorSpeedState: StateFlow<DistroMirrorSpeedUiState> get() = distroMirrorController.speedState
     val sshStates: StateFlow<Map<Int, InstanceSshLiveState>> get() = sshController.sshStates
     val updateState: StateFlow<AppUpdateUiState> get() = updateController.state
@@ -190,6 +195,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     private var daemonStatusCallback: ((Boolean, String) -> Unit)? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val daemonUpgradeInFlight = AtomicBoolean(false)
+    private var incomingShareJob: Job? = null
 
     private val runtimeEventListener: (Boolean) -> Unit = { stoppedAll ->
         if (stoppedAll) {
@@ -473,6 +479,54 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         instancesController.setInstancePowerProfile(cfg, profile)
     fun toggleInstanceAutoStart(cfg: InstanceConfig) = instancesController.toggleInstanceAutoStart(cfg)
     fun toggleInstanceOciCtl(cfg: InstanceConfig) = instancesController.toggleInstanceOciCtl(cfg)
+    fun updateInstanceClipboardSync(id: Int, enabled: Boolean) =
+        instancesController.updateInstanceClipboardSync(id, enabled) { instId, en ->
+            if (desktopState.value.desktopInstanceId == instId) {
+                desktopController.setClipboardSyncPreference(en)
+            }
+        }
+    fun onDesktopClipboardFocusChanged(focused: Boolean) =
+        desktopController.onDesktopClipboardFocusChanged(focused)
+    fun onAndroidClipboardInspect(
+        timestampMs: Long,
+        isSensitive: Boolean,
+        isText: Boolean,
+        isAegisOrigin: Boolean,
+        readText: () -> String?,
+    ) = desktopController.onAndroidClipboardInspect(timestampMs, isSensitive, isText, isAegisOrigin, readText)
+    fun onAndroidClipboardWritten(timestampMs: Long) =
+        desktopController.onAndroidClipboardWritten(timestampMs)
+    fun handleIncomingShareIntent(intent: Intent) {
+        val app = getApplication<Application>()
+        incomingShareJob?.cancel()
+        incomingShareJob = viewModelScope.launch(Dispatchers.IO) {
+            when (val res = IncomingShareParser.parse(intent, app)) {
+                IncomingShareParseResult.NotAShareIntent -> Unit
+                IncomingShareParseResult.TextOnlyUnsupported ->
+                    _state.update { it.withBanner(UiText.Res(R.string.share_err_text_only)) }
+                IncomingShareParseResult.AllBlockedOrEmpty ->
+                    _state.update { it.withBanner(UiText.Res(R.string.share_err_blocked_uri)) }
+                is IncomingShareParseResult.Ready ->
+                    _state.update { it.copy(pendingShareBatch = res.batch) }
+            }
+        }
+    }
+    fun dismissPendingShare() = _state.update { it.copy(pendingShareBatch = null) }
+    fun deliverPendingShareToInstance(instId: Int) {
+        if (_state.value.busy) return
+        var batch: PendingShareBatch? = null
+        _state.update { cur ->
+            if (cur.busy || cur.pendingShareBatch == null) {
+                batch = null
+                cur
+            } else {
+                batch = cur.pendingShareBatch
+                cur.copy(pendingShareBatch = null)
+            }
+        }
+        val ready = batch ?: return
+        instancesController.sendSafFilesToExchange(instId, ready.items)
+    }
     fun setScreenOffFreezeDelay(sec: Int) = instancesController.setScreenOffFreezeDelay(sec)
     fun setThemeMode(mode: AegisThemeMode) = instancesController.setThemeMode(mode)
     fun toggleBootAutoStartGlobal() = instancesController.toggleBootAutoStartGlobal()

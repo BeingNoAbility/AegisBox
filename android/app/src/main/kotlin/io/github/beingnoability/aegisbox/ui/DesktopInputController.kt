@@ -29,6 +29,8 @@ internal class DesktopInputController(
     private val sendPointerButtonFn: (Long, Int, Boolean) -> Unit = { h, b, p -> NativeDisplayBridge.nativeSendPointerButton(h, b, p) },
     private val sendKeyEventFn: (Long, Int, Boolean, Boolean) -> Unit = { h, c, p, k -> NativeDisplayBridge.nativeSendKeyEvent(h, c, p, k) },
     private val setClipboardFn: (Long, String) -> Boolean = { h, t -> NativeDisplayBridge.setClipboardText(h, t) },
+    private val onManualPasteRecorded: (String) -> Unit = {},
+    private val setClipboardSyncFn: (Long, Boolean) -> Boolean = { h, en -> NativeDisplayBridge.setClipboardSyncEnabled(h, en) },
 ) {
     companion object {
         private const val XK_SHIFT_L = 0xFFE1
@@ -213,6 +215,21 @@ internal class DesktopInputController(
     }
 
     /**
+     * Serializes `SET_CLIPBOARD_SYNC` (`0x14`) onto the single-threaded FIFO [inputQueue] and
+     * evaluates [isActiveProvider] live at execution time so rapid focus changes and presenter
+     * reconnects can never reorder out of order.
+     */
+    fun enqueueClipboardSyncState(isActiveProvider: () -> Boolean) {
+        inputQueue.trySend {
+            val h = displayHandleProvider()
+            if (h != 0L) {
+                val ignored = setClipboardSyncFn(h, isActiveProvider())
+                if (ignored) Unit
+            }
+        }
+    }
+
+    /**
      * Sync Android clipboard text directly into X11 `CLIPBOARD` + `PRIMARY` on [desktopInputDispatcher]
      * so native `Ctrl+Shift+V` / `Edit -> Paste` works inside Linux apps immediately.
      */
@@ -249,6 +266,11 @@ internal class DesktopInputController(
                 onStatusBanner(UiText.Res(R.string.desktop_clipboard_failed))
                 return@trySend
             }
+            if (text.toByteArray(Charsets.UTF_8).size > NativeDisplayBridge.MAX_CLIPBOARD_BYTES) {
+                onStatusBanner(UiText.Res(R.string.desktop_clipboard_failed))
+                return@trySend
+            }
+            onManualPasteRecorded(text)
             val synced = setClipboardFn(h, text)
             if (!synced) {
                 onStatusBanner(UiText.Res(R.string.desktop_clipboard_failed))

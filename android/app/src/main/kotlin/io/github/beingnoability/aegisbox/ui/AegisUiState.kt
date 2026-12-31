@@ -16,6 +16,7 @@ import io.github.beingnoability.aegisbox.core.OciContainerConfig
 import io.github.beingnoability.aegisbox.core.OciImageRecord
 import io.github.beingnoability.aegisbox.core.OciPodRecord
 import io.github.beingnoability.aegisbox.core.OciVolumeConfig
+import io.github.beingnoability.aegisbox.core.PendingShareBatch
 import io.github.beingnoability.aegisbox.core.RegistryCredSummary
 import io.github.beingnoability.aegisbox.core.VaultPaths
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
@@ -96,6 +97,7 @@ data class DesktopUiState(
     val displayRefreshHz: Int = 60,
     val externalMonitors: List<ExternalMonitorInfo> = emptyList(),
     val activeExternalDisplayId: Int? = null,
+    val clipboardResyncEpoch: Long = 0L,
 ) {
     fun withManualLandscapeLocked(locked: Boolean): DesktopUiState = copy(
         manualLandscapeLocked = locked,
@@ -179,6 +181,7 @@ data class AegisUiState(
     val exchangeFilesByInstance: Map<Int, List<ExchangeFileEntry>> = emptyMap(),
     val exchangeFilesLoadingInstanceId: Int? = null,
     val exchangeFilesErrorByInstance: Map<Int, UiText> = emptyMap(),
+    val pendingShareBatch: PendingShareBatch? = null,
     // Hardened Native OCI Runner & Opt-In Pods state
     val ociImages: List<OciImageRecord> = emptyList(),
     val ociVolumes: List<OciVolumeConfig> = emptyList(),

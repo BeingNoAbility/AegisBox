@@ -1,13 +1,7 @@
 /*
- * aegis-presenter (packaged as jniLibs/<abi>/libaegis_presenter.so, 16KB ELF aligned).
- *
- * Independent crash-isolated privileged presentation engine (u:r:su:s0 / u:r:ksu:s0):
- * 1. Calls prctl(PR_SET_DUMPABLE, 0) & PR_SET_PDEATHSIG(SIGKILL) on startup.
- * 2. Reverse-connects to App's filesystem-path display.sock, verifies SO_PEERCRED + 256-bit token.
- * 3. Receives App's triple-buffered AHardwareBuffer swapchain via AHardwareBuffer_recvHandleFromUnixSocket().
- * 4. Runs a 200ms Vulkan AHB GPU canary (presenter_vulkan.cpp) with zero-fail CPU AHB fallback.
- * 5. Ingests live Linux X11 desktop pixels from headless Xlorie over dmabuf.sock (DMA-BUF / memfd)
- *    AND injects mouse/keyboard events via wire-level X11 + XTEST (presenter_x11.cpp).
+ * aegis-presenter (jniLibs/<abi>/libaegis_presenter.so, 16KB ELF aligned).
+ * Crash-isolated privileged presentation engine: PR_SET_DUMPABLE=0, reverse display.sock
+ * auth, Vulkan/CPU triple-buffered AHB swapchain, dmabuf.sock ingest, XTEST & clipboard bridge.
  */
 
 #include <android/hardware_buffer.h>
@@ -89,25 +83,16 @@ static void render_standby_pattern(uint8_t *rgba, uint32_t w, uint32_t h, uint32
 }
 
 int main(int argc, char **argv) {
-    /* HARD INVARIANT: prevent ptrace / /proc/pid/mem inspection & auto-exit if parent aegisd dies */
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
-    if (getppid() == 1) {
-        return 1;
-    }
+    if (getppid() == 1) return 1;
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
 
-    std::string display_sock;
-    std::string host_dir;
-    uint32_t app_uid = 0;
-    uint32_t lane_a_uid = 0;
-    uint32_t req_w = 1280;
-    uint32_t req_h = 720;
-    uint32_t req_hz = 60;
-    bool token_stdin = false;
-    bool test_pattern = false;
+    std::string display_sock, host_dir;
+    uint32_t app_uid = 0, lane_a_uid = 0, req_w = 1280, req_h = 720, req_hz = 60;
+    bool token_stdin = false, test_pattern = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--display-sock") == 0 && i + 1 < argc) display_sock = argv[++i];
@@ -222,13 +207,18 @@ int main(int argc, char **argv) {
     std::mutex sock_write_mtx;
     send_packet(sock, sock_write_mtx, AEGIS_DMSG_GPU_STATUS, &gpu_status, sizeof(gpu_status));
 
-    /* 5. Wire up X11 XTEST input client & separate X11 clipboard owner (headless Xlorie :0) */
+    /* 5. Wire up X11 XTEST input client & separate X11 clipboard bridge (headless Xlorie :0) */
     X11TestClient x11;
     X11ClipboardClient x11_clip;
     if (!host_dir.empty()) {
         std::string x0_sock = host_dir + "/X11-unix/X0";
         x11.set_socket_path(x0_sock);
-        x11_clip.start(x0_sock);
+        x11_clip.start(x0_sock, [&](const uint8_t *data, size_t len) {
+            if (!data || len == 0 || len > AEGIS_CLIPBOARD_MAX_BYTES) return;
+            if (g_stop.load(std::memory_order_relaxed)) return;
+            (void)send_packet(sock, sock_write_mtx, AEGIS_DMSG_CLIPBOARD_CHANGED,
+                              data, static_cast<uint32_t>(len));
+        });
     }
 
     std::atomic<uint32_t> inflight_mask{0};
@@ -283,6 +273,10 @@ int main(int argc, char **argv) {
                 std::string clip_utf8(hdr.payload_len, '\0');
                 if (hdr.payload_len > 0 && !read_exact(sock, clip_utf8.data(), hdr.payload_len)) break;
                 x11_clip.set_clipboard(std::move(clip_utf8));
+            } else if (hdr.type == AEGIS_DMSG_SET_CLIPBOARD_SYNC && hdr.payload_len == 1) {
+                uint8_t sync_flag = 0;
+                if (!read_exact(sock, &sync_flag, 1)) break;
+                x11_clip.set_sync_enabled(sync_flag != 0);
             } else {
                 uint8_t discard[256];
                 uint32_t rem = hdr.payload_len;

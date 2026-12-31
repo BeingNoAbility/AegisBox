@@ -92,6 +92,8 @@ class VaultManager(
         instanceVault.updateInstanceAppliedMirrorKey(id, appliedMirrorKey)
     override fun updateInstanceSsh(id: Int, ssh: InstanceSshConfig): InstanceConfig? =
         instanceVault.updateInstanceSsh(id, ssh)
+    override fun updateInstanceClipboardSync(id: Int, enabled: Boolean): InstanceConfig? =
+        instanceVault.updateInstanceClipboardSync(id, enabled)
     override fun listDriverProfiles(): List<String> = instanceVault.listDriverProfiles()
     override fun driverProfileDir(profile: String): File? = instanceVault.driverProfileDir(profile)
     override fun importDriverProfile(fileName: String, input: InputStream): String =

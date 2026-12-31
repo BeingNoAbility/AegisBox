@@ -722,6 +722,8 @@ class AegisNarrowScreenLayoutUiTest {
         val rootBounds = rule.onNodeWithTag("narrow_viewport").getUnclippedBoundsInRoot()
         val sshBounds = rule.onNodeWithTag("detail_ssh_row").performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
         assertTrue("detail_ssh_row right ${sshBounds.right} exceeds 360dp root ${rootBounds.right}", sshBounds.right <= rootBounds.right + 1.dp)
+        val clipToggleBounds = rule.onNodeWithTag("detail_clipboard_sync_toggle").performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("detail_clipboard_sync_toggle right ${clipToggleBounds.right} exceeds 360dp root ${rootBounds.right}", clipToggleBounds.right <= rootBounds.right + 1.dp)
 
         rule.runOnIdle { activeView.value = 1 }
         rule.waitForIdle()
