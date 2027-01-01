@@ -4,6 +4,7 @@ import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -13,6 +14,8 @@ import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.FontScale
 import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -183,9 +186,13 @@ class TerminalInteractionRegressionTest {
     @Test
     fun narrowScreenToolbarFitsWithin360dpAndSwapsInPlaceToSelectionBarWithZeroHeightDelta() {
         val fakeSelection = FakeSelectionController(initialActive = false)
+        var fontSizeSp by mutableIntStateOf(13)
         var normalPasteClicks = 0
         var selectionPasteClicks = 0
         var resetClicks = 0
+        var reconnectClicks = 0
+        var closeClicks = 0
+        var customizeClicks = 0
 
         rule.setContent {
             DeviceConfigurationOverride(
@@ -197,17 +204,17 @@ class TerminalInteractionRegressionTest {
                         TerminalToolbar(
                             sessionTargets = listOf(1 to "ubuntu-workstation-01", 2 to "alpine-oci"),
                             activeId = 1,
-                            fontSizeSp = 13,
+                            fontSizeSp = fontSizeSp,
                             imeVisible = false,
                             selectionActive = fakeSelection.isSelectionActive,
                             onSelectSession = {},
-                            onDecreaseFont = {},
-                            onIncreaseFont = {},
+                            onDecreaseFont = { fontSizeSp = (fontSizeSp - 1).coerceAtLeast(MIN_TERM_FONT_SP) },
+                            onIncreaseFont = { fontSizeSp = (fontSizeSp + 1).coerceAtMost(MAX_TERM_FONT_SP) },
                             onPaste = { normalPasteClicks++ },
                             onToggleKeyboard = {},
                             onResetTty = { resetClicks++ },
-                            onReconnect = {},
-                            onCloseSession = {},
+                            onReconnect = { reconnectClicks++ },
+                            onCloseSession = { closeClicks++ },
                             onSelectionPaste = {
                                 fakeSelection.clearSelection()
                                 selectionPasteClicks++
@@ -215,6 +222,7 @@ class TerminalInteractionRegressionTest {
                             onSelectionCopy = { fakeSelection.copySelection() },
                             onSelectionSelectScreen = { fakeSelection.selectAllVisible() },
                             onSelectionClear = { fakeSelection.clearSelection() },
+                            onOpenExtraKeyEditor = { customizeClicks++ },
                         )
                     }
                 }
@@ -226,19 +234,58 @@ class TerminalInteractionRegressionTest {
         val normalHeight = normalHostBounds.bottom - normalHostBounds.top
         assertTrue("Expected 48dp normal toolbar height, got $normalHeight", abs(normalHeight.value - 48f) <= 1f)
 
-        // Normal bar keeps paste & reset TTY strictly within 360dp bounds and generous chip width
+        // Slim 3-button inline bar keeps paste/keyboard/more inside 360dp and leaves wide room for session chips
         val pasteBounds = rule.onNodeWithTag("terminal_paste_btn").assertIsDisplayed().getUnclippedBoundsInRoot()
-        val resetBounds = rule.onNodeWithTag("terminal_reset_tty_btn").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val kbBounds = rule.onNodeWithTag("terminal_keyboard_btn").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val moreBounds = rule.onNodeWithTag("terminal_more_btn").assertIsDisplayed().getUnclippedBoundsInRoot()
         val chipsBounds = rule.onNodeWithTag("terminal_session_chips").assertIsDisplayed().getUnclippedBoundsInRoot()
         assertTrue("terminal_paste_btn right ${pasteBounds.right} exceeds ${rootBounds.right}", pasteBounds.right <= rootBounds.right + 1.dp)
-        assertTrue("terminal_reset_tty_btn right ${resetBounds.right} exceeds ${rootBounds.right}", resetBounds.right <= rootBounds.right + 1.dp)
-        assertTrue("Session chips need generous space (>= 95dp), got ${chipsBounds.right - chipsBounds.left}", (chipsBounds.right - chipsBounds.left) >= 95.dp)
+        assertTrue("terminal_keyboard_btn right ${kbBounds.right} exceeds ${rootBounds.right}", kbBounds.right <= rootBounds.right + 1.dp)
+        assertTrue("terminal_more_btn right ${moreBounds.right} exceeds ${rootBounds.right}", moreBounds.right <= rootBounds.right + 1.dp)
+        assertTrue("Slim toolbar must give session chips >= 200dp width, got ${chipsBounds.right - chipsBounds.left}", (chipsBounds.right - chipsBounds.left) >= 200.dp)
+
+        // Destructive close & secondary actions must NOT appear inline before opening overflow menu
+        rule.onNodeWithTag("terminal_close_session_btn").assertDoesNotExist()
+        rule.onNodeWithTag("terminal_reset_tty_btn").assertDoesNotExist()
+        rule.onNodeWithTag("terminal_font_inc_btn").assertDoesNotExist()
 
         rule.onNodeWithTag("terminal_paste_btn").performClick()
-        rule.onNodeWithTag("terminal_reset_tty_btn").performClick()
         rule.waitForIdle()
         assertEquals(1, normalPasteClicks)
+
+        // Overflow menu: font A+/A- adjust smoothly without dismissing the menu
+        rule.onNodeWithTag("terminal_more_btn").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("terminal_more_menu").assertIsDisplayed()
+        rule.onNodeWithTag("terminal_font_value").assertTextEquals("13sp")
+        rule.onNodeWithTag("terminal_font_inc_btn").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("terminal_more_menu").assertIsDisplayed()
+        rule.onNodeWithTag("terminal_font_value").assertTextEquals("14sp")
+        rule.onNodeWithTag("terminal_font_dec_btn").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("terminal_more_menu").assertIsDisplayed()
+        rule.onNodeWithTag("terminal_font_value").assertTextEquals("13sp")
+
+        // Reset TTY, Customize Extra Keys, Reconnect, and Close Session inside overflow menu
+        rule.onNodeWithTag("terminal_reset_tty_btn").assertIsDisplayed().performClick()
+        rule.waitForIdle()
         assertEquals(1, resetClicks)
+
+        rule.onNodeWithTag("terminal_more_btn").performClick()
+        rule.onNodeWithTag("terminal_menu_customize_keys").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertEquals(1, customizeClicks)
+
+        rule.onNodeWithTag("terminal_more_btn").performClick()
+        rule.onNodeWithTag("terminal_reconnect_btn").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertEquals(1, reconnectClicks)
+
+        rule.onNodeWithTag("terminal_more_btn").performClick()
+        rule.onNodeWithTag("terminal_close_session_btn").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertEquals(1, closeClicks)
 
         // Activate selection -> swaps in-place to selection bar with IDENTICAL 48dp height
         rule.runOnIdle { fakeSelection.activeState = true }
@@ -286,6 +333,40 @@ class TerminalInteractionRegressionTest {
         rule.waitForIdle()
         assertEquals(2, fakeSelection.clearCalls)
         assertFalse(fakeSelection.isSelectionActive)
+    }
+
+    @Test
+    fun moreMenuStaysAvailableWithoutActiveSessionAndHidesSessionOnlyActions() {
+        var customizeClicks = 0
+        rule.setContent {
+            AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
+                TerminalSessionToolbar(
+                    sessionTargets = emptyList(),
+                    activeId = null,
+                    fontSizeSp = 15,
+                    showSoftKeyboard = false,
+                    onSelectSession = {},
+                    onDecreaseFont = {},
+                    onIncreaseFont = {},
+                    onToggleKeyboard = {},
+                    onResetTty = {},
+                    onReconnect = {},
+                    onCloseSession = {},
+                    onOpenExtraKeyEditor = { customizeClicks++ },
+                )
+            }
+        }
+
+        rule.onNodeWithTag("terminal_more_btn").assertIsDisplayed().assertIsEnabled().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("terminal_more_menu").assertIsDisplayed()
+        rule.onNodeWithTag("terminal_font_value").assertTextEquals("15sp")
+        rule.onNodeWithTag("terminal_reset_tty_btn").assertDoesNotExist()
+        rule.onNodeWithTag("terminal_reconnect_btn").assertDoesNotExist()
+        rule.onNodeWithTag("terminal_close_session_btn").assertDoesNotExist()
+        rule.onNodeWithTag("terminal_menu_customize_keys").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertEquals(1, customizeClicks)
     }
 
     // -------------------------------------------------------------------------

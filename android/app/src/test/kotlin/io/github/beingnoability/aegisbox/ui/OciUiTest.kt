@@ -245,15 +245,6 @@ class OciUiTest {
                 SettingsTab(
                     state = AegisUiState(appLanguageMode = AppLanguageMode.SYSTEM),
                     onSetAppLanguage = { selectedLang = it },
-                    onSetVpnProxyMode = {},
-                    onSetScreenOffFreezeDelay = {},
-                    onToggleBootAutoStart = {},
-                    onResetBootBreaker = {},
-                    onImportDriver = {},
-                    onDeleteDriver = {},
-                    onOpenRegistries = {},
-                    onOpenDiagnostics = {},
-                    onTracelessUninstall = {},
                 )
                 ExchangeExportPickerDialog(
                     files = listOf(

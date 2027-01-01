@@ -71,15 +71,6 @@ class SettingsUpdateUiTest {
         setNarrowContent {
             SettingsTab(
                 state = AegisUiState(daemonConnected = true),
-                onSetVpnProxyMode = {},
-                onSetScreenOffFreezeDelay = {},
-                onToggleBootAutoStart = {},
-                onResetBootBreaker = {},
-                onImportDriver = {},
-                onDeleteDriver = {},
-                onOpenRegistries = {},
-                onOpenDiagnostics = {},
-                onTracelessUninstall = {},
                 updateState = AppUpdateUiState.Idle,
                 onCheckForUpdates = { checkCalls++ },
                 onOpenReleasePage = {},
@@ -108,15 +99,6 @@ class SettingsUpdateUiTest {
         setNarrowContent {
             SettingsTab(
                 state = AegisUiState(daemonConnected = true),
-                onSetVpnProxyMode = {},
-                onSetScreenOffFreezeDelay = {},
-                onToggleBootAutoStart = {},
-                onResetBootBreaker = {},
-                onImportDriver = {},
-                onDeleteDriver = {},
-                onOpenRegistries = {},
-                onOpenDiagnostics = {},
-                onTracelessUninstall = {},
                 updateState = stateHolder.value,
                 onCheckForUpdates = { checkCalls++ },
                 onOpenReleasePage = { openedUrls.add(it) },

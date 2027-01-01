@@ -578,4 +578,94 @@ class DesktopGestureEngineTest {
             engine.onEvent(ev(GestureEventType.UP, 1370, Triple(0, 400f, 1600f))),
         )
     }
+
+    /* ==================== 4-Finger & 3-Finger HUD Summon Tests ==================== */
+
+    @Test
+    fun fourFingerStationaryTapAlwaysSummonsHudInBothModesAndDarkMargin() {
+        val cases = listOf(
+            newEngine(mode = DesktopInputMode.TRACKPAD, threeFinger = ThreeFingerTapAction.DISABLED),
+            newEngine(mode = DesktopInputMode.DIRECT_TOUCH, threeFinger = ThreeFingerTapAction.MIDDLE_CLICK),
+            newLetterboxedEngine(DesktopInputMode.DIRECT_TOUCH, density = 2.0f).apply {
+                config = config.copy(threeFingerTapAction = ThreeFingerTapAction.DISABLED)
+            },
+        )
+        for (engine in cases) {
+            // Land 4 fingers in bottom dark margin (y=1550 for letterboxed) with staggered lift
+            assertTrue(engine.onEvent(ev(GestureEventType.DOWN, 0, Triple(0, 200f, 1550f))).isEmpty())
+            assertTrue(engine.onEvent(ev(GestureEventType.POINTER_DOWN, 10, Triple(0, 200f, 1550f), Triple(1, 350f, 1550f), actionIndex = 1)).isEmpty())
+            assertTrue(engine.onEvent(ev(GestureEventType.POINTER_DOWN, 20, Triple(0, 200f, 1550f), Triple(1, 350f, 1550f), Triple(2, 500f, 1550f), actionIndex = 2)).isEmpty())
+            assertTrue(engine.onEvent(ev(GestureEventType.POINTER_DOWN, 30, Triple(0, 200f, 1550f), Triple(1, 350f, 1550f), Triple(2, 500f, 1550f), Triple(3, 650f, 1550f), actionIndex = 3)).isEmpty())
+            assertTrue(engine.onEvent(ev(GestureEventType.POINTER_UP, 90, Triple(0, 200f, 1550f), Triple(1, 350f, 1550f), Triple(2, 500f, 1550f), Triple(3, 650f, 1550f), actionIndex = 3)).isEmpty())
+            // Small jitter during staggered lift must NOT cancel 4-finger summon
+            assertTrue(engine.onEvent(ev(GestureEventType.MOVE, 95, Triple(0, 202f, 1551f), Triple(1, 352f, 1550f), Triple(2, 499f, 1551f))).isEmpty())
+            assertTrue(engine.onEvent(ev(GestureEventType.POINTER_UP, 105, Triple(0, 202f, 1551f), Triple(1, 352f, 1550f), Triple(2, 499f, 1551f), actionIndex = 2)).isEmpty())
+            assertTrue(engine.onEvent(ev(GestureEventType.POINTER_UP, 115, Triple(0, 202f, 1551f), Triple(1, 352f, 1550f), actionIndex = 1)).isEmpty())
+            val up = engine.onEvent(ev(GestureEventType.UP, 125, Triple(0, 202f, 1551f)))
+            assertEquals(listOf(DesktopGestureAction.SummonHud), up)
+        }
+    }
+
+    @Test
+    fun fourFingerDragTimeoutOrFifthFingerCancelsSummonCleanly() {
+        val engine = newEngine(mode = DesktopInputMode.TRACKPAD)
+
+        // 1. Any single finger dragging > 20dp cancels 4-finger summon
+        engine.onEvent(ev(GestureEventType.DOWN, 0, Triple(0, 100f, 300f)))
+        engine.onEvent(ev(GestureEventType.POINTER_DOWN, 10, Triple(0, 100f, 300f), Triple(1, 200f, 300f), actionIndex = 1))
+        engine.onEvent(ev(GestureEventType.POINTER_DOWN, 20, Triple(0, 100f, 300f), Triple(1, 200f, 300f), Triple(2, 300f, 300f), actionIndex = 2))
+        engine.onEvent(ev(GestureEventType.POINTER_DOWN, 30, Triple(0, 100f, 300f), Triple(1, 200f, 300f), Triple(2, 300f, 300f), Triple(3, 400f, 300f), actionIndex = 3))
+        engine.onEvent(ev(GestureEventType.MOVE, 60, Triple(0, 100f, 300f), Triple(1, 200f, 300f), Triple(2, 300f, 300f), Triple(3, 450f, 300f)))
+        assertTrue(engine.onEvent(ev(GestureEventType.UP, 90, Triple(0, 100f, 300f))).isEmpty())
+
+        // 2. Holding > MULTI_TAP_MAX_DURATION_MS cancels 4-finger summon
+        engine.onEvent(ev(GestureEventType.DOWN, 500, Triple(0, 100f, 300f)))
+        engine.onEvent(ev(GestureEventType.POINTER_DOWN, 510, Triple(0, 100f, 300f), Triple(1, 200f, 300f), actionIndex = 1))
+        engine.onEvent(ev(GestureEventType.POINTER_DOWN, 520, Triple(0, 100f, 300f), Triple(1, 200f, 300f), Triple(2, 300f, 300f), actionIndex = 2))
+        engine.onEvent(ev(GestureEventType.POINTER_DOWN, 530, Triple(0, 100f, 300f), Triple(1, 200f, 300f), Triple(2, 300f, 300f), Triple(3, 400f, 300f), actionIndex = 3))
+        assertTrue(engine.onEvent(ev(GestureEventType.UP, 850, Triple(0, 100f, 300f))).isEmpty())
+
+        // 3. Fifth finger joining cancels 4-finger summon
+        engine.onEvent(ev(GestureEventType.DOWN, 1000, Triple(0, 100f, 300f)))
+        engine.onEvent(ev(GestureEventType.POINTER_DOWN, 1010, Triple(0, 100f, 300f), Triple(1, 200f, 300f), actionIndex = 1))
+        engine.onEvent(ev(GestureEventType.POINTER_DOWN, 1020, Triple(0, 100f, 300f), Triple(1, 200f, 300f), Triple(2, 300f, 300f), actionIndex = 2))
+        engine.onEvent(ev(GestureEventType.POINTER_DOWN, 1030, Triple(0, 100f, 300f), Triple(1, 200f, 300f), Triple(2, 300f, 300f), Triple(3, 400f, 300f), actionIndex = 3))
+        engine.onEvent(ev(GestureEventType.POINTER_DOWN, 1040, Triple(0, 100f, 300f), Triple(1, 200f, 300f), Triple(2, 300f, 300f), Triple(3, 400f, 300f), Triple(4, 500f, 300f), actionIndex = 4))
+        assertTrue(engine.onEvent(ev(GestureEventType.UP, 1080, Triple(0, 100f, 300f))).isEmpty())
+    }
+
+    @Test
+    fun threeFingerOpenHudEmitsSummonHudEvenInDarkMarginWhilePreservingMiddleClick() {
+        // 1. Trackpad + OPEN_HUD -> SummonHud
+        val trackpad = newEngine(mode = DesktopInputMode.TRACKPAD, threeFinger = ThreeFingerTapAction.OPEN_HUD)
+        trackpad.onEvent(ev(GestureEventType.DOWN, 0, Triple(0, 300f, 300f)))
+        trackpad.onEvent(ev(GestureEventType.POINTER_DOWN, 10, Triple(0, 300f, 300f), Triple(1, 400f, 300f), actionIndex = 1))
+        trackpad.onEvent(ev(GestureEventType.POINTER_DOWN, 20, Triple(0, 300f, 300f), Triple(1, 400f, 300f), Triple(2, 500f, 300f), actionIndex = 2))
+        assertEquals(
+            listOf(DesktopGestureAction.SummonHud),
+            trackpad.onEvent(ev(GestureEventType.UP, 90, Triple(0, 300f, 300f))),
+        )
+
+        // 2. Direct Touch + OPEN_HUD in bottom dark margin -> STILL emits SummonHud!
+        val directLetterboxed = newLetterboxedEngine(DesktopInputMode.DIRECT_TOUCH, density = 2.0f).apply {
+            config = config.copy(threeFingerTapAction = ThreeFingerTapAction.OPEN_HUD)
+        }
+        directLetterboxed.onEvent(ev(GestureEventType.DOWN, 200, Triple(0, 350f, 1550f)))
+        directLetterboxed.onEvent(ev(GestureEventType.POINTER_DOWN, 210, Triple(0, 350f, 1550f), Triple(1, 500f, 1550f), actionIndex = 1))
+        directLetterboxed.onEvent(ev(GestureEventType.POINTER_DOWN, 220, Triple(0, 350f, 1550f), Triple(1, 500f, 1550f), Triple(2, 650f, 1550f), actionIndex = 2))
+        assertEquals(
+            listOf(DesktopGestureAction.SummonHud),
+            directLetterboxed.onEvent(ev(GestureEventType.UP, 280, Triple(0, 350f, 1550f))),
+        )
+
+        // 3. Direct Touch + MIDDLE_CLICK inside desktop -> MoveAbsolute + Click(2)
+        val directInside = newEngine(mode = DesktopInputMode.DIRECT_TOUCH, threeFinger = ThreeFingerTapAction.MIDDLE_CLICK)
+        directInside.onEvent(ev(GestureEventType.DOWN, 500, Triple(0, 300f, 300f)))
+        directInside.onEvent(ev(GestureEventType.POINTER_DOWN, 510, Triple(0, 300f, 300f), Triple(1, 400f, 300f), actionIndex = 1))
+        directInside.onEvent(ev(GestureEventType.POINTER_DOWN, 520, Triple(0, 300f, 300f), Triple(1, 400f, 300f), Triple(2, 500f, 300f), actionIndex = 2))
+        assertEquals(
+            listOf(DesktopGestureAction.MoveAbsolute(400, 300), DesktopGestureAction.Click(2)),
+            directInside.onEvent(ev(GestureEventType.UP, 580, Triple(0, 300f, 300f))),
+        )
+    }
 }

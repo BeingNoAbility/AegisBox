@@ -26,7 +26,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -144,7 +143,7 @@ internal fun TermlibTerminalPane(
     val keyboardController = LocalSoftwareKeyboardController.current
     val openSessions by vm.terminalSessions.collectAsStateWithLifecycle()
     val activeId = state.activePtyInstanceId
-    var fontSizeSp by rememberSaveable { mutableIntStateOf(13) }
+    val fontSizeSp = state.terminalFontSizeSp.coerceIn(MIN_TERM_FONT_SP, MAX_TERM_FONT_SP)
     var imeVisible by remember { mutableStateOf(false) }
     var imeAllowed by remember { mutableStateOf(false) }
     var selectionController by remember(activeId, fontSizeSp) { mutableStateOf<SelectionController?>(null) }
@@ -291,11 +290,11 @@ internal fun TermlibTerminalPane(
             },
             onDecreaseFont = {
                 imeAllowed = TerminalImePolicy.syncForRebuild(imeVisible)
-                fontSizeSp = (fontSizeSp - 1).coerceAtLeast(MIN_TERM_FONT_SP)
+                vm.setTerminalFontSizeSp((fontSizeSp - 1).coerceAtLeast(MIN_TERM_FONT_SP))
             },
             onIncreaseFont = {
                 imeAllowed = TerminalImePolicy.syncForRebuild(imeVisible)
-                fontSizeSp = (fontSizeSp + 1).coerceAtMost(MAX_TERM_FONT_SP)
+                vm.setTerminalFontSizeSp((fontSizeSp + 1).coerceAtMost(MAX_TERM_FONT_SP))
             },
             onPaste = { pasteFromClipboard() },
             onToggleKeyboard = { applyImeTransition(TerminalImePolicy.onToggleIme(imeVisible)) },
@@ -312,6 +311,7 @@ internal fun TermlibTerminalPane(
             onSelectionCopy = { copyActiveSelection() },
             onSelectionSelectScreen = { selectionController?.selectAllVisible() },
             onSelectionClear = { selectionController?.clearSelection() },
+            onOpenExtraKeyEditor = { onOpenExtraKeyEditor("terminal") },
         )
 
         val terminalShape = RoundedCornerShape(12.dp)

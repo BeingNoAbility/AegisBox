@@ -2,11 +2,17 @@ package io.github.beingnoability.aegisbox.ui.workspace
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -18,6 +24,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -86,10 +93,19 @@ fun WorkspaceTab(
     state: AegisUiState,
     onSelectMode: (Int) -> Unit,
     onOpenExtraKeyEditor: (String) -> Unit = {},
+    onOpenDesktopDisplaySettings: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val desktop by vm.desktopState.collectAsStateWithLifecycle()
     val immersiveDesktop = state.workspaceMode == 1 && desktop.desktopFullscreen
+    val showHiddenHudHeaderBtn = state.workspaceMode == 1 &&
+        DesktopHudStyle.fromId(state.desktopHudStyle) == DesktopHudStyle.HIDDEN
+    var desktopHudOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.workspaceMode) {
+        if (state.workspaceMode != 1) desktopHudOpen = false
+    }
+
     val singleRunningLinuxId = remember(state.liveStatuses, state.configs) {
         resolveSingleRunningLinuxHostId(state.liveStatuses, state.configs)
     }
@@ -113,31 +129,52 @@ fun WorkspaceTab(
         verticalArrangement = Arrangement.spacedBy(if (immersiveDesktop) 0.dp else 8.dp),
     ) {
         if (!immersiveDesktop) {
-            SingleChoiceSegmentedButtonRow(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("workspace_mode_row"),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                val modes = listOf(
-                    stringResource(R.string.workspace_terminal),
-                    stringResource(R.string.workspace_desktop),
-                )
-                modes.forEachIndexed { idx, label ->
-                    SegmentedButton(
-                        modifier = Modifier.testTag("workspace_mode_$idx"),
-                        selected = state.workspaceMode == idx,
-                        onClick = { onSelectMode(idx) },
-                        shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
-                        colors = SegmentedButtonDefaults.colors(
-                            activeContainerColor = cs.secondaryContainer,
-                            activeContentColor = cs.onSecondaryContainer,
-                            inactiveContainerColor = cs.surfaceContainerLow,
-                            inactiveContentColor = cs.onSurfaceVariant,
-                            activeBorderColor = cs.outlineVariant,
-                            inactiveBorderColor = cs.outlineVariant,
-                        ),
+                SingleChoiceSegmentedButtonRow(
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("workspace_mode_row"),
+                ) {
+                    val modes = listOf(
+                        stringResource(R.string.workspace_terminal),
+                        stringResource(R.string.workspace_desktop),
+                    )
+                    modes.forEachIndexed { idx, label ->
+                        SegmentedButton(
+                            modifier = Modifier.testTag("workspace_mode_$idx"),
+                            selected = state.workspaceMode == idx,
+                            onClick = { onSelectMode(idx) },
+                            shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
+                            colors = SegmentedButtonDefaults.colors(
+                                activeContainerColor = cs.secondaryContainer,
+                                activeContentColor = cs.onSecondaryContainer,
+                                inactiveContainerColor = cs.surfaceContainerLow,
+                                inactiveContentColor = cs.onSurfaceVariant,
+                                activeBorderColor = cs.outlineVariant,
+                                inactiveBorderColor = cs.outlineVariant,
+                            ),
+                        ) {
+                            Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+                if (showHiddenHudHeaderBtn) {
+                    IconButton(
+                        onClick = { desktopHudOpen = !desktopHudOpen },
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("workspace_desktop_hud_header_btn"),
                     ) {
-                        Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = stringResource(R.string.desktop_hud_open_controls_cd),
+                            tint = if (desktopHudOpen) cs.primary else cs.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
                     }
                 }
             }
@@ -156,6 +193,9 @@ fun WorkspaceTab(
                 state = state,
                 modifier = Modifier.weight(1f),
                 onOpenExtraKeyEditor = onOpenExtraKeyEditor,
+                hudMenuExpanded = desktopHudOpen,
+                onHudMenuExpandedChange = { desktopHudOpen = it },
+                onOpenDesktopDisplaySettings = onOpenDesktopDisplaySettings,
             )
         }
     }

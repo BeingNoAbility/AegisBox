@@ -4,28 +4,35 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.os.PersistableBundle
+import android.view.MotionEvent
+import android.view.Surface
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.FontScale
 import androidx.compose.ui.test.ForcedSize
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.then
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -293,7 +300,7 @@ class DesktopClipboardAndExchangeUiTest {
         assertTrue("Row right ${rowBounds.right} exceeds 360dp viewport", rowBounds.right <= rootBounds.right + 1.dp)
 
         rule.onNodeWithText("Desktop Clipboard Sync").assertIsDisplayed()
-        rule.onNodeWithText("Sync plain text while desktop is focused", substring = true).assertIsDisplayed()
+        rule.onNodeWithText("Syncs plain text while the desktop is focused", substring = true).assertIsDisplayed()
 
         rule.onNodeWithTag("detail_clipboard_sync_toggle").assertIsDisplayed().assertIsEnabled().assertIsOff().performClick()
         rule.waitForIdle()
@@ -463,5 +470,291 @@ class DesktopClipboardAndExchangeUiTest {
         rule.onNodeWithText("Close").performClick()
         rule.waitForIdle()
         rule.onNodeWithTag("exchange_export_picker_dialog").assertDoesNotExist()
+    }
+
+    @Test
+    fun desktopFloatingControlsSupportsEdgePillBallAndHiddenStylesWithAnchorSide() {
+        var hudStyle by mutableStateOf(DesktopHudStyle.EDGE_TAB)
+        var anchorEdge by mutableStateOf("right")
+        var anchorY by mutableStateOf(DesktopHudPolicy.DEFAULT_ANCHOR_Y_FRACTION)
+        var controlledExpanded by mutableStateOf(false)
+        val anchorUpdates = mutableListOf<Pair<String, Float>>()
+
+        rule.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 640.dp))) {
+                val density = LocalDensity.current
+                val wPx = with(density) { 360.dp.toPx() }
+                val hPx = with(density) { 640.dp.toPx() }
+                AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
+                    Box(Modifier.fillMaxSize().testTag("hud_styles_root")) {
+                        DesktopFloatingControlBall(
+                            desktop = DesktopUiState(desktopConnected = true),
+                            containerWidthPx = wPx,
+                            containerHeightPx = hPx,
+                            showImeBar = false,
+                            onToggleFullscreen = {},
+                            onToggleTouchpad = {},
+                            onSelectPreset = {},
+                            onToggleFps = {},
+                            onToggleIme = {},
+                            onPasteClipboard = {},
+                            onToggleExternalMonitor = {},
+                            onReconnect = {},
+                            hudStyle = hudStyle,
+                            anchorEdge = anchorEdge,
+                            anchorYFraction = anchorY,
+                            menuExpanded = controlledExpanded,
+                            onMenuExpandedChange = { controlledExpanded = it },
+                            onAnchorChanged = { edge, y ->
+                                anchorUpdates.add(edge to y)
+                                anchorEdge = edge
+                                anchorY = y
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        val rootBounds = rule.onNodeWithTag("hud_styles_root").getUnclippedBoundsInRoot()
+
+        // 1. EDGE_TAB on right edge: flush right, opens on inward drag & click, panel anchored to right side
+        val edgeBoundsRight = rule.onNodeWithTag("desktop_floating_ball").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("Right edge pill should hug right bezel", edgeBoundsRight.right >= rootBounds.right - 2.dp)
+        rule.onNodeWithTag("desktop_floating_ball").performTouchInput {
+            down(center)
+            moveBy(Offset(-120f, 0f))
+            up()
+        }
+        rule.waitForIdle()
+        assertTrue("Inward horizontal drag on edge pill should open panel", controlledExpanded)
+        val rightMenuBounds = rule.onNodeWithTag("desktop_hud_menu").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("Right-anchored panel should stay on right half", rightMenuBounds.right >= rootBounds.right - 24.dp)
+
+        // 2. Left anchor: panel shifts to left side
+        rule.runOnIdle { anchorEdge = "left" }
+        rule.waitForIdle()
+        val leftMenuBounds = rule.onNodeWithTag("desktop_hud_menu").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("Left-anchored panel should align near left edge", leftMenuBounds.left <= rootBounds.left + 24.dp)
+
+        // 3. BALL style when collapsed shows 40dp circle & persists anchor on drag
+        rule.runOnIdle {
+            controlledExpanded = false
+            hudStyle = DesktopHudStyle.BALL
+            anchorEdge = "right"
+        }
+        rule.waitForIdle()
+        val ballBounds = rule.onNodeWithTag("desktop_floating_ball").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertEquals(40f, (ballBounds.right - ballBounds.left).value, 1.5f)
+        rule.onNodeWithTag("desktop_floating_ball").performTouchInput {
+            down(center)
+            moveBy(Offset(-600f, 80f))
+            up()
+        }
+        rule.waitForIdle()
+        assertTrue("Dragging ball across center must persist left anchor", anchorUpdates.isNotEmpty())
+        assertEquals("left", anchorUpdates.last().first)
+        assertTrue(anchorUpdates.last().second in DesktopHudPolicy.MIN_ANCHOR_Y_FRACTION..DesktopHudPolicy.MAX_ANCHOR_Y_FRACTION)
+
+        // 4. HIDDEN style renders 0 pixels when collapsed, but opens cleanly when summoned via hoisted state
+        rule.runOnIdle { hudStyle = DesktopHudStyle.HIDDEN }
+        rule.waitForIdle()
+        rule.onNodeWithTag("desktop_floating_ball").assertDoesNotExist()
+        rule.onNodeWithTag("desktop_hud_menu").assertDoesNotExist()
+        rule.runOnIdle { controlledExpanded = true }
+        rule.waitForIdle()
+        rule.onNodeWithTag("desktop_hud_menu").assertIsDisplayed()
+        rule.onNodeWithTag("desktop_floating_ball").assertDoesNotExist()
+    }
+
+    @Test
+    fun desktopControlPanelPortraitAccordionDeduplicationAndOverflowMenuWorkCleanly() {
+        var fpsClicks = 0
+        var reconnectClicks = 0
+        var guideClicks = 0
+        var settingsClicks = 0
+        var collapseClicks = 0
+        var selectedAspect by mutableStateOf(DesktopAspectMode.AUTO_FIT.id)
+        var selectedScale by mutableStateOf(DesktopDisplayScale.COMFORT_125.id)
+        var quickActions by mutableStateOf(DesktopHudPolicy.DEFAULT_QUICK_ACTIONS)
+
+        rule.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 640.dp))) {
+                val density = LocalDensity.current
+                val wPx = with(density) { 360.dp.toPx() }
+                val hPx = with(density) { 640.dp.toPx() }
+                AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
+                    DesktopControlPanel(
+                        desktop = DesktopUiState(
+                            desktopConnected = true,
+                            surfaceViewWidth = 2480,
+                            surfaceViewHeight = 1116,
+                            refDisplayLongPx = 2480,
+                            refDisplayShortPx = 1116,
+                            aspectMode = selectedAspect,
+                            displayScale = selectedScale,
+                        ),
+                        showImeBar = false,
+                        onToggleFullscreen = {},
+                        onToggleTouchpad = {},
+                        onSelectPreset = { selectedAspect = it },
+                        onSelectAspectMode = { selectedAspect = it },
+                        onSelectDisplayScale = { selectedScale = it },
+                        onToggleFps = { fpsClicks++ },
+                        onToggleIme = {},
+                        onPasteClipboard = {},
+                        onToggleExternalMonitor = {},
+                        onReconnect = { reconnectClicks++ },
+                        onOpenGestureGuide = { guideClicks++ },
+                        onOpenDisplaySettings = { settingsClicks++ },
+                        onCollapse = { collapseClicks++ },
+                        containerWidthPx = wPx,
+                        containerHeightPx = hPx,
+                        canToggleClipboardSync = true,
+                        canExchangeFiles = true,
+                        quickActions = quickActions,
+                    )
+                }
+            }
+        }
+
+        // Removed duplicate pills must NOT exist
+        rule.onNodeWithTag("desktop_cutout_toggle").assertDoesNotExist()
+        rule.onNodeWithTag("desktop_customize_keys_btn").assertDoesNotExist()
+
+        // Default quick actions pin PASTE once (not duplicated in Transfer section)
+        rule.onAllNodesWithTag("desktop_hud_paste").assertCountEquals(1)
+        rule.onNodeWithTag("desktop_hud_section_transfer").assertIsDisplayed()
+
+        // Portrait Display accordion starts collapsed while still showing live computed resolution
+        rule.onNodeWithTag("desktop_hud_display_accordion").assertIsDisplayed()
+        rule.onNodeWithTag("desktop_hud_computed_res").assertTextContains("1984×892", substring = true)
+        rule.onNodeWithTag("desktop_aspect_1080p").assertDoesNotExist()
+
+        // Expanding Display accordion reveals Aspect & Scale chips
+        rule.onNodeWithTag("desktop_hud_display_accordion").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("desktop_scale_100").performScrollTo().assertIsDisplayed().performClick()
+        rule.onNodeWithTag("desktop_aspect_1080p").performScrollTo().assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertEquals("100", selectedScale)
+        assertEquals("1080p", selectedAspect)
+
+        // Pinning all 4 transfer actions deduplicates & hides Transfer section header completely
+        rule.runOnIdle {
+            quickActions = listOf(
+                DesktopHudActionId.FULLSCREEN,
+                DesktopHudActionId.PASTE,
+                DesktopHudActionId.CLIPBOARD_SYNC,
+                DesktopHudActionId.SEND_FILE,
+                DesktopHudActionId.EXPORT_FILE,
+            )
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("desktop_hud_section_transfer").assertDoesNotExist()
+        rule.onAllNodesWithTag("desktop_hud_paste").assertCountEquals(1)
+        rule.onAllNodesWithTag("desktop_hud_clipboard_sync").assertCountEquals(1)
+        rule.onAllNodesWithTag("desktop_hud_exchange_send").assertCountEquals(1)
+        rule.onAllNodesWithTag("desktop_hud_exchange_export").assertCountEquals(1)
+
+        // Direct Settings icon invokes onOpenDisplaySettings & collapses
+        rule.onNodeWithTag("desktop_hud_settings_btn").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertEquals(1, settingsClicks)
+        assertEquals(1, collapseClicks)
+
+        // Overflow menu (...) exposes FPS, Reconnect, Gesture Guide, and Display Settings
+        rule.onNodeWithTag("desktop_hud_more_btn").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("desktop_hud_overflow_fps").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertEquals(1, fpsClicks)
+
+        rule.onNodeWithTag("desktop_hud_more_btn").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("desktop_hud_overflow_reconnect").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertEquals(1, reconnectClicks)
+
+        rule.onNodeWithTag("desktop_hud_more_btn").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("desktop_gesture_guide_btn").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertEquals(1, guideClicks)
+
+        rule.onNodeWithTag("desktop_hud_more_btn").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("desktop_hud_overflow_display_settings").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertEquals(2, settingsClicks)
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w800dp-h405dp-xxhdpi")
+    fun landscapeTwoColumnHudFits405dpHeightWithoutClippingOrScrolling() {
+        rule.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(800.dp, 405.dp))) {
+                val density = LocalDensity.current
+                val wPx = with(density) { 800.dp.toPx() }
+                val hPx = with(density) { 405.dp.toPx() }
+                AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
+                    Box(Modifier.fillMaxSize().testTag("land_405_root")) {
+                        DesktopControlPanel(
+                            desktop = DesktopUiState(
+                                desktopConnected = true,
+                                desktopFullscreen = true,
+                                surfaceViewWidth = 2480,
+                                surfaceViewHeight = 1116,
+                                refDisplayLongPx = 2480,
+                                refDisplayShortPx = 1116,
+                                aspectMode = DesktopAspectMode.AUTO_FIT.id,
+                                displayScale = DesktopDisplayScale.COMFORT_125.id,
+                            ),
+                            showImeBar = false,
+                            onToggleFullscreen = {},
+                            onToggleTouchpad = {},
+                            onSelectPreset = {},
+                            onToggleFps = {},
+                            onToggleIme = {},
+                            onPasteClipboard = {},
+                            onToggleExternalMonitor = {},
+                            onReconnect = {},
+                            onCollapse = {},
+                            containerWidthPx = wPx,
+                            containerHeightPx = hPx,
+                            canToggleClipboardSync = true,
+                            canExchangeFiles = true,
+                        )
+                    }
+                }
+            }
+        }
+
+        val rootBounds = rule.onNodeWithTag("land_405_root").getUnclippedBoundsInRoot()
+        val menuBounds = rule.onNodeWithTag("desktop_hud_menu").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("Landscape popover bottom ${menuBounds.bottom} must fit inside 405dp", menuBounds.bottom <= rootBounds.bottom + 1.dp)
+        assertTrue("Landscape popover width should use 2-column width (>=440dp)", (menuBounds.right - menuBounds.left) >= 438.dp)
+
+        // All Tier 1 + Tier 2 + Display controls must be immediately visible with ZERO scrolling!
+        listOf(
+            "desktop_hud_fullscreen",
+            "desktop_hud_rotate",
+            "desktop_hud_input_mode",
+            "desktop_hud_keyboard",
+            "desktop_hud_extra_keys",
+            "desktop_hud_paste",
+            "desktop_hud_clipboard_sync",
+            "desktop_hud_exchange_send",
+            "desktop_hud_exchange_export",
+            "desktop_hud_computed_res",
+            "desktop_aspect_auto",
+            "desktop_aspect_1080p",
+            "desktop_scale_100",
+            "desktop_scale_200",
+        ).forEach { tag ->
+            val b = rule.onNodeWithTag(tag).assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue("$tag bottom ${b.bottom} clipped past ${rootBounds.bottom}", b.bottom <= rootBounds.bottom + 1.dp)
+            assertTrue("$tag right ${b.right} clipped past ${rootBounds.right}", b.right <= rootBounds.right + 1.dp)
+        }
     }
 }

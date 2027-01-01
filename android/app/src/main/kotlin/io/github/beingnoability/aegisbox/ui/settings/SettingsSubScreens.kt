@@ -32,6 +32,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -79,6 +80,9 @@ fun RegistrySettingsScreen(
     onRunMirrorSpeedTest: () -> Unit = {},
     onCancelMirrorSpeedTest: () -> Unit = {},
     onSetDefaultDistroMirror: (String) -> Unit = {},
+    vpnProxyMode: String = "auto",
+    transparentNetActive: Boolean = false,
+    onSetVpnProxyMode: (String) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     var showDistroMirrorSheet by remember { mutableStateOf(false) }
@@ -130,7 +134,7 @@ fun RegistrySettingsScreen(
         contentWindowInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime),
         topBar = {
             TopAppBar(
-                title = { SingleLineTitle(stringResource(R.string.settings_registries_title)) },
+                title = { SingleLineTitle(stringResource(R.string.settings_mirrors_network_title)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.action_back), tint = cs.onSurface)
@@ -339,6 +343,49 @@ fun RegistrySettingsScreen(
                             }
                         },
                     ) { Text(stringResource(R.string.reg_cred_save_btn), fontWeight = FontWeight.SemiBold) }
+                }
+            }
+
+            GroupedSettingsCard(
+                modifier = Modifier.testTag("settings_legacy_proxy_card"),
+                title = stringResource(R.string.settings_legacy_proxy_title),
+            ) {
+                val segColors = aegisSegmentedButtonColors()
+                Column(modifier = Modifier.padding(AegisSpacing.lg), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (transparentNetActive) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth().testTag("settings_legacy_proxy_not_needed"),
+                            shape = btnShape,
+                            color = cs.surfaceContainer,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.settings_legacy_proxy_not_needed),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = stringResource(R.string.settings_vpn_mode_label),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = cs.onSurfaceVariant,
+                    )
+                    SettingsSegmentedRow(
+                        options = listOf(
+                            Triple("auto", stringResource(R.string.settings_vpn_auto), "settings_vpn_auto"),
+                            Triple("on", stringResource(R.string.settings_vpn_on), "settings_vpn_on"),
+                            Triple("off", stringResource(R.string.settings_vpn_off), "settings_vpn_off"),
+                        ),
+                        selectedValue = vpnProxyMode,
+                        colors = segColors,
+                        onSelect = onSetVpnProxyMode,
+                    )
+                    Text(
+                        text = stringResource(R.string.settings_vpn_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                    )
                 }
             }
             Spacer(Modifier.height(16.dp))

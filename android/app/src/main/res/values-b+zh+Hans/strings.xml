@@ -112,7 +112,7 @@
     <string name="detail_oci_cli_title">容器 CLI 桥接</string>
     <string name="detail_oci_cli_subtitle">允许本主机内通过 aegis-oci 查看和控制容器。</string>
     <string name="detail_oci_cli_confirm_title">启用容器 CLI 桥接？</string>
-    <string name="detail_oci_cli_confirm_body">开启后，“%1$s”内的进程可列出、查看非敏感元数据、读取日志、停止和重启本机所有运行中的容器。容器密钥与宿主文件挂载仍被严格禁止。</string>
+    <string name="detail_oci_cli_confirm_body">开启后，“%1$s”内进程可查看容器列表与日志并启停容器（不含密钥读取与宿主目录访问）。</string>
     <string name="detail_oci_cli_confirm_btn">确认启用</string>
     <string name="detail_section_snapshots">安全还原点</string>
     <string name="detail_snapshot_idle_desc">在安装软件或调整系统前创建安全还原点，后续改动会隔离在独立增量层中。</string>
@@ -121,7 +121,7 @@
     <string name="detail_snapshot_rollback">回滚还原点</string>
     <string name="detail_snapshot_commit">保存变更</string>
     <string name="detail_section_storage">存储与文件交换</string>
-    <string name="detail_exchange_hint">所选文件会安全复制到主机内 /home/aegis/Exchange，无需申请手机共享存储权限。</string>
+    <string name="detail_exchange_hint">通过系统文件选择器选中的文件会复制到主机内的 ~/Exchange 目录。</string>
     <string name="detail_trim_btn">回收磁盘空间</string>
     <string name="detail_export_btn">导出 .abox 备份</string>
     <string name="detail_export_snapshot_hint">导出备份前，请先保存或回滚当前安全还原点。</string>
@@ -221,7 +221,7 @@
     <string name="oci_form_env_plain_tag">明文</string>
     <string name="oci_form_env_key">变量名</string>
     <string name="oci_form_env_val">变量值</string>
-    <string name="oci_form_env_secret_chip">硬件加密密钥</string>
+    <string name="oci_form_env_secret_chip">加密密钥</string>
     <string name="oci_form_env_plain_chip">普通环境变量</string>
     <string name="oci_form_add_env">+ 添加</string>
     <string name="oci_section_ports">端口映射</string>
@@ -321,9 +321,9 @@
     <string name="settings_diagnostics_title">系统诊断</string>
     <string name="settings_diagnostics_subtitle">硬件与隔离能力清单、安全自检及原始探测数据</string>
     <string name="settings_about_title">关于 AegisBox</string>
-    <string name="settings_about_subtitle">面向 Android 的强隔离原生 Linux 与 OCI 容器工作站</string>
-    <string name="settings_uninstall_title">一键无痕卸载</string>
-    <string name="settings_uninstall_desc">立即停止全部主机与容器，彻底清理应用私有数据并调起系统卸载界面，不留任何系统残留。</string>
+    <string name="settings_about_subtitle">面向 Android 的原生 Linux 与 OCI 容器工作站</string>
+    <string name="settings_uninstall_title">清理数据并卸载</string>
+    <string name="settings_uninstall_desc">停止所有主机与容器，清空应用私有数据后打开系统卸载界面。</string>
     <string name="settings_uninstall_btn">清理并卸载</string>
     <string name="diag_capabilities_title">硬件与隔离能力清单</string>
     <string name="diag_tier_header">安全隔离等级 %1$s · SELinux %2$s</string>
@@ -352,21 +352,21 @@
     <string name="diag_val_unavailable">不可用</string>
     <string name="diag_val_host_filtered">宿主过滤</string>
     <string name="reg_mirrors_title">Docker Hub HTTPS 镜像源</string>
-    <string name="reg_mirrors_desc">按顺序用于公共 Docker Hub 镜像拉取故障转移。私有仓库凭据绝不会发送至镜像源。</string>
+    <string name="reg_mirrors_desc">按顺序用于公共 Docker Hub 镜像拉取；私有仓库凭据仅发送至对应的仓库地址。</string>
     <string name="reg_mirrors_empty">未配置镜像源（直连 Docker Hub）。</string>
     <string name="reg_mirror_hostname_label">镜像源主机名</string>
     <string name="reg_mirror_err_empty">请输入镜像源主机名</string>
     <string name="reg_mirror_err_invalid">镜像源主机名无效（仅支持 主机名[:端口]）</string>
     <string name="reg_mirror_err_duplicate">镜像源“%1$s”已存在</string>
-    <string name="reg_creds_title">加密私有仓库登录凭据</string>
-    <string name="reg_creds_desc">使用 Android 硬件 Keystore 加密，严格绑定至对应 host:port。</string>
-    <string name="reg_creds_empty">尚未保存私有仓库登录凭据。</string>
+    <string name="reg_creds_title">私有仓库凭据</string>
+    <string name="reg_creds_desc">通过 Android Keystore 保存，按仓库地址独立匹配。</string>
+    <string name="reg_creds_empty">尚未保存私有仓库凭据。</string>
     <string name="reg_cred_user_prefix">用户：%1$s</string>
     <string name="reg_cred_host_label">仓库主机（例如 ghcr.io）</string>
     <string name="reg_cred_user_label">用户名</string>
     <string name="reg_cred_pass_label">密码 / 访问令牌</string>
     <string name="reg_cred_err_required">主机名、用户名与密码/令牌均为必填项</string>
-    <string name="reg_cred_save_btn">保存加密登录</string>
+    <string name="reg_cred_save_btn">保存凭据</string>
 
     <!-- P0 Destructive Confirmations -->
     <string name="confirm_delete_linux_title">删除 Linux 主机？</string>
@@ -389,9 +389,9 @@
     <string name="confirm_delete_driver_title">移除外置 GPU 驱动？</string>
     <string name="confirm_delete_driver_body">将删除驱动配置“%1$s”，使用该驱动的主机下次启动时会回退至系统默认驱动。</string>
     <string name="confirm_delete_cred_title">移除仓库登录凭据？</string>
-    <string name="confirm_delete_cred_body">确定移除“%1$s”已保存的加密登录凭据？</string>
-    <string name="confirm_uninstall_title">清理并无痕卸载 AegisBox？</string>
-    <string name="confirm_uninstall_body">此操作会立即停止所有 Linux 主机与容器，永久清除私有存储内的全部虚拟磁盘、数据卷和备份，并打开系统卸载界面。</string>
+    <string name="confirm_delete_cred_body">确定移除“%1$s”的已保存凭据？</string>
+    <string name="confirm_uninstall_title">清理数据并卸载 AegisBox？</string>
+    <string name="confirm_uninstall_body">将停止所有 Linux 主机与容器，永久删除应用内的全部虚拟磁盘、数据卷和备份，然后打开系统卸载界面。</string>
 
     <!-- Structured Progress Events -->
     <string name="prog_querying_distro_index">正在查询官方发行版索引…</string>
@@ -498,7 +498,7 @@
     <string name="msg_driver_imported">已导入外置 GPU 驱动“%1$s”</string>
     <string name="msg_driver_import_failed">驱动导入失败：%1$s</string>
     <string name="msg_driver_removed">已移除外置 GPU 驱动“%1$s”</string>
-    <string name="msg_uninstall_cleaning">正在停止服务并彻底清理私有存储…</string>
+    <string name="msg_uninstall_cleaning">正在停止服务并清理应用数据…</string>
     <string name="msg_oci_yaml_failed">加载 Compose YAML 失败：%1$s</string>
     <string name="msg_oci_compose_in_progress">已有 Compose 编排部署正在进行中。</string>
     <string name="msg_oci_compose_online">编排栈“%1$s”已上线（共 %2$d 个服务）</string>
@@ -514,7 +514,7 @@
     <string name="msg_oci_pod_deleted">已删除 Pod“%1$s”（数据卷已保留）</string>
     <string name="msg_oci_mirrors_cleared">已清空镜像源（恢复直连 Docker Hub）</string>
     <string name="msg_oci_mirrors_saved">已保存 %1$d 个 HTTPS 镜像源</string>
-    <string name="msg_oci_cred_saved">已保存“%1$s”的加密登录（%2$s）</string>
+    <string name="msg_oci_cred_saved">已保存“%1$s”的仓库凭据（%2$s）</string>
     <string name="msg_oci_cred_save_failed">保存仓库凭据失败：%1$s</string>
     <string name="msg_oci_cred_removed">已移除“%1$s”的登录凭据</string>
     <string name="msg_oci_pull_in_progress">已有镜像正在拉取中。</string>
@@ -621,7 +621,7 @@
     <string name="disk_match_available">按可用空间 (%1$d GB)</string>
     <string name="disk_custom_chip">自定义</string>
     <string name="disk_custom_range_hint">自定义容量（%1$d–%2$d GB）</string>
-    <string name="disk_sparse_reassurance">按实际文件占用手机空间，不会立即扣除全部容量。</string>
+    <string name="disk_sparse_reassurance">虚拟磁盘按实际文件大小动态占用空间。</string>
     <string name="disk_used_phone_fmt">已占手机空间 %1$s</string>
     <string name="disk_cap_limit_fmt">上限 %1$d GB</string>
     <string name="disk_card_usage_fmt">已占 %1$s / %2$d GB</string>
@@ -636,7 +636,7 @@
     <string name="disk_resize_no_headroom">当前上限（%1$d GB）已达手机安全可用上限（%2$d GB），清理手机空间后可继续扩容。</string>
     <string name="disk_resize_transition">%1$d GB → %2$d GB</string>
     <string name="disk_resize_max_hint">手机可用 %1$s · 安全上限 %2$d GB</string>
-    <string name="disk_resize_lossless_hint">无损只扩不缩，不清除现有文件，仍按实际写入占用手机空间。</string>
+    <string name="disk_resize_lossless_hint">仅提高容量上限并保留现有文件，磁盘仍按实际文件大小动态占用空间。</string>
     <string name="disk_resize_action">确认扩容</string>
     <string name="disk_guard_low_banner">手机可用空间偏低，系统已自动回收闲置空间。</string>
     <string name="disk_guard_paused_badge">因存储保护已暂停</string>
@@ -664,7 +664,7 @@
     <string name="de_desc_openbox">启动最快、内存占用极低（约 60 MB）。</string>
     <string name="de_desc_xfce">完整经典桌面，自带任务栏、文件管理与系统设置（约 400 MB）。</string>
     <string name="de_desc_lxqt">清爽现代的轻量桌面，更省内存（约 350 MB）。</string>
-    <string name="de_create_hint">首次打开“桌面”时自动安装，不会拖慢当前创建速度。</string>
+    <string name="de_create_hint">将在首次打开桌面时自动安装。</string>
     <string name="de_sheet_title">图形桌面</string>
     <string name="de_sheet_subtitle">为“%1$s”安装或切换桌面环境，不会中断已打开的终端会话。</string>
     <string name="de_sheet_stopped_hint">当前主机已停止。可仅设为默认供下次启动，或立即启动并安装。</string>
@@ -810,13 +810,13 @@
     <string name="desktop_guide_peripheral">鼠标 / 手写笔</string>
     <string name="desktop_guide_trackpad_slide">速度加速度曲线相对移动光标</string>
     <string name="desktop_guide_trackpad_tap">光标处左键单击</string>
-    <string name="desktop_guide_trackpad_drag">按住左键拖窗或选字（不误触双击最大化）</string>
+    <string name="desktop_guide_trackpad_drag">按住左键拖动窗口或选中文本</string>
     <string name="desktop_guide_direct_tap">落点零延迟左键单击</string>
     <string name="desktop_guide_direct_drag">从初始落点按住左键拖动</string>
     <string name="desktop_guide_right_click">右键单击（Button 3）</string>
     <string name="desktop_guide_scroll_pan">1× 态 2D 滚轮，缩放态平移视口</string>
     <string name="desktop_guide_pinch_desc">硬件 HWC 视口无损缩放（1.0×–4.0×）</string>
-    <string name="desktop_guide_middle_click">中键粘贴（Button 2，不滑动防误触截屏）</string>
+    <string name="desktop_guide_middle_click">轻点触发中键粘贴</string>
     <string name="desktop_guide_peripheral_desc">真悬停移动、5 键与滚轮直通</string>
 
     <string name="settings_input_title">输入与扩展键</string>
@@ -861,7 +861,7 @@
     <string name="extra_keys_grid_hint">点击任意按键格可修改主键与上滑副键。</string>
     <string name="extra_keys_reset_default">恢复默认</string>
     <string name="extra_keys_advanced_json">高级：JSON 导入 / 导出</string>
-    <string name="extra_keys_json_hint">严格校验（1–3 排，每排 1–12 键，上限 16 KiB）。</string>
+    <string name="extra_keys_json_hint">支持 1–3 排、每排 1–12 个按键（上限 16 KiB）。</string>
     <string name="extra_keys_json_apply">应用 JSON</string>
     <string name="extra_keys_json_applied">已从 JSON 应用新布局</string>
 
@@ -893,7 +893,7 @@
     <string name="mirror_fallback_official_fmt">%1$s（自动回退）</string>
     <string name="mirror_custom_summary_fmt">自定义（%1$s）</string>
     <string name="mirror_custom_title">自定义 HTTPS 包镜像源</string>
-    <string name="mirror_custom_desc">仅用于容器内包管理器（须使用 HTTPS；系统基础镜像仍从可信内置源校验下载）。</string>
+    <string name="mirror_custom_desc">仅用于容器内包管理器（需使用 HTTPS）；系统基础镜像仍从内置镜像源下载。</string>
     <string name="mirror_custom_label">仓库根目录地址（https://…）</string>
     <string name="mirror_custom_apply_btn">使用自定义镜像源</string>
     <string name="mirror_custom_err_invalid">镜像地址无效，请输入合法的 https:// 仓库根目录地址。</string>
@@ -919,7 +919,7 @@
     <!-- Out-of-the-Box Dropbear SSH Access -->
     <string name="ssh_row_title">SSH 访问</string>
     <string name="ssh_create_toggle_title">启用 SSH 访问 (Dropbear)</string>
-    <string name="ssh_create_toggle_desc">仅限公钥登录并默认仅绑定 127.0.0.1；创建后在主机详情中添加或一键生成密钥。</string>
+    <string name="ssh_create_toggle_desc">默认监听 127.0.0.1 并使用公钥登录；创建后可在主机详情中添加或生成密钥。</string>
     <string name="ssh_status_off">已关闭</string>
     <string name="ssh_status_running">运行中</string>
     <string name="ssh_status_running_fmt">运行中 · %1$s:%2$d</string>
@@ -929,7 +929,7 @@
     <string name="ssh_status_needs_key">已启用 · 请添加公钥</string>
     <string name="ssh_status_not_installed">未安装</string>
     <string name="ssh_sheet_title">SSH 访问 (Dropbear)</string>
-    <string name="ssh_sheet_subtitle">在“%1$s”内以无特权用户运行，严格仅支持公钥认证（禁用密码登录）。</string>
+    <string name="ssh_sheet_subtitle">在“%1$s”内运行，使用公钥认证（不支持密码登录）。</string>
     <string name="ssh_enable_switch_title">启用 SSH 服务</string>
     <string name="ssh_enable_switch_desc">已配置至少一把授权公钥时，随主机启动自动运行。</string>
     <string name="ssh_port_label">SSH 端口（1024–65535）</string>
@@ -947,11 +947,11 @@
     <string name="ssh_paste_key_label">OpenSSH 公钥</string>
     <string name="ssh_paste_key_placeholder">ssh-ed25519 AAAA… user@host</string>
     <string name="ssh_paste_key_save">添加公钥</string>
-    <string name="ssh_key_err_invalid">公钥格式无效。请粘贴单行 ssh-ed25519 / ecdsa-sha2-nistp* / ssh-rsa 公钥，禁止换行或前置选项。</string>
+    <string name="ssh_key_err_invalid">公钥格式无效。请粘贴单行 ssh-ed25519 / ecdsa-sha2-nistp* / ssh-rsa 公钥，不含换行或前置选项。</string>
     <string name="ssh_key_err_duplicate">该公钥已存在。</string>
     <string name="ssh_key_err_limit">最多支持 %1$d 把授权公钥。</string>
     <string name="ssh_private_key_dialog_title">请立即保存私钥</string>
-    <string name="ssh_private_key_dialog_warning">此私钥仅展示这一次，AegisBox 绝不落盘保存。关闭前请立即导出或复制。</string>
+    <string name="ssh_private_key_dialog_warning">此私钥仅显示这一次，关闭后无法再次查看，请先复制或导出保存。</string>
     <string name="ssh_private_key_copy">复制私钥</string>
     <string name="ssh_private_key_export">保存 .pem 文件</string>
     <string name="ssh_private_key_copied">私钥已复制到剪贴板（已标记敏感内容）</string>
@@ -978,19 +978,19 @@
     <string name="ssh_err_no_keys">请至少添加一把 SSH 公钥后再启动。</string>
     <string name="ssh_err_unsupported_pm">未检测到 apk、apt-get 或 pacman。请在 Linux 内手动安装 dropbear 后重新启用。</string>
 
-    <!-- Zero-Telemetry Manual Update Check -->
+    <!-- Manual Update Check -->
     <string name="settings_update_check_btn">检查更新</string>
     <string name="settings_update_checking">正在查询 GitHub Releases…</string>
     <string name="settings_update_up_to_date">已是最新版本（v%1$s）</string>
     <string name="settings_update_available">发现新版本 v%1$s</string>
     <string name="settings_update_open_release">打开发布页</string>
     <string name="settings_update_error">检查更新失败：%1$s</string>
-    <string name="settings_update_privacy_note">仅在手动点击时请求 GitHub Releases 跳转，无后台轮询、无任何设备遥测。</string>
+    <string name="settings_update_privacy_note">手动点击时通过 GitHub Releases 检查最新版本。</string>
     <string name="settings_update_browser_error">未找到可打开发布页的浏览器</string>
 
     <!-- Desktop Clipboard Sync, Floating Exchange Shortcuts & Inbound Share -->
     <string name="detail_clipboard_sync_title">桌面剪贴板同步</string>
-    <string name="detail_clipboard_sync_subtitle">桌面位于前台时自动双向同步纯文本（自动跳过密码与敏感内容）</string>
+    <string name="detail_clipboard_sync_subtitle">桌面位于前台时双向同步纯文本剪贴板，自动忽略系统标记为敏感的内容。</string>
     <string name="desktop_hud_section_transfer">剪贴板与文件</string>
     <string name="desktop_hud_clipboard_sync">剪贴板同步</string>
     <string name="msg_clipboard_sync_enabled">已为 %1$s 开启剪贴板同步</string>
@@ -1006,9 +1006,9 @@
     <string name="share_sheet_no_hosts">尚未创建 Linux 主机，请先创建并启动一台 Linux 主机。</string>
     <string name="share_sheet_connect_hint">后台服务未连接，请先连接服务以接收分享文件。</string>
     <string name="share_warning_truncated">单次最多接收 %1$d 个文件（已跳过多余的 %2$d 个）。</string>
-    <string name="share_warning_skipped_unsafe">已拦截 %1$d 个不受支持或不安全的文件来源。</string>
+    <string name="share_warning_skipped_unsafe">已跳过 %1$d 个不支持的文件项。</string>
     <string name="share_err_text_only">AegisBox 仅接收分享的文件，纯文本请使用桌面剪贴板同步或粘贴。</string>
-    <string name="share_err_blocked_uri">已拦截不受支持或不安全的分享文件来源。</string>
+    <string name="share_err_blocked_uri">不支持导入此来源的分享文件。</string>
     <string name="msg_exchange_batch_progress">正在发送到 ~/Exchange (%1$d/%2$d)：%3$s…</string>
     <string name="msg_exchange_batch_done">已发送 %1$d 个文件（%2$s）至 %3$s 的 ~/Exchange</string>
     <string name="msg_exchange_batch_partial">已发送 %1$d/%2$d 个文件至 %3$s 的 ~/Exchange（%4$d 个失败）</string>
@@ -1021,7 +1021,7 @@
     <string name="guest_locale_install_zh_btn">安装或刷新中文语言包</string>
     <string name="guest_locale_installing_btn">正在安装中文语言包…</string>
     <string name="guest_locale_start_first_hint">请先启动主机后再安装语言包。</string>
-    <string name="guest_locale_custom_rootfs_hint">自定义系统：请手动安装 zh_CN.UTF-8，AegisBox 会自动检测且不修改您的系统。</string>
+    <string name="guest_locale_custom_rootfs_hint">自定义系统请在 Linux 内安装 zh_CN.UTF-8，随后会自动识别生效。</string>
     <string name="msg_guest_locale_updated">系统语言已更新，重开终端或重启桌面后生效。</string>
     <string name="msg_guest_locale_busy">请等待“%1$s”的当前维护任务完成后再操作。</string>
     <string name="msg_guest_locale_packages_applied">已为“%1$s”安装中文语言包，重开终端或重启桌面后生效。</string>
@@ -1030,7 +1030,7 @@
 
     <!-- 统一透明网络（Linux 主机与系统诊断） -->
     <string name="detail_network_title">网络模式</string>
-    <string name="detail_network_subtitle">透明模式无需配置 HTTP_PROXY，自动经 Android 网络与 VPN 转发全部 TCP/UDP/IPv6 应用，并自动镜像 localhost 端口。</string>
+    <string name="detail_network_subtitle">透明模式直接走系统网络与 VPN（支持 TCP/UDP/IPv6），并自动映射容器内 localhost 端口。</string>
     <string name="detail_network_mode_transparent">透明模式（推荐）</string>
     <string name="detail_network_mode_host_shared">共享 Android 网络（传统）</string>
     <string name="detail_network_status_transparent_v4_v6">透明模式 · IPv4 + IPv6</string>
@@ -1053,4 +1053,49 @@
     <string name="diag_cap_fd_broker">Socket FD 代理</string>
     <string name="diag_val_active">运行中</string>
     <string name="diag_val_inactive">未启动</string>
+
+    <!-- 家电级设置中枢、子页、新版桌面悬浮控制与详情/终端减负 -->
+    <string name="settings_workstation_title">工作站</string>
+    <string name="settings_system_title">系统与高级</string>
+    <string name="settings_desktop_display_summary_fmt">%1$s · %2$s · %3$s</string>
+    <string name="settings_input_terminal_title">输入与终端</string>
+    <string name="settings_input_terminal_summary_fmt">%1$s %2$s · 终端 %3$dsp</string>
+    <string name="settings_power_summary_fmt">息屏冻结 %1$s · 自启%2$s</string>
+    <string name="settings_power_summary_on">开</string>
+    <string name="settings_power_summary_off">关</string>
+    <string name="settings_mirrors_network_title">镜像源与网络</string>
+    <string name="settings_mirrors_network_subtitle">发行版默认镜像、OCI 加速、私有凭据与传统代理兜底</string>
+    <string name="settings_graphics_drivers_row_subtitle">导入自定义 Linux Vulkan/Turnip 驱动包</string>
+    <string name="settings_section_canvas_clarity">画布与清晰度</string>
+    <string name="settings_section_fullscreen">全屏与屏幕</string>
+    <string name="settings_section_floating_hud">悬浮控制</string>
+    <string name="settings_desktop_keep_screen_on_title">桌面防息屏</string>
+    <string name="settings_desktop_keep_screen_on_desc">停留在图形桌面期间保持屏幕常亮。</string>
+    <string name="settings_hud_style_label">悬浮入口样式</string>
+    <string name="settings_hud_style_edge_tab">贴边胶囊</string>
+    <string name="settings_hud_style_ball">悬浮球</string>
+    <string name="settings_hud_style_hidden">隐藏</string>
+    <string name="settings_hud_style_desc">贴边胶囊贴近屏幕边缘收纳；隐藏模式下全屏四指轻点、窗口态点顶栏图标呼出。</string>
+    <string name="settings_hud_quick_actions_label">快捷面板按钮</string>
+    <string name="settings_hud_quick_actions_desc">勾选 %1$d–%2$d 项置顶到桌面快捷面板（已选 %3$d 项）。</string>
+    <string name="settings_hud_reset_position">重置悬浮位置</string>
+    <string name="settings_hud_reset_actions">恢复默认按钮</string>
+    <string name="settings_hud_position_reset_msg">已重置悬浮入口位置</string>
+    <string name="settings_three_finger_open_hud">呼出控制面板</string>
+    <string name="settings_terminal_font_label">终端默认字号</string>
+    <string name="settings_terminal_font_desc">与终端工具栏实时同步，重启后保持记忆。</string>
+    <string name="settings_legacy_proxy_title">传统代理兜底</string>
+    <string name="settings_legacy_proxy_not_needed">当前内核已启用透明网络，一般无需配置；仅用于“共享 Android 网络”模式的主机。</string>
+    <string name="desktop_hud_more_cd">更多桌面操作</string>
+    <string name="desktop_hud_display_settings">桌面与显示设置…</string>
+    <string name="desktop_hud_display_summary_fmt">显示 · %1$d×%2$d（%3$s）</string>
+    <string name="desktop_hud_hidden_fullscreen_hint">悬浮入口已隐藏：四指轻点画面呼出控制面板，按返回键退出全屏。</string>
+    <string name="desktop_hud_open_controls_cd">打开桌面控制面板</string>
+    <string name="detail_section_advanced_runtime">高级硬件与权限</string>
+    <string name="detail_advanced_summary_fmt">GPU：%1$s · sudo：%2$s</string>
+    <string name="detail_storage_exchange_label">文件互传（~/Exchange）</string>
+    <string name="detail_storage_disk_label">虚拟磁盘与备份</string>
+    <string name="terminal_more_actions_cd">更多终端操作</string>
+    <string name="terminal_font_size_label">终端字号</string>
+    <string name="terminal_customize_keys">自定义扩展键栏…</string>
 </resources>

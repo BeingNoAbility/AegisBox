@@ -1,5 +1,8 @@
 package io.github.beingnoability.aegisbox.core
 
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudActionId
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudPolicy
+import io.github.beingnoability.aegisbox.ui.workspace.ThreeFingerTapAction
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -216,6 +219,92 @@ class VaultStateMachineTest {
         assertFalse(migrated.desktopAutoFullscreen)
         assertEquals("landscape", migrated.desktopCanvasOrientation)
         assertEquals("landscape", migrated.desktopFullscreenOrientation)
+        assertFalse(migrated.desktopKeepScreenOn)
+        assertEquals("edge_tab", migrated.desktopHudStyle)
+        assertEquals("right", migrated.desktopHudAnchorEdge)
+        assertEquals(0.38f, migrated.desktopHudAnchorYFraction, 0.001f)
+        assertEquals(emptyList<String>(), migrated.desktopHudQuickActions)
+        assertEquals(13, migrated.terminalFontSizeSp)
+    }
+
+    @Test
+    fun roundtripsHudAndTerminalVaultSettingsAndValidatesHudPolicy() {
+        val paths = newPaths()
+        val vault = InstanceVault(paths)
+        val defaults = vault.getVaultSettings()
+        assertFalse(defaults.desktopKeepScreenOn)
+        assertEquals("edge_tab", defaults.desktopHudStyle)
+        assertEquals("right", defaults.desktopHudAnchorEdge)
+        assertEquals(0.38f, defaults.desktopHudAnchorYFraction, 0.001f)
+        assertEquals(emptyList<String>(), defaults.desktopHudQuickActions)
+        assertEquals(13, defaults.terminalFontSizeSp)
+
+        vault.updateVaultSettings {
+            it.copy(
+                desktopKeepScreenOn = true,
+                desktopHudStyle = "hidden",
+                desktopHudAnchorEdge = "left",
+                desktopHudAnchorYFraction = 0.64f,
+                desktopHudQuickActions = listOf("fullscreen", "keyboard", "fps"),
+                terminalFontSizeSp = 18,
+                desktopThreeFingerTap = ThreeFingerTapAction.OPEN_HUD.id,
+            )
+        }
+
+        val reloaded = InstanceVault(paths).getVaultSettings()
+        assertTrue(reloaded.desktopKeepScreenOn)
+        assertEquals("hidden", reloaded.desktopHudStyle)
+        assertEquals("left", reloaded.desktopHudAnchorEdge)
+        assertEquals(0.64f, reloaded.desktopHudAnchorYFraction, 0.001f)
+        assertEquals(listOf("fullscreen", "keyboard", "fps"), reloaded.desktopHudQuickActions)
+        assertEquals(18, reloaded.terminalFontSizeSp)
+        assertEquals("open_hud", reloaded.desktopThreeFingerTap)
+        assertEquals(ThreeFingerTapAction.OPEN_HUD, ThreeFingerTapAction.fromId(reloaded.desktopThreeFingerTap))
+
+        // DesktopHudPolicy.resolveQuickActions bounds, ordering, and unknown-ID handling
+        assertEquals(DesktopHudPolicy.DEFAULT_QUICK_ACTIONS, DesktopHudPolicy.resolveQuickActions(emptyList()))
+        assertEquals(
+            DesktopHudPolicy.DEFAULT_QUICK_ACTIONS,
+            DesktopHudPolicy.resolveQuickActions(listOf("bogus", "fullscreen")), // < MIN_PINNED_ACTIONS -> default
+        )
+        assertEquals(
+            listOf(DesktopHudActionId.FULLSCREEN, DesktopHudActionId.FPS),
+            DesktopHudPolicy.resolveQuickActions(listOf("fps", "unknown_id", "fullscreen", "fps")),
+        )
+        val allIds = DesktopHudActionId.entries.map { it.id }
+        assertEquals(
+            DesktopHudPolicy.MAX_PINNED_ACTIONS,
+            DesktopHudPolicy.resolveQuickActions(allIds).size,
+        )
+
+        // DesktopHudPolicy.toggleQuickAction enforces [2..8], unknown rejection, and default reset
+        assertNull(DesktopHudPolicy.toggleQuickAction(emptyList(), "not_a_real_action"))
+        val seven = DesktopHudPolicy.toggleQuickAction(emptyList(), DesktopHudActionId.FPS.id)
+        assertNotNull(seven)
+        assertEquals(7, seven!!.size)
+        val eight = DesktopHudPolicy.toggleQuickAction(seven, DesktopHudActionId.CLIPBOARD_SYNC.id)
+        assertNotNull(eight)
+        assertEquals(8, eight!!.size)
+        assertNull(DesktopHudPolicy.toggleQuickAction(eight, DesktopHudActionId.SEND_FILE.id))
+
+        // Removing back to exact DEFAULT_QUICK_ACTIONS normalizes to emptyList()
+        val backToSeven = DesktopHudPolicy.toggleQuickAction(eight, DesktopHudActionId.CLIPBOARD_SYNC.id)!!
+        assertEquals(emptyList<String>(), DesktopHudPolicy.toggleQuickAction(backToSeven, DesktopHudActionId.FPS.id))
+
+        // Lower bound MIN_PINNED_ACTIONS = 2
+        val twoIds = listOf(DesktopHudActionId.FULLSCREEN.id, DesktopHudActionId.KEYBOARD.id)
+        assertNull(DesktopHudPolicy.toggleQuickAction(twoIds, DesktopHudActionId.FULLSCREEN.id))
+        val threeIds = DesktopHudPolicy.toggleQuickAction(twoIds, DesktopHudActionId.PASTE.id)
+        assertNotNull(threeIds)
+        assertEquals(3, threeIds!!.size)
+
+        // Anchor normalization
+        assertEquals("left", DesktopHudPolicy.normalizeAnchorEdge("left"))
+        assertEquals("right", DesktopHudPolicy.normalizeAnchorEdge("right"))
+        assertEquals("right", DesktopHudPolicy.normalizeAnchorEdge("top"))
+        assertEquals(DesktopHudPolicy.DEFAULT_ANCHOR_Y_FRACTION, DesktopHudPolicy.normalizeAnchorY(Float.NaN), 0.001f)
+        assertEquals(DesktopHudPolicy.MIN_ANCHOR_Y_FRACTION, DesktopHudPolicy.normalizeAnchorY(-1f), 0.001f)
+        assertEquals(DesktopHudPolicy.MAX_ANCHOR_Y_FRACTION, DesktopHudPolicy.normalizeAnchorY(2f), 0.001f)
     }
 
     @Test

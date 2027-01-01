@@ -41,8 +41,89 @@ enum class DesktopOrientationMode(val id: String) {
     }
 }
 
+enum class DesktopHudStyle(val id: String) {
+    EDGE_TAB("edge_tab"),
+    BALL("ball"),
+    HIDDEN("hidden"),
+    ;
+
+    companion object {
+        fun fromId(id: String?): DesktopHudStyle =
+            entries.firstOrNull { it.id == id } ?: EDGE_TAB
+    }
+}
+
+enum class DesktopHudActionId(val id: String, val defaultPinned: Boolean) {
+    FULLSCREEN("fullscreen", true),
+    ROTATE("rotate", true),
+    INPUT_MODE("input_mode", true),
+    KEYBOARD("keyboard", true),
+    EXTRA_KEYS("extra_keys", true),
+    PASTE("paste", true),
+    CLIPBOARD_SYNC("clipboard_sync", false),
+    SEND_FILE("send_file", false),
+    EXPORT_FILE("export_file", false),
+    FPS("fps", false),
+    ;
+
+    companion object {
+        fun fromId(id: String?): DesktopHudActionId? =
+            entries.firstOrNull { it.id == id }
+    }
+}
+
+object DesktopHudPolicy {
+    const val MIN_PINNED_ACTIONS = 2
+    const val MAX_PINNED_ACTIONS = 8
+    const val DEFAULT_ANCHOR_EDGE = "right"
+    const val DEFAULT_ANCHOR_Y_FRACTION = 0.38f
+    const val MIN_ANCHOR_Y_FRACTION = 0.12f
+    const val MAX_ANCHOR_Y_FRACTION = 0.85f
+
+    val DEFAULT_QUICK_ACTIONS: List<DesktopHudActionId> =
+        DesktopHudActionId.entries.filter { it.defaultPinned }
+
+    fun normalizeAnchorEdge(edge: String?): String =
+        if (edge == "left") "left" else DEFAULT_ANCHOR_EDGE
+
+    fun normalizeAnchorY(yFraction: Float): Float =
+        if (yFraction.isFinite()) yFraction.coerceIn(MIN_ANCHOR_Y_FRACTION, MAX_ANCHOR_Y_FRACTION)
+        else DEFAULT_ANCHOR_Y_FRACTION
+
+    /**
+     * Resolves persisted `desktopHudQuickActions` into canonical ordered actions.
+     * An empty list represents the default 6 essentials; non-empty lists are validated
+     * against known IDs and bounded to `[MIN_PINNED_ACTIONS..MAX_PINNED_ACTIONS]`.
+     */
+    fun resolveQuickActions(savedIds: List<String>): List<DesktopHudActionId> {
+        if (savedIds.isEmpty()) return DEFAULT_QUICK_ACTIONS
+        val selected = savedIds.mapNotNull { DesktopHudActionId.fromId(it) }.toSet()
+        val ordered = DesktopHudActionId.entries.filter { it in selected }.take(MAX_PINNED_ACTIONS)
+        return if (ordered.size >= MIN_PINNED_ACTIONS) ordered else DEFAULT_QUICK_ACTIONS
+    }
+
+    /**
+     * Toggles [actionId] in [currentSavedIds]. Returns the new persisted ID list, or `null`
+     * if toggling would violate `[MIN_PINNED_ACTIONS..MAX_PINNED_ACTIONS]` or [actionId] is invalid.
+     */
+    fun toggleQuickAction(currentSavedIds: List<String>, actionId: String): List<String>? {
+        val target = DesktopHudActionId.fromId(actionId) ?: return null
+        val cur = resolveQuickActions(currentSavedIds).toMutableSet()
+        if (target in cur) {
+            if (cur.size <= MIN_PINNED_ACTIONS) return null
+            cur.remove(target)
+        } else {
+            if (cur.size >= MAX_PINNED_ACTIONS) return null
+            cur.add(target)
+        }
+        val next = DesktopHudActionId.entries.filter { it in cur }
+        return if (next == DEFAULT_QUICK_ACTIONS) emptyList() else next.map { it.id }
+    }
+}
+
 enum class ThreeFingerTapAction(val id: String) {
     MIDDLE_CLICK("middle_click"),
+    OPEN_HUD("open_hud"),
     DISABLED("disabled"),
     ;
 
@@ -104,6 +185,7 @@ sealed interface DesktopGestureAction {
     data class ViewportPan(val dx: Float, val dy: Float) : DesktopGestureAction
     data class LongPressFeedback(val screenX: Float, val screenY: Float) : DesktopGestureAction
     data object FlushDeferredTap : DesktopGestureAction
+    data object SummonHud : DesktopGestureAction
 }
 
 enum class PeripheralEventType { HOVER_MOVE, MOVE, BUTTON_PRESS, BUTTON_RELEASE, DOWN, UP, SCROLL, CANCEL }

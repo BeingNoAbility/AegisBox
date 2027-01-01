@@ -44,6 +44,7 @@ internal class AegisDesktopSurfaceView(
         fun onViewportChange(next: DesktopViewportState)
         fun onLongPressFeedback(screenX: Float, screenY: Float)
         fun onGestureStrokeStart() {}
+        fun onSummonHud() {}
         fun getModifiers(): ExtraKeyModifiers
         fun onConsumeLatchedModifiers()
         fun getPointerPos(): Pair<Int, Int>
@@ -168,6 +169,7 @@ internal class AegisDesktopSurfaceView(
     }
 
     override fun onDetachedFromWindow() {
+        keepScreenOn = false
         cleanupGestureAndImeState()
         super.onDetachedFromWindow()
     }
@@ -486,6 +488,7 @@ internal class AegisDesktopSurfaceView(
                     expectedDeferredTapAtMs = SystemClock.uptimeMillis() + DesktopGestureEngine.DEFERRED_TAP_WINDOW_MS
                     mainHandler.postDelayed(deferredTapRunnable, DesktopGestureEngine.DEFERRED_TAP_WINDOW_MS)
                 }
+                DesktopGestureAction.SummonHud -> cb.onSummonHud()
             }
         }
     }

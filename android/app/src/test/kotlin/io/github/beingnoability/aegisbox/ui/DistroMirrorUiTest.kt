@@ -6,6 +6,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -233,5 +234,133 @@ class DistroMirrorUiTest {
         rule.onNodeWithTag("mirror_opt_berkeley_ocf").assertIsDisplayed()
         rule.onNodeWithText("148 ms · 14.2 MB/s").assertIsDisplayed()
         rule.onNodeWithTag("mirror_custom_apply_btn").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun instanceDetail_advancedRuntimeStartsCollapsedAndHidesEmptyExternalDriver() {
+        var ociCtlToggled = 0
+        val cfg = InstanceConfig(
+            id = 1,
+            name = "ubu",
+            distro = "Ubuntu 24.04.5 LTS",
+            sizeGb = 16,
+            distroId = DistroMirrorCatalog.DISTRO_UBUNTU,
+            gpuMode = "auto",
+            sudoPolicy = "passwordless",
+            driverProfile = "",
+        )
+        rule.setContent {
+            AegisBoxTheme(themeMode = AegisThemeMode.LIGHT) {
+                InstanceDetailScreen(
+                    cfg = cfg,
+                    live = null,
+                    driverProfiles = emptyList(),
+                    daemonConnected = true,
+                    busy = false,
+                    onBack = {},
+                    onSetGpuMode = {},
+                    onSetDriverProfile = {},
+                    onSetSudoPolicy = {},
+                    onCopySudoToken = {},
+                    onSetPowerProfile = {},
+                    onToggleAutoStart = {},
+                    onToggleOciCtl = { ociCtlToggled++ },
+                    onCreateCheckpoint = {},
+                    onRollbackCheckpoint = {},
+                    onCommitCheckpoint = {},
+                    onSendSafFile = {},
+                    onTrim = {},
+                    onExportBackup = {},
+                    onDelete = {},
+                )
+            }
+        }
+
+        // Advanced runtime card starts collapsed with live summary; internals stay hidden
+        rule.onNodeWithTag("detail_advanced_runtime_card").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("detail_advanced_runtime_summary", useUnmergedTree = true)
+            .assertTextContains("GPU: Auto · sudo: Passwordless")
+        rule.onNodeWithTag("detail_gpu_mode_section").assertDoesNotExist()
+        rule.onNodeWithTag("detail_driver_profile_section").assertDoesNotExist()
+        rule.onNodeWithTag("detail_sudo_policy_section").assertDoesNotExist()
+        rule.onNodeWithTag("detail_oci_ctl_row").assertDoesNotExist()
+
+        // Storage card separates File Exchange and Virtual Disk & Backup sub-rows
+        rule.onNodeWithTag("detail_storage_exchange_label").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("detail_export_exchange_btn").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("detail_storage_disk_label").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("detail_resize_btn").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("detail_trim_btn").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("detail_export_btn").performScrollTo().assertIsDisplayed()
+
+        // Expanding reveals GPU/sudo/oci-ctl, while External Driver stays hidden when empty
+        rule.onNodeWithTag("detail_advanced_runtime_toggle").performScrollTo().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("detail_gpu_mode_section").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("detail_sudo_policy_section").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("detail_sudo_passwordless_hint").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("detail_driver_profile_section").assertDoesNotExist()
+
+        // Enabling oci-ctl still opens safety confirmation dialog
+        rule.onNodeWithTag("detail_oci_ctl_toggle").performScrollTo().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("confirm_oci_ctl_dialog").assertIsDisplayed()
+        rule.onNodeWithTag("confirm_oci_ctl_confirm").performClick()
+        assertEquals(1, ociCtlToggled)
+    }
+
+    @Test
+    fun instanceDetail_advancedRuntimeShowsExternalDriverWhenProfilesNonEmpty() {
+        var selectedDriver = ""
+        var copiedToken = 0
+        val cfg = InstanceConfig(
+            id = 2,
+            name = "ubu-turnip",
+            distro = "Ubuntu 24.04.5 LTS",
+            sizeGb = 16,
+            distroId = DistroMirrorCatalog.DISTRO_UBUNTU,
+            gpuMode = "track1_adreno_turnip",
+            sudoPolicy = "require_token",
+            driverProfile = "",
+        )
+        rule.setContent {
+            AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
+                InstanceDetailScreen(
+                    cfg = cfg,
+                    live = null,
+                    driverProfiles = listOf("turnip_25.1"),
+                    daemonConnected = true,
+                    busy = false,
+                    onBack = {},
+                    onSetGpuMode = {},
+                    onSetDriverProfile = { selectedDriver = it },
+                    onSetSudoPolicy = {},
+                    onCopySudoToken = { copiedToken++ },
+                    onSetPowerProfile = {},
+                    onToggleAutoStart = {},
+                    onToggleOciCtl = {},
+                    onCreateCheckpoint = {},
+                    onRollbackCheckpoint = {},
+                    onCommitCheckpoint = {},
+                    onSendSafFile = {},
+                    onTrim = {},
+                    onExportBackup = {},
+                    onDelete = {},
+                )
+            }
+        }
+
+        rule.onNodeWithTag("detail_advanced_runtime_toggle").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("detail_advanced_runtime_summary", useUnmergedTree = true)
+            .assertTextContains("GPU: Adreno Turnip · sudo: Token Required")
+        rule.onNodeWithTag("detail_advanced_runtime_toggle").performClick()
+        rule.waitForIdle()
+
+        rule.onNodeWithTag("detail_driver_profile_section").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("turnip_25.1").performScrollTo().performClick()
+        assertEquals("turnip_25.1", selectedDriver)
+
+        rule.onNodeWithTag("detail_copy_sudo_token_btn").performScrollTo().performClick()
+        assertEquals(1, copiedToken)
     }
 }

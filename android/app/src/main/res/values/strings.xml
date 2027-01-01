@@ -112,7 +112,7 @@
     <string name="detail_oci_cli_title">Container CLI Bridge</string>
     <string name="detail_oci_cli_subtitle">Allow tools inside this host to inspect and control OCI containers via aegis-oci.</string>
     <string name="detail_oci_cli_confirm_title">Enable Container CLI Bridge?</string>
-    <string name="detail_oci_cli_confirm_body">Enabling this bridge lets processes inside \'%1$s\' list, inspect non-secret metadata, view logs, stop, and restart all running containers on this device. Container secrets and host file mounts remain strictly blocked.</string>
+    <string name="detail_oci_cli_confirm_body">Processes inside \'%1$s\' can inspect containers, read logs, and start, stop, or restart containers (without access to secrets or host storage).</string>
     <string name="detail_oci_cli_confirm_btn">Enable Bridge</string>
     <string name="detail_section_snapshots">Safety Checkpoint</string>
     <string name="detail_snapshot_idle_desc">Create a clean restore point before installing software or making system changes. Changes stay isolated in a separate layer.</string>
@@ -121,7 +121,7 @@
     <string name="detail_snapshot_rollback">Rollback</string>
     <string name="detail_snapshot_commit">Save Changes</string>
     <string name="detail_section_storage">Storage &amp; File Exchange</string>
-    <string name="detail_exchange_hint">Selected files are copied into /home/aegis/Exchange inside this host without granting shared storage access.</string>
+    <string name="detail_exchange_hint">Files selected with Android\'s picker are copied to ~/Exchange inside this host.</string>
     <string name="detail_trim_btn">Reclaim Free Space</string>
     <string name="detail_export_btn">Export .abox Backup</string>
     <string name="detail_export_snapshot_hint">Save or roll back the active checkpoint before exporting a backup.</string>
@@ -312,19 +312,19 @@
     <string name="settings_boot_autostart_desc">Starts selected hosts after device reboot with automatic crash-loop protection.</string>
     <string name="settings_reset_breaker">Reset Boot Safety Lock</string>
     <string name="settings_graphics_title">Graphics &amp; External Drivers</string>
-    <string name="settings_graphics_desc">Import Linux glibc/musl Vulkan driver packages (.so, ICD .json, or .zip) via the system file picker into an isolated read-only slot. Android Bionic AdrenoTools packages are not compatible with Linux containers.</string>
+    <string name="settings_graphics_desc">Import Linux glibc/musl Vulkan driver packages (.so, ICD .json, or .zip) via the system file picker into a read-only slot. Android Bionic AdrenoTools packages are not compatible with Linux containers.</string>
     <string name="settings_import_driver">Import GPU Driver</string>
     <string name="settings_no_drivers">No custom drivers installed. Using built-in graphics acceleration.</string>
     <string name="settings_advanced_title">Advanced &amp; Maintenance</string>
     <string name="settings_registries_title">Mirrors &amp; Registries</string>
     <string name="settings_registries_subtitle">Linux distro mirrors, speed test, and OCI registries</string>
     <string name="settings_diagnostics_title">System Diagnostics</string>
-    <string name="settings_diagnostics_subtitle">Hardware capabilities, security self-check, and raw telemetry</string>
+    <string name="settings_diagnostics_subtitle">Hardware capabilities, security self-check, and raw probe data</string>
     <string name="settings_about_title">About AegisBox</string>
-    <string name="settings_about_subtitle">Isolated native Linux &amp; OCI workspace for Android</string>
-    <string name="settings_uninstall_title">Clean Up &amp; Uninstall</string>
-    <string name="settings_uninstall_desc">Stops all running hosts and containers, clears private application storage, and opens Android\'s uninstall flow with zero residual files.</string>
-    <string name="settings_uninstall_btn">Wipe &amp; Uninstall</string>
+    <string name="settings_about_subtitle">Native Linux &amp; OCI container workspace for Android</string>
+    <string name="settings_uninstall_title">Clear Data &amp; Uninstall</string>
+    <string name="settings_uninstall_desc">Stops all running hosts and containers, clears app data, and opens Android\'s uninstall prompt.</string>
+    <string name="settings_uninstall_btn">Clear &amp; Uninstall</string>
     <string name="diag_capabilities_title">Hardware &amp; Isolation Checklist</string>
     <string name="diag_tier_header">Isolation Tier %1$s · SELinux %2$s</string>
     <string name="diag_selftest_title">Security Self-Check</string>
@@ -352,21 +352,21 @@
     <string name="diag_val_unavailable">Unavailable</string>
     <string name="diag_val_host_filtered">Host-Filtered</string>
     <string name="reg_mirrors_title">Docker Hub HTTPS Mirrors</string>
-    <string name="reg_mirrors_desc">Used in failover order for public Docker Hub pulls. Private credentials are never sent to mirrors.</string>
+    <string name="reg_mirrors_desc">Used in order for public Docker Hub pulls; private credentials apply only to their matching registry host.</string>
     <string name="reg_mirrors_empty">No mirrors configured (pulling directly from Docker Hub).</string>
     <string name="reg_mirror_hostname_label">Mirror hostname</string>
     <string name="reg_mirror_err_empty">Enter a mirror hostname</string>
     <string name="reg_mirror_err_invalid">Invalid mirror host (hostname[:port] only)</string>
     <string name="reg_mirror_err_duplicate">Mirror \'%1$s\' already added</string>
-    <string name="reg_creds_title">Encrypted Private Registry Logins</string>
-    <string name="reg_creds_desc">Encrypted using Android Keystore and scoped strictly to each exact host:port.</string>
+    <string name="reg_creds_title">Private Registry Credentials</string>
+    <string name="reg_creds_desc">Stored with Android Keystore and scoped to each registry host.</string>
     <string name="reg_creds_empty">No saved private registry credentials.</string>
     <string name="reg_cred_user_prefix">User: %1$s</string>
     <string name="reg_cred_host_label">Registry Host (e.g. ghcr.io)</string>
     <string name="reg_cred_user_label">Username</string>
     <string name="reg_cred_pass_label">Password / Access Token</string>
     <string name="reg_cred_err_required">Host, username, and token/password are required</string>
-    <string name="reg_cred_save_btn">Save Encrypted Login</string>
+    <string name="reg_cred_save_btn">Save Credentials</string>
 
     <!-- P0 Destructive Confirmations -->
     <string name="confirm_delete_linux_title">Delete Linux Host?</string>
@@ -389,9 +389,9 @@
     <string name="confirm_delete_driver_title">Remove External GPU Driver?</string>
     <string name="confirm_delete_driver_body">Delete driver profile \'%1$s\' from private storage? Hosts using it will fall back to the default driver on next start.</string>
     <string name="confirm_delete_cred_title">Remove Registry Login?</string>
-    <string name="confirm_delete_cred_body">Remove stored encrypted credentials for \'%1$s\'?</string>
-    <string name="confirm_uninstall_title">Wipe &amp; Uninstall AegisBox?</string>
-    <string name="confirm_uninstall_body">This will immediately stop all Linux hosts and containers, permanently erase every virtual disk, volume, and backup inside private app storage, and open Android Uninstall.</string>
+    <string name="confirm_delete_cred_body">Remove saved credentials for \'%1$s\'?</string>
+    <string name="confirm_uninstall_title">Clear Data &amp; Uninstall AegisBox?</string>
+    <string name="confirm_uninstall_body">Stops all Linux hosts and containers, permanently deletes all virtual disks, volumes, and backups stored in AegisBox, and opens Android\'s uninstall prompt.</string>
 
     <!-- Structured Progress Events -->
     <string name="prog_querying_distro_index">Querying official distribution index…</string>
@@ -498,7 +498,7 @@
     <string name="msg_driver_imported">Imported GPU driver \'%1$s\'</string>
     <string name="msg_driver_import_failed">Driver import failed: %1$s</string>
     <string name="msg_driver_removed">Removed GPU driver \'%1$s\'</string>
-    <string name="msg_uninstall_cleaning">Stopping services and clearing private storage…</string>
+    <string name="msg_uninstall_cleaning">Stopping services and clearing app data…</string>
     <string name="msg_oci_yaml_failed">Failed to load Compose YAML: %1$s</string>
     <string name="msg_oci_compose_in_progress">A Compose deployment is already in progress.</string>
     <string name="msg_oci_compose_online">Compose stack \'%1$s\' is online (%2$d services)</string>
@@ -514,7 +514,7 @@
     <string name="msg_oci_pod_deleted">Deleted Pod \'%1$s\' (volumes preserved)</string>
     <string name="msg_oci_mirrors_cleared">Mirrors cleared (direct Docker Hub)</string>
     <string name="msg_oci_mirrors_saved">Saved %1$d HTTPS mirror(s)</string>
-    <string name="msg_oci_cred_saved">Saved encrypted login for \'%1$s\' (%2$s)</string>
+    <string name="msg_oci_cred_saved">Saved credentials for \'%1$s\' (%2$s)</string>
     <string name="msg_oci_cred_save_failed">Failed to save registry login: %1$s</string>
     <string name="msg_oci_cred_removed">Removed login for \'%1$s\'</string>
     <string name="msg_oci_pull_in_progress">An image pull is already in progress.</string>
@@ -621,7 +621,7 @@
     <string name="disk_match_available">Match Available (%1$d GB)</string>
     <string name="disk_custom_chip">Custom</string>
     <string name="disk_custom_range_hint">Capacity (%1$d–%2$d GB)</string>
-    <string name="disk_sparse_reassurance">Uses phone storage only as files grow — full capacity is not deducted upfront.</string>
+    <string name="disk_sparse_reassurance">Grows dynamically based on actual files used.</string>
     <string name="disk_used_phone_fmt">Phone space used %1$s</string>
     <string name="disk_cap_limit_fmt">Limit %1$d GB</string>
     <string name="disk_card_usage_fmt">%1$s / %2$d GB used</string>
@@ -636,7 +636,7 @@
     <string name="disk_resize_no_headroom">Current limit (%1$d GB) already matches the safe available phone space (%2$d GB). Free up phone storage to expand further.</string>
     <string name="disk_resize_transition">%1$d GB → %2$d GB</string>
     <string name="disk_resize_max_hint">Phone available %1$s · Safe limit %2$d GB</string>
-    <string name="disk_resize_lossless_hint">Lossless expansion only — existing files are kept intact and storage still grows on demand.</string>
+    <string name="disk_resize_lossless_hint">Raises the capacity limit while keeping existing files; storage continues to grow dynamically.</string>
     <string name="disk_resize_action">Expand</string>
     <string name="disk_guard_low_banner">Phone storage is running low — idle space was automatically reclaimed.</string>
     <string name="disk_guard_paused_badge">Paused by storage guard</string>
@@ -664,7 +664,7 @@
     <string name="de_desc_openbox">Fastest startup with minimal memory (~60 MB).</string>
     <string name="de_desc_xfce">Complete classic desktop with taskbar, file manager, and settings (~400 MB).</string>
     <string name="de_desc_lxqt">Crisp, modern desktop with lower memory use (~350 MB).</string>
-    <string name="de_create_hint">Installed automatically on first Desktop launch — does not slow down creation.</string>
+    <string name="de_create_hint">Installed automatically the first time you open Desktop.</string>
     <string name="de_sheet_title">Graphical Desktop</string>
     <string name="de_sheet_subtitle">Install or switch desktop environments for \'%1$s\'. Open terminal sessions stay uninterrupted.</string>
     <string name="de_sheet_stopped_hint">This host is stopped. Save a default for next launch, or start the host to install right away.</string>
@@ -810,13 +810,13 @@
     <string name="desktop_guide_peripheral">Mouse / Stylus</string>
     <string name="desktop_guide_trackpad_slide">Velocity-accelerated relative cursor move</string>
     <string name="desktop_guide_trackpad_tap">Left-click at cursor</string>
-    <string name="desktop_guide_trackpad_drag">Left-button drag without maximizing titlebars</string>
+    <string name="desktop_guide_trackpad_drag">Hold left button to drag windows or select text</string>
     <string name="desktop_guide_direct_tap">Instant left-click at touch point</string>
     <string name="desktop_guide_direct_drag">Hold left-button drag from initial point</string>
     <string name="desktop_guide_right_click">Right-click (Button 3)</string>
     <string name="desktop_guide_scroll_pan">2D scroll wheel (1x) or pan viewport (zoomed)</string>
     <string name="desktop_guide_pinch_desc">Lossless hardware HWC zoom (1.0x–4.0x)</string>
-    <string name="desktop_guide_middle_click">Middle-click paste (Button 2; stationary only)</string>
+    <string name="desktop_guide_middle_click">Tap for middle-click paste</string>
     <string name="desktop_guide_peripheral_desc">Direct hover, 5 buttons, and scroll wheel</string>
 
     <string name="settings_input_title">Input &amp; Extra Keys</string>
@@ -861,7 +861,7 @@
     <string name="extra_keys_grid_hint">Tap any key to change its primary action or swipe-up secondary key.</string>
     <string name="extra_keys_reset_default">Reset Default</string>
     <string name="extra_keys_advanced_json">Advanced: JSON Import / Export</string>
-    <string name="extra_keys_json_hint">Strict schema (1–3 rows, 1–12 keys per row, max 16 KiB).</string>
+    <string name="extra_keys_json_hint">Supports 1–3 rows, 1–12 keys per row (max 16 KiB).</string>
     <string name="extra_keys_json_apply">Apply JSON</string>
     <string name="extra_keys_json_applied">Layout updated from JSON</string>
 
@@ -893,7 +893,7 @@
     <string name="mirror_fallback_official_fmt">%1$s (fallback)</string>
     <string name="mirror_custom_summary_fmt">Custom (%1$s)</string>
     <string name="mirror_custom_title">Custom HTTPS Package Mirror</string>
-    <string name="mirror_custom_desc">Applies to in-container packages only (HTTPS required; rootfs downloads stay on verified built-in mirrors).</string>
+    <string name="mirror_custom_desc">Applies to in-container package managers via HTTPS; base rootfs archives use built-in mirrors.</string>
     <string name="mirror_custom_label">Repository root URL (https://…)</string>
     <string name="mirror_custom_apply_btn">Use Custom Mirror</string>
     <string name="mirror_custom_err_invalid">Invalid mirror URL. Enter a valid https:// repository root URL.</string>
@@ -919,7 +919,7 @@
     <!-- Out-of-the-Box Dropbear SSH Access -->
     <string name="ssh_row_title">SSH Access</string>
     <string name="ssh_create_toggle_title">Enable SSH Access (Dropbear)</string>
-    <string name="ssh_create_toggle_desc">Key-only local SSH on 127.0.0.1. Add or generate an SSH key in host details after creation.</string>
+    <string name="ssh_create_toggle_desc">Local SSH on 127.0.0.1 using public-key authentication. Add or generate a key in host details after creation.</string>
     <string name="ssh_status_off">Off</string>
     <string name="ssh_status_running">Running</string>
     <string name="ssh_status_running_fmt">Running · %1$s:%2$d</string>
@@ -929,7 +929,7 @@
     <string name="ssh_status_needs_key">Enabled · Add SSH key</string>
     <string name="ssh_status_not_installed">Not installed</string>
     <string name="ssh_sheet_title">SSH Access (Dropbear)</string>
-    <string name="ssh_sheet_subtitle">Runs unprivileged inside \'%1$s\' with key-only authentication (passwords disabled).</string>
+    <string name="ssh_sheet_subtitle">Runs inside \'%1$s\' with public-key authentication (no password login).</string>
     <string name="ssh_enable_switch_title">Enable SSH Server</string>
     <string name="ssh_enable_switch_desc">Starts automatically with this host when at least one authorized key is configured.</string>
     <string name="ssh_port_label">SSH Port (1024–65535)</string>
@@ -951,7 +951,7 @@
     <string name="ssh_key_err_duplicate">This public key is already authorized.</string>
     <string name="ssh_key_err_limit">Maximum of %1$d authorized keys reached.</string>
     <string name="ssh_private_key_dialog_title">Save Private Key Now</string>
-    <string name="ssh_private_key_dialog_warning">Shown once only. AegisBox never stores private keys on disk — export or copy it now before closing.</string>
+    <string name="ssh_private_key_dialog_warning">Shown once only and cannot be viewed again after closing. Copy or export it now.</string>
     <string name="ssh_private_key_copy">Copy Private Key</string>
     <string name="ssh_private_key_export">Save .pem File</string>
     <string name="ssh_private_key_copied">Private key copied to clipboard (marked sensitive)</string>
@@ -978,19 +978,19 @@
     <string name="ssh_err_no_keys">Add at least one SSH public key before starting SSH.</string>
     <string name="ssh_err_unsupported_pm">Could not detect apk, apt-get, or pacman. Install dropbear manually inside Linux, then enable SSH again.</string>
 
-    <!-- Zero-Telemetry Manual Update Check -->
+    <!-- Manual Update Check -->
     <string name="settings_update_check_btn">Check for Updates</string>
     <string name="settings_update_checking">Checking GitHub Releases…</string>
     <string name="settings_update_up_to_date">Up to date (v%1$s)</string>
     <string name="settings_update_available">New version v%1$s available</string>
     <string name="settings_update_open_release">Open Release Page</string>
     <string name="settings_update_error">Update check failed: %1$s</string>
-    <string name="settings_update_privacy_note">On-demand check via GitHub Releases redirect only — zero background requests or device telemetry.</string>
+    <string name="settings_update_privacy_note">Checks the latest version on GitHub Releases when requested.</string>
     <string name="settings_update_browser_error">No browser available to open the release page</string>
 
     <!-- Desktop Clipboard Sync, Floating Exchange Shortcuts & Inbound Share -->
     <string name="detail_clipboard_sync_title">Desktop Clipboard Sync</string>
-    <string name="detail_clipboard_sync_subtitle">Sync plain text while desktop is focused (skips passwords &amp; sensitive clips)</string>
+    <string name="detail_clipboard_sync_subtitle">Syncs plain text while the desktop is focused; ignores clips marked sensitive.</string>
     <string name="desktop_hud_section_transfer">Clipboard &amp; Files</string>
     <string name="desktop_hud_clipboard_sync">Clip Sync</string>
     <string name="msg_clipboard_sync_enabled">Clipboard sync enabled for %1$s</string>
@@ -1006,9 +1006,9 @@
     <string name="share_sheet_no_hosts">No Linux hosts created yet. Create and start a Linux host first.</string>
     <string name="share_sheet_connect_hint">Background service is offline. Connect to deliver shared files.</string>
     <string name="share_warning_truncated">Only the first %1$d files can be sent at once (%2$d extra skipped).</string>
-    <string name="share_warning_skipped_unsafe">Skipped %1$d unsupported or blocked URI(s).</string>
+    <string name="share_warning_skipped_unsafe">Skipped %1$d unsupported file item(s).</string>
     <string name="share_err_text_only">AegisBox only accepts shared files. Use Desktop Clipboard Sync or Paste for text.</string>
-    <string name="share_err_blocked_uri">Blocked unsupported or unsafe shared file URI.</string>
+    <string name="share_err_blocked_uri">This shared file source is not supported.</string>
     <string name="msg_exchange_batch_progress">Sending %1$d/%2$d to ~/Exchange: %3$s…</string>
     <string name="msg_exchange_batch_done">Sent %1$d file(s) (%2$s) to %3$s ~/Exchange</string>
     <string name="msg_exchange_batch_partial">Sent %1$d/%2$d files to %3$s ~/Exchange (%4$d failed)</string>
@@ -1021,7 +1021,7 @@
     <string name="guest_locale_install_zh_btn">Install / Refresh Chinese Locale</string>
     <string name="guest_locale_installing_btn">Installing Chinese locale…</string>
     <string name="guest_locale_start_first_hint">Start host first to install language packages.</string>
-    <string name="guest_locale_custom_rootfs_hint">Custom rootfs: install zh_CN.UTF-8 manually; AegisBox auto-detects it without modifying your system.</string>
+    <string name="guest_locale_custom_rootfs_hint">For custom rootfs, install zh_CN.UTF-8 inside Linux and it will be detected automatically.</string>
     <string name="msg_guest_locale_updated">Language updated. Reopen terminal or restart desktop to apply.</string>
     <string name="msg_guest_locale_busy">Wait for the current maintenance task on \'%1$s\' to finish first.</string>
     <string name="msg_guest_locale_packages_applied">Chinese locale installed for \'%1$s\'. Reopen terminal or restart desktop to apply.</string>
@@ -1030,7 +1030,7 @@
 
     <!-- Unified Transparent Networking (Linux Hosts & Diagnostics) -->
     <string name="detail_network_title">Network</string>
-    <string name="detail_network_subtitle">Transparent routes all TCP, UDP, and IPv6 apps through Android\'s network and VPN without HTTP_PROXY, and auto-mirrors localhost ports.</string>
+    <string name="detail_network_subtitle">Transparent mode routes TCP, UDP, and IPv6 directly through Android\'s network and VPN, and mirrors localhost ports automatically.</string>
     <string name="detail_network_mode_transparent">Transparent (Recommended)</string>
     <string name="detail_network_mode_host_shared">Shared Android network (Legacy)</string>
     <string name="detail_network_status_transparent_v4_v6">Transparent · IPv4 + IPv6</string>
@@ -1053,4 +1053,49 @@
     <string name="diag_cap_fd_broker">Socket FD Broker</string>
     <string name="diag_val_active">Active</string>
     <string name="diag_val_inactive">Inactive</string>
+
+    <!-- Appliance Settings Hub, Sub-Screens, Redesigned HUD & Decluttered Detail/Terminal -->
+    <string name="settings_workstation_title">Workstation</string>
+    <string name="settings_system_title">System &amp; Advanced</string>
+    <string name="settings_desktop_display_summary_fmt">%1$s · %2$s · %3$s</string>
+    <string name="settings_input_terminal_title">Input &amp; Terminal</string>
+    <string name="settings_input_terminal_summary_fmt">%1$s %2$s · Terminal %3$dsp</string>
+    <string name="settings_power_summary_fmt">Freeze %1$s · Auto-Start %2$s</string>
+    <string name="settings_power_summary_on">On</string>
+    <string name="settings_power_summary_off">Off</string>
+    <string name="settings_mirrors_network_title">Mirrors &amp; Network</string>
+    <string name="settings_mirrors_network_subtitle">Distro mirrors, container registries, credentials &amp; legacy proxy</string>
+    <string name="settings_graphics_drivers_row_subtitle">Import custom Linux Vulkan/Turnip driver profiles</string>
+    <string name="settings_section_canvas_clarity">Canvas &amp; Clarity</string>
+    <string name="settings_section_fullscreen">Fullscreen &amp; Screen</string>
+    <string name="settings_section_floating_hud">Floating Controls</string>
+    <string name="settings_desktop_keep_screen_on_title">Keep Screen On</string>
+    <string name="settings_desktop_keep_screen_on_desc">Prevent sleep while the Linux desktop is visible.</string>
+    <string name="settings_hud_style_label">Control Entry Style</string>
+    <string name="settings_hud_style_edge_tab">Edge Pill</string>
+    <string name="settings_hud_style_ball">Floating Ball</string>
+    <string name="settings_hud_style_hidden">Hidden</string>
+    <string name="settings_hud_style_desc">Edge Pill tucks neatly along the side; Hidden uses 4-finger tap in fullscreen and the top bar button when windowed.</string>
+    <string name="settings_hud_quick_actions_label">Quick Panel Actions</string>
+    <string name="settings_hud_quick_actions_desc">Pin %1$d–%2$d shortcuts to the desktop control panel (%3$d selected).</string>
+    <string name="settings_hud_reset_position">Reset Floating Position</string>
+    <string name="settings_hud_reset_actions">Reset Default Actions</string>
+    <string name="settings_hud_position_reset_msg">Floating handle position reset</string>
+    <string name="settings_three_finger_open_hud">Open Controls</string>
+    <string name="settings_terminal_font_label">Default Terminal Font Size</string>
+    <string name="settings_terminal_font_desc">Synced with the terminal toolbar and persisted across sessions.</string>
+    <string name="settings_legacy_proxy_title">Legacy Proxy Fallback</string>
+    <string name="settings_legacy_proxy_not_needed">Not needed — Transparent Networking handles all traffic directly on this kernel. Only used by Shared Android network hosts.</string>
+    <string name="desktop_hud_more_cd">More desktop actions</string>
+    <string name="desktop_hud_display_settings">Desktop Display Settings…</string>
+    <string name="desktop_hud_display_summary_fmt">Display · %1$d×%2$d (%3$s)</string>
+    <string name="desktop_hud_hidden_fullscreen_hint">Controls hidden — tap with 4 fingers for controls, or press Back to exit fullscreen.</string>
+    <string name="desktop_hud_open_controls_cd">Open desktop controls</string>
+    <string name="detail_section_advanced_runtime">Advanced Hardware &amp; Permissions</string>
+    <string name="detail_advanced_summary_fmt">GPU: %1$s · sudo: %2$s</string>
+    <string name="detail_storage_exchange_label">File Exchange (~/Exchange)</string>
+    <string name="detail_storage_disk_label">Virtual Disk &amp; Backup</string>
+    <string name="terminal_more_actions_cd">More terminal actions</string>
+    <string name="terminal_font_size_label">Font size</string>
+    <string name="terminal_customize_keys">Customize Extra Keys…</string>
 </resources>

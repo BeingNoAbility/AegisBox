@@ -6,6 +6,7 @@ import android.view.Surface
 import android.view.inputmethod.EditorInfo
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -23,6 +24,7 @@ class AegisDesktopSurfaceViewTest {
         val chords = mutableListOf<Pair<List<Int>, Int>>()
         val pointerButtons = mutableListOf<Pair<Int, Boolean>>()
         val sentTexts = mutableListOf<String>()
+        var hudSummons = 0
 
         override fun onSurfaceReady(surface: Surface, width: Int, height: Int) {}
         override fun onSurfaceResized(width: Int, height: Int, imeVisible: Boolean) {}
@@ -45,6 +47,7 @@ class AegisDesktopSurfaceViewTest {
         }
         override fun onViewportChange(next: DesktopViewportState) {}
         override fun onLongPressFeedback(screenX: Float, screenY: Float) {}
+        override fun onSummonHud() { hudSummons++ }
         override fun getModifiers(): ExtraKeyModifiers = currentModifiers
         override fun onConsumeLatchedModifiers() {
             currentModifiers = currentModifiers.consumeLatched()
@@ -145,5 +148,42 @@ class AegisDesktopSurfaceViewTest {
 
         ic.commitText("你", 1)
         assertEquals(listOf("你"), cb.sentTexts)
+    }
+
+    @Test
+    fun surfaceViewDispatchesFourFingerSummonAndClearsKeepScreenOnOnDetach() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val view = AegisDesktopSurfaceView(ctx, ::testKeySymResolver)
+        val cb = RecordingCallbacks()
+        view.callbacks = cb
+
+        fun makeEvent(action: Int, t: Long, vararg pts: Pair<Float, Float>): MotionEvent {
+            val props = Array(pts.size) { i ->
+                MotionEvent.PointerProperties().apply { id = i; toolType = MotionEvent.TOOL_TYPE_FINGER }
+            }
+            val coords = Array(pts.size) { i ->
+                MotionEvent.PointerCoords().apply { x = pts[i].first; y = pts[i].second }
+            }
+            return MotionEvent.obtain(0L, t, action, pts.size, props, coords, 0, 0, 1f, 1f, 0, 0, 0, 0)
+        }
+
+        val events = listOf(
+            makeEvent(MotionEvent.ACTION_DOWN, 10L, 100f to 200f),
+            makeEvent(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 20L, 100f to 200f, 200f to 200f),
+            makeEvent(MotionEvent.ACTION_POINTER_DOWN or (2 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 30L, 100f to 200f, 200f to 200f, 300f to 200f),
+            makeEvent(MotionEvent.ACTION_POINTER_DOWN or (3 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 40L, 100f to 200f, 200f to 200f, 300f to 200f, 400f to 200f),
+            makeEvent(MotionEvent.ACTION_UP, 90L, 100f to 200f),
+        )
+        events.forEach { ev ->
+            view.onTouchEvent(ev)
+            ev.recycle()
+        }
+        assertEquals(1, cb.hudSummons)
+
+        view.keepScreenOn = true
+        assertTrue(view.keepScreenOn)
+        val detach = android.view.View::class.java.getDeclaredMethod("onDetachedFromWindow").apply { isAccessible = true }
+        detach.invoke(view)
+        assertFalse("keepScreenOn must reset to false on detach", view.keepScreenOn)
     }
 }

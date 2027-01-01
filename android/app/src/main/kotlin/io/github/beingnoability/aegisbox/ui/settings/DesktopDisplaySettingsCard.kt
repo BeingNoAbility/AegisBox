@@ -95,9 +95,9 @@ internal fun DesktopDisplaySettingsCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun <T> DesktopDisplayChipSection(
+internal fun <T> DesktopDisplayChipSection(
     title: String,
-    subtitle: String,
+    subtitle: String? = null,
     options: List<Triple<T, String, String>>,
     selectedValue: T,
     onSelect: (T) -> Unit,
@@ -145,16 +145,18 @@ private fun <T> DesktopDisplayChipSection(
                 )
             }
         }
-        Text(
-            text = subtitle,
-            style = MaterialTheme.typography.bodySmall,
-            color = cs.onSurfaceVariant,
-        )
+        if (!subtitle.isNullOrBlank()) {
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.onSurfaceVariant,
+            )
+        }
     }
 }
 
 @Composable
-private fun DesktopDisplaySwitchRow(
+internal fun DesktopDisplaySwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,

@@ -14,22 +14,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DesktopWindows
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
@@ -60,6 +46,9 @@ internal fun DesktopWorkspaceView(
     state: AegisUiState,
     modifier: Modifier = Modifier,
     onOpenExtraKeyEditor: (String) -> Unit = {},
+    hudMenuExpanded: Boolean = false,
+    onHudMenuExpandedChange: (Boolean) -> Unit = {},
+    onOpenDesktopDisplaySettings: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -81,6 +70,11 @@ internal fun DesktopWorkspaceView(
     val latestFullscreen by rememberUpdatedState(desktop.desktopFullscreen)
     val latestCanvas by rememberUpdatedState(DesktopCanvasOrientation.fromId(desktop.canvasOrientation))
     val latestCutoutSafeArea by rememberUpdatedState(desktop.cutoutSafeArea)
+    val latestHudExpanded by rememberUpdatedState(hudMenuExpanded)
+    val latestOnHudExpandedChange by rememberUpdatedState(onHudMenuExpandedChange)
+
+    val hudStyle = remember(state.desktopHudStyle) { DesktopHudStyle.fromId(state.desktopHudStyle) }
+    val quickActions = remember(state.desktopHudQuickActions) { state.resolvedDesktopHudQuickActions() }
 
     LaunchedEffect(desktop.cutoutSafeArea, configuration) {
         val (refLong, refShort) = resolveReferenceDisplayBounds(context, desktop.cutoutSafeArea)
@@ -95,6 +89,8 @@ internal fun DesktopWorkspaceView(
     var longPressOriginPx by remember { mutableStateOf<Pair<Float, Float>?>(null) }
     var extraKeysHeightPx by remember { mutableIntStateOf(0) }
     var surfaceViewRef by remember { mutableStateOf<AegisDesktopSurfaceView?>(null) }
+    var hiddenHintShownInSession by remember { mutableStateOf(false) }
+    var showHiddenFullscreenHint by remember { mutableStateOf(false) }
 
     val imeBottomPx = WindowInsets.ime.getBottom(density)
     val imeVisible = imeBottomPx > 0
@@ -105,31 +101,29 @@ internal fun DesktopWorkspaceView(
         return cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
     }
 
-    LaunchedEffect(imeVisible) {
-        if (prevImeVisible && !imeVisible) showIme = false
-        prevImeVisible = imeVisible
-    }
+    LaunchedEffect(imeVisible) { if (prevImeVisible && !imeVisible) showIme = false; prevImeVisible = imeVisible }
+    LaunchedEffect(modeHintMode) { if (modeHintMode != null) { delay(1500L); modeHintMode = null } }
 
-    LaunchedEffect(modeHintMode) {
-        if (modeHintMode != null) {
-            delay(1500L)
-            modeHintMode = null
+    val showPreWarm = instId != null && desktop.desktopBootPhase != DesktopBootPhase.IDLE &&
+        desktop.desktopBootPhase != DesktopBootPhase.READY
+
+    LaunchedEffect(desktop.desktopFullscreen, hudStyle, instId, showPreWarm) {
+        if (instId != null && !showPreWarm && desktop.desktopFullscreen &&
+            hudStyle == DesktopHudStyle.HIDDEN && !hiddenHintShownInSession
+        ) {
+            hiddenHintShownInSession = true
+            showHiddenFullscreenHint = true
+            delay(3000L)
+            showHiddenFullscreenHint = false
+        } else if (!desktop.desktopFullscreen || hudStyle != DesktopHudStyle.HIDDEN) {
+            showHiddenFullscreenHint = false
         }
     }
 
-    // Smoothly push viewport up via HWC whenever soft keyboard / extra keys would obscure cursor
     LaunchedEffect(
-        imeBottomPx,
-        extraKeysHeightPx,
-        showIme,
-        showExtraKeysBar,
-        desktop.pointerY,
-        desktop.desktopWidth,
-        desktop.desktopHeight,
-        desktop.surfaceViewWidth,
-        desktop.surfaceViewHeight,
-        desktop.viewportState.zoom,
-        desktop.viewportState.panY,
+        imeBottomPx, extraKeysHeightPx, showIme, showExtraKeysBar, desktop.pointerY,
+        desktop.desktopWidth, desktop.desktopHeight, desktop.surfaceViewWidth, desktop.surfaceViewHeight,
+        desktop.viewportState.zoom, desktop.viewportState.panY,
     ) {
         val vw = desktop.surfaceViewWidth
         val vh = desktop.surfaceViewHeight
@@ -138,17 +132,9 @@ internal fun DesktopWorkspaceView(
         val obscuredPx = (imeBottomPx + barPx).toFloat()
         val pushY = if (obscuredPx > 0f && (imeVisible || showIme || showExtraKeysBar)) {
             ViewportTransform.computeImePushUpOffset(
-                cursorDesktopY = desktop.pointerY,
-                desktopW = desktop.desktopWidth,
-                desktopH = desktop.desktopHeight,
-                viewW = vw,
-                viewH = vh,
-                state = desktop.viewportState,
-                obscuredBottomPx = obscuredPx,
+                desktop.pointerY, desktop.desktopWidth, desktop.desktopHeight, vw, vh, desktop.viewportState, obscuredPx,
             )
-        } else {
-            0f
-        }
+        } else 0f
         if (abs(pushY - desktop.viewportState.imeOffsetY) > 1f) {
             vm.updateDesktopViewport(desktop.viewportState.copy(imeOffsetY = pushY))
         }
@@ -156,43 +142,31 @@ internal fun DesktopWorkspaceView(
 
     DisposableEffect(Unit) {
         onDispose {
+            surfaceViewRef?.keepScreenOn = false
             surfaceViewRef?.hideSoftKeyboard()
-            if (vm.desktopState.value.activeExternalDisplayId == null) {
-                vm.detachDesktopSurface()
-            }
+            if (vm.desktopState.value.activeExternalDisplayId == null) vm.detachDesktopSurface()
         }
     }
 
-    if (showGestureGuide) {
-        DesktopGestureGuideDialog(onDismiss = { showGestureGuide = false })
-    }
+    if (showGestureGuide) DesktopGestureGuideDialog(onDismiss = { showGestureGuide = false })
 
     DesktopClipboardSyncEffect(
         desktopVisible = instId != null && desktop.desktopConnected,
         syncEnabled = clipboardSyncEnabled,
         remoteClipEvents = vm.remoteClipboardEvents,
         onActiveFocusChanged = { vm.onDesktopClipboardFocusChanged(it) },
-        onAndroidClipInspect = { ts, sensitive, isText, isAegis, readText ->
-            vm.onAndroidClipboardInspect(ts, sensitive, isText, isAegis, readText)
-        },
+        onAndroidClipInspect = { ts, s, t, a, r -> vm.onAndroidClipboardInspect(ts, s, t, a, r) },
         onAndroidClipWritten = { vm.onAndroidClipboardWritten(it) },
         resyncEpoch = desktop.clipboardResyncEpoch,
     )
 
     val shape = if (desktop.desktopFullscreen) RoundedCornerShape(0.dp) else RoundedCornerShape(12.dp)
-    val showPreWarm = instId != null && desktop.desktopBootPhase != DesktopBootPhase.IDLE &&
-        desktop.desktopBootPhase != DesktopBootPhase.READY
     val gestureConfig = remember(
-        state.desktopInputMode,
-        state.desktopTouchSensitivity,
-        state.desktopNaturalScroll,
-        state.desktopZeroLatencyTap,
-        state.desktopThreeFingerTap,
+        state.desktopInputMode, state.desktopTouchSensitivity, state.desktopNaturalScroll,
+        state.desktopZeroLatencyTap, state.desktopThreeFingerTap,
     ) { state.toDesktopGestureConfig() }
     val desktopExtraKeys = remember(
-        state.desktopExtraKeysJson,
-        state.terminalExtraKeysJson,
-        state.shareExtraKeysLayout,
+        state.desktopExtraKeysJson, state.terminalExtraKeysJson, state.shareExtraKeysLayout,
     ) { state.resolvedDesktopExtraKeys() }
 
     DesktopExchangeBridgeHost(
@@ -214,29 +188,21 @@ internal fun DesktopWorkspaceView(
         val containerH = with(density) { maxHeight.toPx() }
 
         when {
-            instId == null -> {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    EmptyStateCard(
-                        modifier = Modifier.padding(16.dp),
-                        icon = Icons.Rounded.DesktopWindows,
-                        title = stringResource(R.string.workspace_desktop),
-                        body = stringResource(R.string.workspace_desktop_empty),
-                    )
-                }
-            }
-            desktop.activeExternalDisplayId != null -> {
-                ExternalMonitorTrackpadSurface(
-                    pointerX = desktop.pointerX,
-                    pointerY = desktop.pointerY,
-                    onRelativeMove = { dx, dy -> vm.sendPointerRelative(dx, dy) },
-                    onClick = { btn -> vm.sendPointerClick(btn) },
+            instId == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                EmptyStateCard(
+                    modifier = Modifier.padding(16.dp),
+                    icon = Icons.Rounded.DesktopWindows,
+                    title = stringResource(R.string.workspace_desktop),
+                    body = stringResource(R.string.workspace_desktop_empty),
                 )
             }
+            desktop.activeExternalDisplayId != null -> ExternalMonitorTrackpadSurface(
+                pointerX = desktop.pointerX, pointerY = desktop.pointerY,
+                onRelativeMove = { dx, dy -> vm.sendPointerRelative(dx, dy) },
+                onClick = { btn -> vm.sendPointerClick(btn) },
+            )
             else -> {
-                // Always fill 100% of host container (or cutout-safe region if user opted in).
-                // Fixed 16:9 presets are letterboxed in SurfaceFlinger HWC via nativeUpdateViewport.
-                val surfaceMod = Modifier
-                    .fillMaxSize()
+                val surfaceMod = Modifier.fillMaxSize()
                     .let { if (desktop.cutoutSafeArea) it.windowInsetsPadding(WindowInsets.displayCutout) else it }
                     .testTag("desktop_surface_view")
                 key(instId) {
@@ -245,13 +211,13 @@ internal fun DesktopWorkspaceView(
                         factory = { ctx ->
                             AegisDesktopSurfaceView(ctx).apply {
                                 val surfaceView = this
+                                keepScreenOn = desktop.keepScreenOn
                                 surfaceViewRef = surfaceView
                                 var pendingAttach: Runnable? = null
                                 var pendingTarget: Triple<Surface, Int, Int>? = null
                                 fun cancelPendingAttach() {
                                     pendingAttach?.let(surfaceView::removeCallbacks)
-                                    pendingAttach = null
-                                    pendingTarget = null
+                                    pendingAttach = null; pendingTarget = null
                                 }
                                 callbacks = object : AegisDesktopSurfaceView.Callbacks {
                                     override fun onSurfaceReady(surface: Surface, width: Int, height: Int) {
@@ -261,9 +227,7 @@ internal fun DesktopWorkspaceView(
                                         if (shouldDeferSurfaceAttach(width, height, latestFullscreen, latestCanvas, latestFullscreenOrientation)) {
                                             pendingTarget = Triple(surface, width, height)
                                             val task = Runnable {
-                                                val target = pendingTarget
-                                                pendingAttach = null
-                                                pendingTarget = null
+                                                val target = pendingTarget; pendingAttach = null; pendingTarget = null
                                                 if (target != null && target.first.isValid) {
                                                     val (tRefL, tRefS) = resolveReferenceDisplayBounds(ctx, latestCutoutSafeArea)
                                                     vm.updateReferenceDisplayBounds(tRefL, tRefS)
@@ -296,39 +260,27 @@ internal fun DesktopWorkspaceView(
                                         vm.detachDesktopSurface(expectedSurface = surface)
                                     }
                                     override fun onGestureStrokeStart() = vm.resetPointerSubpixelRemainder()
+                                    override fun onSummonHud() = latestOnHudExpandedChange(!latestHudExpanded)
                                     override fun onPointerAbsolute(x: Int, y: Int) = vm.sendPointerAbsolute(x, y)
                                     override fun onPointerMoveExact(dx: Float, dy: Float) = vm.sendPointerMoveExact(dx, dy)
                                     override fun onPointerButton(button: Int, pressed: Boolean) = vm.sendPointerButton(button, pressed)
-                                    override fun onAtomicPointerClick(modifierKeySyms: List<Int>, button: Int) =
-                                        vm.sendAtomicPointerClick(modifierKeySyms, button)
-                                    override fun onAtomicScroll(modifierKeySyms: List<Int>, button: Int) =
-                                        vm.sendAtomicScroll(modifierKeySyms, button)
-                                    override fun onAtomicChord(modifierKeySyms: List<Int>, mainKeySym: Int) =
-                                        vm.sendAtomicChord(modifierKeySyms, mainKeySym)
+                                    override fun onAtomicPointerClick(modifierKeySyms: List<Int>, button: Int) = vm.sendAtomicPointerClick(modifierKeySyms, button)
+                                    override fun onAtomicScroll(modifierKeySyms: List<Int>, button: Int) = vm.sendAtomicScroll(modifierKeySyms, button)
+                                    override fun onAtomicChord(modifierKeySyms: List<Int>, mainKeySym: Int) = vm.sendAtomicChord(modifierKeySyms, mainKeySym)
                                     override fun onRawKeySym(keySym: Int, pressed: Boolean) = vm.sendX11KeySym(keySym, pressed)
                                     override fun onSendText(text: String) = vm.sendDesktopText(text)
                                     override fun onViewportChange(next: DesktopViewportState) = vm.updateDesktopViewport(next)
-                                    override fun onLongPressFeedback(screenX: Float, screenY: Float) {
-                                        longPressOriginPx = screenX to screenY
-                                    }
+                                    override fun onLongPressFeedback(screenX: Float, screenY: Float) { longPressOriginPx = screenX to screenY }
                                     override fun getModifiers(): ExtraKeyModifiers = desktopModifiers
-                                    override fun onConsumeLatchedModifiers() {
-                                        desktopModifiers = desktopModifiers.consumeLatched()
-                                    }
-                                    override fun getPointerPos(): Pair<Int, Int> =
-                                        vm.desktopState.value.let { it.pointerX to it.pointerY }
+                                    override fun onConsumeLatchedModifiers() { desktopModifiers = desktopModifiers.consumeLatched() }
+                                    override fun getPointerPos(): Pair<Int, Int> = vm.desktopState.value.let { it.pointerX to it.pointerY }
                                 }
                             }
                         },
                         update = { view ->
                             surfaceViewRef = view
-                            view.syncState(
-                                desktopWidth = desktop.desktopWidth,
-                                desktopHeight = desktop.desktopHeight,
-                                viewport = desktop.viewportState,
-                                gestureConfig = gestureConfig,
-                                isImeVisible = imeVisible,
-                            )
+                            view.keepScreenOn = desktop.keepScreenOn
+                            view.syncState(desktop.desktopWidth, desktop.desktopHeight, desktop.viewportState, gestureConfig, imeVisible)
                         },
                     )
                 }
@@ -337,8 +289,7 @@ internal fun DesktopWorkspaceView(
 
         if (instId != null) {
             DesktopPreWarmOverlay(
-                visible = showPreWarm,
-                desktop = desktop,
+                visible = showPreWarm, desktop = desktop,
                 onRetry = { vm.launchRealX11Desktop(instId) },
                 onCancelInstall = { vm.cancelDesktopInstall(instId) },
                 onFallbackOpenbox = { vm.fallbackDesktopToOpenbox(instId) },
@@ -349,21 +300,17 @@ internal fun DesktopWorkspaceView(
         if (desktop.x11Booting && !showPreWarm) {
             LinearProgressIndicator(
                 modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().height(3.dp),
-                color = cs.primary,
-                trackColor = semantic.terminalInk.copy(alpha = 0.14f),
+                color = cs.primary, trackColor = semantic.terminalInk.copy(alpha = 0.14f),
             )
         }
 
-        // Matte monochrome USB-C DP badge (cutout-safe)
         desktop.externalMonitors.firstOrNull()?.let { mon ->
             val active = desktop.activeExternalDisplayId == mon.displayId
             OutlinedButton(
                 onClick = { vm.toggleExternalMonitor(context, mon.displayId) },
-                modifier = Modifier
-                    .align(Alignment.TopStart)
+                modifier = Modifier.align(Alignment.TopStart)
                     .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Start))
-                    .padding(10.dp)
-                    .testTag("desktop_dp_badge"),
+                    .padding(10.dp).testTag("desktop_dp_badge"),
                 shape = RoundedCornerShape(AegisRadius.pill),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                 border = BorderStroke(0.75.dp, if (active) cs.primary else semantic.terminalBorder),
@@ -372,73 +319,46 @@ internal fun DesktopWorkspaceView(
                     contentColor = if (active) cs.onPrimary else semantic.terminalInk,
                 ),
             ) {
-                if (active) {
-                    StatusDot(color = cs.onPrimary, size = 5.dp)
-                } else {
-                    Icon(Icons.Rounded.DesktopWindows, contentDescription = null, modifier = Modifier.size(14.dp))
-                }
+                if (active) StatusDot(color = cs.onPrimary, size = 5.dp)
+                else Icon(Icons.Rounded.DesktopWindows, contentDescription = null, modifier = Modifier.size(14.dp))
                 Text(
-                    text = if (active) " " + stringResource(R.string.workspace_dp_active) else " DP ${mon.width}×${mon.height}",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
+                    if (active) " " + stringResource(R.string.workspace_dp_active) else " DP ${mon.width}×${mon.height}",
+                    fontSize = 11.sp, fontWeight = FontWeight.Medium,
                 )
             }
         }
 
         if (instId != null && !showPreWarm && (!desktop.desktopConnected || desktop.desktopBootPhase == DesktopBootPhase.IDLE) && !desktop.x11Booting) {
             Row(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
+                modifier = Modifier.align(Alignment.BottomStart)
                     .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Bottom + WindowInsetsSides.Start))
                     .padding(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                val btnColors = ButtonDefaults.outlinedButtonColors(
-                    containerColor = semantic.terminalCanvas.copy(alpha = 0.86f),
-                    contentColor = semantic.terminalInk,
-                )
+                val btnColors = ButtonDefaults.outlinedButtonColors(semantic.terminalCanvas.copy(alpha = 0.86f), semantic.terminalInk)
                 val btnBorder = BorderStroke(0.75.dp, semantic.terminalBorder)
-                OutlinedButton(
-                    onClick = { vm.reconnectDesktopPresenter() },
-                    shape = RoundedCornerShape(AegisRadius.control),
-                    border = btnBorder,
-                    colors = btnColors,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) { Text(stringResource(R.string.action_reconnect), fontSize = 12.sp) }
-                OutlinedButton(
-                    onClick = { vm.launchRealX11Desktop(instId) },
-                    shape = RoundedCornerShape(AegisRadius.control),
-                    border = btnBorder,
-                    colors = btnColors,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) { Text(stringResource(R.string.workspace_start_desktop), fontSize = 12.sp) }
+                OutlinedButton(onClick = { vm.reconnectDesktopPresenter() }, shape = RoundedCornerShape(AegisRadius.control), border = btnBorder, colors = btnColors, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                    Text(stringResource(R.string.action_reconnect), fontSize = 12.sp)
+                }
+                OutlinedButton(onClick = { vm.launchRealX11Desktop(instId) }, shape = RoundedCornerShape(AegisRadius.control), border = btnBorder, colors = btnColors, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                    Text(stringResource(R.string.workspace_start_desktop), fontSize = 12.sp)
+                }
             }
         }
 
         if (instId != null && !showPreWarm) {
             DesktopLongPressRing(originPx = longPressOriginPx, onFinished = { longPressOriginPx = null })
-            DesktopZoomResetPill(
-                zoom = desktop.viewportState.zoom,
-                onReset = { vm.updateDesktopViewport(desktop.viewportState.copy(zoom = 1f, panX = 0f, panY = 0f)) },
-            )
+            DesktopZoomResetPill(desktop.viewportState.zoom) {
+                vm.updateDesktopViewport(desktop.viewportState.copy(zoom = 1f, panX = 0f, panY = 0f))
+            }
             DesktopFpsOverlayPill(desktop = desktop)
-
             DesktopFloatingControlBall(
-                desktop = desktop,
-                containerWidthPx = containerW,
-                containerHeightPx = containerH,
-                showImeBar = showIme || imeVisible,
-                showExtraKeysBar = showExtraKeysBar,
-                landscapeLocked = isLandscape,
+                desktop = desktop, containerWidthPx = containerW, containerHeightPx = containerH,
+                showImeBar = showIme || imeVisible, showExtraKeysBar = showExtraKeysBar, landscapeLocked = isLandscape,
                 onToggleFullscreen = { vm.setDesktopFullscreen(!desktop.desktopFullscreen) },
                 onToggleRotate = {
-                    if (!desktop.desktopFullscreen) {
-                        vm.toggleDesktopCanvasOrientation()
-                    } else {
-                        vm.setSessionOrientationOverride(
-                            if (isLandscape) DesktopOrientationMode.PORTRAIT else DesktopOrientationMode.LANDSCAPE,
-                        )
-                    }
+                    if (!desktop.desktopFullscreen) vm.toggleDesktopCanvasOrientation()
+                    else vm.setSessionOrientationOverride(if (isLandscape) DesktopOrientationMode.PORTRAIT else DesktopOrientationMode.LANDSCAPE)
                 },
                 onToggleTouchpad = { modeHintMode = vm.toggleDesktopInputMode() },
                 onSelectPreset = { vm.setDesktopAspectMode(it) },
@@ -446,21 +366,12 @@ internal fun DesktopWorkspaceView(
                 onSelectDisplayScale = { vm.setDesktopDisplayScale(it) },
                 onToggleFps = { vm.toggleFpsOverlay() },
                 onToggleIme = {
-                    val next = !(showIme || imeVisible)
-                    showIme = next
-                    if (next) {
-                        showExtraKeysBar = true
-                        surfaceViewRef?.showSoftKeyboard()
-                    } else {
-                        surfaceViewRef?.hideSoftKeyboard()
-                    }
+                    val next = !(showIme || imeVisible); showIme = next
+                    if (next) { showExtraKeysBar = true; surfaceViewRef?.showSoftKeyboard() } else surfaceViewRef?.hideSoftKeyboard()
                 },
                 onToggleExtraKeys = {
                     showExtraKeysBar = !showExtraKeysBar
-                    if (!showExtraKeysBar && (showIme || imeVisible)) {
-                        showIme = false
-                        surfaceViewRef?.hideSoftKeyboard()
-                    }
+                    if (!showExtraKeysBar && (showIme || imeVisible)) { showIme = false; surfaceViewRef?.hideSoftKeyboard() }
                 },
                 onToggleCutoutSafeArea = { vm.setDesktopCutoutSafeArea(!desktop.cutoutSafeArea) },
                 onOpenGestureGuide = { showGestureGuide = true },
@@ -471,65 +382,45 @@ internal fun DesktopWorkspaceView(
                 onPasteClipboard = { vm.pasteClipboardToDesktop(readAndroidClipboardText()) },
                 onToggleExternalMonitor = { displayId -> vm.toggleExternalMonitor(context, displayId) },
                 onReconnect = { vm.reconnectDesktopPresenter() },
-                clipboardSyncEnabled = clipboardSyncEnabled,
-                canToggleClipboardSync = canToggleClipboardSync,
+                clipboardSyncEnabled = clipboardSyncEnabled, canToggleClipboardSync = canToggleClipboardSync,
                 canExchangeFiles = canExchangeFiles,
-                onToggleClipboardSync = {
-                    activeCfg?.let { vm.updateInstanceClipboardSync(it.id, !it.clipboardSync) }
-                },
-                onSendExchangeFile = {
-                    activeCfg?.let { exchangeActions.onSendFile(it.id) }
-                },
-                onExportExchangeFile = {
-                    activeCfg?.let { exchangeActions.onExportFile(it.id) }
+                onToggleClipboardSync = { activeCfg?.let { vm.updateInstanceClipboardSync(it.id, !it.clipboardSync) } },
+                onSendExchangeFile = { activeCfg?.let { exchangeActions.onSendFile(it.id) } },
+                onExportExchangeFile = { activeCfg?.let { exchangeActions.onExportFile(it.id) } },
+                hudStyle = hudStyle, anchorEdge = state.desktopHudAnchorEdge,
+                anchorYFraction = state.desktopHudAnchorYFraction, quickActions = quickActions,
+                menuExpanded = hudMenuExpanded, onMenuExpandedChange = onHudMenuExpandedChange,
+                onAnchorChanged = { edge, y -> vm.setDesktopHudAnchor(edge, y) },
+                onOpenDisplaySettings = {
+                    if (desktop.desktopFullscreen) vm.setDesktopFullscreen(false)
+                    onOpenDesktopDisplaySettings()
                 },
             )
-
-            DesktopModeHintPill(
-                visible = modeHintMode != null,
-                mode = modeHintMode ?: DesktopInputMode.fromId(desktop.inputMode),
-            )
+            DesktopModeHintPill(visible = modeHintMode != null, mode = modeHintMode ?: DesktopInputMode.fromId(desktop.inputMode))
+            DesktopHiddenFullscreenHintPill(visible = showHiddenFullscreenHint)
         }
 
-        // Shared multi-row AegisExtraKeysBar floating above soft keyboard (never resizes swapchain)
         if (instId != null && !showPreWarm && (showIme || imeVisible || showExtraKeysBar)) {
             AegisExtraKeysBar(
-                layout = desktopExtraKeys,
-                modifiers = desktopModifiers,
-                onModifiersChange = { desktopModifiers = it },
+                layout = desktopExtraKeys, modifiers = desktopModifiers, onModifiersChange = { desktopModifiers = it },
                 onKeyTriggered = { keyId ->
                     when (keyId) {
                         ExtraKeyId.PASTE -> vm.pasteClipboardToDesktop(readAndroidClipboardText())
                         ExtraKeyId.KEYBOARD -> {
-                            val next = !(showIme || imeVisible)
-                            showIme = next
+                            val next = !(showIme || imeVisible); showIme = next
                             if (next) surfaceViewRef?.showSoftKeyboard() else surfaceViewRef?.hideSoftKeyboard()
                         }
-                        else -> {
-                            resolveDesktopX11Chord(keyId, desktopModifiers)?.let { chord ->
-                                vm.sendAtomicChord(chord.modifierKeySyms, chord.mainKeySym)
-                                desktopModifiers = desktopModifiers.consumeLatched()
-                            }
+                        else -> resolveDesktopX11Chord(keyId, desktopModifiers)?.let { chord ->
+                            vm.sendAtomicChord(chord.modifierKeySyms, chord.mainKeySym)
+                            desktopModifiers = desktopModifiers.consumeLatched()
                         }
                     }
                 },
-                enabled = desktop.desktopConnected,
-                respectCutout = true,
-                onOpenCustomize = {
-                    if (desktop.desktopFullscreen) vm.setDesktopFullscreen(false)
-                    onOpenExtraKeyEditor("desktop")
-                },
-                onCollapse = {
-                    showExtraKeysBar = false
-                    showIme = false
-                    desktopModifiers = desktopModifiers.clearAll()
-                    surfaceViewRef?.hideSoftKeyboard()
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .imePadding()
-                    .onSizeChanged { extraKeysHeightPx = it.height }
-                    .testTag("desktop_extra_keys_bar"),
+                enabled = desktop.desktopConnected, respectCutout = true,
+                onOpenCustomize = { if (desktop.desktopFullscreen) vm.setDesktopFullscreen(false); onOpenExtraKeyEditor("desktop") },
+                onCollapse = { showExtraKeysBar = false; showIme = false; desktopModifiers = desktopModifiers.clearAll(); surfaceViewRef?.hideSoftKeyboard() },
+                modifier = Modifier.align(Alignment.BottomCenter).imePadding()
+                    .onSizeChanged { extraKeysHeightPx = it.height }.testTag("desktop_extra_keys_bar"),
             )
         }
     }
@@ -537,17 +428,11 @@ internal fun DesktopWorkspaceView(
 }
 
 internal fun needsAxisFlip(w: Int, h: Int, mode: DesktopOrientationMode): Boolean =
-    (mode == DesktopOrientationMode.LANDSCAPE && w < h) ||
-        (mode == DesktopOrientationMode.PORTRAIT && w > h)
+    (mode == DesktopOrientationMode.LANDSCAPE && w < h) || (mode == DesktopOrientationMode.PORTRAIT && w > h)
 
 internal fun shouldDeferSurfaceAttach(
-    width: Int,
-    height: Int,
-    fullscreen: Boolean,
-    canvas: DesktopCanvasOrientation,
-    fullscreenOrientation: DesktopOrientationMode,
-): Boolean =
-    fullscreen && canvas == DesktopCanvasOrientation.MATCH_WINDOW && needsAxisFlip(width, height, fullscreenOrientation)
+    width: Int, height: Int, fullscreen: Boolean, canvas: DesktopCanvasOrientation, fullscreenOrientation: DesktopOrientationMode,
+): Boolean = fullscreen && canvas == DesktopCanvasOrientation.MATCH_WINDOW && needsAxisFlip(width, height, fullscreenOrientation)
 
 internal fun resolveReferenceDisplayBounds(context: Context, cutoutSafeArea: Boolean): Pair<Int, Int> {
     try {
@@ -558,21 +443,12 @@ internal fun resolveReferenceDisplayBounds(context: Context, cutoutSafeArea: Boo
         val wm = activity?.windowManager ?: context.getSystemService(WindowManager::class.java)
         val maxMetrics = wm?.maximumWindowMetrics
         if (maxMetrics != null) {
-            val maxW = maxMetrics.bounds.width()
-            val maxH = maxMetrics.bounds.height()
-            val maxLong = maxOf(maxW, maxH)
-            val maxShort = minOf(maxW, maxH)
-            // Also detect freeform / split-screen via currentWindowMetrics when activity is narrowed.
+            val maxW = maxMetrics.bounds.width(); val maxH = maxMetrics.bounds.height()
+            val maxLong = maxOf(maxW, maxH); val maxShort = minOf(maxW, maxH)
             val curBounds = wm.currentWindowMetrics.bounds
-            val curLong = maxOf(curBounds.width(), curBounds.height())
-            val curShort = minOf(curBounds.width(), curBounds.height())
-            if (maxLong > 0 && maxShort > 0 &&
-                (curLong < (maxLong * 0.75).toInt() || curShort < (maxShort * 0.75).toInt())
-            ) {
-                return 0 to 0
-            }
-            var w = maxW
-            var h = maxH
+            val curLong = maxOf(curBounds.width(), curBounds.height()); val curShort = minOf(curBounds.width(), curBounds.height())
+            if (maxLong > 0 && maxShort > 0 && (curLong < (maxLong * 0.75).toInt() || curShort < (maxShort * 0.75).toInt())) return 0 to 0
+            var w = maxW; var h = maxH
             if (cutoutSafeArea) {
                 val cutout = maxMetrics.windowInsets.getInsets(android.view.WindowInsets.Type.displayCutout())
                 w = (w - cutout.left - cutout.right).coerceAtLeast(0)
@@ -583,7 +459,6 @@ internal fun resolveReferenceDisplayBounds(context: Context, cutoutSafeArea: Boo
     } catch (_: Throwable) {
     }
     val dm = context.resources.displayMetrics
-    val w = dm.widthPixels.coerceAtLeast(0)
-    val h = dm.heightPixels.coerceAtLeast(0)
+    val w = dm.widthPixels.coerceAtLeast(0); val h = dm.heightPixels.coerceAtLeast(0)
     return maxOf(w, h) to minOf(w, h)
 }

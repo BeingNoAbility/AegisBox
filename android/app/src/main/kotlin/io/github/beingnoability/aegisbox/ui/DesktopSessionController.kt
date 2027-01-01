@@ -168,6 +168,7 @@ class DesktopSessionController(
             inputMode = input.id,
             touchpadMode = input == DesktopInputMode.TRACKPAD,
             cutoutSafeArea = prefs?.desktopCutoutSafeArea ?: false,
+            keepScreenOn = prefs?.desktopKeepScreenOn ?: false,
             desktopDpi = scale.dpi,
             desktopCursorSize = scale.cursorSize,
         )
@@ -273,6 +274,7 @@ class DesktopSessionController(
         cutoutSafeArea: Boolean,
         autoFullscreen: Boolean = autoFullscreenEnabled,
         canvasOrientation: String = _desktopState.value.canvasOrientation,
+        keepScreenOn: Boolean = _desktopState.value.keepScreenOn,
         reconfigureIfChanged: Boolean = true,
     ) {
         val mode = DesktopAspectMode.fromId(aspectMode)
@@ -296,6 +298,7 @@ class DesktopSessionController(
                 inputMode = inMode.id,
                 touchpadMode = inMode == DesktopInputMode.TRACKPAD,
                 cutoutSafeArea = cutoutSafeArea,
+                keepScreenOn = keepScreenOn,
             )
         }
 

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -23,14 +24,19 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
@@ -39,6 +45,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,11 +58,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.ui.theme.tabular
 
 internal val TERMINAL_TOOLBAR_HEIGHT = 48.dp
 
@@ -80,6 +92,7 @@ internal fun TerminalToolbar(
     onSelectionSelectScreen: () -> Unit,
     onSelectionClear: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenExtraKeyEditor: () -> Unit = {},
 ) {
     Box(
         modifier = modifier.fillMaxWidth().height(TERMINAL_TOOLBAR_HEIGHT).testTag("terminal_toolbar_host"),
@@ -101,6 +114,7 @@ internal fun TerminalToolbar(
                 onToggleKeyboard = onToggleKeyboard, onResetTty = onResetTty,
                 onReconnect = onReconnect, onCloseSession = onCloseSession,
                 onPaste = onPaste, modifier = Modifier.fillMaxSize(),
+                onOpenExtraKeyEditor = onOpenExtraKeyEditor,
             )
         }
     }
@@ -161,9 +175,12 @@ internal fun TerminalSessionToolbar(
     onCloseSession: () -> Unit,
     onPaste: () -> Unit = {},
     modifier: Modifier = Modifier,
+    onOpenExtraKeyEditor: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val noFocus = Modifier.focusProperties { canFocus = false }
+    var menuExpanded by remember { mutableStateOf(false) }
+
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Row(
             modifier = modifier.fillMaxWidth().height(TERMINAL_TOOLBAR_HEIGHT).testTag("terminal_session_toolbar"),
@@ -200,15 +217,115 @@ internal fun TerminalSessionToolbar(
                     }
                 }
             }
-            ToolbarFontBtn("A-", fontSizeSp > MIN_TERM_FONT_SP, onDecreaseFont)
-            ToolbarFontBtn("A+", fontSizeSp < MAX_TERM_FONT_SP, onIncreaseFont)
-            ToolbarIconBtn(Icons.Rounded.ContentPaste, stringResource(R.string.terminal_paste), cs.onSurfaceVariant, activeId != null, 32.dp, "terminal_paste_btn", onPaste)
-            ToolbarIconBtn(Icons.Rounded.Keyboard, stringResource(R.string.workspace_keyboard), if (showSoftKeyboard) cs.primary else cs.onSurfaceVariant, activeId != null, 32.dp, "terminal_keyboard_btn", onToggleKeyboard)
-            if (activeId != null) {
-                ToolbarIconBtn(Icons.Rounded.RestartAlt, stringResource(R.string.terminal_reset_tty), cs.onSurfaceVariant, true, 32.dp, "terminal_reset_tty_btn", onResetTty)
-                ToolbarIconBtn(Icons.Rounded.Refresh, stringResource(R.string.action_reconnect), cs.onSurfaceVariant, true, 32.dp, null, onReconnect)
-                ToolbarIconBtn(Icons.Rounded.Close, stringResource(R.string.workspace_close_session), cs.onSurfaceVariant, true, 32.dp, null, onCloseSession)
+            ToolbarIconBtn(Icons.Rounded.ContentPaste, stringResource(R.string.terminal_paste), cs.onSurfaceVariant, activeId != null, 34.dp, "terminal_paste_btn", onPaste)
+            ToolbarIconBtn(
+                Icons.Rounded.Keyboard,
+                stringResource(R.string.workspace_keyboard),
+                if (showSoftKeyboard) cs.primary else cs.onSurfaceVariant,
+                activeId != null,
+                34.dp,
+                "terminal_keyboard_btn",
+                onToggleKeyboard,
+            )
+            Box {
+                ToolbarIconBtn(
+                    Icons.Rounded.MoreVert,
+                    stringResource(R.string.terminal_more_actions_cd),
+                    cs.onSurfaceVariant,
+                    true,
+                    34.dp,
+                    "terminal_more_btn",
+                ) { menuExpanded = true }
+                TerminalMoreMenu(
+                    expanded = menuExpanded,
+                    activeId = activeId,
+                    fontSizeSp = fontSizeSp,
+                    onDismiss = { menuExpanded = false },
+                    onDecreaseFont = onDecreaseFont,
+                    onIncreaseFont = onIncreaseFont,
+                    onOpenExtraKeyEditor = { menuExpanded = false; onOpenExtraKeyEditor() },
+                    onResetTty = { menuExpanded = false; onResetTty() },
+                    onReconnect = { menuExpanded = false; onReconnect() },
+                    onCloseSession = { menuExpanded = false; onCloseSession() },
+                )
             }
+        }
+    }
+}
+
+@Composable
+private fun TerminalMoreMenu(
+    expanded: Boolean,
+    activeId: Int?,
+    fontSizeSp: Int,
+    onDismiss: () -> Unit,
+    onDecreaseFont: () -> Unit,
+    onIncreaseFont: () -> Unit,
+    onOpenExtraKeyEditor: () -> Unit,
+    onResetTty: () -> Unit,
+    onReconnect: () -> Unit,
+    onCloseSession: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        containerColor = cs.surfaceContainerHigh,
+        modifier = Modifier.testTag("terminal_more_menu"),
+    ) {
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+            Row(
+                modifier = Modifier.fillMaxWidth().widthIn(min = 224.dp).padding(horizontal = 14.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.terminal_font_size_label),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = cs.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                ToolbarFontBtn("A-", fontSizeSp > MIN_TERM_FONT_SP, "terminal_font_dec_btn", onDecreaseFont)
+                Text(
+                    text = "${fontSizeSp}sp",
+                    modifier = Modifier.defaultMinSize(minWidth = 38.dp).testTag("terminal_font_value"),
+                    style = MaterialTheme.typography.labelMedium.tabular(),
+                    color = cs.onSurface,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                )
+                ToolbarFontBtn("A+", fontSizeSp < MAX_TERM_FONT_SP, "terminal_font_inc_btn", onIncreaseFont)
+            }
+        }
+        HorizontalDivider(thickness = 0.75.dp, color = cs.outlineVariant)
+        DropdownMenuItem(
+            modifier = Modifier.testTag("terminal_menu_customize_keys"),
+            leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp)) },
+            text = { Text(stringResource(R.string.terminal_customize_keys), color = cs.onSurface) },
+            onClick = onOpenExtraKeyEditor,
+        )
+        if (activeId != null) {
+            DropdownMenuItem(
+                modifier = Modifier.testTag("terminal_reset_tty_btn"),
+                leadingIcon = { Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp)) },
+                text = { Text(stringResource(R.string.terminal_reset_tty), color = cs.onSurface) },
+                onClick = onResetTty,
+            )
+            DropdownMenuItem(
+                modifier = Modifier.testTag("terminal_reconnect_btn"),
+                leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp)) },
+                text = { Text(stringResource(R.string.action_reconnect), color = cs.onSurface) },
+                onClick = onReconnect,
+            )
+            HorizontalDivider(thickness = 0.75.dp, color = cs.outlineVariant)
+            DropdownMenuItem(
+                modifier = Modifier.testTag("terminal_close_session_btn"),
+                leadingIcon = { Icon(Icons.Rounded.Close, contentDescription = null, tint = cs.error, modifier = Modifier.size(18.dp)) },
+                text = { Text(stringResource(R.string.workspace_close_session), color = cs.error) },
+                onClick = onCloseSession,
+            )
         }
     }
 }
@@ -230,14 +347,14 @@ private fun SelectionOutlineBtn(icon: ImageVector, label: String, tag: String, o
 }
 
 @Composable
-private fun ToolbarFontBtn(label: String, enabled: Boolean, onClick: () -> Unit) {
+private fun ToolbarFontBtn(label: String, enabled: Boolean, tag: String, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     OutlinedButton(
         onClick = onClick, enabled = enabled,
-        modifier = Modifier.focusProperties { canFocus = false }.defaultMinSize(minWidth = 32.dp, minHeight = 30.dp).height(30.dp),
+        modifier = Modifier.focusProperties { canFocus = false }.defaultMinSize(minWidth = 34.dp, minHeight = 30.dp).height(30.dp).testTag(tag),
         border = BorderStroke(0.75.dp, cs.outlineVariant),
         colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
-        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
     ) { Text(label, fontSize = 11.sp, fontFamily = FontFamily.Monospace, maxLines = 1) }
 }
 
@@ -245,6 +362,6 @@ private fun ToolbarFontBtn(label: String, enabled: Boolean, onClick: () -> Unit)
 private fun ToolbarIconBtn(icon: ImageVector, contentDescription: String, tint: Color, enabled: Boolean, size: Dp, tag: String?, onClick: () -> Unit) {
     val mod = Modifier.focusProperties { canFocus = false }.size(size).let { if (tag != null) it.testTag(tag) else it }
     IconButton(onClick = onClick, enabled = enabled, modifier = mod) {
-        Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(18.dp))
+        Icon(icon, contentDescription = contentDescription, tint = if (enabled) tint else tint.copy(alpha = 0.38f), modifier = Modifier.size(18.dp))
     }
 }

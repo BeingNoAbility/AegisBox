@@ -5,9 +5,13 @@ import io.github.beingnoability.aegisbox.core.VaultStore
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopAspectMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopCanvasOrientation
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopDisplayScale
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudPolicy
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudStyle
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopInputMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopOrientationMode
 import io.github.beingnoability.aegisbox.ui.workspace.ExtraKeyLayoutConfig
+import io.github.beingnoability.aegisbox.ui.workspace.MAX_TERM_FONT_SP
+import io.github.beingnoability.aegisbox.ui.workspace.MIN_TERM_FONT_SP
 import io.github.beingnoability.aegisbox.ui.workspace.ThreeFingerTapAction
 import io.github.beingnoability.aegisbox.ui.workspace.exportExtraKeyLayoutJson
 import io.github.beingnoability.aegisbox.ui.workspace.parseExtraKeyLayoutJson
@@ -107,6 +111,49 @@ internal class WorkstationPrefsController(
         applyToState(saved, triggerReconfigure = false)
     }
 
+    fun setDesktopKeepScreenOn(enabled: Boolean) {
+        val saved = vault.updateVaultSettings { it.copy(desktopKeepScreenOn = enabled) }
+        applyToState(saved, triggerReconfigure = false)
+    }
+
+    fun setDesktopHudStyle(styleId: String) {
+        val safe = DesktopHudStyle.fromId(styleId).id
+        val saved = vault.updateVaultSettings { it.copy(desktopHudStyle = safe) }
+        applyToState(saved, triggerReconfigure = false)
+    }
+
+    fun setDesktopHudAnchor(edge: String, yFraction: Float) {
+        val safeEdge = DesktopHudPolicy.normalizeAnchorEdge(edge)
+        val safeY = DesktopHudPolicy.normalizeAnchorY(yFraction)
+        val saved = vault.updateVaultSettings {
+            it.copy(desktopHudAnchorEdge = safeEdge, desktopHudAnchorYFraction = safeY)
+        }
+        applyToState(saved, triggerReconfigure = false)
+    }
+
+    fun resetDesktopHudAnchor() {
+        setDesktopHudAnchor(DesktopHudPolicy.DEFAULT_ANCHOR_EDGE, DesktopHudPolicy.DEFAULT_ANCHOR_Y_FRACTION)
+    }
+
+    fun toggleDesktopHudQuickAction(actionId: String): Boolean {
+        val next = DesktopHudPolicy.toggleQuickAction(stateFlow.value.desktopHudQuickActions, actionId)
+            ?: return false
+        val saved = vault.updateVaultSettings { it.copy(desktopHudQuickActions = next) }
+        applyToState(saved, triggerReconfigure = false)
+        return true
+    }
+
+    fun resetDesktopHudQuickActions() {
+        val saved = vault.updateVaultSettings { it.copy(desktopHudQuickActions = emptyList()) }
+        applyToState(saved, triggerReconfigure = false)
+    }
+
+    fun setTerminalFontSizeSp(sizeSp: Int) {
+        val safe = sizeSp.coerceIn(MIN_TERM_FONT_SP, MAX_TERM_FONT_SP)
+        val saved = vault.updateVaultSettings { it.copy(terminalFontSizeSp = safe) }
+        applyToState(saved, triggerReconfigure = false)
+    }
+
     fun saveExtraKeysLayout(target: String, layout: ExtraKeyLayoutConfig) {
         val raw = exportExtraKeyLayoutJson(layout)
         val saved = vault.updateVaultSettings { cur ->
@@ -152,6 +199,12 @@ internal class WorkstationPrefsController(
             s.desktopFullscreenOrientation,
             DesktopOrientationMode.LANDSCAPE,
         ).id
+        val hudStyle = DesktopHudStyle.fromId(s.desktopHudStyle).id
+        val hudEdge = DesktopHudPolicy.normalizeAnchorEdge(s.desktopHudAnchorEdge)
+        val hudY = DesktopHudPolicy.normalizeAnchorY(s.desktopHudAnchorYFraction)
+        val resolvedQuick = DesktopHudPolicy.resolveQuickActions(s.desktopHudQuickActions)
+        val hudQuickIds = if (resolvedQuick == DesktopHudPolicy.DEFAULT_QUICK_ACTIONS) emptyList() else resolvedQuick.map { it.id }
+        val termFont = s.terminalFontSizeSp.coerceIn(MIN_TERM_FONT_SP, MAX_TERM_FONT_SP)
         val sens = s.desktopTouchSensitivity.takeIf { it.isFinite() }?.coerceIn(0.4f, 2.5f) ?: 1.0f
 
         stateFlow.update {
@@ -167,6 +220,12 @@ internal class WorkstationPrefsController(
                 desktopAutoFullscreen = s.desktopAutoFullscreen,
                 desktopCanvasOrientation = canvas,
                 desktopFullscreenOrientation = fullscreenOri,
+                desktopKeepScreenOn = s.desktopKeepScreenOn,
+                desktopHudStyle = hudStyle,
+                desktopHudAnchorEdge = hudEdge,
+                desktopHudAnchorYFraction = hudY,
+                desktopHudQuickActions = hudQuickIds,
+                terminalFontSizeSp = termFont,
                 terminalExtraKeysJson = s.terminalExtraKeysJson,
                 desktopExtraKeysJson = s.desktopExtraKeysJson,
                 shareExtraKeysLayout = s.shareExtraKeysLayout,
@@ -179,6 +238,7 @@ internal class WorkstationPrefsController(
             cutoutSafeArea = s.desktopCutoutSafeArea,
             autoFullscreen = s.desktopAutoFullscreen,
             canvasOrientation = canvas,
+            keepScreenOn = s.desktopKeepScreenOn,
             reconfigureIfChanged = triggerReconfigure,
         )
     }

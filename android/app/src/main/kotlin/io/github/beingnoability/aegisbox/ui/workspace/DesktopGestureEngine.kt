@@ -10,8 +10,9 @@ import kotlin.math.hypot
  * Implements Trackpad (velocity-accelerated relative movement, 130ms double-tap-drag without
  * titlebar double-click maximize, 450ms long-press right-click) and Direct Touch (zero left-click
  * on `ACTION_DOWN`, 0ms tap, 250ms/24dp double-tap snap, drag from original point, 450ms right-click),
- * plus shared 2-finger right-click / 2D wheel / zoomed pan / pinch zoom and 3-finger stationary
- * middle-click (never binding 3-finger swipe to avoid OEM 3-finger screenshot gestures).
+ * plus shared 2-finger right-click / 2D wheel / zoomed pan / pinch zoom, 3-finger stationary
+ * middle-click or HUD summon (never binding 3-finger swipe to avoid OEM 3-finger screenshot
+ * gestures), and 4-finger stationary tap HUD summon.
  */
 class DesktopGestureEngine(
     density: Float = 1.0f,
@@ -21,7 +22,7 @@ class DesktopGestureEngine(
         IDLE, ONE_FINGER_MAYBE_TAP, TRACKPAD_MOVE, TRACKPAD_TAP2_PENDING,
         TRACKPAD_DRAGGING, DIRECT_DRAGGING, LONG_PRESS_FIRED,
         MULTI_UNDECIDED, MULTI_SCROLL, MULTI_PAN, MULTI_PINCH,
-        THREE_FINGER_MAYBE_TAP, THREE_FINGER_IGNORED,
+        THREE_FINGER_MAYBE_TAP, THREE_FINGER_IGNORED, FOUR_FINGER_MAYBE_TAP,
     }
 
     private data class DeferredTap(val upTimeMs: Long, val x: Float, val y: Float)
@@ -66,6 +67,7 @@ class DesktopGestureEngine(
     private var lastSpan = 0f
     private var scrollAccumX = 0f
     private var scrollAccumY = 0f
+    private val fourFingerStartPos = HashMap<Int, Pair<Float, Float>>(4)
 
     val hasPendingLongPress: Boolean
         get() = phase == Phase.ONE_FINGER_MAYBE_TAP &&
@@ -99,6 +101,7 @@ class DesktopGestureEngine(
         deferredTap = null
         scrollAccumX = 0f
         scrollAccumY = 0f
+        fourFingerStartPos.clear()
         return actions
     }
 
@@ -150,6 +153,7 @@ class DesktopGestureEngine(
         maxDistFromDown = 0f
         maxPointers = 1
         scrollAccumX = 0f; scrollAccumY = 0f
+        fourFingerStartPos.clear()
         directDownInsideDesktop = if (config.mode == DesktopInputMode.DIRECT_TOUCH) {
             isInsideDesktopWithSlop(p.x, p.y)
         } else {
@@ -179,13 +183,42 @@ class DesktopGestureEngine(
         }
         if (phase == Phase.TRACKPAD_TAP2_PENDING) deferredTap = null
         if (count > maxPointers) maxPointers = count
-        if (count >= 3) {
-            val (cx, cy) = centroid(event.pointers)
-            multiStartTimeMs = event.eventTimeMs
-            multiStartMidX = cx; multiStartMidY = cy
-            lastMidX = cx; lastMidY = cy
-            multiMaxMidDist = 0f
-            phase = Phase.THREE_FINGER_MAYBE_TAP
+        if (count >= 5) {
+            fourFingerStartPos.clear()
+            phase = Phase.IDLE
+        } else if (count == 4) {
+            val eligiblePrior = when (phase) {
+                Phase.THREE_FINGER_MAYBE_TAP ->
+                    (event.eventTimeMs - multiStartTimeMs) < MULTI_TAP_MAX_DURATION_MS &&
+                        multiMaxMidDist < multiTapSlopPx
+                Phase.MULTI_UNDECIDED, Phase.ONE_FINGER_MAYBE_TAP, Phase.TRACKPAD_TAP2_PENDING -> true
+                else -> false
+            }
+            if (maxPointers == 4 && eligiblePrior) {
+                val (cx, cy) = centroid(event.pointers)
+                multiStartTimeMs = event.eventTimeMs
+                multiStartMidX = cx; multiStartMidY = cy
+                lastMidX = cx; lastMidY = cy
+                multiMaxMidDist = 0f
+                fourFingerStartPos.clear()
+                for (p in event.pointers) fourFingerStartPos[p.id] = p.x to p.y
+                phase = Phase.FOUR_FINGER_MAYBE_TAP
+            } else {
+                fourFingerStartPos.clear()
+                phase = Phase.IDLE
+            }
+        } else if (count == 3) {
+            if (maxPointers == 3) {
+                val (cx, cy) = centroid(event.pointers)
+                multiStartTimeMs = event.eventTimeMs
+                multiStartMidX = cx; multiStartMidY = cy
+                lastMidX = cx; lastMidY = cy
+                multiMaxMidDist = 0f
+                phase = Phase.THREE_FINGER_MAYBE_TAP
+            } else {
+                fourFingerStartPos.clear()
+                phase = Phase.IDLE
+            }
         } else if (count == 2 && maxPointers == 2) {
             val p0 = event.pointers[0]
             val p1 = event.pointers[1]
@@ -212,6 +245,17 @@ class DesktopGestureEngine(
                 val (cx, cy) = centroid(event.pointers)
                 multiMaxMidDist = maxOf(multiMaxMidDist, hypot(cx - multiStartMidX, cy - multiStartMidY))
                 if (multiMaxMidDist >= multiTapSlopPx) phase = Phase.THREE_FINGER_IGNORED
+            }
+            Phase.FOUR_FINGER_MAYBE_TAP -> {
+                val timedOut = (event.eventTimeMs - multiStartTimeMs) >= MULTI_TAP_MAX_DURATION_MS
+                val movedPastSlop = event.pointers.any { p ->
+                    val start = fourFingerStartPos[p.id] ?: return@any false
+                    hypot(p.x - start.first, p.y - start.second) >= multiTapSlopPx
+                }
+                if (timedOut || movedPastSlop) {
+                    fourFingerStartPos.clear()
+                    phase = Phase.IDLE
+                }
             }
             else -> Unit
         }
@@ -396,21 +440,39 @@ class DesktopGestureEngine(
             }
             Phase.THREE_FINGER_MAYBE_TAP -> if (maxPointers == 3 &&
                 multiElapsed < MULTI_TAP_MAX_DURATION_MS &&
-                multiMaxMidDist < multiTapSlopPx &&
-                config.threeFingerTapAction == ThreeFingerTapAction.MIDDLE_CLICK
+                multiMaxMidDist < multiTapSlopPx
             ) {
-                if (config.mode == DesktopInputMode.DIRECT_TOUCH) {
-                    if (isInsideDesktopWithSlop(multiStartMidX, multiStartMidY)) {
-                        val (dx, dy) = mapToDesktop(multiStartMidX, multiStartMidY)
-                        out.add(DesktopGestureAction.MoveAbsolute(dx, dy))
-                        out.add(DesktopGestureAction.Click(2))
+                when (config.threeFingerTapAction) {
+                    ThreeFingerTapAction.MIDDLE_CLICK -> {
+                        if (config.mode == DesktopInputMode.DIRECT_TOUCH) {
+                            if (isInsideDesktopWithSlop(multiStartMidX, multiStartMidY)) {
+                                val (dx, dy) = mapToDesktop(multiStartMidX, multiStartMidY)
+                                out.add(DesktopGestureAction.MoveAbsolute(dx, dy))
+                                out.add(DesktopGestureAction.Click(2))
+                            }
+                        } else {
+                            out.add(DesktopGestureAction.Click(2))
+                        }
                     }
-                } else {
-                    out.add(DesktopGestureAction.Click(2))
+                    ThreeFingerTapAction.OPEN_HUD -> out.add(DesktopGestureAction.SummonHud)
+                    ThreeFingerTapAction.DISABLED -> Unit
+                }
+            }
+            Phase.FOUR_FINGER_MAYBE_TAP -> {
+                val withinSlop = event.pointers.all { p ->
+                    val start = fourFingerStartPos[p.id] ?: return@all true
+                    hypot(p.x - start.first, p.y - start.second) < multiTapSlopPx
+                }
+                if (maxPointers == 4 &&
+                    multiElapsed < MULTI_TAP_MAX_DURATION_MS &&
+                    withinSlop
+                ) {
+                    out.add(DesktopGestureAction.SummonHud)
                 }
             }
             else -> Unit
         }
+        fourFingerStartPos.clear()
         phase = Phase.IDLE; primaryId = -1; maxPointers = 0; directDownInsideDesktop = true; scrollAccumX = 0f; scrollAccumY = 0f
     }
 

@@ -13,8 +13,9 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.FontScale
 import androidx.compose.ui.test.ForcedSize
-import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
@@ -22,7 +23,6 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -31,7 +31,13 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import io.github.beingnoability.aegisbox.core.RegistryCredSummary
 import io.github.beingnoability.aegisbox.ui.settings.DesktopDisplaySettingsCard
+import io.github.beingnoability.aegisbox.ui.settings.DesktopDisplaySettingsScreen
+import io.github.beingnoability.aegisbox.ui.settings.GraphicsDriversSettingsScreen
+import io.github.beingnoability.aegisbox.ui.settings.InputSettingsScreen
+import io.github.beingnoability.aegisbox.ui.settings.PowerSettingsScreen
+import io.github.beingnoability.aegisbox.ui.settings.RegistrySettingsScreen
 import io.github.beingnoability.aegisbox.ui.settings.SettingsTab
 import io.github.beingnoability.aegisbox.ui.theme.AegisBoxTheme
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
@@ -39,6 +45,10 @@ import io.github.beingnoability.aegisbox.ui.workspace.DesktopAspectMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopCanvasOrientation
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopControlPanel
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopDisplayScale
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudActionId
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudPolicy
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudStyle
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopInputMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopOrientationMode
 import io.github.beingnoability.aegisbox.ui.workspace.needsAxisFlip
 import io.github.beingnoability.aegisbox.ui.workspace.shouldDeferSurfaceAttach
@@ -118,7 +128,6 @@ class DesktopDisplaySettingsUiTest {
         val rootBounds = rule.onNodeWithTag("narrow_viewport").getUnclippedBoundsInRoot()
         rule.onNodeWithTag("settings_desktop_display_card").assertIsDisplayed()
 
-        // Default selections are LANDSCAPE for both canvas and fullscreen orientation
         rule.onNodeWithTag("settings_canvas_landscape").assertIsSelected()
         rule.onNodeWithTag("settings_canvas_portrait").assertIsNotSelected()
         rule.onNodeWithTag("settings_orientation_landscape").assertIsSelected()
@@ -198,43 +207,217 @@ class DesktopDisplaySettingsUiTest {
     }
 
     @Test
-    fun settingsTabIntegratesDesktopDisplayCardWithSingleCutoutSwitch() {
-        val canvasEvents = mutableListOf<String>()
-        val fullscreenOrientationEvents = mutableListOf<String>()
-        val autoFullscreenEvents = mutableListOf<Boolean>()
-        val cutoutEvents = mutableListOf<Boolean>()
+    fun desktopDisplaySettingsScreenCoversAllThreeCardsQuickActionBoundsAndResetsAt360dp() {
+        val stateHolder = mutableStateOf(AegisUiState())
+        val resetAnchorMessages = mutableListOf<String>()
+        var resetAnchorCalls = 0
+        var resetActionsCalls = 0
 
         setNarrowContent {
-            SettingsTab(
-                state = AegisUiState(daemonConnected = true),
-                onSetVpnProxyMode = {},
-                onSetScreenOffFreezeDelay = {},
-                onToggleBootAutoStart = {},
-                onResetBootBreaker = {},
-                onImportDriver = {},
-                onDeleteDriver = {},
-                onOpenRegistries = {},
-                onOpenDiagnostics = {},
-                onTracelessUninstall = {},
-                onSetDesktopCutoutSafeArea = { cutoutEvents.add(it) },
-                onSetDesktopAutoFullscreen = { autoFullscreenEvents.add(it) },
-                onSetDesktopCanvasOrientation = { canvasEvents.add(it) },
-                onSetDesktopFullscreenOrientation = { fullscreenOrientationEvents.add(it) },
+            DesktopDisplaySettingsScreen(
+                state = stateHolder.value,
+                onBack = {},
+                onSetDesktopCanvasOrientation = { id ->
+                    stateHolder.value = stateHolder.value.copy(desktopCanvasOrientation = id)
+                },
+                onSetDesktopAspectMode = { id ->
+                    stateHolder.value = stateHolder.value.copy(desktopAspectMode = id)
+                },
+                onSetDesktopDisplayScale = { id ->
+                    stateHolder.value = stateHolder.value.copy(desktopDisplayScale = id)
+                },
+                onSetDesktopCutoutSafeArea = { en ->
+                    stateHolder.value = stateHolder.value.copy(desktopCutoutSafeArea = en)
+                },
+                onSetDesktopFullscreenOrientation = { id ->
+                    stateHolder.value = stateHolder.value.copy(desktopFullscreenOrientation = id)
+                },
+                onSetDesktopAutoFullscreen = { en ->
+                    stateHolder.value = stateHolder.value.copy(desktopAutoFullscreen = en)
+                },
+                onSetDesktopKeepScreenOn = { en ->
+                    stateHolder.value = stateHolder.value.copy(desktopKeepScreenOn = en)
+                },
+                onSetDesktopHudStyle = { id ->
+                    stateHolder.value = stateHolder.value.copy(desktopHudStyle = id)
+                },
+                onToggleDesktopHudQuickAction = { actionId ->
+                    val next = DesktopHudPolicy.toggleQuickAction(stateHolder.value.desktopHudQuickActions, actionId)
+                    if (next != null) {
+                        stateHolder.value = stateHolder.value.copy(desktopHudQuickActions = next)
+                    }
+                },
+                onResetDesktopHudAnchor = { resetAnchorCalls++ },
+                onResetDesktopHudQuickActions = {
+                    resetActionsCalls++
+                    stateHolder.value = stateHolder.value.copy(desktopHudQuickActions = emptyList())
+                },
+                onShowMessage = { resetAnchorMessages.add(it) },
             )
         }
 
-        rule.onNodeWithTag("settings_desktop_display_card").performScrollTo().assertIsDisplayed()
-        rule.onAllNodesWithTag("settings_cutout_safe_switch").assertCountEquals(1)
+        val rootBounds = rule.onNodeWithTag("narrow_viewport").getUnclippedBoundsInRoot()
 
-        rule.onNodeWithTag("settings_canvas_portrait").performScrollTo().assertIsDisplayed().performClick()
-        rule.onNodeWithTag("settings_orientation_sensor").performScrollTo().assertIsDisplayed().performClick()
-        rule.onNodeWithTag("settings_auto_fullscreen_switch").performScrollTo().assertIsDisplayed().performClick()
-        rule.onNodeWithTag("settings_cutout_safe_switch").performScrollTo().assertIsDisplayed().performClick()
+        // Card A — Canvas, Aspect, conditional Scale, Cutout
+        assertWithinViewportWidth("settings_aspect_auto", rootBounds)
+        assertWithinViewportWidth("settings_scale_125", rootBounds)
+        assertSingleLineNotEllipsized("settings_aspect_auto_label")
+        assertSingleLineNotEllipsized("settings_scale_125_label")
 
-        assertEquals(listOf("portrait"), canvasEvents)
-        assertEquals(listOf("sensor"), fullscreenOrientationEvents)
-        assertEquals(listOf(true), autoFullscreenEvents)
-        assertEquals(listOf(true), cutoutEvents)
+        rule.onNodeWithTag("settings_scale_150").performScrollTo().performClick()
+        rule.waitForIdle()
+        assertEquals("150", stateHolder.value.desktopDisplayScale)
+
+        // Switching to fixed 720p hides Display Scale; switching back to auto reveals it
+        rule.onNodeWithTag("settings_aspect_720p").performScrollTo().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("settings_scale_125").assertDoesNotExist()
+        rule.onNodeWithTag("settings_aspect_auto").performScrollTo().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("settings_scale_150").performScrollTo().assertIsSelected()
+
+        rule.onNodeWithTag("settings_cutout_safe_switch").performScrollTo().assertIsOff().performClick()
+        rule.waitForIdle()
+        assertTrue(stateHolder.value.desktopCutoutSafeArea)
+
+        // Card B — Fullscreen orientation, Auto-fullscreen, Keep Screen On
+        rule.onNodeWithTag("settings_orientation_sensor").performScrollTo().performClick()
+        rule.onNodeWithTag("settings_auto_fullscreen_switch").performScrollTo().assertIsOff().performClick()
+        rule.onNodeWithTag("settings_keep_screen_on_switch").performScrollTo().assertIsOff().performClick()
+        rule.waitForIdle()
+        assertEquals("sensor", stateHolder.value.desktopFullscreenOrientation)
+        assertTrue(stateHolder.value.desktopAutoFullscreen)
+        assertTrue(stateHolder.value.desktopKeepScreenOn)
+
+        // Card C — HUD styles
+        for ((tag, expected) in listOf(
+            "settings_hud_style_edge_tab" to DesktopHudStyle.EDGE_TAB.id,
+            "settings_hud_style_ball" to DesktopHudStyle.BALL.id,
+            "settings_hud_style_hidden" to DesktopHudStyle.HIDDEN.id,
+        )) {
+            assertWithinViewportWidth(tag, rootBounds)
+            assertSingleLineNotEllipsized("${tag}_label")
+            rule.onNodeWithTag(tag).performClick()
+            rule.waitForIdle()
+            assertEquals(expected, stateHolder.value.desktopHudStyle)
+        }
+
+        // Quick Actions upper bound (6 default -> add 2 -> 8 -> remaining unselected disabled)
+        rule.onNodeWithTag("settings_hud_quick_actions_count").performScrollTo().assertTextContains("6 selected", substring = true)
+        rule.onNodeWithTag("settings_hud_action_${DesktopHudActionId.CLIPBOARD_SYNC.id}").performScrollTo().performClick()
+        rule.onNodeWithTag("settings_hud_action_${DesktopHudActionId.FPS.id}").performScrollTo().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("settings_hud_quick_actions_count").performScrollTo().assertTextContains("8 selected", substring = true)
+        rule.onNodeWithTag("settings_hud_action_${DesktopHudActionId.SEND_FILE.id}").performScrollTo().assertIsNotEnabled()
+        rule.onNodeWithTag("settings_hud_action_${DesktopHudActionId.EXPORT_FILE.id}").performScrollTo().assertIsNotEnabled()
+
+        // Lower bound (remove down to 2 -> remaining 2 selected become disabled to prevent < 2)
+        for (id in listOf(
+            DesktopHudActionId.CLIPBOARD_SYNC.id,
+            DesktopHudActionId.FPS.id,
+            DesktopHudActionId.PASTE.id,
+            DesktopHudActionId.EXTRA_KEYS.id,
+            DesktopHudActionId.KEYBOARD.id,
+            DesktopHudActionId.INPUT_MODE.id,
+        )) {
+            rule.onNodeWithTag("settings_hud_action_$id").performScrollTo().performClick()
+            rule.waitForIdle()
+        }
+        rule.onNodeWithTag("settings_hud_quick_actions_count").performScrollTo().assertTextContains("2 selected", substring = true)
+        rule.onNodeWithTag("settings_hud_action_${DesktopHudActionId.FULLSCREEN.id}").performScrollTo().assertIsSelected().assertIsNotEnabled()
+        rule.onNodeWithTag("settings_hud_action_${DesktopHudActionId.ROTATE.id}").performScrollTo().assertIsSelected().assertIsNotEnabled()
+        rule.onNodeWithTag("settings_hud_action_${DesktopHudActionId.SEND_FILE.id}").performScrollTo().assertIsEnabled()
+
+        // Reset buttons fit cleanly inside 360dp / 1.3x and restore defaults
+        assertWithinViewportWidth("settings_hud_reset_pos_btn", rootBounds)
+        assertWithinViewportWidth("settings_hud_reset_actions_btn", rootBounds)
+        rule.onNodeWithTag("settings_hud_reset_pos_btn").performScrollTo().performClick()
+        rule.onNodeWithTag("settings_hud_reset_actions_btn").performScrollTo().performClick()
+        rule.waitForIdle()
+        assertEquals(1, resetAnchorCalls)
+        assertEquals(1, resetActionsCalls)
+        assertEquals(1, resetAnchorMessages.size)
+        rule.onNodeWithTag("settings_hud_quick_actions_count").performScrollTo().assertTextContains("6 selected", substring = true)
+    }
+
+    @Test
+    fun settingsTabFourCardHubShowsLiveSummariesAndInvokesDrillDownCallbacks() {
+        val stateHolder = mutableStateOf(
+            AegisUiState(
+                daemonConnected = true,
+                desktopCanvasOrientation = DesktopCanvasOrientation.PORTRAIT.id,
+                desktopAspectMode = DesktopAspectMode.FIXED_720P.id,
+                desktopDisplayScale = DesktopDisplayScale.COMFORT_125.id,
+                desktopHudStyle = DesktopHudStyle.HIDDEN.id,
+                desktopInputMode = DesktopInputMode.DIRECT_TOUCH.id,
+                desktopTouchSensitivity = 1.5f,
+                terminalFontSizeSp = 16,
+                screenOffFreezeDelaySec = 300,
+                bootAutoStartEnabled = true,
+                ociMirrors = listOf("docker.1ms.run"),
+                ociRegistryCreds = listOf(RegistryCredSummary("ghcr.io", "dev")),
+                driverProfiles = listOf("turnip_v25"),
+            ),
+        )
+        val clicks = mutableListOf<String>()
+
+        setNarrowContent {
+            SettingsTab(
+                state = stateHolder.value,
+                onOpenDesktopDisplay = { clicks.add("desktop_display") },
+                onOpenInputSettings = { clicks.add("input") },
+                onOpenPowerSettings = { clicks.add("power") },
+                onOpenRegistries = { clicks.add("registries") },
+                onOpenGraphicsDrivers = { clicks.add("drivers") },
+                onOpenDiagnostics = { clicks.add("diagnostics") },
+            )
+        }
+
+        val rootBounds = rule.onNodeWithTag("narrow_viewport").getUnclippedBoundsInRoot()
+
+        assertWithinViewportWidth("settings_row_desktop_display", rootBounds)
+        rule.onNodeWithTag("settings_row_desktop_display").assertTextContains("Portrait · 720p · Hidden", substring = true)
+
+        assertWithinViewportWidth("settings_row_input_terminal", rootBounds)
+        rule.onNodeWithTag("settings_row_input_terminal").assertTextContains("Touch 1.5x · Terminal 16sp", substring = true)
+
+        assertWithinViewportWidth("settings_row_power_boot", rootBounds)
+        rule.onNodeWithTag("settings_row_power_boot").assertTextContains("Freeze 5m · Auto-Start On", substring = true)
+
+        assertWithinViewportWidth("settings_row_mirrors_network", rootBounds)
+        rule.onNodeWithTag("settings_row_mirrors_network").assertTextContains("2", substring = true)
+
+        assertWithinViewportWidth("settings_row_graphics_drivers", rootBounds)
+        rule.onNodeWithTag("settings_row_graphics_drivers").assertTextContains("1", substring = true)
+
+        assertWithinViewportWidth("settings_row_diagnostics", rootBounds)
+
+        // Switching to auto aspect shows scale percentage in summary
+        rule.runOnIdle {
+            stateHolder.value = stateHolder.value.copy(
+                desktopAspectMode = DesktopAspectMode.AUTO_FIT.id,
+                desktopHudStyle = DesktopHudStyle.EDGE_TAB.id,
+            )
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("settings_row_desktop_display").performScrollTo()
+            .assertTextContains("Portrait · 125% · Edge Pill", substring = true)
+
+        // Verify all 6 drill-down callbacks wire cleanly
+        for (tag in listOf(
+            "settings_row_desktop_display",
+            "settings_row_input_terminal",
+            "settings_row_power_boot",
+            "settings_row_mirrors_network",
+            "settings_row_graphics_drivers",
+            "settings_row_diagnostics",
+        )) {
+            rule.onNodeWithTag(tag).performScrollTo().performClick()
+        }
+        assertEquals(
+            listOf("desktop_display", "input", "power", "registries", "drivers", "diagnostics"),
+            clicks,
+        )
     }
 
     @Test
@@ -273,9 +456,11 @@ class DesktopDisplaySettingsUiTest {
             )
         }
 
-        // Windowed mode: Rotate canvas + landscape computed resolution (1984×892)
+        // Windowed mode: Rotate canvas + landscape computed resolution (1984×892); expand Display accordion for scale chips
         rule.onNodeWithTag("desktop_hud_rotate").performScrollTo().assertIsDisplayed().assertTextContains("Rotate canvas", substring = true)
-        rule.onNodeWithTag("desktop_hud_computed_res").performScrollTo().assertTextContains("1984×892")
+        rule.onNodeWithTag("desktop_hud_computed_res").performScrollTo().assertTextContains("1984×892", substring = true)
+        rule.onNodeWithTag("desktop_hud_display_accordion").performScrollTo().performClick()
+        rule.waitForIdle()
         rule.onNodeWithTag("desktop_scale_125").performScrollTo().assertTextContains("1984×892", substring = true)
         rule.onNodeWithTag("desktop_hud_rotate").performScrollTo().performClick()
         rule.waitForIdle()
@@ -288,7 +473,7 @@ class DesktopDisplaySettingsUiTest {
         }
         rule.waitForIdle()
         rule.onNodeWithTag("desktop_hud_rotate").performScrollTo().assertTextContains("Rotate canvas", substring = true)
-        rule.onNodeWithTag("desktop_hud_computed_res").performScrollTo().assertTextContains("892×1984")
+        rule.onNodeWithTag("desktop_hud_computed_res").performScrollTo().assertTextContains("892×1984", substring = true)
         rule.onNodeWithTag("desktop_scale_125").performScrollTo().assertTextContains("892×1984", substring = true)
 
         // Fullscreen mode: Rotate screen + accurate landscape resolution
@@ -302,7 +487,7 @@ class DesktopDisplaySettingsUiTest {
         }
         rule.waitForIdle()
         rule.onNodeWithTag("desktop_hud_rotate").performScrollTo().assertIsDisplayed().assertTextContains("Rotate screen", substring = true)
-        rule.onNodeWithTag("desktop_hud_computed_res").performScrollTo().assertTextContains("1984×892")
+        rule.onNodeWithTag("desktop_hud_computed_res").performScrollTo().assertTextContains("1984×892", substring = true)
         rule.onNodeWithTag("desktop_hud_rotate").performScrollTo().performClick()
         rule.waitForIdle()
         assertEquals(2, rotateClicks)
@@ -318,13 +503,85 @@ class DesktopDisplaySettingsUiTest {
         assertFalse(needsAxisFlip(w = 1080, h = 2400, mode = DesktopOrientationMode.AUTO))
         assertFalse(needsAxisFlip(w = 2400, h = 1080, mode = DesktopOrientationMode.SENSOR))
 
-        // Windowed mode NEVER defers attach (zero 250ms stall on tab switch)
         assertFalse(shouldDeferSurfaceAttach(1080, 2000, fullscreen = false, DesktopCanvasOrientation.MATCH_WINDOW, DesktopOrientationMode.LANDSCAPE))
-        // Fixed canvas NEVER defers attach even in fullscreen
         assertFalse(shouldDeferSurfaceAttach(1080, 2400, fullscreen = true, DesktopCanvasOrientation.LANDSCAPE, DesktopOrientationMode.LANDSCAPE))
         assertFalse(shouldDeferSurfaceAttach(2400, 1080, fullscreen = true, DesktopCanvasOrientation.PORTRAIT, DesktopOrientationMode.PORTRAIT))
-        // Only fullscreen + MATCH_WINDOW + axis mismatch defers
         assertTrue(shouldDeferSurfaceAttach(1080, 2400, fullscreen = true, DesktopCanvasOrientation.MATCH_WINDOW, DesktopOrientationMode.LANDSCAPE))
         assertFalse(shouldDeferSurfaceAttach(2400, 1080, fullscreen = true, DesktopCanvasOrientation.MATCH_WINDOW, DesktopOrientationMode.LANDSCAPE))
+    }
+
+    @Test
+    fun settingsSubScreensFitInside360dpAt130PercentFont() {
+        val screenIdx = mutableStateOf(0)
+        val threeFingerEvents = mutableListOf<String>()
+        val vpnModeEvents = mutableListOf<String>()
+
+        setNarrowContent {
+            when (screenIdx.value) {
+                0 -> InputSettingsScreen(
+                    state = AegisUiState(terminalFontSizeSp = 15),
+                    onBack = {},
+                    onSetDesktopThreeFingerTap = { threeFingerEvents.add(it) },
+                )
+                1 -> PowerSettingsScreen(
+                    state = AegisUiState(screenOffFreezeDelaySec = 60, bootAutoStartEnabled = true, bootCircuitTripped = true),
+                    onBack = {},
+                )
+                2 -> GraphicsDriversSettingsScreen(
+                    state = AegisUiState(driverProfiles = listOf("turnip_kgsl_25_1")),
+                    onBack = {},
+                )
+                else -> RegistrySettingsScreen(
+                    mirrors = emptyList(),
+                    creds = emptyList(),
+                    onBack = {},
+                    onSaveMirrors = {},
+                    onSaveCred = { _, _, _ -> },
+                    onDeleteCred = {},
+                    vpnProxyMode = "auto",
+                    transparentNetActive = true,
+                    onSetVpnProxyMode = { vpnModeEvents.add(it) },
+                )
+            }
+        }
+
+        val rootBounds = rule.onNodeWithTag("narrow_viewport").getUnclippedBoundsInRoot()
+
+        for (tag in listOf(
+            "settings_extra_keys_row",
+            "settings_terminal_font_slider",
+            "settings_three_finger_middle_click",
+            "settings_three_finger_open_hud",
+            "settings_three_finger_disabled",
+        )) {
+            val b = rule.onNodeWithTag(tag).performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue("$tag right ${b.right} exceeds 360dp root ${rootBounds.right}", b.right <= rootBounds.right + 1.dp)
+        }
+        rule.onNodeWithTag("settings_terminal_font_value").performScrollTo().assertTextContains("15sp")
+        rule.onNodeWithTag("settings_three_finger_open_hud").performScrollTo().performClick()
+        assertEquals(listOf("open_hud"), threeFingerEvents)
+
+        rule.runOnIdle { screenIdx.value = 1 }
+        rule.waitForIdle()
+        for (tag in listOf("settings_freeze_60", "settings_boot_autostart_switch", "settings_reset_breaker_btn")) {
+            val b = rule.onNodeWithTag(tag).performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue("$tag right ${b.right} exceeds 360dp root ${rootBounds.right}", b.right <= rootBounds.right + 1.dp)
+        }
+
+        rule.runOnIdle { screenIdx.value = 2 }
+        rule.waitForIdle()
+        for (tag in listOf("settings_import_driver_btn", "driver_remove_turnip_kgsl_25_1")) {
+            val b = rule.onNodeWithTag(tag).performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue("$tag right ${b.right} exceeds 360dp root ${rootBounds.right}", b.right <= rootBounds.right + 1.dp)
+        }
+
+        rule.runOnIdle { screenIdx.value = 3 }
+        rule.waitForIdle()
+        for (tag in listOf("settings_legacy_proxy_not_needed", "settings_vpn_auto", "settings_vpn_on", "settings_vpn_off")) {
+            val b = rule.onNodeWithTag(tag).performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue("$tag right ${b.right} exceeds 360dp root ${rootBounds.right}", b.right <= rootBounds.right + 1.dp)
+        }
+        rule.onNodeWithTag("settings_vpn_off").performScrollTo().performClick()
+        assertEquals(listOf("off"), vpnModeEvents)
     }
 }

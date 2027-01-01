@@ -23,6 +23,7 @@ import io.github.beingnoability.aegisbox.ui.oci.OciContainerFormScreen
 import io.github.beingnoability.aegisbox.ui.oci.OciImageCard
 import io.github.beingnoability.aegisbox.ui.oci.OciPodGroupCard
 import io.github.beingnoability.aegisbox.ui.oci.OciVolumeCard
+import io.github.beingnoability.aegisbox.ui.settings.GraphicsDriversSettingsScreen
 import io.github.beingnoability.aegisbox.ui.settings.SettingsTab
 import io.github.beingnoability.aegisbox.ui.theme.AegisBoxTheme
 import org.junit.Assert.assertEquals
@@ -292,22 +293,15 @@ class AegisSafetyConfirmationsUiTest {
     }
 
     @Test
-    fun p0_5_and_p0_6_removeDriverAndTracelessUninstallRequireConfirmation() {
+    fun p0_5_removeDriverRequiresConfirmation() {
         var driverRemoved = 0
-        var uninstallTriggered = 0
         rule.setContent {
             AegisBoxTheme {
-                SettingsTab(
+                GraphicsDriversSettingsScreen(
                     state = AegisUiState(driverProfiles = listOf("turnip_v25")),
-                    onSetVpnProxyMode = {},
-                    onSetScreenOffFreezeDelay = {},
-                    onToggleBootAutoStart = {},
-                    onResetBootBreaker = {},
+                    onBack = {},
                     onImportDriver = {},
                     onDeleteDriver = { driverRemoved++ },
-                    onOpenRegistries = {},
-                    onOpenDiagnostics = {},
-                    onTracelessUninstall = { uninstallTriggered++ },
                 )
             }
         }
@@ -320,6 +314,19 @@ class AegisSafetyConfirmationsUiTest {
         rule.onNodeWithTag("driver_remove_turnip_v25").performScrollTo().performClick()
         rule.onNodeWithTag("delete_driver_turnip_v25_confirm").performClick()
         assertEquals(1, driverRemoved)
+    }
+
+    @Test
+    fun p0_6_tracelessUninstallRequiresConfirmation() {
+        var uninstallTriggered = 0
+        rule.setContent {
+            AegisBoxTheme {
+                SettingsTab(
+                    state = AegisUiState(driverProfiles = listOf("turnip_v25")),
+                    onTracelessUninstall = { uninstallTriggered++ },
+                )
+            }
+        }
 
         rule.onNodeWithTag("settings_uninstall_btn").performScrollTo().performClick()
         rule.onNodeWithTag("confirm_uninstall_dialog").assertIsDisplayed()

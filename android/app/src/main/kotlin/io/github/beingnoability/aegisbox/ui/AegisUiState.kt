@@ -24,6 +24,9 @@ import io.github.beingnoability.aegisbox.ui.workspace.DesktopAspectMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopCanvasOrientation
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopDisplayScale
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopGestureConfig
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudActionId
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudPolicy
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudStyle
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopInputMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopOrientationMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopViewportState
@@ -68,6 +71,7 @@ data class DesktopUiState(
     val canvasOrientation: String = DesktopCanvasOrientation.LANDSCAPE.id,
     val inputMode: String = DesktopInputMode.TRACKPAD.id,
     val cutoutSafeArea: Boolean = false,
+    val keepScreenOn: Boolean = false,
     val viewportState: DesktopViewportState = DesktopViewportState(),
     val gpuTrackLabel: UiText = UiText.Res(R.string.desktop_gpu_standby),
     val gpuName: String = "",
@@ -140,6 +144,12 @@ data class AegisUiState(
     val desktopAutoFullscreen: Boolean = false,
     val desktopCanvasOrientation: String = DesktopCanvasOrientation.LANDSCAPE.id,
     val desktopFullscreenOrientation: String = DesktopOrientationMode.LANDSCAPE.id,
+    val desktopKeepScreenOn: Boolean = false,
+    val desktopHudStyle: String = DesktopHudStyle.EDGE_TAB.id,
+    val desktopHudAnchorEdge: String = DesktopHudPolicy.DEFAULT_ANCHOR_EDGE,
+    val desktopHudAnchorYFraction: Float = DesktopHudPolicy.DEFAULT_ANCHOR_Y_FRACTION,
+    val desktopHudQuickActions: List<String> = emptyList(),
+    val terminalFontSizeSp: Int = 13,
     val terminalExtraKeysJson: String = "",
     val desktopExtraKeysJson: String = "",
     val shareExtraKeysLayout: Boolean = false,
@@ -218,6 +228,9 @@ data class AegisUiState(
             ?.let { parseExtraKeyLayoutJson(it).getOrNull() }
             ?: fallback
     }
+
+    fun resolvedDesktopHudQuickActions(): List<DesktopHudActionId> =
+        DesktopHudPolicy.resolveQuickActions(desktopHudQuickActions)
 
     fun toDesktopGestureConfig(): DesktopGestureConfig = DesktopGestureConfig(
         mode = DesktopInputMode.fromId(desktopInputMode),

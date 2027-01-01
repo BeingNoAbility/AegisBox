@@ -39,6 +39,10 @@ import io.github.beingnoability.aegisbox.ui.linux.LinuxInstanceCard
 import io.github.beingnoability.aegisbox.ui.linux.LinuxTab
 import io.github.beingnoability.aegisbox.ui.oci.ContainersTab
 import io.github.beingnoability.aegisbox.ui.oci.OciContainerCard
+import io.github.beingnoability.aegisbox.ui.settings.GraphicsDriversSettingsScreen
+import io.github.beingnoability.aegisbox.ui.settings.InputSettingsScreen
+import io.github.beingnoability.aegisbox.ui.settings.PowerSettingsScreen
+import io.github.beingnoability.aegisbox.ui.settings.RegistrySettingsScreen
 import io.github.beingnoability.aegisbox.ui.settings.SettingsTab
 import io.github.beingnoability.aegisbox.ui.settings.SystemDiagnosticsScreen
 import io.github.beingnoability.aegisbox.ui.theme.AegisBoxTheme
@@ -299,20 +303,24 @@ class AegisNarrowScreenLayoutUiTest {
                     driverProfiles = listOf("turnip_kgsl_25_1"),
                     bootCircuitTripped = true,
                 ),
-                onSetVpnProxyMode = {},
-                onSetScreenOffFreezeDelay = {},
-                onToggleBootAutoStart = {},
-                onResetBootBreaker = {},
-                onImportDriver = {},
-                onDeleteDriver = {},
-                onOpenRegistries = {},
-                onOpenDiagnostics = {},
-                onTracelessUninstall = {},
             )
         }
+        val rootBounds = rule.onNodeWithTag("narrow_viewport").getUnclippedBoundsInRoot()
         rule.onNodeWithText("Appearance").assertIsDisplayed()
-        rule.onNodeWithText("Network & Proxy").assertIsDisplayed()
-        rule.onNodeWithText("Power & Boot").assertIsDisplayed()
+        rule.onNodeWithText("Workstation").assertIsDisplayed()
+        rule.onNodeWithText("System & Advanced").performScrollTo().assertIsDisplayed()
+        for (tag in listOf(
+            "settings_row_desktop_display",
+            "settings_row_input_terminal",
+            "settings_row_power_boot",
+            "settings_row_mirrors_network",
+            "settings_row_graphics_drivers",
+            "settings_row_diagnostics",
+            "settings_uninstall_btn",
+        )) {
+            val b = rule.onNodeWithTag(tag).performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue("$tag right ${b.right} exceeds 360dp root ${rootBounds.right}", b.right <= rootBounds.right + 1.dp)
+        }
     }
 
     @Test
@@ -356,9 +364,6 @@ class AegisNarrowScreenLayoutUiTest {
                     else -> SettingsTab(
                         state = AegisUiState(daemonConnected = true, themeMode = AegisThemeMode.LIGHT),
                         onSetThemeMode = { themeSwitches++ },
-                        onSetVpnProxyMode = {}, onSetScreenOffFreezeDelay = {}, onToggleBootAutoStart = {},
-                        onResetBootBreaker = {}, onImportDriver = {}, onDeleteDriver = {},
-                        onOpenRegistries = {}, onOpenDiagnostics = {}, onTracelessUninstall = {},
                     )
                 }
             }
@@ -376,7 +381,7 @@ class AegisNarrowScreenLayoutUiTest {
         rule.runOnIdle { activeView.value = 3 }
         rule.waitForIdle()
         rule.onNodeWithText("Appearance").assertIsDisplayed()
-        rule.onNodeWithText("Network & Proxy").assertIsDisplayed()
+        rule.onNodeWithText("Workstation").assertIsDisplayed()
         rule.onNodeWithTag("settings_theme_dark").assertIsDisplayed().performClick()
         assertEquals(1, themeSwitches)
     }
@@ -711,12 +716,7 @@ class AegisNarrowScreenLayoutUiTest {
                     sshState = InstanceSshLiveState(installed = true, running = true, activePort = 2201, activeBind = "127.0.0.1"),
                 )
             } else {
-                SettingsTab(
-                    state = AegisUiState(daemonConnected = true),
-                    onSetVpnProxyMode = {}, onSetScreenOffFreezeDelay = {}, onToggleBootAutoStart = {},
-                    onResetBootBreaker = {}, onImportDriver = {}, onDeleteDriver = {},
-                    onOpenRegistries = {}, onOpenDiagnostics = {}, onTracelessUninstall = {},
-                )
+                SettingsTab(state = AegisUiState(daemonConnected = true))
             }
         }
 

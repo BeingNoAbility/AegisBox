@@ -16,6 +16,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.DeviceConfigurationOverride
+import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -26,6 +28,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import io.github.beingnoability.aegisbox.core.DesktopInstallStage
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
@@ -37,6 +40,8 @@ import io.github.beingnoability.aegisbox.ui.linux.DesktopProfileSegmentedPicker
 import io.github.beingnoability.aegisbox.ui.theme.AegisBoxTheme
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopFloatingControlBall
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopHiddenFullscreenHintPill
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudStyle
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopOrientationMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopPreWarmOverlay
 import org.junit.Assert.assertEquals
@@ -277,26 +282,29 @@ class DesktopEnvironmentSheetUiTest {
     fun floatingControlBallHidesOuterBallWhenMenuExpandedAndRestoresOnClose() {
         var rotateClicks = 0
         rule.setContent {
-            val density = LocalDensity.current
-            val widthPx = with(density) { 360.dp.toPx() }
-            val heightPx = with(density) { 640.dp.toPx() }
-            AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
-                Box(Modifier.size(360.dp, 640.dp)) {
-                    DesktopFloatingControlBall(
-                        desktop = DesktopUiState(desktopConnected = true),
-                        containerWidthPx = widthPx,
-                        containerHeightPx = heightPx,
-                        showImeBar = false,
-                        onToggleFullscreen = {},
-                        onToggleTouchpad = {},
-                        onSelectPreset = {},
-                        onToggleFps = {},
-                        onToggleIme = {},
-                        onPasteClipboard = {},
-                        onToggleExternalMonitor = {},
-                        onReconnect = {},
-                        onToggleRotate = { rotateClicks++ },
-                    )
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 640.dp))) {
+                val density = LocalDensity.current
+                val widthPx = with(density) { 360.dp.toPx() }
+                val heightPx = with(density) { 640.dp.toPx() }
+                AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
+                    Box(Modifier.size(360.dp, 640.dp)) {
+                        DesktopFloatingControlBall(
+                            desktop = DesktopUiState(desktopConnected = true),
+                            containerWidthPx = widthPx,
+                            containerHeightPx = heightPx,
+                            showImeBar = false,
+                            onToggleFullscreen = {},
+                            onToggleTouchpad = {},
+                            onSelectPreset = {},
+                            onToggleFps = {},
+                            onToggleIme = {},
+                            onPasteClipboard = {},
+                            onToggleExternalMonitor = {},
+                            onReconnect = {},
+                            onToggleRotate = { rotateClicks++ },
+                            hudStyle = DesktopHudStyle.EDGE_TAB,
+                        )
+                    }
                 }
             }
         }
@@ -317,6 +325,22 @@ class DesktopEnvironmentSheetUiTest {
         rule.waitForIdle()
         rule.onNodeWithText("Rotate canvas", substring = true).performClick()
         assertEquals(1, rotateClicks)
+    }
+
+    @Test
+    fun hiddenFullscreenHintPillDisplaysWhenVisibleAndHidesWhenDismissed() {
+        var visible by mutableStateOf(true)
+        rule.setContent {
+            AegisBoxTheme(themeMode = AegisThemeMode.DARK) {
+                Box(Modifier.size(360.dp, 640.dp)) {
+                    DesktopHiddenFullscreenHintPill(visible = visible)
+                }
+            }
+        }
+        rule.onNodeWithTag("desktop_hud_hidden_fullscreen_hint").assertIsDisplayed()
+        rule.runOnIdle { visible = false }
+        rule.waitForIdle()
+        rule.onNodeWithTag("desktop_hud_hidden_fullscreen_hint").assertDoesNotExist()
     }
 
     @Test
