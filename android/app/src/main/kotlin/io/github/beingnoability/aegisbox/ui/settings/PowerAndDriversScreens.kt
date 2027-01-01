@@ -6,6 +6,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,11 +22,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -41,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,12 +53,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.ui.AegisUiState
+import io.github.beingnoability.aegisbox.ui.TurnipRuntimePhase
+import io.github.beingnoability.aegisbox.ui.TurnipRuntimeUiState
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
 import io.github.beingnoability.aegisbox.ui.components.GroupedSettingsCard
 import io.github.beingnoability.aegisbox.ui.components.SettingsHairlineDivider
 import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
+import io.github.beingnoability.aegisbox.ui.components.StatusPill
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
 import io.github.beingnoability.aegisbox.ui.theme.AegisSpacing
+import io.github.beingnoability.aegisbox.ui.theme.AegisTheme
+import io.github.beingnoability.aegisbox.ui.theme.tabular
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -167,12 +177,30 @@ fun GraphicsDriversSettingsScreen(
     onBack: () -> Unit,
     onImportDriver: (Uri) -> Unit = {},
     onDeleteDriver: (String) -> Unit = {},
+    turnipState: TurnipRuntimeUiState = TurnipRuntimeUiState(),
+    supportsOfficialTurnip: Boolean = false,
+    onDownloadTurnip: () -> Unit = {},
+    onCancelTurnip: () -> Unit = {},
+    onCheckTurnipUpdate: () -> Unit = {},
+    onRemoveTurnip: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     var pendingDeleteDriver by remember { mutableStateOf<String?>(null) }
+    var showRemoveTurnipConfirm by remember { mutableStateOf(false) }
 
     val safDriverPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onImportDriver(uri)
+    }
+
+    if (showRemoveTurnipConfirm) {
+        DangerConfirmDialog(
+            title = stringResource(R.string.turnip_confirm_remove_title),
+            message = stringResource(R.string.turnip_confirm_remove_body),
+            confirmLabel = stringResource(R.string.action_remove),
+            onConfirm = { showRemoveTurnipConfirm = false; onRemoveTurnip() },
+            onDismiss = { showRemoveTurnipConfirm = false },
+            testTagPrefix = "remove_official_turnip",
+        )
     }
 
     pendingDeleteDriver?.let { driverName ->
@@ -215,6 +243,15 @@ fun GraphicsDriversSettingsScreen(
                 .padding(horizontal = AegisSpacing.lg, vertical = AegisSpacing.md),
             verticalArrangement = Arrangement.spacedBy(AegisSpacing.lg),
         ) {
+            if (supportsOfficialTurnip || turnipState.installed) {
+                OfficialTurnipCard(
+                    turnipState = turnipState,
+                    onDownloadTurnip = onDownloadTurnip,
+                    onCancelTurnip = onCancelTurnip,
+                    onCheckTurnipUpdate = onCheckTurnipUpdate,
+                    onRequestRemove = { showRemoveTurnipConfirm = true },
+                )
+            }
             GroupedSettingsCard {
                 Column(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
@@ -271,6 +308,137 @@ fun GraphicsDriversSettingsScreen(
                 }
             }
             Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OfficialTurnipCard(
+    turnipState: TurnipRuntimeUiState,
+    onDownloadTurnip: () -> Unit,
+    onCancelTurnip: () -> Unit,
+    onCheckTurnipUpdate: () -> Unit,
+    onRequestRemove: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
+    val btnShape = RoundedCornerShape(AegisRadius.control)
+    val tonalColors = ButtonDefaults.filledTonalButtonColors(
+        containerColor = cs.secondaryContainer,
+        contentColor = cs.onSecondaryContainer,
+    )
+    val hasUpdate = turnipState.installed && turnipState.availableVersion != null
+    val pillText = when {
+        hasUpdate -> stringResource(R.string.turnip_status_update_available)
+        turnipState.installed && turnipState.installedVersion.isNotBlank() ->
+            stringResource(R.string.turnip_status_installed_fmt, turnipState.installedVersion)
+        turnipState.installed -> stringResource(R.string.settings_graphics_turnip_badge)
+        else -> stringResource(R.string.turnip_status_not_installed)
+    }
+    val pillColor = when {
+        hasUpdate -> cs.primary
+        turnipState.installed -> semantic.statusRunning
+        else -> cs.onSurfaceVariant
+    }
+
+    GroupedSettingsCard(modifier = Modifier.testTag("official_turnip_card")) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.turnip_card_title),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = cs.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                StatusPill(
+                    text = pillText,
+                    color = pillColor,
+                    modifier = Modifier.semantics(mergeDescendants = true) {}.testTag("official_turnip_status_pill"),
+                )
+            }
+            Text(stringResource(R.string.turnip_card_desc), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+
+            if (turnipState.phase != TurnipRuntimePhase.IDLE) {
+                val p = turnipState.progress
+                val barMod = Modifier.fillMaxWidth().testTag("official_turnip_progress")
+                if (p != null) {
+                    LinearProgressIndicator(progress = { p.coerceIn(0f, 1f) }, modifier = barMod, color = cs.primary, trackColor = cs.surfaceContainerHighest)
+                } else {
+                    LinearProgressIndicator(modifier = barMod, color = cs.primary, trackColor = cs.surfaceContainerHighest)
+                }
+                val phaseLabel = when (turnipState.phase) {
+                    TurnipRuntimePhase.CHECKING -> stringResource(R.string.turnip_phase_checking)
+                    TurnipRuntimePhase.DOWNLOADING -> when {
+                        turnipState.totalBytes > 0L -> stringResource(R.string.turnip_phase_downloading_pct, turnipState.bytesRead / 1_048_576.0, turnipState.totalBytes / 1_048_576.0)
+                        turnipState.bytesRead > 0L -> stringResource(R.string.turnip_phase_downloading_mb, turnipState.bytesRead / 1_048_576.0)
+                        else -> stringResource(R.string.turnip_phase_downloading)
+                    }
+                    TurnipRuntimePhase.VERIFYING -> stringResource(R.string.turnip_phase_verifying)
+                    TurnipRuntimePhase.REMOVING -> stringResource(R.string.turnip_phase_removing)
+                    TurnipRuntimePhase.IDLE -> ""
+                }
+                Text(phaseLabel, style = MaterialTheme.typography.bodySmall.tabular(), color = cs.onSurfaceVariant)
+                if (turnipState.phase == TurnipRuntimePhase.CHECKING || turnipState.phase == TurnipRuntimePhase.DOWNLOADING) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(modifier = Modifier.testTag("turnip_cancel_btn"), onClick = onCancelTurnip, shape = btnShape) {
+                            Text(stringResource(R.string.action_cancel))
+                        }
+                    }
+                }
+            } else if (!turnipState.installed) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(modifier = Modifier.testTag("turnip_download_btn"), onClick = onDownloadTurnip, shape = btnShape) {
+                        Text(stringResource(R.string.turnip_download_enable_btn), fontWeight = FontWeight.Medium)
+                    }
+                }
+            } else {
+                val sizeMb = turnipState.installedBytes / 1_048_576.0
+                val metaText = if (turnipState.mesaVersion.isNotBlank()) {
+                    stringResource(R.string.turnip_meta_version_size_fmt, turnipState.mesaVersion, sizeMb)
+                } else {
+                    stringResource(R.string.turnip_meta_size_only_fmt, sizeMb)
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(metaText, style = MaterialTheme.typography.bodySmall.tabular(), color = cs.onSurfaceVariant, modifier = Modifier.testTag("official_turnip_meta"))
+                    if (turnipState.upToDateChecked && turnipState.availableVersion == null) {
+                        Text(stringResource(R.string.turnip_up_to_date), style = MaterialTheme.typography.labelSmall, color = semantic.statusRunning, modifier = Modifier.testTag("official_turnip_up_to_date"))
+                    }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val nextVer = turnipState.availableVersion
+                    if (nextVer != null) {
+                        Button(modifier = Modifier.testTag("turnip_update_btn"), onClick = onDownloadTurnip, shape = btnShape) {
+                            Text(stringResource(R.string.turnip_update_to_fmt, nextVer), fontWeight = FontWeight.Medium)
+                        }
+                    } else {
+                        FilledTonalButton(modifier = Modifier.testTag("turnip_update_btn"), onClick = onCheckTurnipUpdate, shape = btnShape, colors = tonalColors) {
+                            Text(stringResource(R.string.turnip_check_updates_btn), fontWeight = FontWeight.Medium)
+                        }
+                    }
+                    OutlinedButton(
+                        modifier = Modifier.testTag("turnip_remove_btn"),
+                        onClick = onRequestRemove,
+                        shape = btnShape,
+                        border = BorderStroke(1.dp, cs.error.copy(alpha = 0.45f)),
+                    ) {
+                        Text(stringResource(R.string.action_remove), color = cs.error)
+                    }
+                }
+            }
+
+            turnipState.errorMessage?.takeIf { it.isNotBlank() }?.let { err ->
+                Text(err, style = MaterialTheme.typography.bodySmall, color = cs.error, modifier = Modifier.testTag("official_turnip_error"))
+            }
         }
     }
 }

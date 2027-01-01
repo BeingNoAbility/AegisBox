@@ -162,6 +162,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private val updateController: AppUpdateController = AppUpdateController(scope = viewModelScope)
+    private val turnipController: TurnipRuntimeController = TurnipRuntimeController(container.vaultStore, container.turnipDownloader, viewModelScope)
 
     private val instancesController: InstancesController = InstancesController(
         app = application,
@@ -182,12 +183,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         onCancelActiveOperations = {
             ociController.cancelOciPull()
             ociController.cancelComposeDeploy()
+            turnipController.cancelDownload()
             incomingShareJob?.cancel()
             incomingShareJob = null
         },
         onResetSubControllers = {
             sshController.resetAll()
             telemetryController.resetNotificationCache()
+            turnipController.refreshStatus()
         },
     )
 
@@ -203,6 +206,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     val mirrorSpeedState: StateFlow<DistroMirrorSpeedUiState> get() = distroMirrorController.speedState
     val sshStates: StateFlow<Map<Int, InstanceSshLiveState>> get() = sshController.sshStates
     val updateState: StateFlow<AppUpdateUiState> get() = updateController.state
+    val turnipState: StateFlow<TurnipRuntimeUiState> get() = turnipController.state
     val terminalSessions: StateFlow<List<Int>> get() = terminalController.sessions
     val terminalChunks: SharedFlow<PtyChunk> get() = terminalController.terminalChunks
     val terminalBytes: SharedFlow<ByteArray> get() = terminalController.terminalBytes
@@ -583,6 +587,11 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun copySudoTokenToClipboard(context: Context, instId: Int) = instancesController.copySudoTokenToClipboard(context, instId)
     fun importDriverOverlayViaSaf(uri: Uri) = instancesController.importDriverOverlayViaSaf(uri)
     fun deleteDriverProfile(profile: String) = instancesController.deleteDriverProfile(profile)
+    fun refreshTurnipStatus() = turnipController.refreshStatus()
+    fun checkTurnipUpdate() = turnipController.checkForUpdate()
+    fun downloadOfficialTurnip() = turnipController.downloadAndInstall()
+    fun cancelTurnipDownload() = turnipController.cancelDownload()
+    fun removeOfficialTurnip() = turnipController.removeOfficialTurnip()
     fun runIsolationSelfCheck(instId: Int) = instancesController.runIsolationSelfCheck(instId)
     fun prepareTracelessUninstall(onReady: (TracelessUninstallPayload) -> Unit) =
         instancesController.prepareTracelessUninstall(onReady)
@@ -754,6 +763,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         container.removeRuntimeListener(runtimeEventListener)
         unregisterVpnNetworkCallback()
         distroMirrorController.cancelSpeedTest()
+        turnipController.cancelDownload()
         externalInputController.close()
         usbController.close()
         desktopController.stopWatchingExternalDisplays()

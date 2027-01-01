@@ -1,0 +1,244 @@
+name: Turnip Runtime (Adreno KGSL)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_version:
+        description: "Upstream Mesa release version (e.g. 26.3.3)"
+        required: true
+        type: string
+        default: "26.3.3"
+      release_revision:
+        description: "AegisBox runtime revision suffix (e.g. r1)"
+        required: true
+        type: string
+        default: "r1"
+      publish_release:
+        description: "Upload packaged runtime + manifest to GitHub Release tag 'turnip-runtime' (false = dry run)"
+        required: true
+        type: boolean
+        default: false
+
+concurrency:
+  group: turnip-runtime-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-glibc:
+    name: Build & Verify Turnip KGSL (glibc / ubuntu:22.04 arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate workflow inputs
+        env:
+          MESA_VERSION: ${{ inputs.mesa_version }}
+          RELEASE_REVISION: ${{ inputs.release_revision }}
+        run: |
+          if [[ ! "$MESA_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: mesa_version '$MESA_VERSION' must match MAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          if [[ ! "$RELEASE_REVISION" =~ ^r[0-9]+$ ]]; then
+            echo "ERROR: release_revision '$RELEASE_REVISION' must match r<integer> (e.g. r1)" >&2
+            exit 1
+          fi
+
+      - name: Cache Mesa source & standalone glslang (arm64 glibc)
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/turnip-cache
+          key: turnip-glibc-mesa-${{ inputs.mesa_version }}-glslang-15.1.0-arm64
+
+      - name: Build & ELF-verify glibc libvulkan_freedreno.so inside ubuntu:22.04
+        env:
+          MESA_VERSION: ${{ inputs.mesa_version }}
+          RELEASE_REVISION: ${{ inputs.release_revision }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/turnip-out" "${RUNNER_TEMP}/turnip-cache"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            -v "${RUNNER_TEMP}/turnip-out:/out" \
+            -v "${RUNNER_TEMP}/turnip-cache:/cache" \
+            -e "MESA_VERSION=${MESA_VERSION}" \
+            -e "RELEASE_REVISION=${RELEASE_REVISION}" \
+            ubuntu:22.04 \
+            bash /src/scripts/ci/build_turnip_kgsl.sh \
+              --mode container-glibc \
+              --out-dir /out \
+              --work-dir /tmp/turnip-work \
+              --cache-dir /cache
+          ls -lh "${RUNNER_TEMP}/turnip-out/glibc/libvulkan_freedreno.so"
+
+      - name: Upload verified glibc Turnip ICD
+        uses: actions/upload-artifact@v7
+        with:
+          name: turnip-glibc-aarch64
+          path: ${{ runner.temp }}/turnip-out/glibc/libvulkan_freedreno.so
+          retention-days: 7
+
+  build-musl:
+    name: Build & Verify Turnip KGSL (musl / alpine:3.21 arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate workflow inputs
+        env:
+          MESA_VERSION: ${{ inputs.mesa_version }}
+          RELEASE_REVISION: ${{ inputs.release_revision }}
+        run: |
+          if [[ ! "$MESA_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: mesa_version '$MESA_VERSION' must match MAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          if [[ ! "$RELEASE_REVISION" =~ ^r[0-9]+$ ]]; then
+            echo "ERROR: release_revision '$RELEASE_REVISION' must match r<integer> (e.g. r1)" >&2
+            exit 1
+          fi
+
+      - name: Cache Mesa source (arm64 musl)
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/turnip-cache
+          key: turnip-musl-mesa-${{ inputs.mesa_version }}-arm64
+
+      - name: Build & ELF-verify musl libvulkan_freedreno.so inside alpine:3.21
+        env:
+          MESA_VERSION: ${{ inputs.mesa_version }}
+          RELEASE_REVISION: ${{ inputs.release_revision }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/turnip-out" "${RUNNER_TEMP}/turnip-cache"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            -v "${RUNNER_TEMP}/turnip-out:/out" \
+            -v "${RUNNER_TEMP}/turnip-cache:/cache" \
+            -e "MESA_VERSION=${MESA_VERSION}" \
+            -e "RELEASE_REVISION=${RELEASE_REVISION}" \
+            alpine:3.21 \
+            sh -c 'apk add --no-cache bash && exec bash /src/scripts/ci/build_turnip_kgsl.sh --mode container-musl --out-dir /out --work-dir /tmp/turnip-work --cache-dir /cache'
+          ls -lh "${RUNNER_TEMP}/turnip-out/musl/libvulkan_freedreno.so"
+
+      - name: Upload verified musl Turnip ICD
+        uses: actions/upload-artifact@v7
+        with:
+          name: turnip-musl-aarch64
+          path: ${{ runner.temp }}/turnip-out/musl/libvulkan_freedreno.so
+          retention-days: 7
+
+  package-and-publish:
+    name: Package Dual-Libc Bundle, Attest & Publish
+    needs: [build-glibc, build-musl]
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download verified glibc Turnip ICD
+        uses: actions/download-artifact@v7
+        with:
+          name: turnip-glibc-aarch64
+          path: ${{ runner.temp }}/turnip-out/glibc
+
+      - name: Download verified musl Turnip ICD
+        uses: actions/download-artifact@v7
+        with:
+          name: turnip-musl-aarch64
+          path: ${{ runner.temp }}/turnip-out/musl
+
+      - name: Package dual-libc zip, turnip-manifest.json & SHA256SUMS.txt
+        id: pkg
+        env:
+          MESA_VERSION: ${{ inputs.mesa_version }}
+          RELEASE_REVISION: ${{ inputs.release_revision }}
+        run: |
+          TURNIP_VERSION="${MESA_VERSION}-${RELEASE_REVISION}"
+          ASSET_NAME="aegis-turnip-kgsl-${TURNIP_VERSION}-aarch64.zip"
+          DIST_DIR="${RUNNER_TEMP}/turnip-dist"
+
+          bash scripts/ci/build_turnip_kgsl.sh \
+            --mode package \
+            --mesa-version "${MESA_VERSION}" \
+            --release-revision "${RELEASE_REVISION}" \
+            --out-dir "${RUNNER_TEMP}/turnip-out" \
+            --dist-dir "${DIST_DIR}"
+
+          echo "version=${TURNIP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "asset_name=${ASSET_NAME}" >> "$GITHUB_OUTPUT"
+          echo "dist_dir=${DIST_DIR}" >> "$GITHUB_OUTPUT"
+          ls -la "${DIST_DIR}"
+
+      - name: Upload packaged Turnip runtime artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: aegis-turnip-kgsl-${{ steps.pkg.outputs.version }}-aarch64
+          path: ${{ steps.pkg.outputs.dist_dir }}/*
+          retention-days: 14
+
+      - name: Attest build provenance (SLSA)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            ${{ steps.pkg.outputs.dist_dir }}/${{ steps.pkg.outputs.asset_name }}
+            ${{ steps.pkg.outputs.dist_dir }}/turnip-manifest.json
+
+      - name: Publish to GitHub Release tag 'turnip-runtime'
+        if: inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.pkg.outputs.version }}
+          MESA_VERSION: ${{ inputs.mesa_version }}
+          ASSET_NAME: ${{ steps.pkg.outputs.asset_name }}
+          DIST_DIR: ${{ steps.pkg.outputs.dist_dir }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          TAG="turnip-runtime"
+          BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+          NOTES_FILE="${RUNNER_TEMP}/turnip-release-notes.md"
+
+          cat > "${NOTES_FILE}" <<EOF
+          **What's New**: Ships the official AegisBox Qualcomm Adreno hardware graphics acceleration runtime (Mesa ${MESA_VERSION}, revision ${VERSION}) so Debian, Ubuntu, Fedora, Arch, and Alpine Linux desktops get out-of-the-box GPU rendering with zero manual driver setup.
+
+          **更新说明**：提供 AegisBox 官方高通 Adreno 硬件图形加速运行时（Mesa ${MESA_VERSION}，修订版 ${VERSION}），让 Debian、Ubuntu、Fedora、Arch 与 Alpine Linux 桌面开箱即享原生 GPU 硬件渲染，无需手动编译或配置驱动。
+
+          ### Technical Details & Build Provenance
+          - **Runtime Version**: \`${VERSION}\` (upstream Mesa \`${MESA_VERSION}\`, \`aarch64\`)
+          - **Source Commit**: [\`${COMMIT_SHA:0:12}\`](https://github.com/${REPO}/commit/${COMMIT_SHA})
+          - **Workflow Run**: [Actions Run #${RUN_ID}](https://github.com/${REPO}/actions/runs/${RUN_ID})
+          - **Variants Included**: \`glibc/libvulkan_freedreno.so\` (max \`GLIBC_2.35\`) and \`musl/libvulkan_freedreno.so\` (Alpine 3.21+), both 16 KB ELF aligned with statically linked C++ runtime and zero \`libdrm\` / \`libstdc++\` / Android Bionic dependencies.
+
+          ### Direct Downloads
+          - **Runtime Bundle**: [${ASSET_NAME}](${BASE_URL}/${ASSET_NAME})
+          - **Manifest**: [turnip-manifest.json](${BASE_URL}/turnip-manifest.json)
+          - **Checksums**: [SHA256SUMS.txt](${BASE_URL}/SHA256SUMS.txt)
+          EOF
+
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "${DIST_DIR}/${ASSET_NAME}" \
+              "${DIST_DIR}/turnip-manifest.json" \
+              "${DIST_DIR}/SHA256SUMS.txt" \
+              --repo "${REPO}" \
+              --clobber
+            gh release edit "${TAG}" \
+              --repo "${REPO}" \
+              --title "AegisBox Turnip Adreno Runtime (${VERSION})" \
+              --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${TAG}" \
+              "${DIST_DIR}/${ASSET_NAME}" \
+              "${DIST_DIR}/turnip-manifest.json" \
+              "${DIST_DIR}/SHA256SUMS.txt" \
+              --repo "${REPO}" \
+              --title "AegisBox Turnip Adreno Runtime (${VERSION})" \
+              --notes-file "${NOTES_FILE}"
+          fi

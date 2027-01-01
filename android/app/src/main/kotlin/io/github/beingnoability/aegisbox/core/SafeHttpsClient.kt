@@ -56,6 +56,7 @@ object SafeHttpsClient {
             runCatching { InetAddress.getAllByName(h) }.getOrNull()
         },
         localIpsOverride: Set<IpBytesKey>? = null,
+        allowedHosts: Set<String>? = null,
     ): URI {
         val uri = try {
             URI(urlStr)
@@ -92,6 +93,15 @@ object SafeHttpsClient {
 
         if (cleanHost == "localhost" || cleanHost.endsWith(".localhost") || cleanHost.endsWith(".local")) {
             throw SecurityException("Local hostname rejected: $cleanHost")
+        }
+
+        if (allowedHosts != null) {
+            val normalizedAllowed = allowedHosts.mapTo(HashSet(allowedHosts.size)) {
+                it.trim().lowercase(Locale.US).trim('[', ']')
+            }
+            if (cleanHost !in normalizedAllowed) {
+                throw SecurityException("Host '$cleanHost' is not in allowed host list")
+            }
         }
 
         val isSameAsInitial = cleanHost.equals(initialHost.trim().lowercase(Locale.US).trim('[', ']'), ignoreCase = true)
@@ -133,6 +143,7 @@ object SafeHttpsClient {
         localIpsOverride: Set<IpBytesKey>? = null,
         connectionFactory: (URL) -> HttpURLConnection = { u -> u.openConnection() as HttpURLConnection },
         onActiveConnection: ((HttpURLConnection?) -> Unit)? = null,
+        allowedHosts: Set<String>? = null,
     ): SafeHttpResponse {
         val initialUri = try {
             URI(urlStr)
@@ -159,6 +170,7 @@ object SafeHttpsClient {
                 allowHttpForExactHost = allowHttpForExactHost,
                 resolver = resolver,
                 localIpsOverride = localIpsOverride,
+                allowedHosts = allowedHosts,
             )
             if (validated.scheme.equals("https", ignoreCase = true)) {
                 hadHttps = true
@@ -238,7 +250,12 @@ object SafeHttpsClient {
                 if (n <= 0) break
                 total += n
                 if (total > maxBytes) {
-                    throw IOException("Response body exceeds ${maxBytes / (1024 * 1024)} MiB limit")
+                    val limitLabel = when {
+                        maxBytes >= 1024 * 1024 -> "${maxBytes / (1024 * 1024)} MiB"
+                        maxBytes >= 1024 -> "${maxBytes / 1024} KiB"
+                        else -> "$maxBytes B"
+                    }
+                    throw IOException("Response body exceeds $limitLabel limit")
                 }
                 out.write(buf, 0, n)
             }

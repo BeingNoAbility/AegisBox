@@ -547,6 +547,34 @@ class DesktopProfilesTest {
         }
     }
 
+    @Test
+    fun installScriptsIncludeVulkanLoaderAndXcbDri3RuntimePackagesAcrossAllProfiles() {
+        val requiredApk = listOf("mesa-egl", "vulkan-loader", "libxcb", "libxshmfence", "libx11")
+        val requiredApt = listOf(
+            "libegl-mesa0", "libvulkan1", "libxcb-dri3-0", "libxcb-present0",
+            "libxcb-sync1", "libxcb-shm0", "libxcb-randr0", "libxcb-xfixes0",
+            "libxshmfence1", "libx11-xcb1",
+        )
+        val requiredPacman = listOf("vulkan-icd-loader", "libxcb", "libxshmfence")
+
+        for (spec in DesktopProfiles.ALL) {
+            val script = DesktopProfiles.installProfileScript(spec.id)
+            val apkLine = script.lines().first { it.trim().startsWith("apk add --no-cache ca-certificates") }
+            val aptLine = script.lines().first {
+                it.trim().startsWith("apt-get") && it.contains("install -y --no-install-recommends ca-certificates")
+            }
+            for (pkg in requiredApk) {
+                assertTrue("Alpine ${spec.id} missing $pkg in: $apkLine", apkLine.contains(pkg))
+            }
+            for (pkg in requiredApt) {
+                assertTrue("Deb/Ubu ${spec.id} missing $pkg in: $aptLine", aptLine.contains(pkg))
+            }
+            for (pkg in requiredPacman) {
+                assertTrue("Arch ${spec.id} missing $pkg", script.contains(pkg))
+            }
+        }
+    }
+
     private open class StubDaemonForDe : DaemonGateway {
         override val isConnected: Boolean = true
         override fun clearStatusListener(expected: ((Boolean, String) -> Unit)?) {}

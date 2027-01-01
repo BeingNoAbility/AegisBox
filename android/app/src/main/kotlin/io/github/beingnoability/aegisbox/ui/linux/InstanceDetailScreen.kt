@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -36,6 +37,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -140,6 +142,9 @@ fun InstanceDetailScreen(
     onSetNetworkMode: (String) -> Unit = {},
     usbDevices: List<UsbDeviceUiInfo> = emptyList(),
     onOpenUsbDevices: () -> Unit = {},
+    supportsOfficialTurnip: Boolean = false,
+    officialTurnipVersion: String? = null,
+    onOpenGraphicsDrivers: () -> Unit = {},
     onShowMessage: ((String) -> Unit)? = null,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -301,6 +306,9 @@ fun InstanceDetailScreen(
                 onSetGpuMode = onSetGpuMode, onSetDriverProfile = onSetDriverProfile,
                 onSetSudoPolicy = onSetSudoPolicy, onCopySudoToken = onCopySudoToken,
                 onRequestOciCtlChange = { wantEnable -> if (wantEnable) showOciCtlConfirm = true else onToggleOciCtl() },
+                supportsOfficialTurnip = supportsOfficialTurnip,
+                officialTurnipVersion = officialTurnipVersion,
+                onOpenGraphicsDrivers = onOpenGraphicsDrivers,
             )
 
             GroupedSettingsCard(title = stringResource(R.string.detail_section_snapshots)) {
@@ -423,6 +431,9 @@ private fun InstanceAdvancedRuntimeCard(
     onSetSudoPolicy: (String) -> Unit,
     onCopySudoToken: () -> Unit,
     onRequestOciCtlChange: (Boolean) -> Unit,
+    supportsOfficialTurnip: Boolean,
+    officialTurnipVersion: String?,
+    onOpenGraphicsDrivers: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
@@ -489,19 +500,33 @@ private fun InstanceAdvancedRuntimeCard(
                         ),
                         selectedKey = cfg.gpuMode, enabled = !running && !busy, onSelect = onSetGpuMode,
                     )
+                    val installedTurnipVer = officialTurnipVersion?.takeIf { it.isNotBlank() }
+                    val showGetTurnipCta = supportsOfficialTurnip && installedTurnipVer == null &&
+                        cfg.driverProfile.isEmpty() &&
+                        (cfg.gpuMode == "auto" || cfg.gpuMode == "track1_adreno_turnip")
                     when {
+                        cfg.gpuMode == "auto" && cfg.driverProfile.isEmpty() && supportsOfficialTurnip && installedTurnipVer != null -> Text(
+                            stringResource(R.string.detail_gpu_hint_auto_turnip, installedTurnipVer),
+                            style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant,
+                            modifier = Modifier.testTag("detail_gpu_hint_auto_turnip"),
+                        )
                         cfg.gpuMode == "auto" -> Text(
                             stringResource(R.string.detail_gpu_hint_auto),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = cs.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant,
                             modifier = Modifier.testTag("detail_gpu_hint_auto"),
                         )
-                        cfg.gpuMode == "track1_adreno_turnip" && cfg.driverProfile.isEmpty() -> Text(
+                        cfg.gpuMode == "track1_adreno_turnip" && cfg.driverProfile.isEmpty() && installedTurnipVer == null -> Text(
                             stringResource(R.string.detail_gpu_hint_turnip_missing),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = semantic.statusPaused,
+                            style = MaterialTheme.typography.bodySmall, color = semantic.statusPaused,
                             modifier = Modifier.testTag("detail_gpu_hint_turnip_missing"),
                         )
+                    }
+                    if (showGetTurnipCta) {
+                        TextButton(
+                            onClick = onOpenGraphicsDrivers,
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                            modifier = Modifier.testTag("detail_get_turnip_btn"),
+                        ) { Text(stringResource(R.string.detail_get_turnip_btn)) }
                     }
                 }
                 if (driverProfiles.isNotEmpty() || cfg.driverProfile.isNotEmpty()) {

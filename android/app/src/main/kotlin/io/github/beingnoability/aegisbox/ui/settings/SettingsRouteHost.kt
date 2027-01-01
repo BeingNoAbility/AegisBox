@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -25,6 +26,7 @@ import io.github.beingnoability.aegisbox.ui.AegisViewModel
 import io.github.beingnoability.aegisbox.ui.AppUpdateUiState
 import io.github.beingnoability.aegisbox.ui.DistroMirrorSpeedUiState
 import io.github.beingnoability.aegisbox.ui.TracelessUninstallCoordinator
+import io.github.beingnoability.aegisbox.ui.TurnipRuntimeUiState
 
 @Composable
 internal fun SettingsTabHost(
@@ -33,6 +35,8 @@ internal fun SettingsTabHost(
     updateState: AppUpdateUiState,
     onPushRoute: (AegisRoute) -> Unit,
     onShowMessage: (String) -> Unit,
+    turnipState: TurnipRuntimeUiState = TurnipRuntimeUiState(),
+    supportsOfficialTurnip: Boolean = false,
     scrollState: ScrollState = rememberScrollState(),
 ) {
     val context = LocalContext.current
@@ -106,6 +110,8 @@ internal fun SettingsTabHost(
                 if (!ok) onShowMessage(browserErrText)
             }
         },
+        turnipInstalled = turnipState.installed,
+        supportsOfficialTurnip = supportsOfficialTurnip,
     )
 }
 
@@ -118,6 +124,8 @@ internal fun SettingsRouteHost(
     onBack: () -> Unit,
     onPushRoute: (AegisRoute) -> Unit,
     onShowMessage: (String) -> Unit,
+    turnipState: TurnipRuntimeUiState = TurnipRuntimeUiState(),
+    supportsOfficialTurnip: Boolean = false,
 ) {
     when (route) {
         is AegisRoute.DesktopDisplaySettings -> {
@@ -166,11 +174,18 @@ internal fun SettingsRouteHost(
         }
 
         is AegisRoute.GraphicsDriversSettings -> {
+            LaunchedEffect(Unit) { vm.refreshTurnipStatus() }
             GraphicsDriversSettingsScreen(
                 state = state,
                 onBack = onBack,
                 onImportDriver = { vm.importDriverOverlayViaSaf(it) },
                 onDeleteDriver = { vm.deleteDriverProfile(it) },
+                turnipState = turnipState,
+                supportsOfficialTurnip = supportsOfficialTurnip,
+                onDownloadTurnip = { vm.downloadOfficialTurnip() },
+                onCancelTurnip = { vm.cancelTurnipDownload() },
+                onCheckTurnipUpdate = { vm.checkTurnipUpdate() },
+                onRemoveTurnip = { vm.removeOfficialTurnip() },
             )
         }
 

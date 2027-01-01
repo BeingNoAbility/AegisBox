@@ -82,7 +82,11 @@ fun AegisBoxRoot(
     val mirrorSpeedState by vm.mirrorSpeedState.collectAsStateWithLifecycle()
     val sshStates by vm.sshStates.collectAsStateWithLifecycle()
     val updateState by vm.updateState.collectAsStateWithLifecycle()
+    val turnipState by vm.turnipState.collectAsStateWithLifecycle()
     val usbState by vm.usbState.collectAsStateWithLifecycle()
+    val probeArch = state.probeJson?.optString("arch", "")?.takeIf { it.isNotBlank() } ?: state.deviceArch
+    val supportsOfficialTurnip = (state.probeJson?.optBoolean("has_kgsl", false) == true) &&
+        (probeArch.equals("aarch64", ignoreCase = true) || probeArch.equals("arm64-v8a", ignoreCase = true))
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val rootScope = rememberCoroutineScope()
@@ -271,6 +275,9 @@ fun AegisBoxRoot(
                             onSetNetworkMode = { vm.updateInstanceNetworkMode(cfg.id, it) },
                             usbDevices = usbState.devices,
                             onOpenUsbDevices = { usbSheetInstanceId = cfg.id },
+                            supportsOfficialTurnip = supportsOfficialTurnip,
+                            officialTurnipVersion = turnipState.installedVersion.takeIf { turnipState.installed && it.isNotBlank() },
+                            onOpenGraphicsDrivers = { pushRoute(AegisRoute.GraphicsDriversSettings) },
                             onShowMessage = ::showMessage,
                         )
                     }
@@ -398,6 +405,8 @@ fun AegisBoxRoot(
                         onBack = ::popRoute,
                         onPushRoute = ::pushRoute,
                         onShowMessage = ::showMessage,
+                        turnipState = turnipState,
+                        supportsOfficialTurnip = supportsOfficialTurnip,
                     )
                 }
 
@@ -482,6 +491,8 @@ fun AegisBoxRoot(
                                 scrollState = settingsScrollState,
                                 onPushRoute = ::pushRoute,
                                 onShowMessage = ::showMessage,
+                                turnipState = turnipState,
+                                supportsOfficialTurnip = supportsOfficialTurnip,
                             )
                         }
                     }

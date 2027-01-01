@@ -76,6 +76,8 @@ fun SettingsTab(
     updateState: AppUpdateUiState = AppUpdateUiState.Idle,
     onCheckForUpdates: () -> Unit = {},
     onOpenReleasePage: (String) -> Unit = {},
+    turnipInstalled: Boolean = false,
+    supportsOfficialTurnip: Boolean = false,
     scrollState: ScrollState = rememberScrollState(),
 ) {
     val cs = MaterialTheme.colorScheme
@@ -228,7 +230,11 @@ fun SettingsTab(
                 icon = Icons.Rounded.Memory,
                 title = stringResource(R.string.settings_graphics_title),
                 subtitle = stringResource(R.string.settings_graphics_drivers_row_subtitle),
-                trailingText = if (state.driverProfiles.isNotEmpty()) state.driverProfiles.size.toString() else null,
+                trailingText = when {
+                    turnipInstalled && supportsOfficialTurnip -> stringResource(R.string.settings_graphics_turnip_badge)
+                    state.driverProfiles.isNotEmpty() -> state.driverProfiles.size.toString()
+                    else -> null
+                },
                 modifier = Modifier.testTag("settings_row_graphics_drivers"),
                 onClick = onOpenGraphicsDrivers,
             )

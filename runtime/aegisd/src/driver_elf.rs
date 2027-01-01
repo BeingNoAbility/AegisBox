@@ -39,18 +39,98 @@ const MAX_NEEDED_COUNT: usize = 128;
 const MAX_ICD_JSON_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestLibc {
+    Glibc,
+    Musl,
+    Unknown,
+}
+
+fn path_entry_exists_no_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file() || m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Detect the guest rootfs libc ABI in `<0.1ms` using `lstat` (`symlink_metadata`) only.
+/// Works identically pre-`pivot_root` on `/mnt/newroot` and post-`pivot_root` on
+/// `/proc/{leader_pid}/root`, even across merged-`/usr` symlinks.
+/// Checks musl FIRST so Alpine rootfses with `gcompat` still resolve to `GuestLibc::Musl`.
+pub fn detect_guest_libc(root: &Path) -> GuestLibc {
+    #[cfg(target_arch = "aarch64")]
+    const MUSL_CANDIDATES: &[&str] = &[
+        "lib/ld-musl-aarch64.so.1",
+        "usr/lib/ld-musl-aarch64.so.1",
+        "lib/libc.musl-aarch64.so.1",
+        "usr/lib/libc.musl-aarch64.so.1",
+    ];
+    #[cfg(target_arch = "x86_64")]
+    const MUSL_CANDIDATES: &[&str] = &[
+        "lib/ld-musl-x86_64.so.1",
+        "usr/lib/ld-musl-x86_64.so.1",
+        "lib/libc.musl-x86_64.so.1",
+        "usr/lib/libc.musl-x86_64.so.1",
+    ];
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    const MUSL_CANDIDATES: &[&str] = &[];
+
+    #[cfg(target_arch = "aarch64")]
+    const GLIBC_CANDIDATES: &[&str] = &[
+        "usr/lib/aarch64-linux-gnu/libc.so.6",
+        "lib/aarch64-linux-gnu/libc.so.6",
+        "usr/lib/libc.so.6",
+        "usr/lib64/libc.so.6",
+        "lib64/libc.so.6",
+        "lib/libc.so.6",
+    ];
+    #[cfg(target_arch = "x86_64")]
+    const GLIBC_CANDIDATES: &[&str] = &[
+        "usr/lib/x86_64-linux-gnu/libc.so.6",
+        "lib/x86_64-linux-gnu/libc.so.6",
+        "usr/lib/libc.so.6",
+        "usr/lib64/libc.so.6",
+        "lib64/libc.so.6",
+        "lib/libc.so.6",
+    ];
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    const GLIBC_CANDIDATES: &[&str] = &[];
+
+    if MUSL_CANDIDATES
+        .iter()
+        .any(|rel| path_entry_exists_no_dir(&root.join(rel)))
+    {
+        return GuestLibc::Musl;
+    }
+    if GLIBC_CANDIDATES
+        .iter()
+        .any(|rel| path_entry_exists_no_dir(&root.join(rel)))
+    {
+        return GuestLibc::Glibc;
+    }
+    GuestLibc::Unknown
+}
+
+/// Probe whether the guest rootfs has `libvulkan.so.1` installed in standard multiarch,
+/// Alpine, Arch, or Fedora/RHEL library directories (used for non-blocking diagnostics).
+pub fn guest_has_vulkan_loader(root: &Path) -> bool {
+    const VULKAN_LOADER_CANDIDATES: &[&str] = &[
+        "usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+        "usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+        "usr/lib/libvulkan.so.1",
+        "lib/libvulkan.so.1",
+        "usr/lib64/libvulkan.so.1",
+    ];
+    VULKAN_LOADER_CANDIDATES
+        .iter()
+        .any(|rel| path_entry_exists_no_dir(&root.join(rel)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverElfClass {
     LinuxGlibc,
     LinuxMusl,
     AndroidBionic,
     WrongArch(u16),
     InvalidElf,
-}
-
-impl DriverElfClass {
-    pub fn is_valid_linux(self) -> bool {
-        matches!(self, Self::LinuxGlibc | Self::LinuxMusl)
-    }
 }
 
 pub fn host_expected_elf_machine() -> u16 {
@@ -626,5 +706,68 @@ mod tests {
             classify_driver_so_bytes(&bionic_stripped, EM_AARCH64),
             DriverElfClass::AndroidBionic
         );
+    }
+
+    #[test]
+    fn detect_guest_libc_prefers_musl_over_gcompat_and_handles_unknown() {
+        #[cfg(target_arch = "aarch64")]
+        let (arch, triplet) = ("aarch64", "aarch64-linux-gnu");
+        #[cfg(target_arch = "x86_64")]
+        let (arch, triplet) = ("x86_64", "x86_64-linux-gnu");
+
+        let base = std::env::temp_dir().join(format!("aegis_libc_ut_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. Empty rootfs -> Unknown (fail-closed)
+        let empty = base.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(detect_guest_libc(&empty), GuestLibc::Unknown);
+
+        // 2. Directory decoy named libc.so.6 must not match
+        fs::create_dir_all(empty.join("lib/libc.so.6")).unwrap();
+        assert_eq!(detect_guest_libc(&empty), GuestLibc::Unknown);
+
+        // 3. Debian/Ubuntu multiarch glibc rootfs
+        let debian = base.join("debian");
+        fs::create_dir_all(debian.join(format!("usr/lib/{triplet}"))).unwrap();
+        fs::write(debian.join(format!("usr/lib/{triplet}/libc.so.6")), b"").unwrap();
+        assert_eq!(detect_guest_libc(&debian), GuestLibc::Glibc);
+
+        // 4. Alpine musl rootfs WITH gcompat (/lib/libc.so.6 ALSO present) -> MUST select Musl!
+        let alpine_gcompat = base.join("alpine_gcompat");
+        fs::create_dir_all(alpine_gcompat.join("lib")).unwrap();
+        fs::write(
+            alpine_gcompat.join(format!("lib/ld-musl-{arch}.so.1")),
+            b"",
+        )
+        .unwrap();
+        fs::write(alpine_gcompat.join("lib/libc.so.6"), b"").unwrap();
+        assert_eq!(detect_guest_libc(&alpine_gcompat), GuestLibc::Musl);
+
+        // 5. Merged-/usr musl rootfs (only usr/lib/libc.musl-<arch>.so.1)
+        let musl_usr = base.join("musl_usr");
+        fs::create_dir_all(musl_usr.join("usr/lib")).unwrap();
+        fs::write(
+            musl_usr.join(format!("usr/lib/libc.musl-{arch}.so.1")),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(detect_guest_libc(&musl_usr), GuestLibc::Musl);
+
+        // 6. Vulkan loader probe across standard paths
+        assert!(!guest_has_vulkan_loader(&debian));
+        fs::write(
+            debian.join(format!("usr/lib/{triplet}/libvulkan.so.1")),
+            b"",
+        )
+        .unwrap();
+        assert!(guest_has_vulkan_loader(&debian));
+
+        assert!(!guest_has_vulkan_loader(&alpine_gcompat));
+        fs::create_dir_all(alpine_gcompat.join("usr/lib")).unwrap();
+        fs::write(alpine_gcompat.join("usr/lib/libvulkan.so.1"), b"").unwrap();
+        assert!(guest_has_vulkan_loader(&alpine_gcompat));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

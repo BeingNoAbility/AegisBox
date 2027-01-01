@@ -103,6 +103,10 @@ class VaultManager(
     override fun importDriverProfile(fileName: String, input: InputStream): String =
         instanceVault.importDriverProfile(fileName, input)
     override fun deleteDriverProfile(profile: String) = instanceVault.deleteDriverProfile(profile)
+    override fun officialTurnipStatus(): OfficialTurnipStatus = instanceVault.officialTurnipStatus()
+    override fun isOfficialTurnipInstalled(): Boolean = instanceVault.isOfficialTurnipInstalled()
+    override fun removeOfficialTurnip(): Boolean = instanceVault.removeOfficialTurnip()
+    override fun resolveEffectiveDriverDir(cfg: InstanceConfig): File? = instanceVault.resolveEffectiveDriverDir(cfg)
     override fun allocateSparseInstance(
         name: String,
         distro: String,

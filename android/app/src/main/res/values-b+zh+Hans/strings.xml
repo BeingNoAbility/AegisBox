@@ -1163,4 +1163,28 @@
     <string name="guest_locale_short_en">English</string>
     <string name="guest_locale_short_zh">简体中文</string>
     <string name="msg_exchange_read_denied">无法读取该文件，请重新从来源应用分享。</string>
+
+    <!-- 官方 Adreno Turnip KGSL 运行时 -->
+    <string name="turnip_card_title">Adreno Turnip 硬件加速</string>
+    <string name="turnip_card_desc">为骁龙 GPU 提供原生 Vulkan 1.4 与 OpenGL 4.6 加速（约 7 MB）。自动模式将在所有 Linux 主机中自动启用；已有容器可能需安装 libvulkan1 或 vulkan-loader。</string>
+    <string name="turnip_status_not_installed">未安装</string>
+    <string name="turnip_status_installed_fmt">v%1$s</string>
+    <string name="turnip_status_update_available">有可用更新</string>
+    <string name="turnip_download_enable_btn">下载并启用</string>
+    <string name="turnip_check_updates_btn">检查更新</string>
+    <string name="turnip_update_to_fmt">更新至 v%1$s</string>
+    <string name="turnip_phase_checking">正在检查官方 Turnip 版本…</string>
+    <string name="turnip_phase_downloading_pct">正在下载 %1$.1f / %2$.1f&#160;MB</string>
+    <string name="turnip_phase_downloading_mb">正在下载 %1$.1f&#160;MB…</string>
+    <string name="turnip_phase_downloading">正在下载官方 Turnip…</string>
+    <string name="turnip_phase_verifying">正在校验 SHA-256 与 ELF 库文件…</string>
+    <string name="turnip_phase_removing">正在移除官方 Turnip…</string>
+    <string name="turnip_meta_version_size_fmt">Mesa %1$s · %2$.1f&#160;MB</string>
+    <string name="turnip_meta_size_only_fmt">%1$.1f&#160;MB</string>
+    <string name="turnip_up_to_date">已是最新</string>
+    <string name="turnip_confirm_remove_title">移除官方 Turnip 驱动？</string>
+    <string name="turnip_confirm_remove_body">将从应用私有存储中删除官方 Adreno Turnip 运行时。运行中的主机不受影响，下次启动将回退至 VirGL 加速。</string>
+    <string name="settings_graphics_turnip_badge">Turnip</string>
+    <string name="detail_gpu_hint_auto_turnip">自动模式：下次启动将自动启用官方 Adreno Turnip（v%1$s）。</string>
+    <string name="detail_get_turnip_btn">获取 Adreno Turnip 加速…</string>
 </resources>

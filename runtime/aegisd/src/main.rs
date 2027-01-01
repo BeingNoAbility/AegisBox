@@ -9,6 +9,7 @@ mod caps;
 mod cgroup;
 mod container;
 mod dns_fwd;
+mod driver_bundle;
 mod driver_elf;
 mod evdev;
 mod ipc;

@@ -10,9 +10,9 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-/// Build a tiny valid ELF64 `ET_DYN` shared library referencing `libc.so.6` for the host arch
-/// so redteam graphics checks exercise `aegisd`'s real ELF64 ABI classifier.
-fn build_minimal_linux_elf64_so() -> Vec<u8> {
+/// Build a tiny valid ELF64 `ET_DYN` shared library referencing `needed_soname` for the host arch
+/// so redteam graphics checks exercise `aegisd`'s real ELF64 ABI classifier (`glibc` vs `musl`).
+fn build_minimal_linux_elf64_so(needed_soname: &str) -> Vec<u8> {
     #[cfg(target_arch = "aarch64")]
     let machine: u16 = 183;
     #[cfg(target_arch = "x86_64")]
@@ -20,7 +20,10 @@ fn build_minimal_linux_elf64_so() -> Vec<u8> {
 
     let ph_off: u64 = 64;
     let str_off: u64 = ph_off + 2 * 56;
-    let strtab: &[u8] = b"\0libc.so.6\0";
+    let mut strtab = Vec::with_capacity(needed_soname.len() + 2);
+    strtab.push(0);
+    strtab.extend_from_slice(needed_soname.as_bytes());
+    strtab.push(0);
     let str_sz = strtab.len() as u64;
     let dyn_off = (str_off + str_sz + 7) & !7;
     let mut dyn_sec = Vec::with_capacity(64);
@@ -58,7 +61,7 @@ fn build_minimal_linux_elf64_so() -> Vec<u8> {
         out.extend_from_slice(&sz.to_le_bytes());
         out.extend_from_slice(&4096u64.to_le_bytes());
     }
-    out.extend_from_slice(strtab);
+    out.extend_from_slice(&strtab);
     out.resize(dyn_off as usize, 0);
     out.extend_from_slice(&dyn_sec);
     out.resize(sh_off as usize, 0);
@@ -82,20 +85,65 @@ pub fn run(ctx: &mut RedTeamCtx) {
     let shell_bin = ctx.shell_bin.clone();
     let ct1_sock_dir = ctx.ct1_sock_dir.clone();
 
-    // M2b + Audit #14: Track 2 upstream virglrenderer + Read-Only Driver Slot (skips meta.json!) + Helpers Freeze
-    let mock_drv = format!("{}/mock_drv", ctx.work_dir);
-    fs::create_dir_all(&mock_drv).expect("mkdir mock_drv");
-    fs::write(format!("{mock_drv}/meta.json"), b"{\"name\":\"AdrenoTools meta\"}")
-        .expect("write meta.json");
-    fs::write(
-        format!("{mock_drv}/libvulkan_turnip_mock.so"),
-        build_minimal_linux_elf64_so(),
-    )
-    .expect("write mock drv");
+    #[cfg(target_arch = "aarch64")]
+    const MUSL_NEEDED: &str = "ld-musl-aarch64.so.1";
+    #[cfg(target_arch = "x86_64")]
+    const MUSL_NEEDED: &str = "ld-musl-x86_64.so.1";
+
+    let glibc_so = build_minimal_linux_elf64_so("libc.so.6");
+    let musl_so = build_minimal_linux_elf64_so(MUSL_NEEDED);
+
+    // M2b + Dual-Libc Vault Confinement: stage dual-libc mock bundle strictly inside vault/drivers/
+    let vault_drivers_root = format!("{}/files/vault/drivers", ctx.app_data_dir);
+    let mock_drv = format!("{vault_drivers_root}/rt_mock_drv");
+    let mock_glibc = format!("{mock_drv}/glibc");
+    let mock_musl = format!("{mock_drv}/musl");
+    let _ = fs::remove_dir_all(&mock_drv);
+    fs::create_dir_all(&mock_glibc).expect("mkdir mock_drv/glibc");
+    fs::create_dir_all(&mock_musl).expect("mkdir mock_drv/musl");
+    for d in [&mock_drv, &mock_glibc, &mock_musl] {
+        let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o755));
+    }
+    fs::write(format!("{mock_drv}/installed.json"), b"{\"version\":\"rt-mock\"}")
+        .expect("write installed.json");
+    fs::write(format!("{mock_glibc}/meta.json"), b"{\"name\":\"AdrenoTools meta\"}")
+        .expect("write glibc meta.json");
+    fs::write(format!("{mock_musl}/meta.json"), b"{\"name\":\"AdrenoTools meta\"}")
+        .expect("write musl meta.json");
+    // Place wrong-ABI decoys sorting earlier alphabetically to prove strict per-variant filtering!
+    fs::write(format!("{mock_glibc}/libvulkan_00_wrong_musl.so"), &musl_so)
+        .expect("write glibc decoy");
+    fs::write(format!("{mock_glibc}/libvulkan_turnip_glibc_mock.so"), &glibc_so)
+        .expect("write glibc mock drv");
+    fs::write(format!("{mock_musl}/libvulkan_00_wrong_glibc.so"), &glibc_so)
+        .expect("write musl decoy");
+    fs::write(format!("{mock_musl}/libvulkan_turnip_musl_mock.so"), &musl_so)
+        .expect("write musl mock drv");
+
+    // Verify driver_overlay_dir outside `<app_data_dir>/files/vault/drivers/` is rejected fail-closed!
+    let outside_drv = format!("{}/outside_drv", ctx.work_dir);
+    let _ = fs::remove_dir_all(&outside_drv);
+    fs::create_dir_all(&outside_drv).expect("mkdir outside_drv");
+    fs::write(format!("{outside_drv}/libvulkan_turnip_outside.so"), &musl_so)
+        .expect("write outside mock drv");
+    let mut p_outside = ctx.desktop_params(1, "rt-drv-escape", &ctx.img1, &ct1_sock_dir);
+    p_outside.gpu_mode = GpuMode::Track2VirglVenus;
+    p_outside.driver_overlay_dir = Some(outside_drv.clone());
+    let r_outside = ctx
+        .client
+        .rpc(&ControlRequest::StartInstance(p_outside))
+        .expect("start outside drv confinement check");
+    let outside_rejected = matches!(&r_outside, ControlResponse::Err { message, .. } if message.contains("vault drivers"));
+    let _ = fs::remove_dir_all(&outside_drv);
+    ctx.record(
+        "M2B-DriverOverlayVaultConfinement",
+        outside_rejected,
+        format!("outside_drv_resp={r_outside:?}"),
+    );
 
     let mut p_gpu = ctx.desktop_params(1, "rt-m2b-virgl", &ctx.img1, &ct1_sock_dir);
     p_gpu.gpu_mode = GpuMode::Track2VirglVenus;
-    p_gpu.driver_overlay_dir = Some(mock_drv);
+    p_gpu.driver_overlay_dir = Some(mock_drv.clone());
     let s_gpu = ctx
         .client
         .rpc(&ControlRequest::StartInstance(p_gpu))
@@ -116,7 +164,7 @@ pub fn run(ctx: &mut RedTeamCtx) {
             1,
             false,
             &shell_bin,
-            "test -S /run/aegis/host/virgl.sock && echo VIRGL_SOCK_OK; echo DRV=$GALLIUM_DRIVER ICD=$VK_ICD_FILENAMES VDF=$VK_DRIVER_FILES; (touch /run/aegis/drivers/should_fail 2>/dev/null && echo DRV_RW_BUG || echo DRV_RO_OK); grep -q libvulkan_turnip_mock.so /run/aegis/drivers_icd.json && echo ICD_GEN_OK",
+            "test -S /run/aegis/host/virgl.sock && echo VIRGL_SOCK_OK; echo DRV=$GALLIUM_DRIVER ICD=$VK_ICD_FILENAMES VDF=$VK_DRIVER_FILES; (touch /run/aegis/drivers/should_fail 2>/dev/null && echo DRV_RW_BUG || echo DRV_RO_OK); if [ -n \"$(ls /lib/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1 2>/dev/null)\" ]; then grep -q libvulkan_turnip_musl_mock.so /run/aegis/drivers_icd.json && test ! -e /run/aegis/drivers/libvulkan_turnip_glibc_mock.so && echo ICD_GEN_OK; else grep -q libvulkan_turnip_glibc_mock.so /run/aegis/drivers_icd.json && test ! -e /run/aegis/drivers/libvulkan_turnip_musl_mock.so && echo ICD_GEN_OK; fi",
         )
         .expect("check m2b gpu env");
 
@@ -223,6 +271,8 @@ pub fn run(ctx: &mut RedTeamCtx) {
         && !Path::new(&format!("{ct1_sock_dir}/X11-unix")).exists();
     let _ = fs::remove_dir_all(pwn_dir);
     let _ = fs::remove_file(pwn_marker);
+    let _ = fs::remove_dir_all(&mock_drv);
+    let _ = fs::remove_dir(&vault_drivers_root);
 
     ctx.record(
         "M25-SymlinkRceBlockedAndXauxCleaned",

@@ -190,19 +190,19 @@ object DesktopProfiles {
     ): String {
         val pid = normalizeId(profileId)
         val apkPkgs = when (pid) {
-            ID_XFCE -> "ca-certificates xfce4 xfce4-terminal thunar adwaita-icon-theme dbus pulseaudio xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles"
-            ID_LXQT -> "ca-certificates lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner pcmanfm-qt qterminal openbox tango-icon-theme adwaita-icon-theme dbus pulseaudio xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles"
-            else -> "ca-certificates openbox xterm xsetroot font-misc-misc xkeyboard-config pulseaudio mesa-dri-gallium mesa-gl mesa-gles"
+            ID_XFCE -> "ca-certificates xfce4 xfce4-terminal thunar adwaita-icon-theme dbus pulseaudio xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles mesa-egl vulkan-loader libxcb libxshmfence libx11"
+            ID_LXQT -> "ca-certificates lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner pcmanfm-qt qterminal openbox tango-icon-theme adwaita-icon-theme dbus pulseaudio xsetroot xset xkeyboard-config font-misc-misc mesa-dri-gallium mesa-gl mesa-gles mesa-egl vulkan-loader libxcb libxshmfence libx11"
+            else -> "ca-certificates openbox xterm xsetroot font-misc-misc xkeyboard-config pulseaudio mesa-dri-gallium mesa-gl mesa-gles mesa-egl vulkan-loader libxcb libxshmfence libx11"
         }
         val aptPkgs = when (pid) {
-            ID_XFCE -> "ca-certificates xfwm4 xfce4-session xfce4-panel xfdesktop4 xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus-daemon dbus-x11 pulseaudio x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
-            ID_LXQT -> "ca-certificates lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner lxqt-themes lxqt-notificationd lxqt-globalkeys openbox qterminal pcmanfm-qt adwaita-icon-theme dbus-daemon dbus-x11 pulseaudio x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
-            else -> "ca-certificates openbox xterm pulseaudio x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0"
+            ID_XFCE -> "ca-certificates xfwm4 xfce4-session xfce4-panel xfdesktop4 xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus-daemon dbus-x11 pulseaudio x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libvulkan1 libxcb-dri3-0 libxcb-present0 libxcb-sync1 libxcb-shm0 libxcb-randr0 libxcb-xfixes0 libxshmfence1 libx11-xcb1"
+            ID_LXQT -> "ca-certificates lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner lxqt-themes lxqt-notificationd lxqt-globalkeys openbox qterminal pcmanfm-qt adwaita-icon-theme dbus-daemon dbus-x11 pulseaudio x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libvulkan1 libxcb-dri3-0 libxcb-present0 libxcb-sync1 libxcb-shm0 libxcb-randr0 libxcb-xfixes0 libxshmfence1 libx11-xcb1"
+            else -> "ca-certificates openbox xterm pulseaudio x11-xserver-utils xkb-data xfonts-base fonts-dejavu-core fonts-wqy-microhei psmisc libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libvulkan1 libxcb-dri3-0 libxcb-present0 libxcb-sync1 libxcb-shm0 libxcb-randr0 libxcb-xfixes0 libxshmfence1 libx11-xcb1"
         }
         val pacmanPkgs = when (pid) {
-            ID_XFCE -> "xfwm4 xfce4-session xfce4-panel xfdesktop xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus xorg-xsetroot xorg-xset xorg-xrdb xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa"
-            ID_LXQT -> "lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner lxqt-themes pcmanfm-qt qterminal openbox breeze-icons qt6-svg dbus xorg-xsetroot xorg-xset xorg-xrdb xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa"
-            else -> "openbox xterm xorg-xsetroot xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa"
+            ID_XFCE -> "xfwm4 xfce4-session xfce4-panel xfdesktop xfce4-settings thunar xfce4-appfinder xfce4-terminal adwaita-icon-theme dbus xorg-xsetroot xorg-xset xorg-xrdb xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa vulkan-icd-loader libxcb libxshmfence"
+            ID_LXQT -> "lxqt-session lxqt-panel lxqt-config lxqt-qtplugin lxqt-runner lxqt-themes pcmanfm-qt qterminal openbox breeze-icons qt6-svg dbus xorg-xsetroot xorg-xset xorg-xrdb xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa vulkan-icd-loader libxcb libxshmfence"
+            else -> "openbox xterm xorg-xsetroot xkeyboard-config ttf-dejavu wqy-microhei psmisc mesa vulkan-icd-loader libxcb libxshmfence"
         }
 
         return buildString {

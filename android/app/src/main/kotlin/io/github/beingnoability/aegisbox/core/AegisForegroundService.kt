@@ -463,7 +463,7 @@ class AegisForegroundService : Service() {
         var started = 0
         for (cfg in targets) {
             runCatching {
-                val drvDir = vault.driverProfileDir(cfg.driverProfile)?.absolutePath
+                val drvDir = vault.resolveEffectiveDriverDir(cfg)?.absolutePath
                 val audioTok = AegisRuntimeHolder.container.audioBridges.startForInstance(cfg.id)
                 val sudoTok = if (cfg.sudoPolicy == "require_token") {
                     TokenDeriver.deriveSudoToken(masterToken, cfg.id)

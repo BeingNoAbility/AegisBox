@@ -228,7 +228,7 @@ class InstancesController(
         stateFlow.update { it.withBusy(UiText.Res(R.string.msg_instance_starting, cfg.name)) }
         try {
             val audioToken = desktopController.startAudioBridgeForInstance(cfg.id)
-            val drvDir = vault.driverProfileDir(cfg.driverProfile)?.absolutePath
+            val drvDir = vault.resolveEffectiveDriverDir(cfg)?.absolutePath
             val master = tokenManager.getOrCreateToken()
             val sudoTok = if (cfg.sudoPolicy == "require_token") TokenDeriver.deriveSudoToken(master, cfg.id) else null
             val ociCtlTok = if (cfg.enableOciCtl) TokenDeriver.deriveOciCtlToken(master, cfg.id) else null

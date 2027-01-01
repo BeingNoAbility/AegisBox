@@ -73,6 +73,11 @@ interface VaultStore {
     fun driverProfileDir(profile: String): File?
     fun importDriverProfile(fileName: String, input: InputStream): String
     fun deleteDriverProfile(profile: String)
+    fun officialTurnipStatus(): OfficialTurnipStatus = OfficialTurnipStatus(installed = false)
+    fun isOfficialTurnipInstalled(): Boolean = officialTurnipStatus().installed
+    fun removeOfficialTurnip(): Boolean = false
+    fun resolveEffectiveDriverDir(cfg: InstanceConfig): File? =
+        if (cfg.driverProfile.isNotBlank()) driverProfileDir(cfg.driverProfile) else null
     fun allocateSparseInstance(
         name: String,
         distro: String,
@@ -212,6 +217,10 @@ class AegisAppContainer(appContext: Context) {
     val activeMaintenanceIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
 
     val vault: VaultManager = VaultManager(context)
+    val turnipDownloader: TurnipRuntimeDownloader = TurnipRuntimeDownloader(
+        driversRoot = vault.driversRoot,
+        expectedArch = { vault.deviceArch() },
+    )
     val tokenManager: KeystoreTokenManager = KeystoreTokenManager(context)
     val audioBridges: AudioBridgeRegistry = AudioBridgeRegistry(vault, tokenManager)
     val mirrorSpeedCache: MirrorSpeedCache = MirrorSpeedCache()

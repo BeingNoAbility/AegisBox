@@ -1163,4 +1163,28 @@
     <string name="guest_locale_short_en">English</string>
     <string name="guest_locale_short_zh">简体中文</string>
     <string name="msg_exchange_read_denied">Unable to read the shared file. Please share it again from the source app.</string>
+
+    <!-- Official Adreno Turnip KGSL Runtime -->
+    <string name="turnip_card_title">Adreno Turnip Acceleration</string>
+    <string name="turnip_card_desc">Direct Vulkan 1.4 and OpenGL 4.6 acceleration for Snapdragon GPUs (~7 MB). Auto mode uses it on all Linux hosts; existing containers may need libvulkan1 or vulkan-loader.</string>
+    <string name="turnip_status_not_installed">Not installed</string>
+    <string name="turnip_status_installed_fmt">v%1$s</string>
+    <string name="turnip_status_update_available">Update available</string>
+    <string name="turnip_download_enable_btn">Download &amp; Enable</string>
+    <string name="turnip_check_updates_btn">Check for updates</string>
+    <string name="turnip_update_to_fmt">Update to v%1$s</string>
+    <string name="turnip_phase_checking">Checking official Turnip release…</string>
+    <string name="turnip_phase_downloading_pct">Downloading %1$.1f / %2$.1f&#160;MB</string>
+    <string name="turnip_phase_downloading_mb">Downloading %1$.1f&#160;MB…</string>
+    <string name="turnip_phase_downloading">Downloading official Turnip…</string>
+    <string name="turnip_phase_verifying">Verifying SHA-256 &amp; ELF binaries…</string>
+    <string name="turnip_phase_removing">Removing official Turnip…</string>
+    <string name="turnip_meta_version_size_fmt">Mesa %1$s · %2$.1f&#160;MB</string>
+    <string name="turnip_meta_size_only_fmt">%1$.1f&#160;MB</string>
+    <string name="turnip_up_to_date">Up to date</string>
+    <string name="turnip_confirm_remove_title">Remove Official Turnip?</string>
+    <string name="turnip_confirm_remove_body">Deletes the official Adreno Turnip runtime from private storage. Running Linux hosts continue unaffected and fall back to VirGL on next start.</string>
+    <string name="settings_graphics_turnip_badge">Turnip</string>
+    <string name="detail_gpu_hint_auto_turnip">Auto: Official Adreno Turnip (v%1$s) active on next start.</string>
+    <string name="detail_get_turnip_btn">Get Adreno Turnip…</string>
 </resources>

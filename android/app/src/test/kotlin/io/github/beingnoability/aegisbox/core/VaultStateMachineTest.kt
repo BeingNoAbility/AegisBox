@@ -380,6 +380,89 @@ class VaultStateMachineTest {
     }
 
     @Test
+    fun resolvesEffectiveDriverDirProtectsOfficialTurnipNamespaceAndHidesTempDirs() {
+        val paths = newPaths()
+        val vault = InstanceVault(paths)
+        val validSo = ElfDriverInspectorTest.buildElf64So(
+            machine = ElfDriverInspector.expectedHostElfMachine(),
+            needed = listOf("libc.so.6"),
+        )
+
+        // Reserved official ID and dot-prefixed profile names must be rejected by importDriverProfile
+        for (reserved in listOf("aegis-turnip-official.zip", "AEGIS-TURNIP-OFFICIAL.so", ".turnip-tmp.zip", ".hidden.so")) {
+            try {
+                val payload = if (reserved.endsWith(".zip")) {
+                    buildZip(listOf("libvulkan_freedreno.so" to validSo))
+                } else {
+                    validSo
+                }
+                vault.importDriverProfile(reserved, ByteArrayInputStream(payload))
+                fail("Expected SecurityException rejecting reserved profile $reserved")
+            } catch (_: SecurityException) {
+                // expected
+            }
+        }
+
+        // Import one legitimate custom profile
+        val customProfile = vault.importDriverProfile(
+            "custom_turnip.zip",
+            ByteArrayInputStream(buildZip(listOf("libvulkan_freedreno.so" to validSo))),
+        )
+        assertEquals("custom_turnip", customProfile)
+
+        // Before official Turnip is installed: auto + blank -> null
+        val autoCfg = InstanceConfig(id = 1, name = "auto", distro = "Ubuntu", sizeGb = 8, gpuMode = "auto", driverProfile = "")
+        val track1Cfg = autoCfg.copy(id = 2, gpuMode = "track1_adreno_turnip")
+        val track2Cfg = autoCfg.copy(id = 3, gpuMode = "track2_virgl_venus")
+        val track3Cfg = autoCfg.copy(id = 4, gpuMode = "track3_software")
+        val explicitCfg = autoCfg.copy(id = 5, driverProfile = customProfile)
+
+        assertFalse(vault.isOfficialTurnipInstalled())
+        assertNull(vault.resolveEffectiveDriverDir(autoCfg))
+        assertNull(vault.resolveEffectiveDriverDir(track1Cfg))
+        assertEquals(vault.driverProfileDir(customProfile), vault.resolveEffectiveDriverDir(explicitCfg))
+
+        // Install official dual-libc Turnip directory + create a temp .turnip-staging dir
+        val officialDir = File(paths.driversRoot, InstanceVault.OFFICIAL_TURNIP_PROFILE_ID)
+        File(officialDir, TurnipRuntimeDownloader.GLIBC_VARIANT_PATH).apply {
+            parentFile?.mkdirs()
+            writeBytes(validSo)
+        }
+        File(officialDir, TurnipRuntimeDownloader.MUSL_VARIANT_PATH).apply {
+            parentFile?.mkdirs()
+            writeBytes(validSo)
+        }
+        File(officialDir, TurnipRuntimeDownloader.INSTALLED_META_FILENAME).writeText(
+            """{"schema_version":1,"version":"25.1.0-aegis1","mesa_version":"25.1.0","installed_at_epoch_ms":1234,"total_bytes":1024}""",
+        )
+        File(paths.driversRoot, ".turnip-staging-999").mkdirs()
+
+        // listDriverProfiles hides both aegis-turnip-official and .turnip-*
+        assertEquals(listOf("custom_turnip"), vault.listDriverProfiles())
+        assertTrue(vault.isOfficialTurnipInstalled())
+        val st = vault.officialTurnipStatus()
+        assertEquals("25.1.0-aegis1", st.version)
+        assertEquals("25.1.0", st.mesaVersion)
+
+        // Effective driver resolution rules
+        assertEquals(officialDir, vault.resolveEffectiveDriverDir(autoCfg))
+        assertEquals(officialDir, vault.resolveEffectiveDriverDir(track1Cfg))
+        assertNull(vault.resolveEffectiveDriverDir(track2Cfg))
+        assertNull(vault.resolveEffectiveDriverDir(track3Cfg))
+        assertEquals(vault.driverProfileDir(customProfile), vault.resolveEffectiveDriverDir(explicitCfg))
+
+        // deleteDriverProfile must ignore reserved official ID
+        vault.deleteDriverProfile(InstanceVault.OFFICIAL_TURNIP_PROFILE_ID)
+        assertTrue(vault.isOfficialTurnipInstalled())
+
+        // removeOfficialTurnip removes official bundle while preserving custom profile
+        assertTrue(vault.removeOfficialTurnip())
+        assertFalse(vault.isOfficialTurnipInstalled())
+        assertNull(vault.resolveEffectiveDriverDir(autoCfg))
+        assertEquals(listOf("custom_turnip"), vault.listDriverProfiles())
+    }
+
+    @Test
     fun garbageCollectsUnreferencedOciBlobsWhileKeepingSharedBlobs() {
         val paths = newPaths()
         val ociVault = OciVault(paths)

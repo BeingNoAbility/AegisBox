@@ -14,6 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
+use crate::driver_bundle::{
+    canonicalize_driver_overlay_dir, inspect_driver_overlay, DriverOverlayInfo,
+};
+use crate::driver_elf::detect_guest_libc;
 use crate::oci_net::validate_port_slice;
 use crate::storage::{check_host_data_reserve, file_allocated_and_logical_bytes, run_e2fsck};
 use crate::sys::{
@@ -21,8 +25,7 @@ use crate::sys::{
     socketpair_unix_cloexec, to_cstr, unshare, write_all_fd,
 };
 use crate::trust::{
-    inspect_driver_overlay, resolve_guest_tz_in_root, sanitize_posix_tz_str, sanitize_proxy_url,
-    sanitize_timezone_str, DriverOverlayInfo,
+    resolve_guest_tz_in_root, sanitize_posix_tz_str, sanitize_proxy_url, sanitize_timezone_str,
 };
 use crate::unix_util::{reap_pid_blocking, recv_single_fd};
 
@@ -194,20 +197,23 @@ impl ContainerRuntime {
         };
         let driver_overlay = if is_oci {
             DriverOverlayInfo::default()
+        } else if let Some(raw_dir) = params
+            .driver_overlay_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            let canon_dir = canonicalize_driver_overlay_dir(&self.app_data_dir, raw_dir)?;
+            inspect_driver_overlay(&canon_dir.to_string_lossy())
         } else {
-            params
-                .driver_overlay_dir
-                .as_deref()
-                .filter(|d| !d.is_empty() && Path::new(d).is_dir())
-                .map(inspect_driver_overlay)
-                .unwrap_or_default()
+            DriverOverlayInfo::default()
         };
         let mut effective_gpu_mode = select_effective_gpu_mode(
             is_oci,
             params.gpu_mode,
             self.probe.has_kgsl,
             virgl_bin_canon.is_some(),
-            driver_overlay.has_valid_linux_vk_so && driver_overlay.icd_path.is_some(),
+            driver_overlay.has_auto_track1_vk_overlay(),
         );
 
         let mut virgl_pid: Option<i32> = None;
@@ -605,6 +611,17 @@ impl ContainerRuntime {
         let oci_ctl_inflight = Arc::new(AtomicUsize::new(0));
         let (oci_ctl_wake_rd, oci_ctl_wake_wr) = make_wake_pair(oci_ctl_listener.is_some());
 
+        let leader_root_str = format!("/proc/{leader_pid}/root");
+        let leader_root = Path::new(&leader_root_str);
+        let selected_driver_variant = if is_oci {
+            None
+        } else {
+            let guest_libc = detect_guest_libc(leader_root);
+            driver_overlay
+                .variant_for(guest_libc)
+                .filter(|v| v.has_valid_linux_so())
+        };
+
         let inst = RunningInstance {
             id: params.id,
             gen: inst_gen,
@@ -628,11 +645,11 @@ impl ContainerRuntime {
             xlorie_params: None,
             gpu_mode_active: effective_gpu_mode,
             virgl_pid,
-            driver_icd_in_container: driver_overlay.icd_path,
-            driver_has_dri_so: driver_overlay.has_dri_so,
+            driver_icd_in_container: selected_driver_variant.and_then(|v| v.icd_path.clone()),
+            driver_has_dri_so: selected_driver_variant.is_some_and(|v| v.has_dri_so),
             has_sysvshm_shim: !is_oci
                 && fs::metadata(format!(
-                    "/proc/{leader_pid}/root/run/aegis/bin/libaegis-sysvshm.so"
+                    "{leader_root_str}/run/aegis/bin/libaegis-sysvshm.so"
                 ))
                 .map(|m| m.is_file() && m.len() > 0)
                 .unwrap_or(false),
@@ -640,7 +657,7 @@ impl ContainerRuntime {
             sudo_token: params.sudo_token.clone(),
             proxy_url: validated_proxy_url,
             guest_tz: resolve_guest_tz_in_root(
-                Path::new(&format!("/proc/{leader_pid}/root")),
+                leader_root,
                 params.timezone.as_deref(),
                 params.tz_posix.as_deref(),
             ),
@@ -648,7 +665,7 @@ impl ContainerRuntime {
                 Default::default()
             } else {
                 aegis_proto::locale::resolve_guest_locale_in_root(
-                    Path::new(&format!("/proc/{leader_pid}/root")),
+                    leader_root,
                     requested_locale.as_deref(),
                 )
             },

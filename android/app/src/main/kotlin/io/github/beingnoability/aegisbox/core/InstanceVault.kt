@@ -13,8 +13,10 @@ import java.util.zip.ZipInputStream
  */
 class InstanceVault(private val paths: VaultPaths) {
     companion object {
+        const val OFFICIAL_TURNIP_PROFILE_ID = TurnipRuntimeDownloader.OFFICIAL_TURNIP_PROFILE_ID
         private const val MAX_DRIVER_ZIP_ENTRIES = 32
         private const val MAX_DRIVER_ZIP_BYTES = 64L * 1024L * 1024L // 64 MiB uncompressed cap
+        private val AUTO_TURNIP_GPU_MODES = setOf("auto", "track1_adreno_turnip")
         private val ALLOWED_GPU_MODES = setOf(
             "auto",
             "track1_adreno_turnip",
@@ -303,15 +305,43 @@ class InstanceVault(private val paths: VaultPaths) {
 
     fun listDriverProfiles(): List<String> =
         paths.driversRoot.listFiles()
-            ?.filter { it.isDirectory }
+            ?.filter { it.isDirectory && !it.name.startsWith(".") && it.name != OFFICIAL_TURNIP_PROFILE_ID }
             ?.map { it.name }
             ?.sorted()
             ?: emptyList()
 
+    fun officialTurnipStatus(): OfficialTurnipStatus =
+        TurnipRuntimeDownloader.readInstalledStatus(paths.driversRoot)
+
+    fun isOfficialTurnipInstalled(): Boolean = officialTurnipStatus().installed
+
+    @Synchronized
+    fun removeOfficialTurnip(): Boolean = synchronized(TurnipRuntimeDownloader.commitLock) {
+        val dir = File(paths.driversRoot, OFFICIAL_TURNIP_PROFILE_ID)
+        if (!dir.exists()) return false
+        val trash = File(paths.driversRoot, "${TurnipRuntimeDownloader.TEMP_PREFIX}rm-${System.currentTimeMillis()}")
+        if (dir.renameTo(trash)) {
+            trash.deleteRecursively()
+            true
+        } else {
+            dir.deleteRecursively()
+        }
+    }
+
+    fun resolveEffectiveDriverDir(cfg: InstanceConfig): File? {
+        if (cfg.driverProfile.isNotBlank()) {
+            return driverProfileDir(cfg.driverProfile)
+        }
+        if (cfg.gpuMode in AUTO_TURNIP_GPU_MODES && isOfficialTurnipInstalled()) {
+            return File(paths.driversRoot, OFFICIAL_TURNIP_PROFILE_ID)
+        }
+        return null
+    }
+
     /** Canonical containment check prevents path traversal via malicious profile names (`../`). */
     fun driverProfileDir(profile: String): File? {
         if (profile.isBlank() || profile.contains('/') || profile.contains('\\') ||
-            profile == "." || profile == ".."
+            profile == "." || profile == ".." || profile.startsWith(".")
         ) {
             return null
         }
@@ -327,10 +357,16 @@ class InstanceVault(private val paths: VaultPaths) {
      * Enforces zip-slip rejection, entry count (`<= 32`), and uncompressed byte cap (`<= 64 MiB`).
      */
     fun importDriverProfile(fileName: String, input: InputStream): String {
-        val base = fileName.substringBeforeLast('.')
+        val rawBase = fileName.substringBeforeLast('.')
             .replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            .trim('.')
+        if (rawBase.startsWith(".") || rawBase.equals(OFFICIAL_TURNIP_PROFILE_ID, ignoreCase = true)) {
+            throw SecurityException("Reserved driver profile name: $rawBase")
+        }
+        val base = rawBase.trim('.')
             .ifBlank { "driver_${System.currentTimeMillis()}" }
+        if (base.startsWith(".") || base.equals(OFFICIAL_TURNIP_PROFILE_ID, ignoreCase = true)) {
+            throw SecurityException("Reserved driver profile name: $base")
+        }
         val rootCanon = paths.driversRoot.canonicalFile
         val targetDir = File(rootCanon, base).canonicalFile
         if (targetDir.parentFile != rootCanon) {
@@ -447,6 +483,7 @@ class InstanceVault(private val paths: VaultPaths) {
     }
 
     fun deleteDriverProfile(profile: String) {
+        if (profile == OFFICIAL_TURNIP_PROFILE_ID || profile.startsWith(".")) return
         driverProfileDir(profile)?.deleteRecursively()
         val updated = listConfigs().map { cfg ->
             if (cfg.driverProfile == profile) cfg.copy(driverProfile = "") else cfg
