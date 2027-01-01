@@ -335,7 +335,9 @@ class DesktopSessionController(
                 instId, surf, target.width, target.height, lastSurfaceViewW, lastSurfaceViewH,
                 testPattern = desktopTestPattern, dpi = target.dpi, cursorSize = target.cursorSize,
             )
-            applyRuntimeDpiCursorAsync(instId, target.dpi, target.cursorSize)
+            if (target.dpi != st.desktopDpi || target.dpi != 96 || target.cursorSize != 24) {
+                applyRuntimeDpiCursorAsync(instId, target.dpi, target.cursorSize)
+            }
         }
     }
 

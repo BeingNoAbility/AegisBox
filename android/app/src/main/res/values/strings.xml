@@ -794,6 +794,7 @@
     <string name="desktop_aspect_720p">720p (16:9)</string>
     <string name="desktop_aspect_1080p">1080p (16:9)</string>
     <string name="desktop_scale_label">Display Scale</string>
+    <string name="desktop_scale_desc">100% renders sharpest native pixels (adjust text size inside Linux if desired); 125%–200% scales the whole desktop live.</string>
     <string name="desktop_zoom_reset">Reset</string>
     <string name="desktop_mode_hint_trackpad">Trackpad: slide to move, tap to click, double-tap &amp; drag windows, 2-finger tap right-click.</string>
     <string name="desktop_mode_hint_direct">Direct Touch: tap or double-tap to open, drag windows &amp; files, hold or 2-finger tap for right-click.</string>

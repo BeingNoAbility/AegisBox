@@ -165,6 +165,7 @@ fun DesktopDisplaySettingsScreen(
                     SettingsHairlineDivider()
                     DesktopDisplayChipSection(
                         title = stringResource(R.string.desktop_scale_label),
+                        subtitle = stringResource(R.string.desktop_scale_desc),
                         options = scaleOptions,
                         selectedValue = selectedScale,
                         onSelect = { onSetDesktopDisplayScale(it.id) },

@@ -309,8 +309,14 @@ bool AegisVulkanPresenter::present_memfd_fd(uint32_t idx, int mem_fd, uint32_t k
         src = io_buf.data();
     }
 
-    scratch.resize(static_cast<size_t>(width_) * height_ * 4u);
-    uint8_t *dst = scratch.data();
+    const bool direct_staging = vulkan_active_ && (staging_mapped_ != nullptr);
+    uint8_t *dst = nullptr;
+    if (direct_staging) {
+        dst = staging_mapped_;
+    } else {
+        scratch.resize(static_cast<size_t>(width_) * height_ * 4u);
+        dst = scratch.data();
+    }
     for (uint32_t y = 0; y < height_; y++) {
         uint32_t sy = (src_h == height_) ? y : static_cast<uint32_t>((static_cast<uint64_t>(y) * src_h) / height_);
         const uint8_t *srow = src + static_cast<size_t>(sy) * static_cast<size_t>(row_bytes);

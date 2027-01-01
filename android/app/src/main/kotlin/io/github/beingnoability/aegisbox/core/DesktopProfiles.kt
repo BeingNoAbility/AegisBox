@@ -382,7 +382,17 @@ object DesktopProfiles {
             appendLine("command -v xsetroot >/dev/null 2>&1 && xsetroot -solid \"#1A1D21\" 2>/dev/null || true")
             appendLine("command -v xset >/dev/null 2>&1 && xset s off -dpms 2>/dev/null || true")
             appendLine("if command -v xrdb >/dev/null 2>&1; then")
-            appendLine("  printf 'Xft.dpi: $safeDpi\\nXcursor.size: $safeCursor\\n' | xrdb -merge 2>/dev/null || true")
+            appendLine("  [ -f \"\$HOME/.Xresources\" ] && xrdb -merge \"\$HOME/.Xresources\" 2>/dev/null || true")
+            if (safeDpi == 96) {
+                appendLine("  xrdb -query 2>/dev/null | grep -qi '^Xft\\.dpi:' || printf 'Xft.dpi: 96\\n' | xrdb -merge 2>/dev/null || true")
+            } else {
+                appendLine("  printf 'Xft.dpi: $safeDpi\\n' | xrdb -merge 2>/dev/null || true")
+            }
+            if (safeCursor == 24) {
+                appendLine("  xrdb -query 2>/dev/null | grep -qi '^Xcursor\\.size:' || printf 'Xcursor.size: 24\\n' | xrdb -merge 2>/dev/null || true")
+            } else {
+                appendLine("  printf 'Xcursor.size: $safeCursor\\n' | xrdb -merge 2>/dev/null || true")
+            }
             appendLine("fi")
 
             when (pid) {
@@ -444,8 +454,16 @@ object DesktopProfiles {
                     appendLine("  sleep 0.1")
                     appendLine("done")
                     appendLine("if command -v xfconf-query >/dev/null 2>&1; then")
-                    appendLine("  xfconf-query -c xsettings -p /Xft/DPI -s $safeDpi 2>/dev/null || xfconf-query -c xsettings -p /Xft/DPI -n -t int -s $safeDpi 2>/dev/null || true")
-                    appendLine("  xfconf-query -c xsettings -p /Gtk/CursorThemeSize -s $safeCursor 2>/dev/null || xfconf-query -c xsettings -p /Gtk/CursorThemeSize -n -t int -s $safeCursor 2>/dev/null || true")
+                    if (safeDpi == 96) {
+                        appendLine("  xfconf-query -c xsettings -p /Xft/DPI >/dev/null 2>&1 || xfconf-query -c xsettings -p /Xft/DPI -n -t int -s 96 2>/dev/null || true")
+                    } else {
+                        appendLine("  xfconf-query -c xsettings -p /Xft/DPI -s $safeDpi 2>/dev/null || xfconf-query -c xsettings -p /Xft/DPI -n -t int -s $safeDpi 2>/dev/null || true")
+                    }
+                    if (safeCursor == 24) {
+                        appendLine("  xfconf-query -c xsettings -p /Gtk/CursorThemeSize >/dev/null 2>&1 || xfconf-query -c xsettings -p /Gtk/CursorThemeSize -n -t int -s 24 2>/dev/null || true")
+                    } else {
+                        appendLine("  xfconf-query -c xsettings -p /Gtk/CursorThemeSize -s $safeCursor 2>/dev/null || xfconf-query -c xsettings -p /Gtk/CursorThemeSize -n -t int -s $safeCursor 2>/dev/null || true")
+                    }
                     appendLine("fi")
                     appendLine("exec startxfce4")
                 }
@@ -493,16 +511,38 @@ object DesktopProfiles {
         }
     }
 
-    /** Lightweight non-blocking `xrdb -merge` + Xfce4 `xfconf-query` to apply DPI & cursor size live. */
+    /**
+     * Lightweight non-blocking `xrdb -merge` + Xfce4 `xfconf-query` to apply DPI & cursor size live.
+     * Baseline `(96, 24)` only seeds missing properties so custom guest DPI/cursor choices persist.
+     */
     fun applyRuntimeDpiCursorScript(dpi: Int, cursorSize: Int): String {
         val d = dpi.coerceIn(72, 240)
         val c = cursorSize.coerceIn(16, 64)
+        val xrdbDpi = if (d == 96) {
+            "(xrdb -query 2>/dev/null | grep -qi '^Xft\\.dpi:' || printf 'Xft.dpi: 96\\n' | xrdb -merge 2>/dev/null)"
+        } else {
+            "printf 'Xft.dpi: $d\\n' | xrdb -merge 2>/dev/null"
+        }
+        val xrdbCursor = if (c == 24) {
+            "(xrdb -query 2>/dev/null | grep -qi '^Xcursor\\.size:' || printf 'Xcursor.size: 24\\n' | xrdb -merge 2>/dev/null)"
+        } else {
+            "printf 'Xcursor.size: $c\\n' | xrdb -merge 2>/dev/null"
+        }
+        val xfconfDpi = if (d == 96) {
+            "xfconf-query -c xsettings -p /Xft/DPI >/dev/null 2>&1 || xfconf-query -c xsettings -p /Xft/DPI -n -t int -s 96 2>/dev/null || true"
+        } else {
+            "xfconf-query -c xsettings -p /Xft/DPI -s $d 2>/dev/null || xfconf-query -c xsettings -p /Xft/DPI -n -t int -s $d 2>/dev/null || true"
+        }
+        val xfconfCursor = if (c == 24) {
+            "xfconf-query -c xsettings -p /Gtk/CursorThemeSize >/dev/null 2>&1 || xfconf-query -c xsettings -p /Gtk/CursorThemeSize -n -t int -s 24 2>/dev/null || true"
+        } else {
+            "xfconf-query -c xsettings -p /Gtk/CursorThemeSize -s $c 2>/dev/null || xfconf-query -c xsettings -p /Gtk/CursorThemeSize -n -t int -s $c 2>/dev/null || true"
+        }
         return "export DISPLAY=:0; rdir=\"\${XDG_RUNTIME_DIR:-/run/user/\$(id -u)}\"; " +
-            "(command -v xrdb >/dev/null 2>&1 && printf 'Xft.dpi: $d\\nXcursor.size: $c\\n' | xrdb -merge 2>/dev/null) || true; " +
+            "if command -v xrdb >/dev/null 2>&1; then $xrdbDpi || true; $xrdbCursor || true; fi; " +
             "if [ -S \"\$rdir/bus\" ] && command -v xfconf-query >/dev/null 2>&1; then " +
             "export DBUS_SESSION_BUS_ADDRESS=\"unix:path=\$rdir/bus\"; " +
-            "xfconf-query -c xsettings -p /Xft/DPI -s $d 2>/dev/null || xfconf-query -c xsettings -p /Xft/DPI -n -t int -s $d 2>/dev/null || true; " +
-            "xfconf-query -c xsettings -p /Gtk/CursorThemeSize -s $c 2>/dev/null || xfconf-query -c xsettings -p /Gtk/CursorThemeSize -n -t int -s $c 2>/dev/null || true; fi"
+            "$xfconfDpi; $xfconfCursor; fi"
     }
 
     private val APK_PROGRESS_RE = Regex("^\\((\\d+)/(\\d+)\\)\\s+(?:Installing|Upgrading|Purging)\\s+(.+)$")

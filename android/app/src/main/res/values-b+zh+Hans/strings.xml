@@ -794,6 +794,7 @@
     <string name="desktop_aspect_720p">720p (16:9)</string>
     <string name="desktop_aspect_1080p">1080p (16:9)</string>
     <string name="desktop_scale_label">显示缩放</string>
+    <string name="desktop_scale_desc">100% 为最锐利原生像素（可在 Linux 内自行调整字号并持久保留）；125%–200% 为全桌面实时等比缩放。</string>
     <string name="desktop_zoom_reset">复位</string>
     <string name="desktop_mode_hint_trackpad">触控板：单指移动光标，轻点左键，双击按住拖动窗口，双指轻点右键。</string>
     <string name="desktop_mode_hint_direct">直接触屏：轻点或双击打开，单指拖拽窗口与文件，长按或双指轻点右键。</string>

@@ -109,6 +109,16 @@ class DesktopProfilesTest {
             val liveDpiScript = DesktopProfiles.applyRuntimeDpiCursorScript(120, 32)
             assertTrue("Runtime DPI script must merge xrdb", liveDpiScript.contains("xrdb -merge") && liveDpiScript.contains("Xft.dpi: 120"))
             assertTrue("Runtime DPI script must sync Xfce4 xfconf-query over path bus", liveDpiScript.contains("/run/user/\$(id -u)") && liveDpiScript.contains("xfconf-query -c xsettings -p /Xft/DPI -s 120"))
+            val defaultStart = DesktopProfiles.startDesktopSessionScript(spec.id, dpi = 96, cursorSize = 24)
+            assertTrue("Default startup must honor user ~/.Xresources", defaultStart.contains("\$HOME/.Xresources"))
+            assertTrue("Default startup must not clobber existing xrdb Xft.dpi", defaultStart.contains("xrdb -query 2>/dev/null | grep -qi '^Xft\\.dpi:'"))
+            if (spec.id == DesktopProfiles.ID_XFCE) {
+                assertTrue("Default XFCE startup must only seed missing /Xft/DPI", defaultStart.contains("xfconf-query -c xsettings -p /Xft/DPI >/dev/null 2>&1 ||"))
+                assertFalse("Default XFCE startup must not force-overwrite existing /Xft/DPI", defaultStart.contains("xfconf-query -c xsettings -p /Xft/DPI -s 96"))
+            }
+            val defaultRuntime = DesktopProfiles.applyRuntimeDpiCursorScript(96, 24)
+            assertTrue("Default runtime script must preserve existing xrdb Xft.dpi", defaultRuntime.contains("xrdb -query 2>/dev/null | grep -qi '^Xft\\.dpi:'"))
+            assertFalse("Default runtime script must not force-overwrite existing /Xft/DPI", defaultRuntime.contains("xfconf-query -c xsettings -p /Xft/DPI -s 96"))
             if (spec.id == DesktopProfiles.ID_LXQT) {
                 assertTrue("LXQt window_manager=openbox missing", script.contains("window_manager=openbox"))
                 assertTrue("LXQt icon theme lxqt.conf missing", script.contains("lxqt.conf") && script.contains("icon_theme="))
