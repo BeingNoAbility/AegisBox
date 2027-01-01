@@ -72,6 +72,7 @@ fun InputSettingsScreen(
     onSetDesktopZeroLatencyTap: (Boolean) -> Unit = {},
     onSetDesktopThreeFingerTap: (String) -> Unit = {},
     onSetDesktopTouchPinchMode: (String) -> Unit = {},
+    onSetDesktopAutoCaptureExternalInput: (Boolean) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val segColors = aegisSegmentedButtonColors()
@@ -161,6 +162,7 @@ fun InputSettingsScreen(
                 onSetDesktopZeroLatencyTap = onSetDesktopZeroLatencyTap,
                 onSetDesktopThreeFingerTap = onSetDesktopThreeFingerTap,
                 onSetDesktopTouchPinchMode = onSetDesktopTouchPinchMode,
+                onSetDesktopAutoCaptureExternalInput = onSetDesktopAutoCaptureExternalInput,
             )
 
             Spacer(Modifier.height(16.dp))
@@ -179,6 +181,7 @@ private fun DesktopTouchSettingsCard(
     onSetDesktopZeroLatencyTap: (Boolean) -> Unit,
     onSetDesktopThreeFingerTap: (String) -> Unit,
     onSetDesktopTouchPinchMode: (String) -> Unit = {},
+    onSetDesktopAutoCaptureExternalInput: (Boolean) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
@@ -283,6 +286,14 @@ private fun DesktopTouchSettingsCard(
             selectedValue = selectedTouchPinch,
             onSelect = { onSetDesktopTouchPinchMode(it.id) },
         )
+        SettingsHairlineDivider()
+        InputSwitchRow(
+            title = stringResource(R.string.settings_auto_capture_ext_input_title),
+            subtitle = stringResource(R.string.settings_auto_capture_ext_input_desc),
+            checked = state.desktopAutoCaptureExternalInput,
+            onCheckedChange = onSetDesktopAutoCaptureExternalInput,
+            switchTag = "settings_auto_capture_ext_input_switch",
+        )
     }
 }
 
@@ -292,6 +303,7 @@ private fun InputSwitchRow(
     subtitle: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    switchTag: String? = null,
 ) {
     val cs = MaterialTheme.colorScheme
     Row(
@@ -303,6 +315,10 @@ private fun InputSwitchRow(
             Text(title, style = MaterialTheme.typography.bodyLarge, color = cs.onSurface, fontWeight = FontWeight.Medium)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(
+            modifier = if (switchTag != null) Modifier.testTag(switchTag) else Modifier,
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+        )
     }
 }

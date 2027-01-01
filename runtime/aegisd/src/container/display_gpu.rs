@@ -143,12 +143,17 @@ impl ContainerRuntime {
             .name(format!("reap-pres-{id}"))
             .spawn(move || {
                 let _ = child.wait();
+                let mut was_active = false;
                 if let Ok(mut guard) = rt_reap.instances.lock() {
                     if let Some(inst) = guard.get_mut(&id) {
                         if inst.presenter_pid == Some(ppid) {
                             inst.presenter_pid = None;
+                            was_active = true;
                         }
                     }
+                }
+                if was_active {
+                    rt_reap.external_input.release_if_instance(id);
                 }
             });
 
@@ -263,12 +268,17 @@ impl ContainerRuntime {
             .name(format!("reap-xlorie-{id}"))
             .spawn(move || {
                 let _ = xchild.wait();
+                let mut was_active = false;
                 if let Ok(mut guard) = rt_x.instances.lock() {
                     if let Some(inst) = guard.get_mut(&id) {
                         if inst.xlorie_pid == Some(xpid) {
                             inst.xlorie_pid = None;
+                            was_active = true;
                         }
                     }
+                }
+                if was_active {
+                    rt_x.external_input.release_if_instance(id);
                 }
             });
         Ok(())
@@ -340,6 +350,7 @@ impl ContainerRuntime {
     }
 
     pub fn stop_presenter(&self, id: u32) -> Result<(), String> {
+        self.external_input.release_if_instance(id);
         let old_pid = {
             let mut guard = lock_or_recover(&self.instances);
             guard.get_mut(&id).and_then(|i| i.presenter_pid.take())

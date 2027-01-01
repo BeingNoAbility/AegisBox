@@ -754,11 +754,11 @@ class DaemonProtocolContractTest {
         assertEquals(1, ports["ports"]!!.jsonArray.size)
 
         val probeWire = DaemonJson.decodeFromString<ProbeReportWire>(
-            """{"kernel_release":"6.6.30","has_netns_tproxy":true,"has_netns_tproxy_v6":true,"daemon_protocol_rev":6,"daemon_exe_deleted":false}"""
+            """{"kernel_release":"6.6.30","has_netns_tproxy":true,"has_netns_tproxy_v6":true,"daemon_protocol_rev":7,"daemon_exe_deleted":false}"""
         )
         assertTrue(probeWire.hasNetnsTproxy)
         assertTrue(probeWire.hasNetnsTproxyV6)
-        assertEquals(6, probeWire.daemonProtocolRev)
+        assertEquals(7, probeWire.daemonProtocolRev)
         assertFalse(probeWire.daemonExeDeleted)
     }
 }

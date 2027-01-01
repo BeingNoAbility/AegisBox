@@ -2,6 +2,8 @@ package io.github.beingnoability.aegisbox.ui
 
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.NativeDisplayBridge
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopViewportState
+import io.github.beingnoability.aegisbox.ui.workspace.ViewportTransform
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -36,6 +38,7 @@ internal class DesktopInputController(
     private val sendStylusEventFn: (Long, Int, Int, Int, Int, Int, Int, Int) -> Unit = { h, f, pr, tx, ty, r, x, y ->
         NativeDisplayBridge.nativeSendStylusEvent(h, f, pr, tx, ty, r, x, y)
     },
+    private val onViewportChanged: (DesktopViewportState) -> Unit = {},
 ) {
     companion object {
         private const val XK_SHIFT_L = 0xFFE1
@@ -83,6 +86,41 @@ internal class DesktopInputController(
      * immediately after presenter attach/reconnect/resize before the user's first touch.
      */
     fun syncPointerAbsolute(x: Int, y: Int) = sendPointerAbsolute(x, y)
+
+    /**
+     * Mirrors ground-truth Xorg cursor coordinates (`CURSOR_POS`, e.g. hardware evdev mouse grab)
+     * into [DesktopUiState] WITHOUT echoing `nativeSendPointerMove`, and edge-pans zoomed viewports.
+     */
+    fun syncRemoteCursorPosition(x: Int, y: Int) {
+        resetFractionalRemainder()
+        var edgePannedViewport: DesktopViewportState? = null
+        updateDesktop { st ->
+            edgePannedViewport = null
+            val cx = x.coerceIn(0, (st.desktopWidth - 1).coerceAtLeast(0))
+            val cy = y.coerceIn(0, (st.desktopHeight - 1).coerceAtLeast(0))
+            val posChanged = st.pointerX != cx || st.pointerY != cy
+            var nextVp = st.viewportState
+            if (st.viewportState.isZoomed && st.surfaceViewWidth > 0 && st.surfaceViewHeight > 0) {
+                val (epx, epy) = ViewportTransform.computeEdgePanDelta(
+                    cx, cy, st.desktopWidth, st.desktopHeight,
+                    st.surfaceViewWidth, st.surfaceViewHeight, st.viewportState,
+                )
+                if (epx != 0f || epy != 0f) {
+                    nextVp = ViewportTransform.applyPanDelta(
+                        st.viewportState, epx, epy, st.desktopWidth, st.desktopHeight,
+                        st.surfaceViewWidth, st.surfaceViewHeight,
+                    )
+                    if (nextVp != st.viewportState) edgePannedViewport = nextVp
+                }
+            }
+            if (!posChanged && nextVp == st.viewportState) {
+                st
+            } else {
+                st.copy(pointerX = cx, pointerY = cy, viewportState = nextVp)
+            }
+        }
+        edgePannedViewport?.let(onViewportChanged)
+    }
 
     private fun dispatchPointerAbsolute(x: Int, y: Int) {
         val st = desktopStateProvider()

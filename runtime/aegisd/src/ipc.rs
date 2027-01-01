@@ -7,7 +7,7 @@
 
 use aegis_proto::{
     BackupManifest, ControlRequest, ControlResponse, ExchangeExportResult, ExchangeFileEntry,
-    ExecResult, InstanceSummary, PodSummary, ProbeReport, StorageOpResult,
+    ExecResult, ExternalInputStatus, InstanceSummary, PodSummary, ProbeReport, StorageOpResult,
 };
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::io::AsRawFd;
@@ -63,6 +63,8 @@ pub fn run_reverse_connect_loop(
 
                 // Serve commands until App closes/restarts or ShutdownDaemon requested
                 serve_connection(stream, auth_token, &runtime, &dns, &shutdown);
+                // Never leave exclusive hardware EVIOCGRAB active after App ctrl.sock disconnect/EOF!
+                runtime.external_input.release_all_urgent();
             }
             Err(_) => {
                 thread::sleep(Duration::from_millis(300));
@@ -82,6 +84,7 @@ fn ok_msg(message: impl Into<String>) -> ControlResponse {
         storage_result: None,
         exchange_files: None,
         exchange_export: None,
+        external_input: None,
     }
 }
 
@@ -162,6 +165,14 @@ fn ok_exchange_export(res: ExchangeExportResult) -> ControlResponse {
     ));
     if let ControlResponse::Ok { exchange_export: ref mut ee, .. } = r {
         *ee = Some(res);
+    }
+    r
+}
+
+fn ok_external_input(msg: impl Into<String>, status: ExternalInputStatus) -> ControlResponse {
+    let mut r = ok_msg(msg);
+    if let ControlResponse::Ok { external_input: ref mut ei, .. } = r {
+        *ei = Some(status);
     }
     r
 }
@@ -723,7 +734,56 @@ pub fn handle_request(
             format!("published ports updated for instance {id}"),
             "PORT_FWD_ERR",
         ),
+        ControlRequest::ListExternalInputDevices => {
+            ok_external_input("ok", runtime.external_input.list_status())
+        }
+        ControlRequest::SetExternalInputGrab {
+            instance_id,
+            enabled,
+            grab_keyboard,
+            grab_mouse,
+            device_paths,
+        } => {
+            if !enabled {
+                return match runtime.external_input.set_grab(
+                    instance_id,
+                    "",
+                    false,
+                    grab_keyboard,
+                    grab_mouse,
+                    device_paths,
+                ) {
+                    Ok(st) => ok_external_input("external input released", st),
+                    Err(e) => err_resp("EVDEV_ERR", e),
+                };
+            }
+            let Some(evdev_sock) = runtime.evdev_sock_path_for_instance(instance_id) else {
+                return err_resp(
+                    "EVDEV_ERR",
+                    format!("instance {instance_id} is not running or has no desktop display"),
+                );
+            };
+            match runtime.external_input.set_grab(
+                instance_id,
+                &evdev_sock,
+                true,
+                grab_keyboard,
+                grab_mouse,
+                device_paths,
+            ) {
+                Ok(st) => {
+                    let msg = if st.active {
+                        "external input grabbed"
+                    } else {
+                        "no matching external input devices"
+                    };
+                    ok_external_input(msg, st)
+                }
+                Err(e) => err_resp("EVDEV_ERR", e),
+            }
+        }
         ControlRequest::ShutdownDaemon => {
+            runtime.external_input.release_all_urgent();
             runtime.stop_all(2500);
             runtime.cgroups.cleanup_all_root_slices();
             runtime.prepare_vault_for_app_wipe();

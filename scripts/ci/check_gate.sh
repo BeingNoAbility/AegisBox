@@ -77,7 +77,7 @@ if with_merged and os.path.isdir(mapping_root):
                             "DisplaySessionCallback" in line
                             or "DesktopSessionController$attachDesktopSurfaceLocked$cb" in line
                         )
-                    elif in_cb and re.search(r"\b(onGpuStatus|onFrameStats|onError)\(", line):
+                    elif in_cb and re.search(r"\b(onGpuStatus|onFrameStats|onError|onRemoteClipboardChanged|onRemoteCursorPos|onExternalInputReleased)\(", line):
                         failures.append(f"R8 gate ({variant}): JNI callback method stripped in usage.txt: {line.strip()}")
         if os.path.isfile(map_p):
             cb_methods_seen = set()
@@ -88,7 +88,7 @@ if with_merged and os.path.isdir(mapping_root):
                     if not line.startswith(" ") and " -> " in line:
                         cur_cls = line.split(" -> ", 1)[0].strip()
                     elif line.startswith("    "):
-                        m = re.search(r"\b(onGpuStatus|onFrameStats|onError)\([^)]*\)(?::[0-9:]+)?\s*->\s*(\S+)", line)
+                        m = re.search(r"\b(onGpuStatus|onFrameStats|onError|onRemoteClipboardChanged|onRemoteCursorPos|onExternalInputReleased)\([^)]*\)(?::[0-9:]+)?\s*->\s*(\S+)", line)
                         if m and (
                             cur_cls == "io.github.beingnoability.aegisbox.core.DisplaySessionCallback"
                             or cur_cls.startswith("io.github.beingnoability.aegisbox.ui.DesktopSessionController$")
@@ -100,7 +100,7 @@ if with_merged and os.path.isdir(mapping_root):
                                 cb_methods_seen.add(orig_m)
                             else:
                                 impl_methods_seen.add(orig_m)
-            for req in ("onGpuStatus", "onFrameStats", "onError"):
+            for req in ("onGpuStatus", "onFrameStats", "onError", "onRemoteClipboardChanged", "onRemoteCursorPos", "onExternalInputReleased"):
                 if req not in impl_methods_seen:
                     failures.append(f"R8 gate ({variant}): DisplaySessionCallback implementor missing preserved method {req} in mapping.txt")
 

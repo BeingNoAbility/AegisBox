@@ -1108,4 +1108,18 @@
     <string name="terminal_more_actions_cd">More terminal actions</string>
     <string name="terminal_font_size_label">Font size</string>
     <string name="terminal_customize_keys">Customize Extra Keys…</string>
+
+    <!-- External Keyboard & Mouse Exclusive Capture -->
+    <string name="settings_auto_capture_ext_input_title">Auto-capture external keyboard &amp; mouse</string>
+    <string name="settings_auto_capture_ext_input_desc">Send shortcuts like Win, Alt+Tab, and Ctrl+Space directly to Linux when connected</string>
+    <string name="desktop_ext_input_capture_both">Capture K+M</string>
+    <string name="desktop_ext_input_capture_kb">Capture Keyboard</string>
+    <string name="desktop_ext_input_capture_mouse">Capture Mouse</string>
+    <string name="desktop_ext_input_scope_both">K+M</string>
+    <string name="desktop_ext_input_scope_kb">Keyboard</string>
+    <string name="desktop_ext_input_scope_mouse">Mouse</string>
+    <string name="desktop_ext_input_captured_fmt">Captured (%1$s) · RCtrl+RAlt</string>
+    <string name="desktop_ext_input_release_action">Release external input</string>
+    <string name="desktop_ext_input_capture_hint">External input captured — press Right Ctrl + Right Alt or tap the badge to release.</string>
+    <string name="desktop_ext_input_released_hotkey">Released external input back to Android.</string>
 </resources>

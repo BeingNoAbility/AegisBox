@@ -41,6 +41,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use crate::cgroup::HybridCgroupManager;
+use crate::evdev::ExternalInputManager;
 use crate::oci_net::OciNetBridge;
 use crate::probe::statvfs_data;
 use crate::storage::{check_host_data_reserve, file_allocated_and_logical_bytes};
@@ -342,6 +343,7 @@ pub struct ContainerRuntime {
     pub storage_guard_wake: Arc<(Mutex<bool>, Condvar)>,
     pub host_low_storage: Arc<AtomicBool>,
     pub(super) active_exclusive_tasks: Arc<Mutex<HashSet<u32>>>,
+    pub external_input: Arc<ExternalInputManager>,
 }
 
 impl ContainerRuntime {
@@ -379,7 +381,18 @@ impl ContainerRuntime {
             storage_guard_wake: Arc::new((Mutex::new(false), Condvar::new())),
             host_low_storage: Arc::new(AtomicBool::new(false)),
             active_exclusive_tasks: Arc::new(Mutex::new(HashSet::new())),
+            external_input: Arc::new(ExternalInputManager::new()),
         }
+    }
+
+    /// Resolve `.xaux/evdev.sock` for a currently running desktop instance.
+    pub fn evdev_sock_path_for_instance(&self, id: u32) -> Option<String> {
+        let guard = lock_or_recover(&self.instances);
+        let inst = guard.get(&id)?;
+        if inst.state != InstanceState::Running || inst.is_oci {
+            return None;
+        }
+        Some(format!("{}/.xaux/evdev.sock", inst.host_socket_dir))
     }
 
     pub fn wake_storage_guard(&self) {
@@ -442,6 +455,7 @@ impl ContainerRuntime {
             if !still_running {
                 continue;
             }
+            self.external_input.release_if_instance(id);
             if self.cgroups.freeze(id).is_ok() {
                 let bridge = {
                     let mut guard = lock_or_recover(&self.instances);
@@ -670,6 +684,7 @@ impl ContainerRuntime {
     pub fn freeze_instance(&self, id: u32) -> Result<(), String> {
         let lc_mu = self.lifecycle_mutex(id);
         let _lc_guard = lock_or_recover(&lc_mu);
+        self.external_input.release_if_instance(id);
         self.cgroups.freeze(id)?;
         let bridge = {
             let mut guard = lock_or_recover(&self.instances);

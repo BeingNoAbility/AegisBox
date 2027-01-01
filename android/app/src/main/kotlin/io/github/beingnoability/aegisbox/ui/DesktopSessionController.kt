@@ -119,6 +119,7 @@ class DesktopSessionController(
     private val sendPointerMoveFn: (Long, Int, Int) -> Unit = { h, x, y -> NativeDisplayBridge.nativeSendPointerMove(h, x, y) },
     private val setClipboardSyncFn: (Long, Boolean) -> Boolean = { h, en -> NativeDisplayBridge.setClipboardSyncEnabled(h, en) },
     private val sendTouchEventFn: (Long, Int, Int, Int, Int) -> Unit = { h, id, p, x, y -> NativeDisplayBridge.nativeSendTouchEvent(h, id, p, x, y) },
+    private val onExternalInputReleased: (Int) -> Unit = {},
 ) {
     private val _desktopState = MutableStateFlow(buildInitialDesktopState())
     val desktopState: StateFlow<DesktopUiState> = _desktopState.asStateFlow()
@@ -175,6 +176,7 @@ class DesktopSessionController(
         onManualPasteRecorded = { clipboardSyncEngine.onManualPasteToLinux(it) },
         setClipboardSyncFn = setClipboardSyncFn,
         sendTouchEventFn = sendTouchEventFn,
+        onViewportChanged = ::updateDesktopViewport,
     )
 
     private val installController = DesktopInstallController(
@@ -502,6 +504,9 @@ class DesktopSessionController(
                 if (act is LinuxToAndroidAction.WriteToAndroid) _remoteClipboardEvents.tryEmit(act.text)
             }
 
+            override fun onRemoteCursorPos(x: Int, y: Int) = inputController.syncRemoteCursorPosition(x, y)
+            override fun onExternalInputReleased(reason: Int) = this@DesktopSessionController.onExternalInputReleased(reason)
+
             override fun onFrameStats(fps: Int, totalFrames: Int) {
                 updateDesktop { it.copy(desktopConnected = fps > 0 || totalFrames > 0, desktopFps = fps, desktopTotalFrames = totalFrames) }
             }
@@ -750,6 +755,7 @@ class DesktopSessionController(
     fun launch3dGpuDemo(instId: Int) = bootController.launch3dGpuDemo(instId)
 
     // External monitor & AAudio bridge delegates
+    fun setExternalDisplayHideSystemCursor(hide: Boolean) = audioExternalBridge.setExternalDisplayHideSystemCursor(hide)
     fun toggleExternalMonitor(activityContext: Context, displayId: Int) = audioExternalBridge.toggleExternalMonitor(activityContext, displayId)
     fun ensureAudioBridgeForInstance(instId: Int): String = audioExternalBridge.ensureAudioBridgeForInstance(instId)
     fun startAudioBridgeForInstance(instId: Int): String = audioExternalBridge.startAudioBridgeForInstance(instId)

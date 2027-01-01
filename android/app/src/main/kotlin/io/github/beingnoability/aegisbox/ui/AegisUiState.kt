@@ -142,6 +142,7 @@ data class AegisUiState(
     val desktopZeroLatencyTap: Boolean = false,
     val desktopThreeFingerTap: String = ThreeFingerTapAction.MIDDLE_CLICK.id,
     val desktopTouchPinchMode: String = DesktopTouchPinchMode.DESKTOP.id,
+    val desktopAutoCaptureExternalInput: Boolean = false,
     val desktopCutoutSafeArea: Boolean = false,
     val desktopAutoFullscreen: Boolean = false,
     val desktopCanvasOrientation: String = DesktopCanvasOrientation.LANDSCAPE.id,
@@ -243,4 +244,35 @@ data class AegisUiState(
         threeFingerTapAction = ThreeFingerTapAction.fromId(desktopThreeFingerTap),
         touchPinchMode = DesktopTouchPinchMode.fromId(desktopTouchPinchMode),
     )
+}
+
+/** Detected external USB or Bluetooth keyboard/mouse eligible for exclusive Linux capture. */
+data class ExternalInputDeviceInfo(
+    val path: String,
+    val name: String,
+    val bus: String,
+    val vendorId: Int,
+    val productId: Int,
+    val isKeyboard: Boolean,
+    val isMouse: Boolean,
+    val grabbed: Boolean,
+)
+
+/**
+ * Isolated UI state for external keyboard & mouse exclusive capture (kept out of [AegisUiState]
+ * so hotplug / capture transitions never trigger recomposition of unrelated tabs).
+ */
+data class ExternalInputUiState(
+    val devices: List<ExternalInputDeviceInfo> = emptyList(),
+    val userGrabRequested: Boolean = false,
+    val captureActive: Boolean = false,
+    val grabbedKeyboard: Boolean = false,
+    val grabbedMouse: Boolean = false,
+    val grabbedCount: Int = 0,
+    val releasedByHotkeyEpoch: Long = 0L,
+    val firstCaptureHintEpoch: Long = 0L,
+) {
+    val hasExternalDevices: Boolean get() = devices.isNotEmpty()
+    val hasExternalKeyboard: Boolean get() = devices.any { it.isKeyboard }
+    val hasExternalMouse: Boolean get() = devices.any { it.isMouse }
 }

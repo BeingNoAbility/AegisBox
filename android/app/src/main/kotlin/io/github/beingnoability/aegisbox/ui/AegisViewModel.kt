@@ -93,6 +93,13 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         onStatusBanner = { msg -> _state.update { it.withBanner(msg) } },
         pageSizeProvider = ::hostPageSizeBytes,
         audioBridges = container.audioBridges,
+        onExternalInputReleased = { externalInputController.onExternalInputReleased(it) },
+    )
+
+    private val externalInputController: ExternalInputController = ExternalInputController(
+        scope = viewModelScope, daemon = container.daemonGateway, context = application,
+        appStateFlow = _state, desktopStateFlow = desktopController.desktopState,
+        onGrabbedMouseChanged = { desktopController.setExternalDisplayHideSystemCursor(it) },
     )
 
     private val terminalController: TerminalSessionController = TerminalSessionController(
@@ -201,6 +208,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     val desktopState: StateFlow<DesktopUiState> get() = desktopController.desktopState
+    val externalInputState: StateFlow<ExternalInputUiState> get() = externalInputController.state
     val remoteClipboardEvents: SharedFlow<String> get() = desktopController.remoteClipboardEvents
     val mirrorSpeedState: StateFlow<DistroMirrorSpeedUiState> get() = distroMirrorController.speedState
     val sshStates: StateFlow<Map<Int, InstanceSshLiveState>> get() = sshController.sshStates
@@ -610,6 +618,14 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun setDesktopZeroLatencyTap(enabled: Boolean) = workstationPrefs.setDesktopZeroLatencyTap(enabled)
     fun setDesktopThreeFingerTap(actionId: String) = workstationPrefs.setDesktopThreeFingerTap(actionId)
     fun setDesktopTouchPinchMode(modeId: String) = workstationPrefs.setDesktopTouchPinchMode(modeId)
+    fun setDesktopAutoCaptureExternalInput(enabled: Boolean) = workstationPrefs.setDesktopAutoCaptureExternalInput(enabled)
+    fun refreshExternalInputDevices() = externalInputController.refreshDevices()
+    fun toggleExternalInputCapture() = externalInputController.toggleCapture()
+    fun setExternalInputCaptureRequested(requested: Boolean) = externalInputController.setCaptureRequested(requested)
+    fun updateExternalInputAppLifecycle(desktopTabActive: Boolean, activityResumed: Boolean, modalOpen: Boolean) =
+        externalInputController.updateAppLifecycle(desktopTabActive, activityResumed, modalOpen)
+    fun updateExternalInputDesktopLease(hasWindowFocus: Boolean, hudMenuExpanded: Boolean, desktopModalOpen: Boolean) =
+        externalInputController.updateDesktopLease(hasWindowFocus, hudMenuExpanded, desktopModalOpen)
     fun setDesktopCutoutSafeArea(enabled: Boolean) = workstationPrefs.setDesktopCutoutSafeArea(enabled)
     fun setDesktopAutoFullscreen(enabled: Boolean) = workstationPrefs.setDesktopAutoFullscreen(enabled)
     fun setDesktopCanvasOrientation(orientationId: String) = workstationPrefs.setDesktopCanvasOrientation(orientationId)
@@ -758,10 +774,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         container.removeRuntimeListener(runtimeEventListener)
         unregisterVpnNetworkCallback()
         distroMirrorController.cancelSpeedTest()
+        externalInputController.close()
         desktopController.stopWatchingExternalDisplays()
         desktopController.clearActiveSurfaceRef()
         val ptysToClose = terminalController.detachAllHandlesForCleanup()
         cleanupExecutor.execute {
+            runCatching { externalInputController.urgentReleaseBlocking() }
             ptysToClose.forEach { runCatching { it.close() } }
             runCatching { desktopController.detachDesktopSurfaceSync() }
             desktopController.clearUiSessionState()

@@ -14,6 +14,10 @@ interface DisplaySessionCallback {
     fun onError(message: String)
     @Keep
     fun onRemoteClipboardChanged(utf8Bytes: ByteArray) {}
+    @Keep
+    fun onRemoteCursorPos(x: Int, y: Int) {}
+    @Keep
+    fun onExternalInputReleased(reason: Int) {}
 }
 
 object NativeDisplayBridge {
@@ -28,6 +32,9 @@ object NativeDisplayBridge {
     const val STYLUS_FLAG_TIP: Int = 0x04
     const val STYLUS_FLAG_BTN1: Int = 0x08
     const val STYLUS_FLAG_BTN2: Int = 0x10
+    const val EVDEV_RELEASE_APP: Int = 0
+    const val EVDEV_RELEASE_HOTKEY: Int = 1
+    const val EVDEV_RELEASE_UNPLUG: Int = 2
 
     init {
         System.loadLibrary("aegis_ipc")

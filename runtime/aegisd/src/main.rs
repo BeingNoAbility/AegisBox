@@ -9,6 +9,7 @@ mod caps;
 mod cgroup;
 mod container;
 mod dns_fwd;
+mod evdev;
 mod ipc;
 mod landlock;
 mod oci;

@@ -12,8 +12,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
@@ -22,14 +25,21 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -46,9 +56,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
+import io.github.beingnoability.aegisbox.core.ExternalMonitorInfo
+import io.github.beingnoability.aegisbox.ui.ExternalInputUiState
+import io.github.beingnoability.aegisbox.ui.components.StatusDot
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
 import io.github.beingnoability.aegisbox.ui.theme.AegisTheme
 import io.github.beingnoability.aegisbox.ui.theme.tabular
@@ -243,4 +257,142 @@ private fun GestureGuideSection(
             }
         }
     }
+}
+
+internal fun externalInputCaptureLabelRes(state: ExternalInputUiState): Int = when {
+    state.hasExternalKeyboard && state.hasExternalMouse -> R.string.desktop_ext_input_capture_both
+    state.hasExternalKeyboard -> R.string.desktop_ext_input_capture_kb
+    else -> R.string.desktop_ext_input_capture_mouse
+}
+
+private fun externalInputScopeLabelRes(state: ExternalInputUiState): Int = when {
+    state.grabbedKeyboard && state.grabbedMouse -> R.string.desktop_ext_input_scope_both
+    state.grabbedKeyboard -> R.string.desktop_ext_input_scope_kb
+    state.grabbedMouse -> R.string.desktop_ext_input_scope_mouse
+    state.hasExternalKeyboard && state.hasExternalMouse -> R.string.desktop_ext_input_scope_both
+    state.hasExternalKeyboard -> R.string.desktop_ext_input_scope_kb
+    else -> R.string.desktop_ext_input_scope_mouse
+}
+
+@Composable
+internal fun DesktopExternalInputBadge(
+    state: ExternalInputUiState,
+    onToggleCapture: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!state.hasExternalDevices) return
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
+    val active = state.captureActive
+    val label = if (active) {
+        stringResource(R.string.desktop_ext_input_captured_fmt, stringResource(externalInputScopeLabelRes(state)))
+    } else {
+        stringResource(externalInputCaptureLabelRes(state))
+    }
+    OutlinedButton(
+        onClick = onToggleCapture,
+        modifier = modifier.testTag("desktop_ext_input_badge"),
+        shape = RoundedCornerShape(AegisRadius.pill),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+        border = BorderStroke(0.75.dp, if (active) cs.primary else semantic.terminalBorder),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = if (active) cs.primary else semantic.terminalCanvas.copy(alpha = 0.86f),
+            contentColor = if (active) cs.onPrimary else semantic.terminalInk,
+        ),
+    ) {
+        if (active) {
+            StatusDot(color = cs.onPrimary, size = 5.dp)
+            Spacer(Modifier.width(6.dp))
+        } else {
+            Icon(
+                imageVector = if (state.hasExternalKeyboard) Icons.Rounded.Keyboard else Icons.Rounded.Mouse,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp),
+            )
+            Spacer(Modifier.width(5.dp))
+        }
+        Text(
+            text = label,
+            modifier = Modifier.testTag("desktop_ext_input_badge_label"),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun DesktopTopStartBadges(
+    externalMonitor: ExternalMonitorInfo?,
+    externalMonitorActive: Boolean,
+    onToggleExternalMonitor: () -> Unit,
+    externalInput: ExternalInputUiState,
+    showExternalInputBadge: Boolean,
+    onToggleExternalInputCapture: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (externalMonitor == null && !(showExternalInputBadge && externalInput.hasExternalDevices)) return
+    val cs = MaterialTheme.colorScheme
+    val semantic = AegisTheme.semantic
+    FlowRow(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        externalMonitor?.let { mon ->
+            OutlinedButton(
+                onClick = onToggleExternalMonitor,
+                modifier = Modifier.testTag("desktop_dp_badge"),
+                shape = RoundedCornerShape(AegisRadius.pill),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                border = BorderStroke(0.75.dp, if (externalMonitorActive) cs.primary else semantic.terminalBorder),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = if (externalMonitorActive) cs.primary else semantic.terminalCanvas.copy(alpha = 0.86f),
+                    contentColor = if (externalMonitorActive) cs.onPrimary else semantic.terminalInk,
+                ),
+            ) {
+                if (externalMonitorActive) StatusDot(color = cs.onPrimary, size = 5.dp)
+                else Icon(Icons.Rounded.DesktopWindows, contentDescription = null, modifier = Modifier.size(14.dp))
+                Text(
+                    text = if (externalMonitorActive) " " + stringResource(R.string.workspace_dp_active) else " DP ${mon.width}×${mon.height}",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (showExternalInputBadge && externalInput.hasExternalDevices) {
+            DesktopExternalInputBadge(
+                state = externalInput,
+                onToggleCapture = onToggleExternalInputCapture,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun DesktopExternalInputHintPill(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    if (text.isBlank()) return
+    val semantic = AegisTheme.semantic
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = semantic.terminalInk,
+        textAlign = TextAlign.Center,
+        maxLines = 2,
+        modifier = modifier
+            .widthIn(max = 360.dp)
+            .background(semantic.terminalCanvas.copy(alpha = 0.92f), RoundedCornerShape(AegisRadius.card))
+            .border(0.75.dp, semantic.terminalBorder, RoundedCornerShape(AegisRadius.card))
+            .padding(horizontal = 14.dp, vertical = 7.dp)
+            .testTag("desktop_ext_input_hint_pill"),
+    )
 }

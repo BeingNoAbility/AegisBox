@@ -166,6 +166,7 @@ data class VaultSettings(
     val desktopZeroLatencyTap: Boolean = false,
     val desktopThreeFingerTap: String = "middle_click",
     val desktopTouchPinchMode: String = "desktop",
+    val desktopAutoCaptureExternalInput: Boolean = false,
     val desktopCutoutSafeArea: Boolean = false,
     val desktopAutoFullscreen: Boolean = false,
     val desktopCanvasOrientation: String = "landscape",

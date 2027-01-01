@@ -30,7 +30,18 @@ extern "C" {
 #define AEGIS_DMSG_TOUCH_EVENT        0x16u /* 16B AegisTouchEvent */
 #define AEGIS_DMSG_STYLUS_EVENT       0x17u /* 20B AegisStylusEvent */
 #define AEGIS_DMSG_SHOW_CURSOR        0x18u /* 0B payload: presenter->xlorie only to restore cursor after touch */
+/* Daemon -> Xlorie native evdev passthrough (.xaux/evdev.sock, root-only 0600) */
+#define AEGIS_EVDEV_KEY               0x20u /* 4B AegisEvdevKey (Linux evdev code 1..=247 -> X11 code+8) */
+#define AEGIS_EVDEV_REL               0x21u /* 8B AegisEvdevRel (relative dx, dy) */
+#define AEGIS_EVDEV_BTN               0x22u /* 4B AegisEvdevBtn (X11 button 1,2,3,8,9,10) */
+#define AEGIS_EVDEV_SCROLL            0x23u /* 8B AegisSmoothScroll (1000 == 1.0 XI2 wheel notch) */
+#define AEGIS_EVDEV_RELEASE_ALL       0x24u /* 0B or 4B AegisEvdevReleased */
 #define AEGIS_DMSG_SHUTDOWN           0xFFu
+
+/* Evdev release reasons (AegisEvdevReleased.reason) */
+#define AEGIS_EVDEV_RELEASE_APP       0u
+#define AEGIS_EVDEV_RELEASE_HOTKEY    1u
+#define AEGIS_EVDEV_RELEASE_UNPLUG    2u
 
 /* Touch event phases (AegisTouchEvent.phase) */
 #define AEGIS_TOUCH_BEGIN             0u
@@ -51,6 +62,8 @@ extern "C" {
 #define AEGIS_DMSG_GPU_STATUS         0x80u
 #define AEGIS_DMSG_FRAME_READY        0x81u
 #define AEGIS_DMSG_CLIPBOARD_CHANGED  0x82u /* 1..=AEGIS_CLIPBOARD_MAX_BYTES raw UTF-8 (never empty) */
+#define AEGIS_DMSG_CURSOR_POS         0x83u /* 8B AegisPointerMove (ground-truth Xorg cursor pos) */
+#define AEGIS_DMSG_EVDEV_RELEASED     0x84u /* 4B AegisEvdevReleased (hotkey / unplug push notify) */
 
 /* GPU Track IDs */
 #define AEGIS_GPU_TRACK_TURNIP_KGSL  1u
@@ -120,6 +133,28 @@ typedef struct __attribute__((packed)) {
     int32_t x_fp16;    /* desktop pixel coordinate << 16 */
     int32_t y_fp16;    /* desktop pixel coordinate << 16 */
 } AegisStylusEvent;
+
+typedef struct __attribute__((packed)) {
+    uint16_t code;     /* Linux evdev KEY_* code in 1..=247 (X11 keycode = code + 8) */
+    uint8_t pressed;   /* 1=down, 0=up */
+    uint8_t pad;
+} AegisEvdevKey;
+
+typedef struct __attribute__((packed)) {
+    int32_t dx;
+    int32_t dy;
+} AegisEvdevRel;
+
+typedef struct __attribute__((packed)) {
+    uint8_t button;    /* X11 button: 1=left, 2=middle, 3=right, 8=back, 9=forward, 10=extra */
+    uint8_t pressed;   /* 1=down, 0=up */
+    uint8_t pad[2];
+} AegisEvdevBtn;
+
+typedef struct __attribute__((packed)) {
+    uint8_t reason;    /* AEGIS_EVDEV_RELEASE_* */
+    uint8_t pad[3];
+} AegisEvdevReleased;
 
 /*
  * Container -> aegis-presenter zero-copy frame submission over /run/aegis/host/dmabuf.sock (SCM_RIGHTS).

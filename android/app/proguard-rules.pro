@@ -10,6 +10,8 @@
     public void onFrameStats(int, int);
     public void onError(java.lang.String);
     public void onRemoteClipboardChanged(byte[]);
+    public void onRemoteCursorPos(int, int);
+    public void onExternalInputReleased(int);
 }
 -keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;

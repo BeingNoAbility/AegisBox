@@ -40,6 +40,8 @@
 typedef struct {
     uint64_t id;
     AegisDisplaySession *session;
+    jmethodID on_cursor_pos_mid;
+    jmethodID on_evdev_released_mid;
     int refcount;
     int closing;
 } DisplayHandleSlot;
@@ -50,7 +52,9 @@ static pthread_cond_t g_disp_cond = PTHREAD_COND_INITIALIZER;
 static DisplayHandleSlot g_disp_slots[MAX_DISP_SESSIONS];
 static uint64_t g_next_disp_id = 1;
 
-static uint64_t register_display_session(AegisDisplaySession *s) {
+static uint64_t register_display_session(AegisDisplaySession *s,
+                                         jmethodID on_cursor_pos_mid,
+                                         jmethodID on_evdev_released_mid) {
     pthread_mutex_lock(&g_disp_mtx);
     for (int i = 0; i < MAX_DISP_SESSIONS; i++) {
         if (g_disp_slots[i].session == NULL) {
@@ -59,6 +63,8 @@ static uint64_t register_display_session(AegisDisplaySession *s) {
             s->handle_id = id;
             g_disp_slots[i].id = id;
             g_disp_slots[i].session = s;
+            g_disp_slots[i].on_cursor_pos_mid = on_cursor_pos_mid;
+            g_disp_slots[i].on_evdev_released_mid = on_evdev_released_mid;
             g_disp_slots[i].refcount = 0;
             g_disp_slots[i].closing = 0;
             pthread_mutex_unlock(&g_disp_mtx);
@@ -278,6 +284,18 @@ static void *display_worker_thread(void *arg) {
         env = NULL;
     }
 
+    jmethodID on_cursor_pos_mid = NULL;
+    jmethodID on_evdev_released_mid = NULL;
+    pthread_mutex_lock(&g_disp_mtx);
+    for (int i = 0; i < MAX_DISP_SESSIONS; i++) {
+        if (g_disp_slots[i].session == s && g_disp_slots[i].id == s->handle_id) {
+            on_cursor_pos_mid = g_disp_slots[i].on_cursor_pos_mid;
+            on_evdev_released_mid = g_disp_slots[i].on_evdev_released_mid;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_disp_mtx);
+
     int unexpected_disconnect = 0;
     int cfd = accept4(s->server_fd, NULL, NULL, SOCK_CLOEXEC);
     if (cfd < 0) {
@@ -430,6 +448,26 @@ static void *display_worker_thread(void *arg) {
                 aegis_scrub_memory(cbuf, hdr.payload_len);
                 free(cbuf);
             }
+        } else if (hdr.type == AEGIS_DMSG_CURSOR_POS && hdr.payload_len == sizeof(AegisPointerMove)) {
+            AegisPointerMove mv;
+            if (!read_exact_fd(cfd, &mv, sizeof(mv))) {
+                if (atomic_load(&s->running)) unexpected_disconnect = 1;
+                break;
+            }
+            if (env && s->callback_ref && on_cursor_pos_mid) {
+                (*env)->CallVoidMethod(env, s->callback_ref, on_cursor_pos_mid, (jint)mv.x, (jint)mv.y);
+                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            }
+        } else if (hdr.type == AEGIS_DMSG_EVDEV_RELEASED && hdr.payload_len == sizeof(AegisEvdevReleased)) {
+            AegisEvdevReleased rel;
+            if (!read_exact_fd(cfd, &rel, sizeof(rel))) {
+                if (atomic_load(&s->running)) unexpected_disconnect = 1;
+                break;
+            }
+            if (env && s->callback_ref && on_evdev_released_mid) {
+                (*env)->CallVoidMethod(env, s->callback_ref, on_evdev_released_mid, (jint)rel.reason);
+                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            }
         } else {
             uint8_t discard[256];
             uint32_t rem = hdr.payload_len;
@@ -514,6 +552,8 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeCreateSess
     (*env)->ReleaseStringUTFChars(env, jsockPath, sock_c);
     (*env)->ReleaseStringUTFChars(env, jtoken, tok_c);
 
+    jmethodID on_cursor_pos_mid = NULL;
+    jmethodID on_evdev_released_mid = NULL;
     if (jcallback) {
         s->callback_ref = (*env)->NewGlobalRef(env, jcallback);
         if ((*env)->ExceptionCheck(env)) {
@@ -531,6 +571,8 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeCreateSess
                 s->on_frame_stats_mid = lookup_cb_method(env, cb_cls, "onFrameStats", "(II)V");
                 s->on_error_mid = lookup_cb_method(env, cb_cls, "onError", "(Ljava/lang/String;)V");
                 s->on_remote_clipboard_mid = lookup_cb_method(env, cb_cls, "onRemoteClipboardChanged", "([B)V");
+                on_cursor_pos_mid = lookup_cb_method(env, cb_cls, "onRemoteCursorPos", "(II)V");
+                on_evdev_released_mid = lookup_cb_method(env, cb_cls, "onExternalInputReleased", "(I)V");
                 (*env)->DeleteLocalRef(env, cb_cls);
             }
         }
@@ -600,7 +642,7 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeCreateSess
     chmod(s->sock_path, 0600);
     if (listen(s->server_fd, 4) != 0) goto fail;
 
-    uint64_t handle_id = register_display_session(s);
+    uint64_t handle_id = register_display_session(s, on_cursor_pos_mid, on_evdev_released_mid);
     if (handle_id == 0) {
         DLOGE("display session table full");
         goto fail;
@@ -612,6 +654,8 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeCreateSess
             if (g_disp_slots[i].id == handle_id) {
                 g_disp_slots[i].session = NULL;
                 g_disp_slots[i].id = 0;
+                g_disp_slots[i].on_cursor_pos_mid = NULL;
+                g_disp_slots[i].on_evdev_released_mid = NULL;
                 break;
             }
         }
@@ -844,6 +888,8 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeDestroySes
     }
     g_disp_slots[slot_idx].session = NULL;
     g_disp_slots[slot_idx].id = 0;
+    g_disp_slots[slot_idx].on_cursor_pos_mid = NULL;
+    g_disp_slots[slot_idx].on_evdev_released_mid = NULL;
     g_disp_slots[slot_idx].closing = 0;
     pthread_mutex_unlock(&g_disp_mtx);
 

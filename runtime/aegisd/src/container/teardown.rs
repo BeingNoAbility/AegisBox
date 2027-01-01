@@ -157,6 +157,7 @@ impl ContainerRuntime {
         graceful_ms: u64,
         auto_trim: bool,
     ) -> Result<(), String> {
+        self.external_input.release_if_instance(id);
         if let Some(flag) = lock_or_recover(&self.pending_restarts).remove(&id) {
             flag.store(true, Ordering::SeqCst);
         }
@@ -264,6 +265,7 @@ impl ContainerRuntime {
 
     pub fn stop_all(&self, graceful_ms: u64) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.external_input.release_all_urgent();
         {
             let mut pr = lock_or_recover(&self.pending_restarts);
             for (_, flag) in pr.drain() {

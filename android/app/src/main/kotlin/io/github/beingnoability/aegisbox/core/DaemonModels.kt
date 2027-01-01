@@ -42,6 +42,30 @@ data class ExchangeExportResult(
     @SerialName("bytes_exported") val bytesExported: Long = 0L,
 )
 
+@Serializable
+data class ExternalInputDeviceDto(
+    val path: String = "",
+    val name: String = "",
+    val bus: String = "usb",
+    @SerialName("vendor_id") val vendorId: Int = 0,
+    @SerialName("product_id") val productId: Int = 0,
+    @SerialName("is_keyboard") val isKeyboard: Boolean = false,
+    @SerialName("is_mouse") val isMouse: Boolean = false,
+    val grabbed: Boolean = false,
+)
+
+@Serializable
+data class ExternalInputStatusDto(
+    val active: Boolean = false,
+    @SerialName("instance_id") val instanceId: Int? = null,
+    @SerialName("grabbed_count") val grabbedCount: Int = 0,
+    @SerialName("grabbed_keyboard") val grabbedKeyboard: Boolean = false,
+    @SerialName("grabbed_mouse") val grabbedMouse: Boolean = false,
+    @SerialName("grab_epoch") val grabEpoch: Long = 0L,
+    @SerialName("released_by_hotkey") val releasedByHotkey: Boolean = false,
+    val devices: List<ExternalInputDeviceDto> = emptyList(),
+)
+
 data class MirroredPortEntry(
     val port: Int,
     val conflict: Boolean = false,
@@ -250,6 +274,14 @@ interface DaemonGateway {
         onExit: (exitCode: Int) -> Unit = {},
     ): ExecStreamHandle
     fun refreshXlorieXkb(id: Int): Boolean
+    fun listExternalInputDevices(): ExternalInputStatusDto = ExternalInputStatusDto()
+    fun setExternalInputGrab(
+        instanceId: Int,
+        enabled: Boolean,
+        grabKeyboard: Boolean = true,
+        grabMouse: Boolean = true,
+        devicePaths: List<String>? = null,
+    ): ExternalInputStatusDto = ExternalInputStatusDto()
     fun openPty(
         id: Int,
         cols: Int,
@@ -447,4 +479,5 @@ data class RpcResponseWire(
     @SerialName("storage_result") val storageResult: StorageOpResultWire? = null,
     @SerialName("exchange_files") val exchangeFiles: List<ExchangeFileEntry>? = null,
     @SerialName("exchange_export") val exchangeExport: ExchangeExportResult? = null,
+    @SerialName("external_input") val externalInput: ExternalInputStatusDto? = null,
 )

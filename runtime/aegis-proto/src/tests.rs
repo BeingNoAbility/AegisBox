@@ -41,7 +41,7 @@ fn uid_and_security_constants_never_collide_with_android() {
     assert_ne!(instance_uid(1), 1000); // Never AID_SYSTEM!
     assert!((instance_uid(1) % ANDROID_AID_USER_OFFSET) < ANDROID_AID_APP_START);
     assert_eq!(DESKTOP_MAX_INSTANCE_ID, 999);
-    assert_eq!(DAEMON_PROTOCOL_REV, 6);
+    assert_eq!(DAEMON_PROTOCOL_REV, 7);
     assert_eq!(PROCFS_HIDEPID_GID, 65533); // Non-zero unused gid
     assert_eq!(NOBODY_UID_GID, 65534);
     assert_eq!(AID_INET_GID, 3003);
@@ -284,6 +284,17 @@ fn control_rpc_core_variants_roundtrip() {
             },
             "\"op\":\"update_published_ports\"",
         ),
+        (ControlRequest::ListExternalInputDevices, "\"op\":\"list_external_input_devices\""),
+        (
+            ControlRequest::SetExternalInputGrab {
+                instance_id: 1,
+                enabled: true,
+                grab_keyboard: true,
+                grab_mouse: false,
+                device_paths: Some(vec!["/dev/input/event4".into()]),
+            },
+            "\"op\":\"set_external_input_grab\"",
+        ),
         (ControlRequest::ShutdownDaemon, "\"op\":\"shutdown_daemon\""),
     ];
 
@@ -419,14 +430,8 @@ fn start_instance_rejects_missing_required_fields_strictly() {
     // No silent defaults on required StartInstanceParams fields!
     let base_val = serde_json::to_value(ControlRequest::StartInstance(sample_start_params())).unwrap();
     for required_field in [
-        "id",
-        "name",
-        "image_path",
-        "host_socket_dir",
-        "gpu_mode",
-        "helper_bin_dir",
-        "sudo_policy",
-        "power_profile",
+        "id", "name", "image_path", "host_socket_dir", "gpu_mode", "helper_bin_dir",
+        "sudo_policy", "power_profile",
     ] {
         let mut obj = base_val.as_object().unwrap().clone();
         assert!(obj.remove(required_field).is_some(), "missing test field {required_field}");
@@ -449,47 +454,28 @@ fn control_request_rejects_unknown_op_and_missing_required_args() {
 #[test]
 fn control_response_ok_and_err_serde() {
     let ok = ControlResponse::Ok {
-        message: "pong".into(),
-        probe: None,
-        instances: None,
-        exec: Some(ExecResult {
-            exit_code: 0,
-            stdout: "uid=60001\n".into(),
-            stderr: String::new(),
-        }),
-        backup_manifest: None,
-        pods: None,
+        message: "pong".into(), probe: None, instances: None,
+        exec: Some(ExecResult { exit_code: 0, stdout: "uid=60001\n".into(), stderr: String::new() }),
+        backup_manifest: None, pods: None,
         storage_result: Some(StorageOpResult {
             logical_bytes: 32 * 1024 * 1024 * 1024,
             allocated_bytes: 512 * 1024 * 1024,
             reclaimed_bytes: 128 * 1024 * 1024,
         }),
         exchange_files: Some(vec![ExchangeFileEntry {
-            name: "notes.txt".into(),
-            size_bytes: 512,
-            modified_epoch_secs: 1_735_466_859,
+            name: "notes.txt".into(), size_bytes: 512, modified_epoch_secs: 1_735_466_859,
         }]),
         exchange_export: Some(ExchangeExportResult {
-            guest_filename: "notes.txt".into(),
-            bytes_exported: 512,
+            guest_filename: "notes.txt".into(), bytes_exported: 512,
         }),
+        external_input: None,
     };
     let raw = serde_json::to_string(&ok).unwrap();
-    assert!(raw.contains("\"status\":\"ok\""));
-    assert!(raw.contains("\"exchange_files\""));
-    assert!(raw.contains("\"exchange_export\""));
-    assert!(!raw.contains("\"probe\""));
-    assert!(!raw.contains("\"instances\""));
-    assert!(!raw.contains("\"pods\""));
+    assert!(raw.contains("\"status\":\"ok\"") && raw.contains("\"exchange_files\"") && raw.contains("\"exchange_export\""));
+    assert!(!raw.contains("\"probe\"") && !raw.contains("\"instances\"") && !raw.contains("\"pods\""));
     let dec: ControlResponse = serde_json::from_str(&raw).unwrap();
     match dec {
-        ControlResponse::Ok {
-            message,
-            exec,
-            exchange_files,
-            exchange_export,
-            ..
-        } => {
+        ControlResponse::Ok { message, exec, exchange_files, exchange_export, .. } => {
             assert_eq!(message, "pong");
             assert_eq!(exec.unwrap().stdout, "uid=60001\n");
             assert_eq!(exchange_files.unwrap()[0].name, "notes.txt");
@@ -870,4 +856,36 @@ fn probe_report_and_instance_summary_full_roundtrip() {
     assert_eq!(s_dec.id, 100);
     assert_eq!(s_dec.oci_health_status, Some(OciHealthStatus::Healthy));
     assert_eq!(s_dec.oci_uid_base, Some(200_008_000));
+}
+
+#[test]
+fn external_input_rpc_and_status_roundtrip() {
+    assert_eq!((AEGIS_EVDEV_KEY, AEGIS_EVDEV_REL, AEGIS_EVDEV_BTN, AEGIS_EVDEV_SCROLL, AEGIS_EVDEV_RELEASE_ALL), (0x20, 0x21, 0x22, 0x23, 0x24));
+    assert_eq!((AEGIS_EVDEV_RELEASE_APP, AEGIS_EVDEV_RELEASE_HOTKEY, AEGIS_EVDEV_RELEASE_UNPLUG), (0, 1, 2));
+    // Minimal SetExternalInputGrab defaults grab_keyboard=true, grab_mouse=true, device_paths=None
+    let min: ControlRequest = serde_json::from_str(r#"{"op":"set_external_input_grab","instance_id":2,"enabled":true}"#).unwrap();
+    match min {
+        ControlRequest::SetExternalInputGrab { instance_id, enabled, grab_keyboard, grab_mouse, device_paths } => {
+            assert_eq!((instance_id, enabled, grab_keyboard, grab_mouse, device_paths), (2, true, true, true, None));
+        }
+        _ => panic!("expected SetExternalInputGrab"),
+    }
+    let st = ExternalInputStatus {
+        active: true, instance_id: Some(1), grabbed_count: 2, grabbed_keyboard: true, grabbed_mouse: true, grab_epoch: 3, released_by_hotkey: false,
+        devices: vec![
+            ExternalInputDevice { path: "/dev/input/event4".into(), name: "USB KB".into(), bus: ExternalInputBus::Usb, vendor_id: 0x046d, product_id: 0xc52b, is_keyboard: true, is_mouse: false, grabbed: true },
+            ExternalInputDevice { path: "/dev/input/event5".into(), name: "BT Mouse".into(), bus: ExternalInputBus::Bluetooth, vendor_id: 0x046d, product_id: 0xb023, is_keyboard: false, is_mouse: true, grabbed: true },
+        ],
+    };
+    let ok = ControlResponse::Ok {
+        message: "ok".into(), probe: None, instances: None, exec: None, backup_manifest: None, pods: None,
+        storage_result: None, exchange_files: None, exchange_export: None, external_input: Some(st.clone()),
+    };
+    let raw = serde_json::to_string(&ok).unwrap();
+    assert!(raw.contains("\"bus\":\"usb\"") && raw.contains("\"bus\":\"bluetooth\""));
+    match serde_json::from_str::<ControlResponse>(&raw).unwrap() {
+        ControlResponse::Ok { external_input, .. } => assert_eq!(external_input, Some(st)),
+        _ => panic!("expected Ok"),
+    }
+    assert!(!serde_json::to_string(&ExternalInputStatus::default()).unwrap().contains("\"instance_id\""));
 }

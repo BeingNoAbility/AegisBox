@@ -134,6 +134,14 @@ fun AegisBoxRoot(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    LaunchedEffect(isDesktopActive, isResumed, showHostOverview) {
+        vm.updateExternalInputAppLifecycle(
+            desktopTabActive = isDesktopActive,
+            activityResumed = isResumed,
+            modalOpen = showHostOverview,
+        )
+    }
+
     val isTelemetryVisibleRoute = (route is AegisRoute.Main && state.selectedTab in 0..1) ||
         route is AegisRoute.InstanceDetail ||
         route is AegisRoute.OciContainerDetail ||

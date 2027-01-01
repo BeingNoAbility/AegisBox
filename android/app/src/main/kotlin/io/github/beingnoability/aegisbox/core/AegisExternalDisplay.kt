@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Display
+import android.view.PointerIcon
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -40,6 +41,23 @@ class AegisExternalPresentation(
     private var surfaceAttached = false
     private var lastWidth = 0
     private var lastHeight = 0
+    @Volatile private var surfaceView: SurfaceView? = null
+    @Volatile private var hideSystemCursor: Boolean = false
+
+    fun setHideSystemCursor(hide: Boolean) {
+        if (hideSystemCursor == hide) return
+        hideSystemCursor = hide
+        val sv = surfaceView ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyCursorIcon(sv, hide)
+        } else {
+            sv.post { applyCursorIcon(sv, hideSystemCursor) }
+        }
+    }
+
+    private fun applyCursorIcon(sv: SurfaceView, hide: Boolean) {
+        sv.pointerIcon = if (hide) PointerIcon.getSystemIcon(sv.context, PointerIcon.TYPE_NULL) else null
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -47,6 +65,8 @@ class AegisExternalPresentation(
             setBackgroundColor(Color.BLACK)
         }
         val sv = SurfaceView(context)
+        surfaceView = sv
+        applyCursorIcon(sv, hideSystemCursor)
         sv.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 // Wait for the authoritative surfaceChanged(width, height) callback so we attach ONCE!
@@ -92,7 +112,14 @@ class ExternalDisplayManager(private val context: Context) {
     private val _monitors = MutableStateFlow<List<ExternalMonitorInfo>>(emptyList())
     val monitors: StateFlow<List<ExternalMonitorInfo>> = _monitors.asStateFlow()
 
-    private var activePresentation: AegisExternalPresentation? = null
+    @Volatile private var activePresentation: AegisExternalPresentation? = null
+    @Volatile private var hideSystemCursor: Boolean = false
+
+    fun setHideSystemCursor(hide: Boolean) {
+        if (hideSystemCursor == hide) return
+        hideSystemCursor = hide
+        activePresentation?.setHideSystemCursor(hide)
+    }
 
     private val listener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = refresh()
@@ -147,6 +174,7 @@ class ExternalDisplayManager(private val context: Context) {
             onSurfaceSizeChanged,
             onSurfaceDestroyed,
         )
+        pres.setHideSystemCursor(hideSystemCursor)
         pres.show()
         activePresentation = pres
         return true

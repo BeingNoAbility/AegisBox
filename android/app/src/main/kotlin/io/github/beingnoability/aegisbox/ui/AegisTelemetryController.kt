@@ -23,7 +23,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-internal const val REQUIRED_DAEMON_PROTOCOL_REV: Int = 6
+internal const val REQUIRED_DAEMON_PROTOCOL_REV: Int = 7
 
 internal fun isStaleDaemonProbe(probe: JSONObject): Boolean =
     probe.optInt("daemon_protocol_rev", 1) < REQUIRED_DAEMON_PROTOCOL_REV ||

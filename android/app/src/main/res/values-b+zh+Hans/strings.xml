@@ -1108,4 +1108,18 @@
     <string name="terminal_more_actions_cd">更多终端操作</string>
     <string name="terminal_font_size_label">终端字号</string>
     <string name="terminal_customize_keys">自定义扩展键栏…</string>
+
+    <!-- 外接键鼠独占接管 -->
+    <string name="settings_auto_capture_ext_input_title">进入桌面时自动接管外接键鼠</string>
+    <string name="settings_auto_capture_ext_input_desc">连接外接键鼠后，自动将 Win、Alt+Tab、Ctrl+Space 等快捷键直传给 Linux</string>
+    <string name="desktop_ext_input_capture_both">接管键鼠</string>
+    <string name="desktop_ext_input_capture_kb">接管键盘</string>
+    <string name="desktop_ext_input_capture_mouse">接管鼠标</string>
+    <string name="desktop_ext_input_scope_both">键鼠</string>
+    <string name="desktop_ext_input_scope_kb">键盘</string>
+    <string name="desktop_ext_input_scope_mouse">鼠标</string>
+    <string name="desktop_ext_input_captured_fmt">已接管（%1$s）· 右Ctrl+右Alt</string>
+    <string name="desktop_ext_input_release_action">释放外接键鼠</string>
+    <string name="desktop_ext_input_capture_hint">已接管外接键鼠——按 右Ctrl + 右Alt 或点击左上角徽标随时释放。</string>
+    <string name="desktop_ext_input_released_hotkey">已将外接键鼠归还给 Android。</string>
 </resources>

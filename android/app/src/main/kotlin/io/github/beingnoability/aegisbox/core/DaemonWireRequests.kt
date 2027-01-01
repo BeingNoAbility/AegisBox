@@ -322,3 +322,13 @@ internal data class UpdatePublishedPortsRpc(
     val id: Int,
     val ports: List<OciPortMappingWire>,
 )
+
+@Serializable
+internal data class SetExternalInputGrabRpc(
+    val op: String = "set_external_input_grab",
+    @SerialName("instance_id") val instanceId: Int,
+    val enabled: Boolean,
+    @SerialName("grab_keyboard") val grabKeyboard: Boolean = true,
+    @SerialName("grab_mouse") val grabMouse: Boolean = true,
+    @SerialName("device_paths") val devicePaths: List<String>? = null,
+)

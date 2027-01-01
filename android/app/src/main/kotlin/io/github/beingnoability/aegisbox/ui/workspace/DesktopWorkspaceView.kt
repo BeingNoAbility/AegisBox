@@ -6,6 +6,10 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.Configuration
 import android.view.WindowManager
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,6 +25,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -52,6 +57,8 @@ internal fun DesktopWorkspaceView(
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
     val desktop by vm.desktopState.collectAsStateWithLifecycle()
+    val externalInput by vm.externalInputState.collectAsState()
+    val isWindowFocused = LocalWindowInfo.current.isWindowFocused
     val context = LocalContext.current
     val density = LocalDensity.current
     val instId = desktop.desktopInstanceId?.takeIf { state.liveStatuses[it]?.state == "Running" }
@@ -106,6 +113,55 @@ internal fun DesktopWorkspaceView(
     val showPreWarm = instId != null && desktop.desktopBootPhase != DesktopBootPhase.IDLE &&
         desktop.desktopBootPhase != DesktopBootPhase.READY
 
+    var extInputHintResId by remember { mutableStateOf<Int?>(null) }
+    var extInputHintToken by remember { mutableLongStateOf(0L) }
+    var seenFirstHintEpoch by remember { mutableLongStateOf(externalInput.firstCaptureHintEpoch) }
+    var seenHotkeyEpoch by remember { mutableLongStateOf(externalInput.releasedByHotkeyEpoch) }
+    LaunchedEffect(isWindowFocused, hudMenuExpanded, showGestureGuide, showPreWarm, state.pendingShareBatch != null) {
+        vm.updateExternalInputDesktopLease(
+            hasWindowFocus = isWindowFocused,
+            hudMenuExpanded = hudMenuExpanded,
+            desktopModalOpen = showGestureGuide || showPreWarm || state.pendingShareBatch != null,
+        )
+    }
+    LaunchedEffect(externalInput.grabbedMouse, surfaceViewRef) {
+        surfaceViewRef?.setHideSystemCursor(externalInput.grabbedMouse)
+    }
+    LaunchedEffect(externalInput.firstCaptureHintEpoch) {
+        val epoch = externalInput.firstCaptureHintEpoch
+        if (epoch > seenFirstHintEpoch) {
+            seenFirstHintEpoch = epoch
+            if (externalInput.captureActive) {
+                val token = ++extInputHintToken
+                extInputHintResId = R.string.desktop_ext_input_capture_hint
+                try {
+                    delay(3200L)
+                } finally {
+                    if (extInputHintToken == token) extInputHintResId = null
+                }
+            }
+        }
+    }
+    LaunchedEffect(externalInput.captureActive) {
+        if (!externalInput.captureActive && extInputHintResId == R.string.desktop_ext_input_capture_hint) {
+            extInputHintToken++
+            extInputHintResId = null
+        }
+    }
+    LaunchedEffect(externalInput.releasedByHotkeyEpoch) {
+        val epoch = externalInput.releasedByHotkeyEpoch
+        if (epoch > seenHotkeyEpoch) {
+            seenHotkeyEpoch = epoch
+            val token = ++extInputHintToken
+            extInputHintResId = R.string.desktop_ext_input_released_hotkey
+            try {
+                delay(2400L)
+            } finally {
+                if (extInputHintToken == token) extInputHintResId = null
+            }
+        }
+    }
+
     LaunchedEffect(desktop.desktopFullscreen, hudStyle, instId, showPreWarm) {
         if (instId != null && !showPreWarm && desktop.desktopFullscreen &&
             hudStyle == DesktopHudStyle.HIDDEN && !hiddenHintShownInSession
@@ -141,6 +197,7 @@ internal fun DesktopWorkspaceView(
 
     DisposableEffect(Unit) {
         onDispose {
+            surfaceViewRef?.setHideSystemCursor(false)
             surfaceViewRef?.keepScreenOn = false
             surfaceViewRef?.hideSoftKeyboard()
             if (vm.desktopState.value.activeExternalDisplayId == null) vm.detachDesktopSurface()
@@ -208,6 +265,8 @@ internal fun DesktopWorkspaceView(
                 pointerX = desktop.pointerX, pointerY = desktop.pointerY,
                 onRelativeMove = { dx, dy -> vm.sendPointerRelative(dx, dy) },
                 onClick = { btn -> vm.sendPointerClick(btn) },
+                externalInput = externalInput,
+                onToggleExternalInputCapture = { vm.toggleExternalInputCapture() },
             )
             else -> {
                 val surfaceMod = Modifier.fillMaxSize()
@@ -243,6 +302,7 @@ internal fun DesktopWorkspaceView(
                         update = { view ->
                             surfaceViewRef = view
                             view.keepScreenOn = desktop.keepScreenOn
+                            view.setHideSystemCursor(externalInput.grabbedMouse)
                             view.syncState(desktop.desktopWidth, desktop.desktopHeight, desktop.viewportState, gestureConfig, imeVisible)
                         },
                     )
@@ -267,29 +327,20 @@ internal fun DesktopWorkspaceView(
             )
         }
 
-        desktop.externalMonitors.firstOrNull()?.let { mon ->
-            val active = desktop.activeExternalDisplayId == mon.displayId
-            OutlinedButton(
-                onClick = { vm.toggleExternalMonitor(context, mon.displayId) },
-                modifier = Modifier.align(Alignment.TopStart)
-                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Start))
-                    .padding(10.dp).testTag("desktop_dp_badge"),
-                shape = RoundedCornerShape(AegisRadius.pill),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                border = BorderStroke(0.75.dp, if (active) cs.primary else semantic.terminalBorder),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    containerColor = if (active) cs.primary else semantic.terminalCanvas.copy(alpha = 0.86f),
-                    contentColor = if (active) cs.onPrimary else semantic.terminalInk,
-                ),
-            ) {
-                if (active) StatusDot(color = cs.onPrimary, size = 5.dp)
-                else Icon(Icons.Rounded.DesktopWindows, contentDescription = null, modifier = Modifier.size(14.dp))
-                Text(
-                    if (active) " " + stringResource(R.string.workspace_dp_active) else " DP ${mon.width}×${mon.height}",
-                    fontSize = 11.sp, fontWeight = FontWeight.Medium,
-                )
-            }
-        }
+        val firstExternalMonitor = desktop.externalMonitors.firstOrNull()
+        val showExtInputBadge = instId != null && !showPreWarm && externalInput.hasExternalDevices
+        DesktopTopStartBadges(
+            externalMonitor = firstExternalMonitor,
+            externalMonitorActive = firstExternalMonitor != null && desktop.activeExternalDisplayId == firstExternalMonitor.displayId,
+            onToggleExternalMonitor = { firstExternalMonitor?.let { vm.toggleExternalMonitor(context, it.displayId) } },
+            externalInput = externalInput,
+            showExternalInputBadge = showExtInputBadge,
+            onToggleExternalInputCapture = { vm.toggleExternalInputCapture() },
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Start))
+                .padding(10.dp),
+        )
 
         if (instId != null && !showPreWarm && (!desktop.desktopConnected || desktop.desktopBootPhase == DesktopBootPhase.IDLE) && !desktop.x11Booting) {
             Row(
@@ -315,51 +366,72 @@ internal fun DesktopWorkspaceView(
                 vm.updateDesktopViewport(desktop.viewportState.copy(zoom = 1f, panX = 0f, panY = 0f))
             }
             DesktopFpsOverlayPill(desktop = desktop)
-            DesktopFloatingControlBall(
-                desktop = desktop, containerWidthPx = containerW, containerHeightPx = containerH,
-                showImeBar = showIme || imeVisible, showExtraKeysBar = showExtraKeysBar, landscapeLocked = isLandscape,
-                onToggleFullscreen = { vm.setDesktopFullscreen(!desktop.desktopFullscreen) },
-                onToggleRotate = {
-                    if (!desktop.desktopFullscreen) vm.toggleDesktopCanvasOrientation()
-                    else vm.setSessionOrientationOverride(if (isLandscape) DesktopOrientationMode.PORTRAIT else DesktopOrientationMode.LANDSCAPE)
-                },
-                onToggleTouchpad = { modeHintMode = vm.toggleDesktopInputMode() },
-                onSelectPreset = { vm.setDesktopAspectMode(it) },
-                onSelectAspectMode = { vm.setDesktopAspectMode(it) },
-                onSelectDisplayScale = { vm.setDesktopDisplayScale(it) },
-                onToggleFps = { vm.toggleFpsOverlay() },
-                onToggleIme = {
-                    val next = !(showIme || imeVisible); showIme = next
-                    if (next) { showExtraKeysBar = true; surfaceViewRef?.showSoftKeyboard() } else surfaceViewRef?.hideSoftKeyboard()
-                },
-                onToggleExtraKeys = {
-                    showExtraKeysBar = !showExtraKeysBar
-                    if (!showExtraKeysBar && (showIme || imeVisible)) { showIme = false; surfaceViewRef?.hideSoftKeyboard() }
-                },
-                onToggleCutoutSafeArea = { vm.setDesktopCutoutSafeArea(!desktop.cutoutSafeArea) },
-                onOpenGestureGuide = { showGestureGuide = true },
-                onOpenCustomizeKeys = {
-                    if (desktop.desktopFullscreen) vm.setDesktopFullscreen(false)
-                    onOpenExtraKeyEditor("desktop")
-                },
-                onPasteClipboard = { vm.pasteClipboardToDesktop(readAndroidClipboardText()) },
-                onToggleExternalMonitor = { displayId -> vm.toggleExternalMonitor(context, displayId) },
-                onReconnect = { vm.reconnectDesktopPresenter() },
-                clipboardSyncEnabled = clipboardSyncEnabled, canToggleClipboardSync = canToggleClipboardSync,
-                canExchangeFiles = canExchangeFiles,
-                onToggleClipboardSync = { activeCfg?.let { vm.updateInstanceClipboardSync(it.id, !it.clipboardSync) } },
-                onSendExchangeFile = { activeCfg?.let { exchangeActions.onSendFile(it.id) } },
-                onExportExchangeFile = { activeCfg?.let { exchangeActions.onExportFile(it.id) } },
-                hudStyle = hudStyle, anchorEdge = state.desktopHudAnchorEdge,
-                anchorYFraction = state.desktopHudAnchorYFraction, quickActions = quickActions,
-                menuExpanded = hudMenuExpanded, onMenuExpandedChange = onHudMenuExpandedChange,
-                onAnchorChanged = { edge, y -> vm.setDesktopHudAnchor(edge, y) },
-                onOpenDisplaySettings = {
-                    if (desktop.desktopFullscreen) vm.setDesktopFullscreen(false)
-                    onOpenDesktopDisplaySettings()
-                },
-            )
+            val extHudBridge = remember(externalInput, vm) {
+                ExternalInputHudBridge(
+                    externalInput = externalInput,
+                    onToggleCapture = { vm.toggleExternalInputCapture() },
+                )
+            }
+            CompositionLocalProvider(LocalExternalInputHudBridge provides extHudBridge) {
+                DesktopFloatingControlBall(
+                    desktop = desktop, containerWidthPx = containerW, containerHeightPx = containerH,
+                    showImeBar = showIme || imeVisible, showExtraKeysBar = showExtraKeysBar, landscapeLocked = isLandscape,
+                    onToggleFullscreen = { vm.setDesktopFullscreen(!desktop.desktopFullscreen) },
+                    onToggleRotate = {
+                        if (!desktop.desktopFullscreen) vm.toggleDesktopCanvasOrientation()
+                        else vm.setSessionOrientationOverride(if (isLandscape) DesktopOrientationMode.PORTRAIT else DesktopOrientationMode.LANDSCAPE)
+                    },
+                    onToggleTouchpad = { modeHintMode = vm.toggleDesktopInputMode() },
+                    onSelectPreset = { vm.setDesktopAspectMode(it) },
+                    onSelectAspectMode = { vm.setDesktopAspectMode(it) },
+                    onSelectDisplayScale = { vm.setDesktopDisplayScale(it) },
+                    onToggleFps = { vm.toggleFpsOverlay() },
+                    onToggleIme = {
+                        val next = !(showIme || imeVisible); showIme = next
+                        if (next) { showExtraKeysBar = true; surfaceViewRef?.showSoftKeyboard() } else surfaceViewRef?.hideSoftKeyboard()
+                    },
+                    onToggleExtraKeys = {
+                        showExtraKeysBar = !showExtraKeysBar
+                        if (!showExtraKeysBar && (showIme || imeVisible)) { showIme = false; surfaceViewRef?.hideSoftKeyboard() }
+                    },
+                    onToggleCutoutSafeArea = { vm.setDesktopCutoutSafeArea(!desktop.cutoutSafeArea) },
+                    onOpenGestureGuide = { showGestureGuide = true },
+                    onOpenCustomizeKeys = {
+                        if (desktop.desktopFullscreen) vm.setDesktopFullscreen(false)
+                        onOpenExtraKeyEditor("desktop")
+                    },
+                    onPasteClipboard = { vm.pasteClipboardToDesktop(readAndroidClipboardText()) },
+                    onToggleExternalMonitor = { displayId -> vm.toggleExternalMonitor(context, displayId) },
+                    onReconnect = { vm.reconnectDesktopPresenter() },
+                    clipboardSyncEnabled = clipboardSyncEnabled, canToggleClipboardSync = canToggleClipboardSync,
+                    canExchangeFiles = canExchangeFiles,
+                    onToggleClipboardSync = { activeCfg?.let { vm.updateInstanceClipboardSync(it.id, !it.clipboardSync) } },
+                    onSendExchangeFile = { activeCfg?.let { exchangeActions.onSendFile(it.id) } },
+                    onExportExchangeFile = { activeCfg?.let { exchangeActions.onExportFile(it.id) } },
+                    hudStyle = hudStyle, anchorEdge = state.desktopHudAnchorEdge,
+                    anchorYFraction = state.desktopHudAnchorYFraction, quickActions = quickActions,
+                    menuExpanded = hudMenuExpanded, onMenuExpandedChange = onHudMenuExpandedChange,
+                    onAnchorChanged = { edge, y -> vm.setDesktopHudAnchor(edge, y) },
+                    onOpenDisplaySettings = {
+                        if (desktop.desktopFullscreen) vm.setDesktopFullscreen(false)
+                        onOpenDesktopDisplaySettings()
+                    },
+                )
+            }
             DesktopModeHintPill(visible = modeHintMode != null, mode = modeHintMode ?: DesktopInputMode.fromId(desktop.inputMode))
+            AnimatedVisibility(
+                visible = extInputHintResId != null,
+                enter = fadeIn(tween(150)),
+                exit = fadeOut(tween(220)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                    .padding(top = 56.dp, start = 16.dp, end = 16.dp),
+            ) {
+                extInputHintResId?.let { resId ->
+                    DesktopExternalInputHintPill(text = stringResource(resId))
+                }
+            }
             DesktopHiddenFullscreenHintPill(visible = showHiddenFullscreenHint)
         }
 

@@ -147,6 +147,7 @@ internal fun SettingsRouteHost(
                 onSetDesktopZeroLatencyTap = { vm.setDesktopZeroLatencyTap(it) },
                 onSetDesktopThreeFingerTap = { vm.setDesktopThreeFingerTap(it) },
                 onSetDesktopTouchPinchMode = { vm.setDesktopTouchPinchMode(it) },
+                onSetDesktopAutoCaptureExternalInput = { vm.setDesktopAutoCaptureExternalInput(it) },
             )
         }
 

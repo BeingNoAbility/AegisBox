@@ -296,6 +296,25 @@ object DaemonWireBuilder {
     fun refreshXlorieXkb(id: Int): String =
         DaemonJson.encodeToString(InstanceIdRpc("refresh_xlorie_xkb", id))
 
+    fun listExternalInputDevices(): String =
+        DaemonJson.encodeToString(SimpleOpRpc("list_external_input_devices"))
+
+    fun setExternalInputGrab(
+        instanceId: Int,
+        enabled: Boolean,
+        grabKeyboard: Boolean = true,
+        grabMouse: Boolean = true,
+        devicePaths: List<String>? = null,
+    ): String = DaemonJson.encodeToString(
+        SetExternalInputGrabRpc(
+            instanceId = instanceId,
+            enabled = enabled,
+            grabKeyboard = grabKeyboard,
+            grabMouse = grabMouse,
+            devicePaths = devicePaths,
+        )
+    )
+
     fun openPty(id: Int, ptySocketPath: String, cols: Int, rows: Int, shell: String? = null): String =
         DaemonJson.encodeToString(OpenPtyRpc(id = id, ptySocketPath = ptySocketPath, cols = cols, rows = rows, shell = shell))
 

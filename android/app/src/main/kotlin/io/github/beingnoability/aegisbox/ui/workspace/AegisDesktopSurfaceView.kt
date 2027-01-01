@@ -9,6 +9,7 @@ import android.text.InputType
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.PointerIcon
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -65,7 +66,7 @@ internal class AegisDesktopSurfaceView(
     private var stylusInRange = false
     private var lastStylusXFp16 = 0; private var lastStylusYFp16 = 0
 
-    private var surfaceAttached = false; private var imeVisible = false
+    private var surfaceAttached = false; private var imeVisible = false; private var hideSystemCursor = false
     private var desktopW = 1280; private var desktopH = 720
     private var viewportState = DesktopViewportState()
     private var longPressScheduled = false; private var expectedLongPressAtMs = 0L
@@ -175,6 +176,13 @@ internal class AegisDesktopSurfaceView(
         gestureEngine.updateViewport(desktopW, desktopH, width.coerceAtLeast(1), height.coerceAtLeast(1), viewport)
     }
 
+    fun setHideSystemCursor(hide: Boolean) {
+        if (hideSystemCursor == hide) return
+        hideSystemCursor = hide
+        pointerIcon = if (hide) PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL) else null
+        if (hide) releaseHeldInputs()
+    }
+
     fun showSoftKeyboard() {
         requestFocus()
         post {
@@ -199,6 +207,7 @@ internal class AegisDesktopSurfaceView(
 
     override fun onDetachedFromWindow() {
         keepScreenOn = false
+        setHideSystemCursor(false)
         cleanupGestureAndImeState()
         super.onDetachedFromWindow()
     }

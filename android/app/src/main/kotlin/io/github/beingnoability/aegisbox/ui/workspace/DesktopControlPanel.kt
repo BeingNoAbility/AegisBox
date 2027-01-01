@@ -30,10 +30,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.ui.DesktopUiState
+import io.github.beingnoability.aegisbox.ui.ExternalInputUiState
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
 import io.github.beingnoability.aegisbox.ui.theme.AegisTheme
 import io.github.beingnoability.aegisbox.ui.theme.tabular
 import kotlin.math.roundToInt
+
+@Immutable
+internal data class ExternalInputHudBridge(
+    val externalInput: ExternalInputUiState = ExternalInputUiState(),
+    val onToggleCapture: () -> Unit = {},
+) {
+    val hasExternalInput: Boolean get() = externalInput.hasExternalDevices
+    val captured: Boolean get() = externalInput.userGrabRequested || externalInput.captureActive
+}
+
+internal val LocalExternalInputHudBridge = compositionLocalOf { ExternalInputHudBridge() }
 
 private val TRANSFER_ACTION_IDS = listOf(
     DesktopHudActionId.PASTE,
@@ -85,6 +97,8 @@ internal fun DesktopControlPanel(
     onInteracted: () -> Unit = {},
     quickActions: List<DesktopHudActionId> = DesktopHudPolicy.DEFAULT_QUICK_ACTIONS,
     onOpenDisplaySettings: () -> Unit = {},
+    externalInput: ExternalInputUiState = LocalExternalInputHudBridge.current.externalInput,
+    onToggleExternalInputCapture: () -> Unit = LocalExternalInputHudBridge.current.onToggleCapture,
 ) {
     val semantic = AegisTheme.semantic
     val density = LocalDensity.current
@@ -189,7 +203,13 @@ internal fun DesktopControlPanel(
                     HudOverflowMenu(
                         expanded = overflowOpen,
                         showFps = desktop.showFpsOverlay,
+                        externalInput = externalInput,
                         onDismiss = { overflowOpen = false },
+                        onToggleExternalInputCapture = {
+                            overflowOpen = false
+                            onToggleExternalInputCapture()
+                            onCollapse()
+                        },
                         onToggleFps = { overflowOpen = false; onToggleFps(); onInteracted() },
                         onReconnect = { overflowOpen = false; onReconnect(); onCollapse() },
                         onOpenGuide = { overflowOpen = false; onOpenGestureGuide(); onCollapse() },
@@ -265,13 +285,38 @@ internal fun DesktopControlPanel(
 private fun HudOverflowMenu(
     expanded: Boolean,
     showFps: Boolean,
+    externalInput: ExternalInputUiState,
     onDismiss: () -> Unit,
+    onToggleExternalInputCapture: () -> Unit,
     onToggleFps: () -> Unit,
     onReconnect: () -> Unit,
     onOpenGuide: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
+        if (externalInput.hasExternalDevices) {
+            val captured = externalInput.userGrabRequested || externalInput.captureActive
+            DropdownMenuItem(
+                modifier = Modifier.testTag("desktop_hud_overflow_ext_input"),
+                leadingIcon = {
+                    Icon(
+                        if (externalInput.hasExternalKeyboard) Icons.Rounded.Keyboard else Icons.Rounded.Mouse,
+                        null,
+                        Modifier.size(18.dp),
+                    )
+                },
+                text = {
+                    Text(
+                        stringResource(
+                            if (captured) R.string.desktop_ext_input_release_action
+                            else externalInputCaptureLabelRes(externalInput),
+                        ),
+                        fontSize = 13.sp,
+                    )
+                },
+                onClick = onToggleExternalInputCapture,
+            )
+        }
         DropdownMenuItem(
             modifier = Modifier.testTag("desktop_hud_overflow_fps"),
             leadingIcon = { Icon(Icons.Rounded.Speed, null, Modifier.size(18.dp)) },

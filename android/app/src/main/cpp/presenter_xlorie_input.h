@@ -1,15 +1,18 @@
 /*
  * Persistent AF_UNIX XI2 input client from aegis-presenter -> headless Xlorie (<host_dir>/.xaux/input.sock).
  * Handles Tier 1 smooth scroll (with XTEST discrete wheel fallback), Tier 2 multi-touch,
- * Tier 3 stylus, lazy cursor-restore notifications, and guaranteed touch-cancel cleanup on disconnect.
+ * Tier 3 stylus, lazy cursor-restore notifications, guaranteed touch-cancel cleanup on shutdown,
+ * and a dedicated FD-owner RX thread forwarding CURSOR_POS / EVDEV_RELEASED events from Xlorie.
  */
 #pragma once
 
 #include <stdint.h>
 
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include "aegis_display_proto.h"
 
@@ -20,7 +23,13 @@ public:
     ~XlorieInputClient();
 
     void set_socket_path(const std::string &path);
-    void disconnect();
+
+    /* Starts the sole FD-owner RX/connect thread for input.sock. */
+    void start_rx(std::function<void(int32_t, int32_t)> on_cursor_pos,
+                  std::function<void(uint8_t)> on_evdev_released);
+
+    /* Stops the RX thread cleanly after cancelling touches and shutting down input.sock. */
+    void stop();
 
     /* Restores Xlorie cursor ONLY when transitioning from touch back to pointer motion. */
     void notify_pointer_move();
@@ -41,13 +50,16 @@ private:
     std::string sock_path_;
     std::mutex mtx_;
     int fd_ = -1;
-    int64_t last_connect_fail_ms_ = 0;
     int32_t fallback_accum_x_ = 0;
     int32_t fallback_accum_y_ = 0;
     std::atomic<bool> cursor_hidden_by_touch_{false};
+    std::atomic<bool> stop_{false};
+    std::thread rx_thread_;
+    std::function<void(int32_t, int32_t)> on_cursor_pos_;
+    std::function<void(uint8_t)> on_evdev_released_;
 
-    bool ensure_connected_locked();
-    void close_locked();
-    bool send_frame_locked(uint32_t type, const void *payload, uint32_t len, bool allow_connect);
+    int connect_once();
+    void rx_loop();
+    bool send_frame_locked(uint32_t type, const void *payload, uint32_t len);
     bool write_all_nosig_locked(const void *buf, size_t len);
 };

@@ -392,6 +392,36 @@ class DaemonClient(
         return resp.message == "xlorie_xkb_restarted"
     }
 
+    override fun listExternalInputDevices(): ExternalInputStatusDto {
+        val resp = requireOk(
+            transport.sendRpc(DaemonWireBuilder.listExternalInputDevices()),
+            "list_external_input_devices failed",
+        )
+        return resp.externalInput ?: ExternalInputStatusDto()
+    }
+
+    override fun setExternalInputGrab(
+        instanceId: Int,
+        enabled: Boolean,
+        grabKeyboard: Boolean,
+        grabMouse: Boolean,
+        devicePaths: List<String>?,
+    ): ExternalInputStatusDto {
+        val resp = requireOk(
+            transport.sendRpc(
+                DaemonWireBuilder.setExternalInputGrab(
+                    instanceId = instanceId,
+                    enabled = enabled,
+                    grabKeyboard = grabKeyboard,
+                    grabMouse = grabMouse,
+                    devicePaths = devicePaths,
+                )
+            ),
+            "set_external_input_grab failed",
+        )
+        return resp.externalInput ?: ExternalInputStatusDto()
+    }
+
     override fun openPty(
         id: Int,
         cols: Int,

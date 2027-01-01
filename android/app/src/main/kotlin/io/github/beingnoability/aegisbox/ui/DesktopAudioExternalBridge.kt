@@ -98,6 +98,8 @@ internal class DesktopAudioExternalBridge(
         }
     }
 
+    fun setExternalDisplayHideSystemCursor(hide: Boolean) = externalDisplayMgr.setHideSystemCursor(hide)
+
     fun clearExternalSurfaceRef() {
         activeExternalSurface = null
     }

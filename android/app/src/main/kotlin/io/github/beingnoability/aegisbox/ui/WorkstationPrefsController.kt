@@ -85,6 +85,11 @@ internal class WorkstationPrefsController(
         applyToState(saved, triggerReconfigure = false)
     }
 
+    fun setDesktopAutoCaptureExternalInput(enabled: Boolean) {
+        val saved = vault.updateVaultSettings { it.copy(desktopAutoCaptureExternalInput = enabled) }
+        applyToState(saved, triggerReconfigure = false)
+    }
+
     fun setDesktopCutoutSafeArea(enabled: Boolean) {
         val saved = vault.updateVaultSettings { it.copy(desktopCutoutSafeArea = enabled) }
         applyToState(saved, triggerReconfigure = false)
@@ -225,6 +230,7 @@ internal class WorkstationPrefsController(
                 desktopZeroLatencyTap = s.desktopZeroLatencyTap,
                 desktopThreeFingerTap = threeFinger,
                 desktopTouchPinchMode = touchPinch,
+                desktopAutoCaptureExternalInput = s.desktopAutoCaptureExternalInput,
                 desktopCutoutSafeArea = s.desktopCutoutSafeArea,
                 desktopAutoFullscreen = s.desktopAutoFullscreen,
                 desktopCanvasOrientation = canvas,

@@ -208,6 +208,12 @@ int main(int argc, char **argv) {
     std::mutex sock_write_mtx;
     send_packet(sock, sock_write_mtx, AEGIS_DMSG_GPU_STATUS, &gpu_status, sizeof(gpu_status));
 
+    std::atomic<uint32_t> inflight_mask{0};
+    std::atomic<int64_t> last_dmabuf_ms{0};
+    std::atomic<bool> dmabuf_client_active{false};
+    std::atomic<uint32_t> dmabuf_src_w{0};
+    std::atomic<uint32_t> dmabuf_src_h{0};
+
     /* 5. Wire up X11 XTEST input client, Xlorie XI2 input client, & X11 clipboard bridge */
     X11TestClient x11;
     XlorieInputClient xlorie_input;
@@ -216,6 +222,33 @@ int main(int argc, char **argv) {
         std::string x0_sock = host_dir + "/X11-unix/X0";
         x11.set_socket_path(x0_sock);
         xlorie_input.set_socket_path(host_dir + "/.xaux/input.sock");
+        xlorie_input.start_rx(
+            [&](int32_t x, int32_t y) {
+                if (g_stop.load(std::memory_order_relaxed)) return;
+                int32_t tx = x;
+                int32_t ty = y;
+                if (dmabuf_client_active.load(std::memory_order_acquire)) {
+                    uint32_t src_w = dmabuf_src_w.load(std::memory_order_acquire);
+                    uint32_t src_h = dmabuf_src_h.load(std::memory_order_acquire);
+                    if (src_w > 0 && src_h > 0 && sw_w > 0 && sw_h > 0) {
+                        int64_t sx = (static_cast<int64_t>(x) * static_cast<int64_t>(sw_w)) / static_cast<int64_t>(src_w);
+                        int64_t sy = (static_cast<int64_t>(y) * static_cast<int64_t>(sw_h)) / static_cast<int64_t>(src_h);
+                        if (sx < 0) sx = 0;
+                        if (sx >= static_cast<int64_t>(sw_w)) sx = static_cast<int64_t>(sw_w) - 1;
+                        if (sy < 0) sy = 0;
+                        if (sy >= static_cast<int64_t>(sw_h)) sy = static_cast<int64_t>(sw_h) - 1;
+                        tx = static_cast<int32_t>(sx);
+                        ty = static_cast<int32_t>(sy);
+                    }
+                }
+                AegisPointerMove mv{tx, ty};
+                (void)send_packet(sock, sock_write_mtx, AEGIS_DMSG_CURSOR_POS, &mv, sizeof(mv));
+            },
+            [&](uint8_t reason) {
+                if (g_stop.load(std::memory_order_relaxed)) return;
+                AegisEvdevReleased rel{reason, {0, 0, 0}};
+                (void)send_packet(sock, sock_write_mtx, AEGIS_DMSG_EVDEV_RELEASED, &rel, sizeof(rel));
+            });
         x11_clip.start(x0_sock, [&](const uint8_t *data, size_t len) {
             if (!data || len == 0 || len > AEGIS_CLIPBOARD_MAX_BYTES) return;
             if (g_stop.load(std::memory_order_relaxed)) return;
@@ -223,12 +256,6 @@ int main(int argc, char **argv) {
                               data, static_cast<uint32_t>(len));
         });
     }
-
-    std::atomic<uint32_t> inflight_mask{0};
-    std::atomic<int64_t> last_dmabuf_ms{0};
-    std::atomic<bool> dmabuf_client_active{false};
-    std::atomic<uint32_t> dmabuf_src_w{0};
-    std::atomic<uint32_t> dmabuf_src_h{0};
 
     /* Input reader thread (App -> Presenter -> X11 XTEST + Xlorie XI2 input.sock) */
     std::thread input_thread([&]() {
@@ -616,8 +643,7 @@ int main(int argc, char **argv) {
 
     shutdown(sock, SHUT_RDWR);
     if (input_thread.joinable()) input_thread.join();
-    xlorie_input.send_touch_cancel_all();
-    xlorie_input.disconnect();
+    xlorie_input.stop();
     x11_clip.stop();
     if (dmabuf_thread.joinable()) dmabuf_thread.join();
     close(sock);

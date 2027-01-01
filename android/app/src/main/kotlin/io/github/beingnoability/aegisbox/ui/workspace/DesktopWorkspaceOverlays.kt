@@ -1,5 +1,6 @@
 package io.github.beingnoability.aegisbox.ui.workspace
 
+import android.view.PointerIcon
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -16,24 +17,33 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -54,8 +65,10 @@ import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DesktopProfiles
 import io.github.beingnoability.aegisbox.ui.DesktopBootPhase
 import io.github.beingnoability.aegisbox.ui.DesktopUiState
+import io.github.beingnoability.aegisbox.ui.ExternalInputUiState
 import io.github.beingnoability.aegisbox.ui.UiMessageMapper
 import io.github.beingnoability.aegisbox.ui.asString
+import io.github.beingnoability.aegisbox.ui.components.StatusDot
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
 import io.github.beingnoability.aegisbox.ui.theme.AegisTheme
 import io.github.beingnoability.aegisbox.ui.theme.tabular
@@ -334,78 +347,99 @@ internal fun ExternalMonitorTrackpadSurface(
     pointerY: Int,
     onRelativeMove: (Float, Float) -> Unit,
     onClick: (Int) -> Unit,
+    externalInput: ExternalInputUiState = ExternalInputUiState(),
+    onToggleExternalInputCapture: () -> Unit = {},
 ) {
+    val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
+    val hostView = LocalView.current
+    DisposableEffect(hostView, externalInput.grabbedMouse) {
+        val prevIcon = hostView.pointerIcon
+        if (externalInput.grabbedMouse) {
+            runCatching {
+                hostView.pointerIcon = PointerIcon.getSystemIcon(hostView.context, PointerIcon.TYPE_NULL)
+            }
+        }
+        onDispose {
+            if (externalInput.grabbedMouse) {
+                runCatching { hostView.pointerIcon = prevIcon }
+            }
+        }
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(semantic.terminalCanvas)
             .padding(16.dp)
-            .border(0.75.dp, semantic.terminalBorder, RoundedCornerShape(AegisRadius.card))
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    var maxPointers = 0
-                    var downTimeMs = 0L
-                    var totalDist = 0f
-                    var scrollAccumY = 0f
-                    var prevAvgX = 0f
-                    var prevAvgY = 0f
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val pressed = event.changes.filter { it.pressed }
-                        val count = pressed.size
-                        when (event.type) {
-                            PointerEventType.Press -> {
-                                if (maxPointers == 0) {
-                                    downTimeMs = System.currentTimeMillis()
-                                    totalDist = 0f
-                                    scrollAccumY = 0f
+            .border(0.75.dp, semantic.terminalBorder, RoundedCornerShape(AegisRadius.card)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        var maxPointers = 0
+                        var downTimeMs = 0L
+                        var totalDist = 0f
+                        var scrollAccumY = 0f
+                        var prevAvgX = 0f
+                        var prevAvgY = 0f
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            val count = pressed.size
+                            when (event.type) {
+                                PointerEventType.Press -> {
+                                    if (maxPointers == 0) {
+                                        downTimeMs = System.currentTimeMillis()
+                                        totalDist = 0f
+                                        scrollAccumY = 0f
+                                    }
+                                    if (count > maxPointers) maxPointers = count
+                                    if (count > 0) {
+                                        prevAvgX = pressed.map { it.position.x }.average().toFloat()
+                                        prevAvgY = pressed.map { it.position.y }.average().toFloat()
+                                    }
                                 }
-                                if (count > maxPointers) maxPointers = count
-                                if (count > 0) {
-                                    prevAvgX = pressed.map { it.position.x }.average().toFloat()
-                                    prevAvgY = pressed.map { it.position.y }.average().toFloat()
-                                }
-                            }
-                            PointerEventType.Move -> {
-                                if (count > 0) {
-                                    val avgX = pressed.map { it.position.x }.average().toFloat()
-                                    val avgY = pressed.map { it.position.y }.average().toFloat()
-                                    val dx = avgX - prevAvgX
-                                    val dy = avgY - prevAvgY
-                                    prevAvgX = avgX
-                                    prevAvgY = avgY
-                                    totalDist += hypot(dx, dy)
-                                    if (count >= 2) {
-                                        scrollAccumY += dy
-                                        while (abs(scrollAccumY) >= 28f) {
-                                            if (scrollAccumY > 0f) {
-                                                onClick(5); scrollAccumY -= 28f
-                                            } else {
-                                                onClick(4); scrollAccumY += 28f
+                                PointerEventType.Move -> {
+                                    if (count > 0) {
+                                        val avgX = pressed.map { it.position.x }.average().toFloat()
+                                        val avgY = pressed.map { it.position.y }.average().toFloat()
+                                        val dx = avgX - prevAvgX
+                                        val dy = avgY - prevAvgY
+                                        prevAvgX = avgX
+                                        prevAvgY = avgY
+                                        totalDist += hypot(dx, dy)
+                                        if (count >= 2) {
+                                            scrollAccumY += dy
+                                            while (abs(scrollAccumY) >= 28f) {
+                                                if (scrollAccumY > 0f) {
+                                                    onClick(5); scrollAccumY -= 28f
+                                                } else {
+                                                    onClick(4); scrollAccumY += 28f
+                                                }
                                             }
+                                        } else if (maxPointers == 1) {
+                                            onRelativeMove(dx, dy)
                                         }
-                                    } else if (maxPointers == 1) {
-                                        onRelativeMove(dx, dy)
+                                        pressed.forEach { it.consume() }
                                     }
-                                    pressed.forEach { it.consume() }
                                 }
-                            }
-                            PointerEventType.Release -> {
-                                if (count == 0) {
-                                    val elapsed = System.currentTimeMillis() - downTimeMs
-                                    if (elapsed < 260L && totalDist < 24f) {
-                                        if (maxPointers >= 2) onClick(3) else onClick(1)
+                                PointerEventType.Release -> {
+                                    if (count == 0) {
+                                        val elapsed = System.currentTimeMillis() - downTimeMs
+                                        if (elapsed < 260L && totalDist < 24f) {
+                                            if (maxPointers >= 2) onClick(3) else onClick(1)
+                                        }
+                                        maxPointers = 0
                                     }
-                                    maxPointers = 0
                                 }
                             }
                         }
                     }
-                }
-            },
-        contentAlignment = Alignment.Center,
-    ) {
+                },
+        )
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
                 text = stringResource(R.string.workspace_external_active_title),
@@ -423,6 +457,43 @@ internal fun ExternalMonitorTrackpadSurface(
                 style = MaterialTheme.typography.labelSmall.tabular().copy(fontFamily = FontFamily.Monospace),
                 color = semantic.terminalInk.copy(alpha = 0.55f),
             )
+            if (externalInput.hasExternalDevices) {
+                val captured = externalInput.captureActive
+                OutlinedButton(
+                    onClick = onToggleExternalInputCapture,
+                    modifier = Modifier
+                        .padding(top = 8.dp)
+                        .heightIn(min = 44.dp)
+                        .testTag("external_monitor_ext_input_btn"),
+                    shape = RoundedCornerShape(AegisRadius.pill),
+                    border = BorderStroke(0.75.dp, if (captured) cs.primary else semantic.terminalBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (captured) cs.primary else semantic.terminalCanvas.copy(alpha = 0.90f),
+                        contentColor = if (captured) cs.onPrimary else semantic.terminalInk,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                ) {
+                    if (captured) {
+                        StatusDot(color = cs.onPrimary, size = 6.dp)
+                    } else {
+                        Icon(
+                            imageVector = if (externalInput.hasExternalKeyboard) Icons.Rounded.Keyboard else Icons.Rounded.Mouse,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(
+                            if (captured) R.string.desktop_ext_input_release_action
+                            else externalInputCaptureLabelRes(externalInput),
+                        ),
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
 }

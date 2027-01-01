@@ -3,9 +3,11 @@
 use serde::{Deserialize, Serialize};
 
 pub mod desktop_env;
+pub mod evdev;
 pub mod locale;
 pub mod oci;
 
+pub use evdev::*;
 pub use oci::*;
 
 /// Base UID for Lane A desktop container users (AOSP unassigned `8000..=9996`, `< AID_APP_START 10_000`).
@@ -17,7 +19,7 @@ pub const CONTAINER_UID_BASE: u32 = 8000;
 /// Maximum desktop instance ID (`inst_id in 1..=999` -> Lane A UID strictly in `8001..=8999`).
 pub const DESKTOP_MAX_INSTANCE_ID: u32 = 999;
 /// Monotonic daemon RPC/feature protocol revision checked by the Android app after in-place APK upgrades.
-pub const DAEMON_PROTOCOL_REV: u32 = 6;
+pub const DAEMON_PROTOCOL_REV: u32 = 7;
 /// Explicit unused GID for procfs hidepid=2 so UID 0 / GID 0 cannot silently bypass it.
 pub const PROCFS_HIDEPID_GID: u32 = 65533;
 /// Nobody/nogroup standard unprivileged sentinel UID/GID.
@@ -614,7 +616,24 @@ pub enum ControlRequest {
         id: u32,
         ports: Vec<OciPortMapping>,
     },
+    /// v1.3: Enumerate strictly external (`BUS_USB`/`BUS_BLUETOOTH`) keyboards & mice + grab state.
+    ListExternalInputDevices,
+    /// v1.3: Idempotently acquire or release exclusive `EVIOCGRAB` forwarding to `Xlorie` `.xaux/evdev.sock`.
+    SetExternalInputGrab {
+        instance_id: u32,
+        enabled: bool,
+        #[serde(default = "default_true_flag")]
+        grab_keyboard: bool,
+        #[serde(default = "default_true_flag")]
+        grab_mouse: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_paths: Option<Vec<String>>,
+    },
     ShutdownDaemon,
+}
+
+fn default_true_flag() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -639,6 +658,8 @@ pub enum ControlResponse {
         exchange_files: Option<Vec<ExchangeFileEntry>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         exchange_export: Option<ExchangeExportResult>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        external_input: Option<ExternalInputStatus>,
     },
     Err {
         code: String,
