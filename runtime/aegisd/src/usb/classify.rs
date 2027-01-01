@@ -1,10 +1,18 @@
-//! Fail-closed sysfs USB classifier, Non-Boot HID input double-guard, and host scanner.
-//! Positive all-interfaces allowlist: EVERY interface MUST match, hard-blocking storage (`0x08`),
-//! hubs (`0x09`), MTP/PTP (`0x06`), audio (`0x01`), video (`0x0E`), NICs/BT (`0x02/{06,0C,0D,0E}`,
-//! `0xE0`), Boot HID K+M (`0x03/0x01/{1,2}`), and any composite device containing them.
+//! Fail-closed sysfs USB classifier, 3-layer defense-in-depth hardening, Non-Boot HID input
+//! double-guard, and host scanner.
+//! Layer 0: Positive all-interfaces allowlist (`0x02/0x02`, `0x0A` companion, `0xFF`, `0xFE`,
+//! `0x0B`, guarded `0x03/0x00/0x00`).
+//! Layer 1: Sysfs interface child host-subsystem blocklist (`net`, `sound`, `video4linux`,
+//! `bluetooth`, `block`, `mmc_host`, `scsi_host`, `host*`, `target*`, `wwan`, `dvb`, non-HID `input`,
+//! non-CDC-ACM `tty*`).
+//! Layer 2: Strict positive bound kernel driver allowlist (`<dev>/driver == "usb"`; `<iface>/driver`
+//! in `{None, "usbfs", "cdc_acm", "usbhid"}`).
+//! Layer 3: Multi-configuration raw `<dev>/descriptors` TLV audit across ALL configurations
+//! (closes pre-bind races, `USBDEVFS_SETCONFIGURATION` bypasses, and inactive-config stealth HID).
 
 use aegis_proto::{UsbDeviceInfo, UsbDeviceKind};
 use std::fs;
+use std::io::{self, Read};
 use std::mem::MaybeUninit;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
@@ -18,9 +26,16 @@ use crate::sys::{open_cloexec, to_cstr};
 pub(crate) const USB_DEVICE_MAJOR: u32 = 189;
 pub(crate) const CDC_ACM_TTY_MAJOR: u32 = 166;
 const SYSFS_USB_DEVICES: &str = "/sys/bus/usb/devices";
+pub(crate) const MAX_USB_DESCRIPTORS_BYTES: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UsbInterfaceTriple { pub class: u8, pub subclass: u8, pub protocol: u8 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UsbConfigDescriptors {
+    pub config_value: u8,
+    pub interfaces: Vec<UsbInterfaceTriple>,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ScannedUsbDevice {
@@ -103,6 +118,143 @@ pub(crate) fn classify_interfaces(
     else { None }
 }
 
+/// Layer 1: Reject direct sysfs child directories belonging to host-managed non-serial subsystems.
+pub(crate) fn is_forbidden_iface_child_dir(name: &str, triple: UsbInterfaceTriple) -> bool {
+    if matches!(
+        name,
+        "net"
+            | "sound"
+            | "video4linux"
+            | "bluetooth"
+            | "block"
+            | "ieee80211"
+            | "rfkill"
+            | "drm"
+            | "media"
+            | "rc"
+            | "nvme"
+            | "wwan"
+            | "dvb"
+            | "mmc_host"
+            | "scsi_host"
+    ) {
+        return true;
+    }
+    if name.strip_prefix("host").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+        return true;
+    }
+    if name.strip_prefix("target").is_some_and(|s| s.bytes().next().is_some_and(|b| b.is_ascii_digit())) {
+        return true;
+    }
+    if name == "input" && (triple.class, triple.subclass, triple.protocol) != (0x03, 0x00, 0x00) {
+        return true;
+    }
+    if name.starts_with("ttyUSB")
+        || (name == "tty" && (triple.class, triple.subclass) != (0x02, 0x02))
+    {
+        return true;
+    }
+    false
+}
+
+/// Layer 2a: Fail-closed device-level `<dev>/driver` check — MUST bind generic `"usb"` driver.
+pub(crate) fn is_allowed_device_driver(driver: Option<&str>) -> bool {
+    driver == Some("usb")
+}
+
+/// Layer 2b: Fail-closed interface-level `<iface>/driver` positive allowlist.
+/// Keeps `None` (unbound) and `"usbfs"` (active `libusb` claim) allowed across allowlisted classes;
+/// binds `"cdc_acm"` to CDC-ACM/Data and `"usbhid"` strictly to Non-Boot HID (`0x03/0x00/0x00`).
+pub(crate) fn is_allowed_interface_driver(driver: Option<&str>, triple: UsbInterfaceTriple) -> bool {
+    match driver {
+        None | Some("usbfs") => true,
+        Some("cdc_acm") => (triple.class, triple.subclass) == (0x02, 0x02) || triple.class == 0x0A,
+        Some("usbhid") => (triple.class, triple.subclass, triple.protocol) == (0x03, 0x00, 0x00),
+        Some(_) => false,
+    }
+}
+
+/// Layer 3a: Strict bounded TLV parser for raw sysfs `<dev>/descriptors` across ALL configurations.
+/// Returns `None` (fail-closed) on hub device descriptor, oversize, malformed/zero-length/truncated
+/// descriptors, orphaned interface descriptors, or missing configurations.
+pub(crate) fn parse_all_descriptor_configs(buf: &[u8]) -> Option<Vec<UsbConfigDescriptors>> {
+    if buf.len() < 18 || buf.len() > MAX_USB_DESCRIPTORS_BYTES {
+        return None;
+    }
+    // Initial 18-byte USB Device Descriptor (`bLength == 18`, `bDescriptorType == 0x01`).
+    if buf[0] != 18 || buf[1] != 0x01 || buf[4] == 0x09 || buf[17] == 0 {
+        return None;
+    }
+    let expected_configs = buf[17] as usize;
+    let mut configs: Vec<UsbConfigDescriptors> = Vec::new();
+    let mut off = 18usize;
+    while off < buf.len() {
+        if off + 2 > buf.len() {
+            return None;
+        }
+        let blen = buf[off] as usize;
+        let btype = buf[off + 1];
+        if blen < 2 || off.checked_add(blen).is_none_or(|end| end > buf.len()) {
+            return None;
+        }
+        match btype {
+            0x02 => {
+                // USB Configuration Descriptor (`bLength >= 9`, `bConfigurationValue` at offset 5).
+                if blen < 9 {
+                    return None;
+                }
+                configs.push(UsbConfigDescriptors {
+                    config_value: buf[off + 5],
+                    interfaces: Vec::new(),
+                });
+            }
+            0x04 => {
+                // USB Interface Descriptor (`bLength >= 9`, class/subclass/protocol at offsets 5..8).
+                if blen < 9 {
+                    return None;
+                }
+                let cfg = configs.last_mut()?;
+                cfg.interfaces.push(UsbInterfaceTriple {
+                    class: buf[off + 5],
+                    subclass: buf[off + 6],
+                    protocol: buf[off + 7],
+                });
+            }
+            _ => {}
+        }
+        off += blen;
+    }
+    if configs.len() != expected_configs || configs.iter().any(|c| c.interfaces.is_empty()) {
+        return None;
+    }
+    Some(configs)
+}
+
+/// Layer 3b: Validate EVERY configuration in `<dev>/descriptors` against the positive allowlist.
+/// Inactive configurations (`config_value != active_config`) forbid `0x03` HID entirely because
+/// sysfs has no child `input*` nodes to inspect before `USBDEVFS_SETCONFIGURATION`.
+pub(crate) fn validate_all_descriptor_configs(
+    buf: &[u8],
+    active_config: u8,
+    active_has_forbidden_hid: bool,
+) -> bool {
+    let Some(configs) = parse_all_descriptor_configs(buf) else {
+        return false;
+    };
+    let mut saw_active = false;
+    for cfg in &configs {
+        let is_active = cfg.config_value == active_config;
+        if is_active {
+            saw_active = true;
+        }
+        let forbid_hid = !is_active || active_has_forbidden_hid;
+        if classify_interfaces(&cfg.interfaces, forbid_hid).is_none() {
+            return false;
+        }
+    }
+    saw_active
+}
+
 /// Verify host char device path via `lstat(2)` (rejects symlinks) and exact major number.
 pub(crate) fn lstat_chr_dev(path: &str, expected_major: u32) -> Option<libc::dev_t> {
     let cpath = to_cstr(path, "dev path").ok()?;
@@ -121,9 +273,47 @@ pub(crate) fn lstat_chr_dev(path: &str, expected_major: u32) -> Option<libc::dev
     (rdev_major(rdev) == expected_major).then_some(rdev)
 }
 
+fn read_u8_dec(p: &Path) -> Option<u8> { fs::read_to_string(p).ok()?.trim().parse().ok() }
 fn read_u16_dec(p: &Path) -> Option<u16> { fs::read_to_string(p).ok()?.trim().parse().ok() }
 fn read_u16_hex(p: &Path) -> Option<u16> { u16::from_str_radix(fs::read_to_string(p).ok()?.trim(), 16).ok() }
 fn read_u8_hex(p: &Path) -> Option<u8> { u8::from_str_radix(fs::read_to_string(p).ok()?.trim(), 16).ok() }
+
+/// Read `<dir>/driver` symlink basename; `Ok(None)` strictly on `ENOENT`, `Err` on any other error.
+pub(crate) fn read_sysfs_driver_name(dir: &Path) -> io::Result<Option<String>> {
+    match fs::read_link(dir.join("driver")) {
+        Ok(target) => {
+            let name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid driver symlink"))?;
+            Ok(Some(name.to_owned()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Bounded read of `<dev>/descriptors` (`<= MAX_USB_DESCRIPTORS_BYTES`), fail-closed on oversize.
+fn read_bounded_descriptors(path: &Path) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take((MAX_USB_DESCRIPTORS_BYTES + 1) as u64).read_to_end(&mut buf).ok()?;
+    (buf.len() <= MAX_USB_DESCRIPTORS_BYTES).then_some(buf)
+}
+
+/// Fail-closed check of direct real-dir children of `<iface_dir>` for blocked host subsystems.
+pub(crate) fn iface_has_forbidden_subsystem(iface_dir: &Path, triple: UsbInterfaceTriple) -> bool {
+    let Ok(entries) = fs::read_dir(iface_dir) else { return true };
+    for ent in entries.flatten().filter(is_real_dir) {
+        if let Some(name) = ent.file_name().to_str() {
+            if is_forbidden_iface_child_dir(name, triple) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 fn read_clean_label(p: &Path) -> String {
     fs::read_to_string(p)
@@ -202,11 +392,16 @@ fn iface_has_forbidden_hid_input(iface_dir: &Path) -> bool {
     false
 }
 
-/// Probe and verify a single USB device by `sysfs_id` against the positive allowlist and host `/dev`.
+/// Probe and verify a single USB device by `sysfs_id` against all 3 defense layers and host `/dev`.
 pub(crate) fn probe_single_usb_device(sysfs_id: &str) -> Option<ScannedUsbDevice> {
     if !is_valid_sysfs_id(sysfs_id) { return None; }
     let dev_dir = Path::new(SYSFS_USB_DEVICES).join(sysfs_id);
     if read_u8_hex(&dev_dir.join("bDeviceClass")) == Some(0x09) { return None; }
+    // Layer 2a: Fail-closed device-level driver check (blocks `r8152-cfgselector` and mid-enum).
+    let dev_driver = read_sysfs_driver_name(&dev_dir).ok()?;
+    if !is_allowed_device_driver(dev_driver.as_deref()) { return None; }
+
+    let active_config = read_u8_dec(&dev_dir.join("bConfigurationValue"))?;
     let (bus, devnum) = (read_u16_dec(&dev_dir.join("busnum"))?, read_u16_dec(&dev_dir.join("devnum"))?);
     if bus == 0 || devnum == 0 { return None; }
     let (vendor_id, product_id) = (read_u16_hex(&dev_dir.join("idVendor"))?, read_u16_hex(&dev_dir.join("idProduct"))?);
@@ -217,11 +412,18 @@ pub(crate) fn probe_single_usb_device(sysfs_id: &str) -> Option<ScannedUsbDevice
         let fname = ent.file_name();
         if !fname.to_str().is_some_and(|n| n.starts_with(&iface_prefix)) { continue; }
         let ipath = ent.path();
-        interfaces.push(UsbInterfaceTriple {
+        let triple = UsbInterfaceTriple {
             class: read_u8_hex(&ipath.join("bInterfaceClass"))?,
             subclass: read_u8_hex(&ipath.join("bInterfaceSubClass"))?,
             protocol: read_u8_hex(&ipath.join("bInterfaceProtocol"))?,
-        });
+        };
+        // Layer 1: Block host-managed non-serial subsystems under any interface.
+        if iface_has_forbidden_subsystem(&ipath, triple) { return None; }
+        // Layer 2b: Strict positive interface-level bound kernel driver allowlist.
+        let iface_driver = read_sysfs_driver_name(&ipath).ok()?;
+        if !is_allowed_interface_driver(iface_driver.as_deref(), triple) { return None; }
+
+        interfaces.push(triple);
         if let Ok(ttys) = fs::read_dir(ipath.join("tty")) {
             for tent in ttys.flatten() {
                 if let Some(tname) = tent.file_name().to_str().filter(|s| is_valid_tty_acm_name(s)) {
@@ -238,6 +440,11 @@ pub(crate) fn probe_single_usb_device(sysfs_id: &str) -> Option<ScannedUsbDevice
     let has_non_boot_hid = interfaces.iter().any(|i| (i.class, i.subclass, i.protocol) == (0x03, 0x00, 0x00));
     let has_forbidden_hid = has_non_boot_hid && iface_dirs.iter().any(|d| iface_has_forbidden_hid_input(d));
     let kind = classify_interfaces(&interfaces, has_forbidden_hid)?;
+    // Layer 3: Multi-configuration raw descriptor TLV audit across ALL configurations.
+    let raw_desc = read_bounded_descriptors(&dev_dir.join("descriptors"))?;
+    if !validate_all_descriptor_configs(&raw_desc, active_config, has_forbidden_hid) {
+        return None;
+    }
 
     let dev_node = format!("/dev/bus/usb/{bus:03}/{devnum:03}");
     let usb_rdev = lstat_chr_dev(&dev_node, USB_DEVICE_MAJOR)?;

@@ -6,8 +6,11 @@ use std::collections::HashMap;
 use std::mem::size_of;
 
 use super::classify::{
-    classify_interfaces, is_forbidden_hid_input_caps, is_valid_sysfs_id, is_valid_tty_acm_name,
-    UsbInterfaceTriple,
+    classify_interfaces, iface_has_forbidden_subsystem, is_allowed_device_driver,
+    is_allowed_interface_driver, is_forbidden_hid_input_caps, is_forbidden_iface_child_dir,
+    is_valid_sysfs_id, is_valid_tty_acm_name, parse_all_descriptor_configs,
+    read_sysfs_driver_name, validate_all_descriptor_configs, UsbInterfaceTriple,
+    MAX_USB_DESCRIPTORS_BYTES,
 };
 use super::inject::{InjectedNode, UsbDevFsIoctl, TIOCVHANGUP, USBDEVFS_CONNECT, USBDEVFS_IOCTL};
 use super::monitor::{is_kernel_uevent_sender, parse_uevent_packet, UeventAction};
@@ -200,4 +203,165 @@ fn exclusive_lease_conflict_idempotency_and_uevent_eviction() {
 
     // Detaching an unattached valid sysfs_id is idempotent (reconciles snapshot cleanly)
     assert!(mgr.detach_device(1, "9-9", false).unwrap().detached);
+}
+
+fn build_raw_descriptors(dev_class: u8, configs: &[(u8, &[UsbInterfaceTriple])]) -> Vec<u8> {
+    let mut buf = vec![0u8; 18];
+    buf[0] = 18;
+    buf[1] = 0x01; // USB_DT_DEVICE
+    buf[4] = dev_class;
+    buf[17] = configs.len() as u8;
+    for &(cfg_val, ifaces) in configs {
+        let mut cfg = [0u8; 9];
+        cfg[0] = 9;
+        cfg[1] = 0x02; // USB_DT_CONFIG
+        cfg[4] = ifaces.len() as u8;
+        cfg[5] = cfg_val;
+        buf.extend_from_slice(&cfg);
+        for (idx, tr) in ifaces.iter().enumerate() {
+            let mut idesc = [0u8; 9];
+            idesc[0] = 9;
+            idesc[1] = 0x04; // USB_DT_INTERFACE
+            idesc[2] = idx as u8;
+            idesc[5] = tr.class;
+            idesc[6] = tr.subclass;
+            idesc[7] = tr.protocol;
+            buf.extend_from_slice(&idesc);
+            // Append a standard 7-byte Endpoint Descriptor (0x05) to exercise TLV skipping.
+            buf.extend_from_slice(&[7, 0x05, 0x81, 0x02, 0x40, 0x00, 0x00]);
+        }
+    }
+    buf
+}
+
+#[test]
+fn layer1_host_subsystem_blocklist_blocks_nic_storage_gamepad_and_preserves_acm_and_usbtmc() {
+    let vendor = iface(0xFF, 0xFF, 0x00);
+    let acm = iface(0x02, 0x02, 0x01);
+    let cdc_data = iface(0x0A, 0x00, 0x00);
+    let non_boot_hid = iface(0x03, 0x00, 0x00);
+    let usbtmc = iface(0xFE, 0x03, 0x00);
+
+    for blocked in [
+        "net", "sound", "video4linux", "bluetooth", "block", "ieee80211", "rfkill",
+        "drm", "media", "rc", "nvme", "wwan", "dvb", "mmc_host", "scsi_host",
+        "host0", "host12", "target0:0:0", "input", "tty", "ttyUSB0",
+    ] {
+        assert!(is_forbidden_iface_child_dir(blocked, vendor), "vendor must block {blocked}");
+    }
+    // `cdc_acm` legitimately owns `tty/` on 0x02/0x02, while `0x0A` / `0xFF` never do.
+    assert!(!is_forbidden_iface_child_dir("tty", acm));
+    assert!(is_forbidden_iface_child_dir("tty", cdc_data));
+    assert!(is_forbidden_iface_child_dir("ttyUSB0", acm));
+    // Non-Boot HID `0x03/0x00/0x00` uses evdev double-guard on `input/`, not blanket child block.
+    assert!(!is_forbidden_iface_child_dir("input", non_boot_hid));
+    // Allowed generic sysfs subdirs & `usbmisc` (usbtmc) do not trigger Layer 1.
+    for ok in ["power", "ep_00", "ep_81", "hidraw", "usbmisc"] {
+        assert!(!is_forbidden_iface_child_dir(ok, vendor), "unexpected block: {ok}");
+        assert!(!is_forbidden_iface_child_dir(ok, usbtmc), "unexpected block: {ok}");
+    }
+}
+
+#[test]
+fn layer2_strict_positive_driver_allowlist_blocks_r8152_xpad_rtsx_and_allows_usbfs_transitions() {
+    assert!(is_allowed_device_driver(Some("usb")));
+    assert!(!is_allowed_device_driver(None));
+    assert!(!is_allowed_device_driver(Some("r8152-cfgselector")));
+    assert!(!is_allowed_device_driver(Some("hub")));
+
+    let vendor = iface(0xFF, 0xFF, 0x00);
+    let acm = iface(0x02, 0x02, 0x01);
+    let cdc_data = iface(0x0A, 0x00, 0x00);
+    let hid = iface(0x03, 0x00, 0x00);
+
+    // Unbound (None) and active libusb claim ("usbfs") remain allowed across allowlisted classes.
+    for tr in [vendor, acm, cdc_data, hid] {
+        assert!(is_allowed_interface_driver(None, tr));
+        assert!(is_allowed_interface_driver(Some("usbfs"), tr));
+    }
+    // `cdc_acm` allowed ONLY on 0x02/0x02 and 0x0A; `usbhid` ONLY on 0x03/0x00/0x00.
+    assert!(is_allowed_interface_driver(Some("cdc_acm"), acm));
+    assert!(is_allowed_interface_driver(Some("cdc_acm"), cdc_data));
+    assert!(!is_allowed_interface_driver(Some("cdc_acm"), vendor));
+    assert!(is_allowed_interface_driver(Some("usbhid"), hid));
+    assert!(!is_allowed_interface_driver(Some("usbhid"), vendor));
+    // All host NIC, gamepad, storage, card-reader, modem, and OEM USB-serial drivers rejected.
+    for drv in [
+        "r8152", "r8153_ecm", "ax88179_178a", "asix", "aqc111", "rtl8150", "xpad", "rtsx_usb",
+        "usb-storage", "uas", "snd-usb-audio", "uvcvideo", "btusb", "qmi_wwan", "option",
+        "qcserial", "ftdi_sio", "ch341", "cp210x", "pl2303", "hub",
+    ] {
+        assert!(!is_allowed_interface_driver(Some(drv), vendor), "must reject {drv}");
+    }
+}
+
+#[test]
+fn layer3_multi_config_descriptor_audit_blocks_rtl8153_stealth_hid_and_malformed_tlv() {
+    // Realtek RTL8153 (0bda:8153): Config 1 = 0xFF vendor NIC, Config 2 = 0x02/0x06 CDC-ECM!
+    let rtl8153 = build_raw_descriptors(
+        0x00,
+        &[
+            (1, &[iface(0xFF, 0xFF, 0x00)]),
+            (2, &[iface(0x02, 0x06, 0x00), iface(0x0A, 0x00, 0x00)]),
+        ],
+    );
+    assert!(!validate_all_descriptor_configs(&rtl8153, 1, false));
+    assert!(!validate_all_descriptor_configs(&rtl8153, 2, false));
+
+    // Legitimate RP2040 / dummy_udc CDC-ACM + Vendor JTAG single-config device passes cleanly.
+    let rp2040 = build_raw_descriptors(
+        0xEF,
+        &[(1, &[iface(0x02, 0x02, 0x01), iface(0x0A, 0x00, 0x00), iface(0xFF, 0x00, 0x01)])],
+    );
+    assert!(validate_all_descriptor_configs(&rp2040, 1, false));
+    assert!(!validate_all_descriptor_configs(&rp2040, 2, false)); // missing active config
+
+    // Active Non-Boot HID passes only when evdev guard is clean; inactive-config HID ALWAYS fails.
+    let active_hid = build_raw_descriptors(0x00, &[(1, &[iface(0x03, 0x00, 0x00)])]);
+    assert!(validate_all_descriptor_configs(&active_hid, 1, false));
+    assert!(!validate_all_descriptor_configs(&active_hid, 1, true));
+
+    let stealth_hid = build_raw_descriptors(
+        0x00,
+        &[(1, &[iface(0xFF, 0x00, 0x00)]), (2, &[iface(0x03, 0x00, 0x00)])],
+    );
+    assert!(!validate_all_descriptor_configs(&stealth_hid, 1, false));
+
+    // Hub device class, zero-length TLV, truncation, bad bNumConfigurations, oversize -> fail-closed.
+    let hub = build_raw_descriptors(0x09, &[(1, &[iface(0xFF, 0x00, 0x00)])]);
+    assert!(parse_all_descriptor_configs(&hub).is_none());
+
+    let mut zero_len = rp2040.clone();
+    zero_len.extend_from_slice(&[0x00, 0x05]);
+    assert!(parse_all_descriptor_configs(&zero_len).is_none());
+
+    let mut truncated = rp2040.clone();
+    truncated.pop();
+    assert!(parse_all_descriptor_configs(&truncated).is_none());
+
+    let mut wrong_ncfg = rp2040.clone();
+    wrong_ncfg[17] = 2;
+    assert!(parse_all_descriptor_configs(&wrong_ncfg).is_none());
+
+    let oversized = vec![0u8; MAX_USB_DESCRIPTORS_BYTES + 1];
+    assert!(parse_all_descriptor_configs(&oversized).is_none());
+}
+
+#[test]
+fn sysfs_dir_and_driver_symlink_helpers_fail_closed() {
+    let base = std::env::temp_dir().join(format!("aegis_usb_cls_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let iface_dir = base.join("2-1.4:1.0");
+    std::fs::create_dir_all(iface_dir.join("net").join("eth0")).unwrap();
+    assert!(iface_has_forbidden_subsystem(&iface_dir, iface(0xFF, 0xFF, 0x00)));
+    assert!(iface_has_forbidden_subsystem(&base.join("nonexistent"), iface(0xFF, 0xFF, 0x00)));
+
+    // Unbound interface returns Ok(None) strictly on ENOENT; symlink returns basename.
+    assert_eq!(read_sysfs_driver_name(&iface_dir).unwrap(), None);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../../bus/usb/drivers/r8152", iface_dir.join("driver")).unwrap();
+        assert_eq!(read_sysfs_driver_name(&iface_dir).unwrap().as_deref(), Some("r8152"));
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }
