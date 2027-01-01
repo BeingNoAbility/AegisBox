@@ -226,7 +226,7 @@ configure_and_build_turnip() {
     -Dcpp_link_args="$cpp_link_args"
 
   echo ">>> [${variant}] Compiling libvulkan_freedreno.so ..."
-  meson compile -C "$build_dir" src/freedreno/vulkan/libvulkan_freedreno.so -j "$(nproc)"
+  ninja -C "$build_dir" -j "$(nproc)" src/freedreno/vulkan/libvulkan_freedreno.so
 
   local built_so="$build_dir/src/freedreno/vulkan/libvulkan_freedreno.so"
   [[ -f "$built_so" ]] || { echo "ERROR: libvulkan_freedreno.so not produced for ${variant}" >&2; exit 1; }
