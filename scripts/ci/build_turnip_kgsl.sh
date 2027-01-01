@@ -183,9 +183,11 @@ configure_and_build_turnip() {
   mkdir -p "$out_variant_dir"
 
   # Keep zlib dynamic (libz.so.1 is universal on glibc & musl distros and avoids non-PIC libz.a issues).
-  # Statically embed libstdc++ and libgcc with --exclude-libs,ALL so zero C++ runtime ABI leaks.
-  local c_link_args="['-Wl,-z,max-page-size=16384','-Wl,-z,common-page-size=16384','-static-libgcc','-Wl,--as-needed','-Wl,--exclude-libs,ALL']"
-  local cpp_link_args="['-Wl,-z,max-page-size=16384','-Wl,-z,common-page-size=16384','-static-libstdc++','-static-libgcc','-Wl,--as-needed','-Wl,--exclude-libs,ALL']"
+  # Statically embed libstdc++ and libgcc, excluding ONLY their archive symbols so zero C++ runtime
+  # ABI leaks while preserving Mesa's libvulkan_runtime.a ICD exports (vk_icdNegotiateLoaderICDInterfaceVersion).
+  local excl_libs="libstdc++.a:libstdc++_nonshared.a:libsupc++.a:libgcc.a:libgcc_eh.a"
+  local c_link_args="['-Wl,-z,max-page-size=16384','-Wl,-z,common-page-size=16384','-static-libgcc','-Wl,--as-needed','-Wl,--exclude-libs,${excl_libs}']"
+  local cpp_link_args="['-Wl,-z,max-page-size=16384','-Wl,-z,common-page-size=16384','-static-libstdc++','-static-libgcc','-Wl,--as-needed','-Wl,--exclude-libs,${excl_libs}']"
 
   echo ">>> [${variant}] Configuring lean Turnip KGSL (Mesa ${MESA_VERSION}) ..."
   meson setup "$build_dir" "$MESA_SRC" \
@@ -195,6 +197,7 @@ configure_and_build_turnip() {
     -Dvulkan-drivers=freedreno \
     -Dfreedreno-kmds=kgsl \
     -Dgallium-drivers= \
+    -Dtools= \
     -Dglx=disabled \
     -Degl=disabled \
     -Dgles1=disabled \
@@ -223,13 +226,9 @@ configure_and_build_turnip() {
     -Dcpp_link_args="$cpp_link_args"
 
   echo ">>> [${variant}] Compiling libvulkan_freedreno.so ..."
-  meson compile -C "$build_dir" -j "$(nproc)"
-  meson install -C "$build_dir" --destdir "$stage_dir"
+  meson compile -C "$build_dir" src/freedreno/vulkan/libvulkan_freedreno.so -j "$(nproc)"
 
-  local built_so="$stage_dir/usr/lib/libvulkan_freedreno.so"
-  if [[ ! -f "$built_so" ]]; then
-    built_so="$build_dir/src/freedreno/vulkan/libvulkan_freedreno.so"
-  fi
+  local built_so="$build_dir/src/freedreno/vulkan/libvulkan_freedreno.so"
   [[ -f "$built_so" ]] || { echo "ERROR: libvulkan_freedreno.so not produced for ${variant}" >&2; exit 1; }
 
   local dst_so="$out_variant_dir/libvulkan_freedreno.so"
@@ -249,7 +248,6 @@ run_container_glibc() {
   apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
-    cmake \
     curl \
     diffutils \
     flex \
@@ -274,9 +272,10 @@ run_container_glibc() {
     libxshmfence-dev \
     x11proto-dev
 
-  # Ubuntu 22.04 apt ships Meson 0.61.2, while Mesa 26.3.x requires Meson >= 1.5.0.
-  python3 -m pip install --no-cache-dir 'meson>=1.5.0,<2.0'
+  # Ubuntu 22.04 apt ships Meson 0.61.2 (Mesa 26.3 needs >=1.5.0) and CMake 3.22.1 (glslang 15.1 needs >=3.27).
+  python3 -m pip install --no-cache-dir 'meson>=1.5.0,<2.0' 'cmake>=3.27,<4.0'
   meson --version
+  cmake --version
 
   ensure_glslang_ubuntu22
   fetch_mesa_source
