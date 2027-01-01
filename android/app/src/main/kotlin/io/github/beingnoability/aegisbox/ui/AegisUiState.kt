@@ -190,6 +190,7 @@ data class AegisUiState(
     val ociPods: List<OciPodRecord> = emptyList(),
     val livePods: Map<String, LivePodStatus> = emptyMap(),
     val netRelayActive: Boolean = false,
+    val hostHasIpv6: Boolean = false,
     val composeDeployInProgress: Boolean = false,
     val ociMirrors: List<String> = emptyList(),
     val ociRegistryCreds: List<RegistryCredSummary> = emptyList(),

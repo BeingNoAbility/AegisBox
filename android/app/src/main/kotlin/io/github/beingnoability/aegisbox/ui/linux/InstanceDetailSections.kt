@@ -58,6 +58,7 @@ import io.github.beingnoability.aegisbox.ui.SshBusyStage
 import io.github.beingnoability.aegisbox.ui.UiText
 import io.github.beingnoability.aegisbox.ui.asString
 import io.github.beingnoability.aegisbox.ui.components.DangerConfirmDialog
+import io.github.beingnoability.aegisbox.ui.components.GroupedSettingsCard
 import io.github.beingnoability.aegisbox.ui.components.ResizeDiskDialog
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
 import io.github.beingnoability.aegisbox.ui.theme.AegisSpacing
@@ -67,6 +68,46 @@ import io.github.beingnoability.aegisbox.ui.theme.tabular
 @Composable
 internal fun localizedDistroLabel(distro: String): String =
     if (distro == "SAF Custom Rootfs") stringResource(R.string.distro_saf_custom_label) else distro
+
+@Composable
+internal fun InstanceRuntimeSummaryCard(cfg: InstanceConfig, live: LiveInstanceStatus?, running: Boolean) {
+    val cs = MaterialTheme.colorScheme
+    GroupedSettingsCard(title = stringResource(R.string.detail_section_runtime)) {
+        Column(modifier = Modifier.padding(AegisSpacing.lg), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = stringResource(R.string.detail_disk_summary, localizedDistroLabel(cfg.distro), cfg.sizeGb),
+                style = MaterialTheme.typography.bodyMedium.tabular(),
+                color = cs.onSurface,
+            )
+            if (live != null && running) {
+                val memMb = live.memoryBytes / (1024 * 1024)
+                val gpuText = when (live.gpuModeActive) {
+                    "track1_adreno_turnip" -> stringResource(R.string.detail_gpu_turnip)
+                    "track2_virgl_venus" -> stringResource(R.string.detail_gpu_virgl)
+                    else -> stringResource(R.string.detail_gpu_software)
+                }
+                val tasksText = stringResource(if (live.taskCount == 1) R.string.host_tasks_one else R.string.host_tasks_other, live.taskCount)
+                val ckpt = if (live.overlayActive) " · ${stringResource(R.string.status_snapshot)}" else ""
+                Text("$memMb MiB · $tasksText · $gpuText$ckpt", style = MaterialTheme.typography.bodySmall.tabular(), color = cs.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun InstanceDeleteFooterCard(busy: Boolean, onRequestDelete: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    GroupedSettingsCard {
+        Row(
+            modifier = Modifier.fillMaxWidth().testTag("detail_delete_btn").clickable(enabled = !busy, onClick = onRequestDelete)
+                .padding(horizontal = AegisSpacing.lg, vertical = 15.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(stringResource(R.string.detail_delete_instance), style = MaterialTheme.typography.titleSmall, color = if (!busy) cs.error else cs.onSurfaceVariant)
+        }
+    }
+}
 
 @Composable
 internal fun InstanceLanguageSection(

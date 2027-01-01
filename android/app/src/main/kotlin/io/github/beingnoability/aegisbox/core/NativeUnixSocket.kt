@@ -28,6 +28,9 @@ internal object NativeUnixSocket {
     external fun nativeWriteAll(fd: Int, buf: ByteArray, off: Int, len: Int)
 
     @JvmStatic
+    external fun nativeSendWithFd(fd: Int, buf: ByteArray, off: Int, len: Int, sendFd: Int)
+
+    @JvmStatic
     external fun nativeSetTimeouts(fd: Int, readTimeoutMs: Int, writeTimeoutMs: Int)
 
     @JvmStatic
@@ -144,6 +147,16 @@ class UnixClientSocket(rawFd: Int) : Closeable {
     fun setTimeouts(readTimeoutMs: Int = -1, writeTimeoutMs: Int = -1) {
         safeFd.withFd { cur ->
             NativeUnixSocket.nativeSetTimeouts(cur, readTimeoutMs, writeTimeoutMs)
+        }
+    }
+
+    @Throws(IOException::class)
+    fun sendWithFd(payload: ByteArray, sendFd: Int = -1) {
+        require(payload.isNotEmpty() && payload.size <= 1024) {
+            "sendWithFd payload size (${payload.size}) out of valid bounds (1..1024)"
+        }
+        safeFd.withFd { cur ->
+            NativeUnixSocket.nativeSendWithFd(cur, payload, 0, payload.size, sendFd)
         }
     }
 

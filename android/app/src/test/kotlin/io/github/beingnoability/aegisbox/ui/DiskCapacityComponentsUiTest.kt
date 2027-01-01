@@ -156,7 +156,7 @@ class DiskCapacityComponentsUiTest {
             id = 1,
             name = "alpine-host",
             state = "Frozen",
-            laneAUid = 60001,
+            laneAUid = 8001,
             securityTier = "L1Stock515",
             leaderPid = 1234,
             taskCount = 3,

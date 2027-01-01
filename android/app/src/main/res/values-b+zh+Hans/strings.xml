@@ -138,7 +138,7 @@
     <string name="oci_action_import_archive">导入镜像包</string>
     <string name="oci_action_create_volume">新建数据卷</string>
     <string name="oci_action_cancel_deploy">取消部署</string>
-    <string name="oci_proxy_fallback_notice">当前内核不支持直连隧道，容器已自动回退至本地 HTTP 代理模式。</string>
+    <string name="oci_proxy_fallback_notice">当前内核不支持透明网络，容器已自动回退至本地代理桥接模式。</string>
     <string name="oci_standalone_containers">独立容器</string>
     <string name="oci_empty_containers_title">暂无容器</string>
     <string name="oci_empty_containers_body">可在“镜像”分页拉取镜像后运行，或直接部署 Compose 多服务编排栈。</string>
@@ -340,7 +340,7 @@
     <string name="diag_cap_page_size">内存页大小</string>
     <string name="diag_cap_selinux">SELinux 模式</string>
     <string name="diag_cap_tier">安全隔离等级</string>
-    <string name="diag_cap_tunnel">容器直连隧道</string>
+    <string name="diag_cap_tunnel">透明网络引擎</string>
     <string name="diag_cap_uts">主机名隔离</string>
     <string name="diag_cap_pid_ns">PID 命名空间</string>
     <string name="diag_val_unknown">未知</string>
@@ -1012,4 +1012,30 @@
     <string name="msg_guest_locale_packages_applied">已为“%1$s”安装中文语言包，重开终端或重启桌面后生效。</string>
     <string name="msg_guest_locale_packages_failed">安装语言包失败：%1$s</string>
     <string name="msg_guest_locale_unsupported_distro">此自定义系统不支持自动安装语言包，请在 Linux 内手动安装 zh_CN.UTF-8。</string>
+
+    <!-- 统一透明网络（Linux 主机与系统诊断） -->
+    <string name="detail_network_title">网络模式</string>
+    <string name="detail_network_subtitle">透明模式无需配置 HTTP_PROXY，自动经 Android 网络与 VPN 转发全部 TCP/UDP/IPv6 应用，并自动镜像 localhost 端口。</string>
+    <string name="detail_network_mode_transparent">透明模式（推荐）</string>
+    <string name="detail_network_mode_host_shared">共享 Android 网络（传统）</string>
+    <string name="detail_network_status_transparent_v4_v6">透明模式 · IPv4 + IPv6</string>
+    <string name="detail_network_status_transparent_v4">透明模式 · IPv4</string>
+    <string name="detail_network_status_host_shared">共享 Android 网络</string>
+    <string name="detail_network_restart_hint">重启主机后应用新的网络模式。</string>
+    <string name="detail_network_mirrored_ports_title">已镜像本地端口</string>
+    <string name="detail_network_mirrored_ports_hint">点击端口即可复制本地访问地址。</string>
+    <string name="detail_network_port_copied">已复制 %1$s</string>
+    <string name="detail_network_port_conflict_cd">宿主端口 %1$d 冲突</string>
+    <string name="detail_network_port_conflict_hint">带警告标记的端口已被手机其他服务占用。</string>
+    <string name="msg_network_mode_set">“%1$s”网络模式已设为 %2$s</string>
+    <string name="msg_network_mode_set_restart">“%1$s”网络模式已设为 %2$s（重启主机后生效）</string>
+    <string name="diag_val_tproxy_v4_v6">透明代理 TPROXY（IPv4 + IPv6）</string>
+    <string name="diag_val_tproxy_v4">透明代理 TPROXY（IPv4）</string>
+    <string name="diag_val_tproxy_fallback">本地代理回退</string>
+    <string name="diag_cap_upstream_ipv6">上游 IPv6 网络</string>
+    <string name="diag_val_ipv6_active">可用</string>
+    <string name="diag_val_ipv6_unavailable">未检测到</string>
+    <string name="diag_cap_fd_broker">Socket FD 代理</string>
+    <string name="diag_val_active">运行中</string>
+    <string name="diag_val_inactive">未启动</string>
 </resources>

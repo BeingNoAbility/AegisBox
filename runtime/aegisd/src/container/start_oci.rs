@@ -15,20 +15,52 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::oci_net::{extract_proxy_port, validate_port_slice, OciNetBridge};
+use crate::oci_net::{extract_proxy_port, validate_port_slice, OciNetBridge, OciNetBridgeOpts};
 use crate::seccomp::serve_seccomp_notif;
 use crate::storage::restore_parent_selinux_context;
 use crate::sys::{
     fchmod, fchown, fstat, lock_or_recover, open_cloexec, to_cstr, waitpid_status, write_fd,
 };
 use crate::trust::{validate_pod_id, validate_service_name};
-use crate::unix_util::{recv_single_fd, zeroize_string};
+use crate::unix_util::{recv_single_fd, zeroize_string, WakePipe};
 
 use super::volume_lock::OciVolumeRollbackGuard;
 use super::{
     sanitize_oci_env, zeroize_start_params, ContainerRuntime, ExitedOciRecord, OciRestartTracker,
     PodState, OCI_CRASH_LOOP_MAX_CRASHES, OCI_CRASH_LOOP_WINDOW_SECS, OCI_SHORT_RUN_SECS,
 };
+
+pub(super) fn make_wake_pair(enabled: bool) -> (Option<fs::File>, Option<fs::File>) {
+    if !enabled {
+        return (None, None);
+    }
+    WakePipe::new()
+        .ok()
+        .map(|w| {
+            let (r, wr) = w.into_parts();
+            (Some(r), Some(wr))
+        })
+        .unwrap_or((None, None))
+}
+
+pub(super) fn parse_ready_signal(ready_str: &str, default_uid: u32) -> Result<(u32, u32), String> {
+    if ready_str == "OK" {
+        Ok((default_uid, default_uid))
+    } else if let Some(ug_str) = ready_str.strip_prefix("OK:") {
+        let mut parts = ug_str.trim().split(':');
+        let u = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(default_uid);
+        let g = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(u);
+        Ok((u, g))
+    } else {
+        Err(format!(
+            "container start failed: {}",
+            ready_str.strip_prefix("ERR:").unwrap_or(ready_str)
+        ))
+    }
+}
 
 pub(super) struct PreparedOciStart {
     pub(super) uid_range: (u32, u32),
@@ -177,8 +209,8 @@ pub(super) fn prepare_oci_start(
     }))
 }
 
-/// Wire either a shared Pod bridge OR standalone per-container `OciNetBridge` + `aegis0` TUN
-/// and unblock the waiting OCI leader via `oci_net_sync_wr`.
+/// Wire either a shared Pod bridge OR standalone per-container `OciNetBridge` + unified `TproxyEngine`
+/// and unblock the waiting OCI leader via `sync_wr`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_oci_net_bridge(
     rt: &ContainerRuntime,
@@ -190,7 +222,7 @@ pub(super) fn wire_oci_net_bridge(
     service_name: Option<&String>,
     sync_wr: RawFd,
 ) -> Result<(Arc<OciNetBridge>, bool, Option<String>), String> {
-    let (bridge, tun_active, pod_id) = if let Some(pod) = pod_state {
+    let (bridge, transparent_active, pod_id) = if let Some(pod) = pod_state {
         if pod.stopping.load(Ordering::SeqCst) {
             return Err(format!("Pod '{}' is stopping", pod.pod_id));
         }
@@ -214,32 +246,78 @@ pub(super) fn wire_oci_net_bridge(
                 pod.bridge.update_host_proxy_port(hp);
             }
         }
-        let tun_active = pod.bridge.tun_active;
-        (Arc::clone(&pod.bridge), tun_active, Some(pod.pod_id.clone()))
+        let transparent_active = pod.bridge.transparent_net_active;
+        (Arc::clone(&pod.bridge), transparent_active, Some(pod.pod_id.clone()))
     } else {
         let host_proxy_port = extract_proxy_port(validated_proxy_url).unwrap_or(0);
-        let has_relay = lock_or_recover(&rt.net_relay_cfg).is_some();
-        let enable_tun = rt.probe.has_netns_tun && has_relay;
+        let enable_tproxy = rt.probe.has_netns_tproxy && rt.has_net_relay();
         let bridge = OciNetBridge::start(
-            inst_id,
-            leader_pid,
+            OciNetBridgeOpts {
+                inst_id,
+                leader_pid,
+                app_dns_port: Arc::clone(&rt.dns_app_port),
+                initial_host_proxy_port: host_proxy_port,
+                enable_tproxy,
+                allow_ipv6: rt.probe.has_netns_tproxy_v6,
+                enable_mirror: false,
+                host_net_state: Arc::clone(&rt.host_net_state),
+                host_nic_cache: Arc::clone(&rt.host_nic_cache),
+                relay_cfg: Arc::clone(&rt.net_relay_cfg),
+            },
             ports,
-            Arc::clone(&rt.dns_app_port),
-            host_proxy_port,
-            enable_tun,
-            Arc::clone(&rt.net_relay_cfg),
         )
         .map_err(|e| format!("OCI CLONE_NEWNET bridge setup failed: {e}"))?;
-        let tun_active = bridge.tun_active;
-        (Arc::new(bridge), tun_active, None)
+        let transparent_active = bridge.transparent_net_active;
+        (Arc::new(bridge), transparent_active, None)
     };
     let eport_bytes = bridge.egress_port.to_ne_bytes();
-    let sync_msg = [eport_bytes[0], eport_bytes[1], if tun_active { 1 } else { 0 }];
+    let sync_msg = [
+        eport_bytes[0],
+        eport_bytes[1],
+        if transparent_active { 1 } else { 0 },
+    ];
     if sync_wr >= 0 {
         // SAFETY: `sync_wr` is a live pipe write FD owned by `lifecycle.rs` for the duration of this call.
         let _ = write_fd(unsafe { BorrowedFd::borrow_raw(sync_wr) }, &sync_msg);
     }
-    Ok((bridge, tun_active, pod_id))
+    Ok((bridge, transparent_active, pod_id))
+}
+
+/// Wire unified `OciNetBridge` + `TproxyEngine` (`enable_mirror = true`) for a Desktop host
+/// running in `DesktopNetworkMode::Transparent` and unblock the waiting leader via `sync_wr`.
+pub(super) fn wire_desktop_net_bridge(
+    rt: &ContainerRuntime,
+    inst_id: u32,
+    leader_pid: i32,
+    published_ports: &[aegis_proto::OciPortMapping],
+    validated_proxy_url: Option<&str>,
+    sync_wr: RawFd,
+) -> Result<(Arc<OciNetBridge>, bool), String> {
+    let host_proxy_port = extract_proxy_port(validated_proxy_url).unwrap_or(0);
+    let bridge = OciNetBridge::start(
+        OciNetBridgeOpts {
+            inst_id,
+            leader_pid,
+            app_dns_port: Arc::clone(&rt.dns_app_port),
+            initial_host_proxy_port: host_proxy_port,
+            enable_tproxy: true,
+            allow_ipv6: rt.probe.has_netns_tproxy_v6,
+            enable_mirror: true,
+            host_net_state: Arc::clone(&rt.host_net_state),
+            host_nic_cache: Arc::clone(&rt.host_nic_cache),
+            relay_cfg: Arc::clone(&rt.net_relay_cfg),
+        },
+        published_ports,
+    )
+    .map_err(|e| format!("Desktop Transparent CLONE_NEWNET bridge setup failed: {e}"))?;
+    let active = bridge.transparent_net_active;
+    let eport_bytes = bridge.egress_port.to_ne_bytes();
+    let sync_msg = [eport_bytes[0], eport_bytes[1], if active { 1 } else { 0 }];
+    if sync_wr >= 0 {
+        // SAFETY: `sync_wr` is a live pipe write FD owned by `lifecycle.rs` for the duration of this call.
+        let _ = write_fd(unsafe { BorrowedFd::borrow_raw(sync_wr) }, &sync_msg);
+    }
+    Ok((Arc::new(bridge), active))
 }
 
 /// Spawn asynchronous receiver thread for `LaneBOciService` `SECCOMP_RET_USER_NOTIF` listener FD.

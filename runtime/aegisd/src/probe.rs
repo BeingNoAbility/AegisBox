@@ -51,93 +51,6 @@ fn probe_unshare_flag(flag: libc::c_int) -> bool {
     }
 }
 
-/// Runtime end-to-end probe for M5a transparent `CLONE_NEWNET` + `/dev/tun` (`aegis0`) egress.
-/// Runs inside a disposable forked child so zero interfaces or namespaces persist in `aegisd`:
-/// 1) Creates & brings up `aegis0` (`10.88.0.2/24`, default route via `10.88.0.1`) via production ioctls.
-/// 2) Drops credentials to our canonical `netd`-exempt synthetic high-UserId OCI UID (`200_008_000`,
-///    groups `[200_008_000, 3003]`).
-/// 3) Sends an IPv4 UDP datagram to `198.51.100.1:53` AND verifies the IPv4 UDP packet actually arrives
-///    on `tun_fd` via `poll` + `read` — catching BOTH synchronous `-EPERM` AND silent Android 15+
-///    `netd.c` eBPF `BACKGROUND_MATCH` `BPF_DROP`!
-fn probe_netns_tun() -> bool {
-    use std::net::UdpSocket;
-    use std::os::unix::io::{AsFd, AsRawFd};
-
-    if !Path::new("/dev/tun").exists() && !Path::new("/dev/net/tun").exists() {
-        return false;
-    }
-    let probe_uid = aegis_proto::oci_uid_block_for_instance(100).0;
-    // SAFETY: Forked probe child runs isolated namespace/TUN setup on stack/OS primitives and
-    // terminates unconditionally via `_exit(2)` without mutating parent state.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return false;
-    }
-    if pid == 0 {
-        let code = (|| -> i32 {
-            if crate::sys::unshare(libc::CLONE_NEWNET).is_err() {
-                return 1;
-            }
-            let Ok(tun_file) = crate::oci_tun::create_netns_tun_aegis0() else {
-                return 2;
-            };
-            let gids: [libc::gid_t; 2] = [
-                probe_uid as libc::gid_t,
-                aegis_proto::AID_INET_GID as libc::gid_t,
-            ];
-            if crate::sys::set_supplementary_groups(&gids).is_err() {
-                return 3;
-            }
-            if crate::sys::setresgid_all(probe_uid).is_err() {
-                return 4;
-            }
-            if crate::sys::setresuid_all(probe_uid).is_err() {
-                return 5;
-            }
-            let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-                return 6;
-            };
-            if sock.send_to(b"AEGIS_TUN_PROBE", "198.51.100.1:53").is_err() {
-                return 7;
-            }
-            let mut pfd = libc::pollfd {
-                fd: tun_file.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let mut got_ipv4_udp = false;
-            for _ in 0..8 {
-                // SAFETY: `pfd` is a valid stack-allocated `pollfd` referencing live `tun_file`.
-                let pr = unsafe { libc::poll(&mut pfd, 1, 250) };
-                if pr <= 0 {
-                    break;
-                }
-                let mut buf = [0u8; 2048];
-                let Ok(n) = crate::sys::read_fd(tun_file.as_fd(), &mut buf) else {
-                    break;
-                };
-                if n >= 28
-                    && (buf[0] >> 4) == 4
-                    && buf[9] == 17
-                    && buf[16..20] == [198, 51, 100, 1]
-                {
-                    got_ipv4_udp = true;
-                    break;
-                }
-            }
-            drop(sock);
-            drop(tun_file);
-            if got_ipv4_udp { 0 } else { 8 }
-        })();
-        // SAFETY: Disposable probe child exits immediately without unwinding into parent handlers.
-        unsafe { libc::_exit(code) };
-    }
-    match crate::sys::waitpid_status(pid, 0) {
-        Ok((_, status)) => libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-        Err(_) => false,
-    }
-}
-
 fn probe_sysvipc() -> bool {
     // Bionic libc omits SysV IPC wrappers, so invoke the raw kernel syscalls directly.
     const IPC_PRIVATE: libc::c_int = 0;
@@ -322,7 +235,11 @@ pub fn probe_system() -> ProbeReport {
     let has_pid_ns = probe_unshare_flag(libc::CLONE_NEWPID);
     let has_ipc_ns = probe_unshare_flag(libc::CLONE_NEWIPC);
     let has_net_ns = probe_unshare_flag(libc::CLONE_NEWNET);
-    let has_netns_tun = if has_net_ns { probe_netns_tun() } else { false };
+    let (has_netns_tproxy, has_netns_tproxy_v6) = if has_net_ns {
+        crate::tproxy::probe_netns_tproxy_live()
+    } else {
+        (false, false)
+    };
     let has_user_ns = probe_unshare_flag(libc::CLONE_NEWUSER);
     let has_sysvipc = probe_sysvipc();
     let has_seccomp_unotify = probe_seccomp_unotify();
@@ -374,7 +291,8 @@ pub fn probe_system() -> ProbeReport {
         has_pid_ns,
         has_ipc_ns,
         has_net_ns,
-        has_netns_tun,
+        has_netns_tproxy,
+        has_netns_tproxy_v6,
         has_user_ns,
         has_sysvipc,
         has_seccomp_unotify,

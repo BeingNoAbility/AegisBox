@@ -1,7 +1,7 @@
 use aegis_proto::{OciPortMapping, OciPortProtocol};
 use std::collections::HashSet;
 
-use super::dns::try_resolve_pod_dns;
+use super::dns::{try_resolve_pod_dns, try_suppress_aaaa_noerror};
 use super::{
     extract_proxy_port, rewrite_proxy_url_for_netns, validate_port_slice, MAX_PUBLISHED_PORTS,
 };
@@ -81,6 +81,33 @@ fn pod_dns_rejects_malformed_truncated_and_compressed_queries() {
     let len = bad_cls.len();
     bad_cls[len - 1] = 3; // CH
     assert!(try_resolve_pod_dns(&bad_cls, &hosts).is_none());
+}
+
+#[test]
+fn suppress_aaaa_returns_rfc4074_noerror_nodata_and_passes_other_qtypes() {
+    let q_aaaa = build_dns_query("example.com", 28);
+    let resp = try_suppress_aaaa_noerror(&q_aaaa).expect("AAAA must be suppressed");
+    assert_eq!(resp[0..2], [0x12, 0x34]); // ID preserved
+    assert_eq!(resp[2], 0x81); // QR=1, RD=1 preserved
+    assert_eq!(resp[3], 0x80); // RA=1, RCODE=NOERROR (0)
+    assert_eq!(&resp[4..12], &[0, 1, 0, 0, 0, 0, 0, 0]); // QD=1, AN=NS=AR=0
+    assert_eq!(resp.len(), q_aaaa.len());
+
+    // Non-AAAA types pass through (None)
+    assert!(try_suppress_aaaa_noerror(&build_dns_query("example.com", 1)).is_none());
+    assert!(try_suppress_aaaa_noerror(&build_dns_query("example.com", 16)).is_none());
+    // Trailing EDNS0 OPT record in query is safely stripped in synthesized NODATA reply
+    let mut with_opt = build_dns_query("dual.example.org", 28);
+    with_opt[11] = 1; // ARCOUNT=1
+    with_opt.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0, 0, 0, 0, 0, 0]);
+    let stripped = try_suppress_aaaa_noerror(&with_opt).expect("AAAA+OPT suppressed");
+    assert_eq!(stripped[11], 0); // ARCOUNT zeroed
+    assert_eq!(stripped.len(), build_dns_query("dual.example.org", 28).len());
+    // Rejects malformed / non-standard-query packets
+    assert!(try_suppress_aaaa_noerror(&[0u8; 10]).is_none());
+    let mut qr_resp = build_dns_query("example.com", 28);
+    qr_resp[2] |= 0x80; // QR=1
+    assert!(try_suppress_aaaa_noerror(&qr_resp).is_none());
 }
 
 #[test]

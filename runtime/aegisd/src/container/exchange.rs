@@ -1,6 +1,6 @@
 //! Hardened Guest -> Host Exchange operations (`list_exchange_files`, `export_exchange_file`).
 //! - NEVER reads guest directories or files as root: always forks into container `mnt` NS and drops
-//!   permanently to `lane_a_uid` (`UID 60000+id`).
+//!   permanently to `lane_a_uid` (`UID 8000+id`).
 //! - Strict `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` + `fstatat(AT_SYMLINK_NOFOLLOW)` + `S_ISREG` checks.
 //! - Zero temp files in `/data`, zero root FDs passed to App: streams 64 KiB chunks directly over
 //!   App-owned `0600` reverse-connect `AF_UNIX` with `SO_PEERCRED` + mutual 64-byte token auth.

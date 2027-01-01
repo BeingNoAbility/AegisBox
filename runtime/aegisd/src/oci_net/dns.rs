@@ -94,10 +94,58 @@ pub(crate) fn try_resolve_pod_dns(query: &[u8], hosts: &HashSet<String>) -> Opti
     }
 }
 
+/// Synthesize an RFC 4074 empty `NOERROR` NODATA response for standard `AAAA` (`QTYPE=28`,
+/// `QCLASS=IN`) queries when live IPv6 routing is unavailable (`!has_ipv6`), preventing
+/// Happy Eyeballs stalls and `ENETUNREACH` retries on IPv4-only Android networks.
+pub(crate) fn try_suppress_aaaa_noerror(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 17 {
+        return None;
+    }
+    // Must be a standard query (QR=0, Opcode=0) with QDCOUNT=1
+    if (query[2] & 0xF8) != 0 || u16::from_be_bytes([query[4], query[5]]) != 1 {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut hops = 0usize;
+    let mut has_label = false;
+    loop {
+        if pos >= query.len() || hops > 64 {
+            return None;
+        }
+        let len = query[pos] as usize;
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        if (len & 0xC0) != 0 || pos + len > query.len() {
+            return None;
+        }
+        has_label = true;
+        pos += len;
+        hops += 1;
+    }
+    if !has_label || pos + 4 > query.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([query[pos], query[pos + 1]]);
+    let qclass = u16::from_be_bytes([query[pos + 2], query[pos + 3]]);
+    if qclass != 1 || qtype != 28 {
+        return None;
+    }
+    let question_end = pos + 4;
+    let mut resp = Vec::with_capacity(question_end);
+    resp.extend_from_slice(&query[..question_end]);
+    resp[2] = (query[2] & 0x01) | 0x80; // QR=1, Opcode=0, preserve RD
+    resp[3] = 0x80; // RA=1, RCODE=NOERROR
+    resp[6..12].fill(0); // ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
+    Some(resp)
+}
+
 pub(super) fn serve_netns_dns_udp(
     listener: UdpSocket,
     app_port: Arc<AtomicU16>,
     service_hosts: Arc<Mutex<HashSet<String>>>,
+    allow_ipv6: Arc<AtomicBool>,
     inflight: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     wake_rd: Arc<WakeReadEnd>,
@@ -117,6 +165,12 @@ pub(super) fn serve_netns_dns_udp(
                 if let Ok(hosts) = service_hosts.lock() {
                     if let Some(local_resp) = try_resolve_pod_dns(&query, &hosts) {
                         let _ = listener.send_to(&local_resp, src);
+                        continue;
+                    }
+                }
+                if !allow_ipv6.load(Ordering::Relaxed) {
+                    if let Some(nodata) = try_suppress_aaaa_noerror(&query) {
+                        let _ = listener.send_to(&nodata, src);
                         continue;
                     }
                 }
@@ -159,6 +213,7 @@ pub(super) fn serve_netns_dns_tcp(
     listener: TcpListener,
     app_port: Arc<AtomicU16>,
     service_hosts: Arc<Mutex<HashSet<String>>>,
+    allow_ipv6: Arc<AtomicBool>,
     inflight: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     wake_rd: Arc<WakeReadEnd>,
@@ -174,6 +229,7 @@ pub(super) fn serve_netns_dns_tcp(
         if let Ok((mut client, _)) = listener.accept() {
             let port = app_port.load(Ordering::Relaxed);
             let hosts_c = Arc::clone(&service_hosts);
+            let allow_v6 = allow_ipv6.load(Ordering::Relaxed);
             let Some(slot) = try_acquire_conn_slot(&inflight, MAX_INFLIGHT_DNS_PER_CT) else {
                 continue;
             };
@@ -199,6 +255,14 @@ pub(super) fn serve_netns_dns_tcp(
                         let rlen = (local_resp.len() as u16).to_be_bytes();
                         let _ = client.write_all(&rlen);
                         let _ = client.write_all(&local_resp);
+                        return;
+                    }
+                }
+                if !allow_v6 {
+                    if let Some(nodata) = try_suppress_aaaa_noerror(&q) {
+                        let rlen = (nodata.len() as u16).to_be_bytes();
+                        let _ = client.write_all(&rlen);
+                        let _ = client.write_all(&nodata);
                         return;
                     }
                 }

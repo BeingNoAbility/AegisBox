@@ -1,6 +1,6 @@
 //! aegis-sudo: Non-SUID sudo / su proxy for AegisBox Lane A -> Lane B elevation.
 //! Connects to /run/aegis/sudo.sock, passes stdin/stdout/stderr FDs over SCM_RIGHTS,
-//! and delegates execution to aegisd (which authenticates SO_PEERCRED == 60000+inst_id
+//! and delegates execution to aegisd (which authenticates SO_PEERCRED == 8000+inst_id
 //! and spawns a hardened Lane B UID 0 process with Landlock / 4-branch SECCOMP USER_NOTIF).
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::undocumented_unsafe_blocks))]

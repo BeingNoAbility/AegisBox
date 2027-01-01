@@ -1,27 +1,187 @@
 //! Explicit Opt-In Compose Pod lifecycle: shared `CLONE_NEWNET` holder process,
-//! Pod-local sibling DNS, `aegis0` TUN bridge, and member attachment/detachment.
+//! Pod-local sibling DNS, unified `TproxyEngine` transparent egress, and member attachment/detachment.
 
-use aegis_proto::PodSummary;
+use aegis_proto::{OciPortMapping, PodSummary};
 use std::collections::HashMap;
+use std::fs;
 use std::io;
 use std::os::unix::io::{AsFd, AsRawFd, IntoRawFd};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::caps::{close_fds_from, drop_to_lane_a, set_non_dumpable};
-use crate::oci_net::{bring_up_loopback, extract_proxy_port, OciNetBridge};
+use crate::oci_net::{
+    bring_up_loopback, extract_proxy_port, validate_port_slice, OciNetBridge, OciNetBridgeOpts,
+};
 use crate::sys::{
     dup2_raw, lock_or_recover, open_raw, pipe2_cloexec, prctl, read_fd, setsid, unshare,
     write_all_fd,
 };
+use crate::tproxy::NetRelayConfig;
 use crate::trust::{sanitize_proxy_url, validate_pod_id};
 use crate::unix_util::{reap_pid_blocking, terminate_pid_bounded};
+use crate::vpn_bridge::VpnProxyBridge;
 
 use super::{ContainerRuntime, PodState, MAX_ACTIVE_PODS};
 
 impl ContainerRuntime {
+    /// Validate and update the active App `0700` reverse-connect `AF_UNIX` net relay config.
+    pub fn update_net_relay(
+        &self,
+        sock_path: Option<String>,
+        token: Option<String>,
+    ) -> Result<(), String> {
+        let Some(sp) = sock_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            *lock_or_recover(&self.net_relay_cfg) = None;
+            return Ok(());
+        };
+        let Some(tok) = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| t.len() == 64)
+        else {
+            return Err("net_relay_token must be a 64-char hex 256-bit token".into());
+        };
+        let run_root = PathBuf::from(&self.app_data_dir).join("cache/run");
+        let run_canon = fs::canonicalize(&run_root)
+            .map_err(|e| format!("canonicalize cache/run failed: {e}"))?;
+        let sock_p = Path::new(&sp);
+        let parent = sock_p
+            .parent()
+            .ok_or_else(|| "invalid net_relay_sock_path".to_string())?;
+        let parent_canon = fs::canonicalize(parent)
+            .map_err(|e| format!("canonicalize net_relay_sock parent failed: {e}"))?;
+        if !parent_canon.starts_with(&run_canon) {
+            return Err(format!(
+                "net_relay_sock_path {} escapes {}",
+                sp,
+                run_canon.display()
+            ));
+        }
+        let fname = sock_p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && !n.contains('/') && *n != "." && *n != "..")
+            .ok_or_else(|| "invalid net_relay_sock filename".to_string())?;
+        let safe_path = parent_canon.join(fname).to_string_lossy().into_owned();
+        *lock_or_recover(&self.net_relay_cfg) = Some(NetRelayConfig {
+            sock_path: safe_path,
+            token: tok,
+            expected_app_uid: self.expected_app_uid,
+        });
+        Ok(())
+    }
+
+    pub fn has_net_relay(&self) -> bool {
+        lock_or_recover(&self.net_relay_cfg).is_some()
+    }
+
+    pub fn update_host_network_state(
+        &self,
+        has_ipv6: bool,
+        network_generation: u64,
+        system_http_proxy: Option<String>,
+    ) -> Result<(), String> {
+        let sanitized_proxy = sanitize_system_http_proxy(system_http_proxy)?;
+        self.host_nic_cache.refresh_in_host_netns();
+        {
+            let mut st = lock_or_recover(&self.host_net_state);
+            st.has_ipv6 = has_ipv6;
+            st.network_generation = network_generation;
+            st.system_http_proxy = sanitized_proxy;
+        }
+        let inst_bridges: Vec<Arc<OciNetBridge>> = {
+            let guard = lock_or_recover(&self.instances);
+            guard
+                .values()
+                .filter(|i| i.oci_pod_id.is_none())
+                .filter_map(|i| i.oci_net_bridge.clone())
+                .collect()
+        };
+        for br in inst_bridges {
+            br.notify_host_network_state(has_ipv6, network_generation);
+        }
+        let pod_bridges: Vec<Arc<OciNetBridge>> = {
+            let guard = lock_or_recover(&self.pods);
+            guard.values().map(|p| Arc::clone(&p.bridge)).collect()
+        };
+        for br in pod_bridges {
+            br.notify_host_network_state(has_ipv6, network_generation);
+        }
+        Ok(())
+    }
+
+    pub fn update_published_ports(
+        &self,
+        id: u32,
+        ports: Vec<OciPortMapping>,
+    ) -> Result<(), String> {
+        validate_port_slice(&ports)?;
+        let lc_mu = self.lifecycle_mutex(id);
+        let _lc_guard = lock_or_recover(&lc_mu);
+        let bridge = {
+            let guard = lock_or_recover(&self.instances);
+            let inst = guard
+                .get(&id)
+                .ok_or_else(|| format!("instance {id} is not running"))?;
+            if inst.is_oci {
+                return Err("UpdatePublishedPorts is only supported on Desktop instances".into());
+            }
+            inst.oci_net_bridge.clone().ok_or_else(|| {
+                format!("instance {id} has no isolated NetNS bridge (running in HostShared mode)")
+            })?
+        };
+        bridge.replace_published_ports(id, &ports)?;
+        if let Some(inst) = lock_or_recover(&self.instances).get_mut(&id) {
+            inst.desktop_published_ports = ports;
+        }
+        Ok(())
+    }
+
+    pub fn set_vpn_bridge(&self, bridge: Arc<VpnProxyBridge>) {
+        *lock_or_recover(&self.vpn_bridge) = Some(bridge);
+    }
+
+    pub fn vpn_bridge_url(&self) -> Option<String> {
+        lock_or_recover(&self.vpn_bridge)
+            .as_ref()
+            .map(|b| b.proxy_url())
+    }
+
+    pub fn update_vpn_proxy_bridge(
+        &self,
+        sock_path: Option<String>,
+        token: Option<String>,
+    ) -> Result<(), String> {
+        let bridge = lock_or_recover(&self.vpn_bridge).clone();
+        let Some(b) = bridge else {
+            return Err("vpn proxy bridge is not active".into());
+        };
+        b.update_target(&self.app_data_dir, self.expected_app_uid, sock_path, token)
+    }
+
+    pub fn update_proxy_url(&self, id: u32, proxy_url: Option<String>) -> Result<(), String> {
+        let validated = sanitize_proxy_url(proxy_url)?;
+        let mut guard = lock_or_recover(&self.instances);
+        let inst = guard
+            .get_mut(&id)
+            .ok_or_else(|| format!("instance {id} is not running"))?;
+        if let Some(ref br) = inst.oci_net_bridge {
+            let host_port = extract_proxy_port(validated.as_deref()).unwrap_or(0);
+            br.update_host_proxy_port(host_port);
+        }
+        if let Some(ref mut rp) = inst.oci_restart_params {
+            rp.proxy_url = validated.clone();
+        }
+        inst.proxy_url = validated;
+        Ok(())
+    }
+
     /// Create an explicit Opt-In Pod holding a shared `CLONE_NEWNET` (`pod_net_fd`) +
-    /// Pod sibling DNS (`127.0.53.1:53`) + transparent `aegis0` `smoltcp` TUN outbound.
+    /// Pod sibling DNS (`127.0.53.1:53`) + unified `TproxyEngine` transparent egress.
     pub fn create_pod(
         &self,
         pod_id: String,
@@ -65,18 +225,23 @@ impl ContainerRuntime {
             return Err(format!("attach pod holder to cgroup failed: {e}"));
         }
 
-        let has_relay = lock_or_recover(&self.net_relay_cfg).is_some();
-        let enable_tun = self.probe.has_netns_tun && has_relay;
+        let enable_tproxy = self.probe.has_netns_tproxy && self.has_net_relay();
         let pod_bridge_id =
             0x10000u32.saturating_add(self.next_pod_seq.fetch_add(1, Ordering::Relaxed));
         let bridge = match OciNetBridge::start(
-            pod_bridge_id,
-            holder_pid,
+            OciNetBridgeOpts {
+                inst_id: pod_bridge_id,
+                leader_pid: holder_pid,
+                app_dns_port: Arc::clone(&self.dns_app_port),
+                initial_host_proxy_port: host_proxy_port,
+                enable_tproxy,
+                allow_ipv6: self.probe.has_netns_tproxy_v6,
+                enable_mirror: false,
+                host_net_state: Arc::clone(&self.host_net_state),
+                host_nic_cache: Arc::clone(&self.host_nic_cache),
+                relay_cfg: Arc::clone(&self.net_relay_cfg),
+            },
             &[],
-            Arc::clone(&self.dns_app_port),
-            host_proxy_port,
-            enable_tun,
-            Arc::clone(&self.net_relay_cfg),
         ) {
             Ok(b) => Arc::new(b),
             Err(e) => {
@@ -86,7 +251,7 @@ impl ContainerRuntime {
             }
         };
 
-        let tun_active = bridge.tun_active;
+        let transparent_net_active = bridge.transparent_net_active;
         let display_name = if name.trim().is_empty() {
             pod_id.clone()
         } else {
@@ -123,7 +288,7 @@ impl ContainerRuntime {
             holder_pid,
             member_ids: Vec::new(),
             service_hosts: Vec::new(),
-            tun_active,
+            transparent_net_active,
         })
     }
 
@@ -139,7 +304,7 @@ impl ContainerRuntime {
                 holder_pid: p.holder_pid,
                 member_ids,
                 service_hosts: p.bridge.list_service_hosts(),
-                tun_active: p.bridge.tun_active,
+                transparent_net_active: p.bridge.transparent_net_active,
             });
         }
         out.sort_by(|a, b| a.pod_id.cmp(&b.pod_id));
@@ -147,7 +312,7 @@ impl ContainerRuntime {
     }
 
     /// Stop an explicit Opt-In Pod: stops every member container cleanly first, then tears down
-    /// the shared Pod bridge (`aegis0` TUN + DNS + egress), holder process, and cgroup slice!
+    /// the shared Pod bridge (`TproxyEngine` + DNS + egress), holder process, and cgroup slice!
     pub fn stop_pod(&self, pod_id: &str) -> Result<(), String> {
         let pod_opt = lock_or_recover(&self.pods).get(pod_id).cloned();
         let Some(pod) = pod_opt else {
@@ -204,6 +369,34 @@ impl ContainerRuntime {
             }
         }
     }
+}
+
+/// Sanitize an optional non-VPN Android Wi-Fi HTTP proxy URL (`http://` or `https://` only,
+/// zero ASCII control characters or whitespace, bounded length).
+pub(crate) fn sanitize_system_http_proxy(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 256 || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err(
+            "invalid system_http_proxy: control characters, whitespace, or excessive length".into(),
+        );
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return Err("invalid system_http_proxy: scheme must be http:// or https://".into());
+    };
+    if rest.is_empty() {
+        return Err("invalid system_http_proxy: missing host".into());
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 /// Spawn a tiny sleeping Pod NetNS holder process (`unshare(CLONE_NEWNET)` + `lo` UP,

@@ -1,6 +1,8 @@
-//! `OciNetBridge` lifecycle, per-NetNS dialer thread, and Pod member published-port groups.
+//! Unified `OciNetBridge` lifecycle for Desktop (`Transparent`), standalone OCI (`IsolatedNetNs`),
+//! and Opt-In Compose Pods: per-NetNS DNS/egress/dialer thread, `TproxyEngine` transparent relay +
+//! localhost port mirroring, and live-updatable published host TCP/UDP ports.
 
-use aegis_proto::{OciPortMapping, OciPortProtocol, DNS_FORWARD_BIND_ADDR};
+use aegis_proto::{MirroredPortEntry, OciPortMapping, OciPortProtocol, DNS_FORWARD_BIND_ADDR};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -10,8 +12,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::oci_tun::{create_netns_tun_aegis0, NetRelayConfig, OciTunEngine};
 use crate::sys::{lock_or_recover, open_cloexec, setns, to_cstr};
+use crate::tproxy::{
+    HostNetworkState, HostNicCache, NetRelayConfig, TproxyEngine, TproxyNetnsConfig,
+};
 use crate::unix_util::WakePipe;
 
 use super::dns::{serve_netns_dns_tcp, serve_netns_dns_udp};
@@ -52,35 +56,64 @@ impl MemberPortGroup {
     }
 }
 
+fn insert_excluded_tcp_ports(set: &mut HashSet<u16>, ports: &[OciPortMapping]) {
+    for p in ports {
+        if p.protocol == OciPortProtocol::Tcp {
+            set.insert(p.host_port);
+            set.insert(p.container_port);
+        }
+    }
+}
+
+/// Configuration for starting a unified `OciNetBridge` on a Desktop, OCI, or Pod `CLONE_NEWNET`.
+pub struct OciNetBridgeOpts {
+    pub inst_id: u32,
+    pub leader_pid: i32,
+    pub app_dns_port: Arc<AtomicU16>,
+    pub initial_host_proxy_port: u16,
+    pub enable_tproxy: bool,
+    pub allow_ipv6: bool,
+    pub enable_mirror: bool,
+    pub host_net_state: Arc<Mutex<HostNetworkState>>,
+    pub host_nic_cache: Arc<HostNicCache>,
+    pub relay_cfg: Arc<Mutex<Option<NetRelayConfig>>>,
+}
+
 pub struct OciNetBridge {
     pub egress_port: u16,
-    pub tun_active: bool,
+    pub transparent_net_active: bool,
+    tproxy_v6_capable: bool,
+    dns_allow_ipv6: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     wake_wr: Mutex<Option<File>>,
     dial_tx: Mutex<Option<mpsc::Sender<NetNsCmd>>>,
     host_proxy_port: Arc<AtomicU16>,
     service_hosts: Arc<Mutex<HashSet<String>>>,
-    tun_engine: Mutex<Option<OciTunEngine>>,
+    excluded_mirror_ports: Arc<Mutex<HashSet<u16>>>,
+    tproxy_engine: Mutex<Option<TproxyEngine>>,
     member_ports: Mutex<HashMap<u32, MemberPortGroup>>,
     bg_threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl OciNetBridge {
-    pub fn start(
-        inst_id: u32,
-        leader_pid: i32,
-        ports: &[OciPortMapping],
-        app_dns_port: Arc<AtomicU16>,
-        initial_host_proxy_port: u16,
-        enable_tun: bool,
-        relay_cfg: Arc<Mutex<Option<NetRelayConfig>>>,
-    ) -> Result<Self, String> {
+    pub fn start(opts: OciNetBridgeOpts, ports: &[OciPortMapping]) -> Result<Self, String> {
         validate_port_slice(ports)?;
 
-        // Open container/Pod's network namespace FD wrapped in RAII OwnedFd (zero FD leak on any error!)
+        let inst_id = opts.inst_id;
+        let leader_pid = opts.leader_pid;
+
+        // Open container/Pod's network namespace FD wrapped in RAII OwnedFd (zero FD leak on error).
         let ns_path = to_cstr(&format!("/proc/{leader_pid}/ns/net"), "netns path")?;
         let net_fd = open_cloexec(&ns_path, libc::O_RDONLY, 0)
             .map_err(|e| format!("open /proc/{leader_pid}/ns/net failed: {e}"))?;
+        let tproxy_net_fd = if opts.enable_tproxy {
+            Some(
+                open_cloexec(&ns_path, libc::O_RDONLY, 0)
+                    .map_err(|e| format!("open /proc/{leader_pid}/ns/net for tproxy failed: {e}"))?,
+            )
+        } else {
+            None
+        };
 
         let (wake_rd_file, wake_wr) = WakePipe::new()?.into_parts();
         let wake_rd = Arc::new(WakeReadEnd(wake_rd_file));
@@ -89,10 +122,11 @@ impl OciNetBridge {
         let stop_dial = Arc::clone(&stop);
 
         // Spawn single dedicated thread that enters container/Pod's CLONE_NEWNET ONCE, binds
-        // DNS + egress sockets + optional `aegis0` TUN device, sends them back, and serves dials!
-        let (setup_tx, setup_rx) = mpsc::sync_channel::<
-            Result<(UdpSocket, Option<TcpListener>, TcpListener, u16, Option<File>), String>,
-        >(1);
+        // DNS + egress sockets, sends them back, and serves container-local dials.
+        let (setup_tx, setup_rx) =
+            mpsc::sync_channel::<Result<(UdpSocket, Option<TcpListener>, TcpListener, u16), String>>(
+                1,
+            );
         let (dial_tx, dial_rx) = mpsc::channel::<NetNsCmd>();
 
         let netns_handle = thread::Builder::new()
@@ -117,9 +151,8 @@ impl OciNetBridge {
                         return;
                     }
                 };
-                let dns_tcp = TcpListener::bind(DNS_FORWARD_BIND_ADDR).ok().map(|l| {
+                let dns_tcp = TcpListener::bind(DNS_FORWARD_BIND_ADDR).ok().inspect(|l| {
                     let _ = l.set_nonblocking(true);
-                    l
                 });
                 let egress_listener = match TcpListener::bind("127.0.53.2:0") {
                     Ok(l) => {
@@ -141,24 +174,8 @@ impl OciNetBridge {
                     }
                 };
 
-                // Optionally create `aegis0` TUN inside this CLONE_NEWNET; gracefully fall back
-                // to HTTP_PROXY (`127.0.53.2`) if the kernel lacks `/dev/tun`!
-                let tun_file = if enable_tun {
-                    match create_netns_tun_aegis0() {
-                        Ok(f) => Some(f),
-                        Err(e) => {
-                            eprintln!(
-                                "[aegisd] oci-netns-{inst_id}: aegis0 TUN unavailable ({e}), falling back to HTTP_PROXY"
-                            );
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-
                 if setup_tx
-                    .send(Ok((dns_udp, dns_tcp, egress_listener, egress_port, tun_file)))
+                    .send(Ok((dns_udp, dns_tcp, egress_listener, egress_port)))
                     .is_err()
                 {
                     return;
@@ -196,57 +213,81 @@ impl OciNetBridge {
             })
             .map_err(|e| format!("spawn oci-netns thread failed: {e}"))?;
 
-        let (dns_udp, dns_tcp, egress_listener, egress_port, tun_file_opt) = setup_rx
+        let (dns_udp, dns_tcp, egress_listener, egress_port) = setup_rx
             .recv()
             .map_err(|_| "oci-netns thread terminated during setup".to_string())??;
 
-        let host_proxy_port = Arc::new(AtomicU16::new(initial_host_proxy_port));
+        let host_proxy_port = Arc::new(AtomicU16::new(opts.initial_host_proxy_port));
         let service_hosts = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let mut initial_excluded = HashSet::new();
+        insert_excluded_tcp_ports(&mut initial_excluded, ports);
+        let excluded_mirror_ports = Arc::new(Mutex::new(initial_excluded));
         let mut bg_threads = vec![netns_handle];
 
-        // 0. Start pure-Rust smoltcp `aegis0` TUN outbound engine when TUN created!
-        let tun_engine = match tun_file_opt {
-            Some(tf) => match OciTunEngine::start(inst_id, tf, relay_cfg) {
-                Ok(eng) => Some(eng),
-                Err(e) => {
-                    eprintln!("[aegisd] OciTunEngine start warning: {e}");
-                    None
+        // 0. Start unified AnyIP-lo + TPROXY + App-Minted Socket FD Broker engine when enabled.
+        let tproxy_engine = match tproxy_net_fd {
+            Some(netns_fd) => {
+                let tcfg = TproxyNetnsConfig {
+                    inst_id,
+                    allow_ipv6: opts.allow_ipv6,
+                    enable_mirror: opts.enable_mirror,
+                    leader_pid,
+                    app_dns_port: Arc::clone(&opts.app_dns_port),
+                    host_net_state: Arc::clone(&opts.host_net_state),
+                    host_nic_cache: Arc::clone(&opts.host_nic_cache),
+                    relay_cfg: Arc::clone(&opts.relay_cfg),
+                    service_hosts: Arc::clone(&service_hosts),
+                };
+                match TproxyEngine::start(tcfg, netns_fd, Arc::clone(&excluded_mirror_ports)) {
+                    Ok(eng) => Some(eng),
+                    Err(e) => {
+                        eprintln!(
+                            "[aegisd] oci-netns-{inst_id}: TproxyEngine unavailable ({e}), falling back to HTTP_PROXY"
+                        );
+                        None
+                    }
                 }
-            },
+            }
             None => None,
         };
-        let tun_active = tun_engine.is_some();
+        let transparent_net_active = tproxy_engine.is_some();
+        let initial_host_has_ipv6 = lock_or_recover(&opts.host_net_state).has_ipv6;
+        let dns_allow_ipv6 = Arc::new(AtomicBool::new(
+            transparent_net_active && opts.allow_ipv6 && initial_host_has_ipv6,
+        ));
 
-        // 1. Container/Pod-netns DNS UDP + TCP forwarders
+        // 1. Container/Pod-netns DNS UDP + TCP forwarders (with live RFC 4074 AAAA gating)
         let dns_inflight = Arc::new(AtomicUsize::new(0));
         {
-            let p_ref = Arc::clone(&app_dns_port);
+            let p_ref = Arc::clone(&opts.app_dns_port);
             let hosts_ref = Arc::clone(&service_hosts);
+            let v6_ref = Arc::clone(&dns_allow_ipv6);
             let inf = Arc::clone(&dns_inflight);
             let st = Arc::clone(&stop);
             let wk = Arc::clone(&wake_rd);
             if let Ok(h) = thread::Builder::new()
                 .name(format!("oci-dnsu-{inst_id}"))
-                .spawn(move || serve_netns_dns_udp(dns_udp, p_ref, hosts_ref, inf, st, wk))
+                .spawn(move || serve_netns_dns_udp(dns_udp, p_ref, hosts_ref, v6_ref, inf, st, wk))
             {
                 bg_threads.push(h);
             }
         }
         if let Some(tcp_l) = dns_tcp {
-            let p_ref = Arc::clone(&app_dns_port);
+            let p_ref = Arc::clone(&opts.app_dns_port);
             let hosts_ref = Arc::clone(&service_hosts);
+            let v6_ref = Arc::clone(&dns_allow_ipv6);
             let inf = Arc::clone(&dns_inflight);
             let st = Arc::clone(&stop);
             let wk = Arc::clone(&wake_rd);
             if let Ok(h) = thread::Builder::new()
                 .name(format!("oci-dnst-{inst_id}"))
-                .spawn(move || serve_netns_dns_tcp(tcp_l, p_ref, hosts_ref, inf, st, wk))
+                .spawn(move || serve_netns_dns_tcp(tcp_l, p_ref, hosts_ref, v6_ref, inf, st, wk))
             {
                 bg_threads.push(h);
             }
         }
 
-        // 2. Container/Pod-netns Egress Relay (`127.0.53.2:<egress_port>` -> host App AegisVpnProxy)
+        // 2. Container/Pod-netns Egress Relay (`127.0.53.2:<egress_port>` -> host App proxy fallback)
         {
             let hp = Arc::clone(&host_proxy_port);
             let st = Arc::clone(&stop);
@@ -261,18 +302,21 @@ impl OciNetBridge {
 
         let bridge = Self {
             egress_port,
-            tun_active,
+            transparent_net_active,
+            tproxy_v6_capable: opts.allow_ipv6,
+            dns_allow_ipv6,
             stop,
             wake_wr: Mutex::new(Some(wake_wr)),
             dial_tx: Mutex::new(Some(dial_tx)),
             host_proxy_port,
             service_hosts,
-            tun_engine: Mutex::new(tun_engine),
+            excluded_mirror_ports,
+            tproxy_engine: Mutex::new(tproxy_engine),
             member_ports: Mutex::new(HashMap::new()),
             bg_threads: Mutex::new(bg_threads),
         };
 
-        // 3. Publish initial host ports for standalone containers (or fail fast & clean up!)
+        // 3. Publish initial host ports for standalone containers / Desktop SSH (or fail fast & clean up!)
         if !ports.is_empty() {
             if let Err(e) = bridge.publish_member_ports(inst_id, ports) {
                 bridge.stop();
@@ -283,8 +327,48 @@ impl OciNetBridge {
         Ok(bridge)
     }
 
+    fn sync_excluded_mirror_ports(&self) {
+        let mut set = HashSet::new();
+        {
+            let mp = lock_or_recover(&self.member_ports);
+            for grp in mp.values() {
+                insert_excluded_tcp_ports(&mut set, &grp.ports);
+            }
+        }
+        *lock_or_recover(&self.excluded_mirror_ports) = set;
+    }
+
     pub fn update_host_proxy_port(&self, port: u16) {
         self.host_proxy_port.store(port, Ordering::SeqCst);
+    }
+
+    pub fn notify_host_network_state(&self, has_ipv6: bool, network_generation: u64) {
+        self.dns_allow_ipv6.store(
+            self.transparent_net_active && self.tproxy_v6_capable && has_ipv6,
+            Ordering::Release,
+        );
+        if let Ok(guard) = self.tproxy_engine.lock() {
+            if let Some(ref eng) = *guard {
+                eng.notify_host_network_state(has_ipv6, network_generation);
+            }
+        }
+    }
+
+    pub fn set_frozen(&self, frozen: bool) {
+        if let Ok(guard) = self.tproxy_engine.lock() {
+            if let Some(ref eng) = *guard {
+                eng.set_frozen(frozen);
+            }
+        }
+    }
+
+    pub fn mirrored_ports(&self) -> Vec<MirroredPortEntry> {
+        if let Ok(guard) = self.tproxy_engine.lock() {
+            if let Some(ref eng) = *guard {
+                return eng.mirrored_ports();
+            }
+        }
+        Vec::new()
     }
 
     pub fn register_service_host(&self, name: &str) {
@@ -436,20 +520,60 @@ impl OciNetBridge {
                 ports: ports.to_vec(),
             },
         );
+        self.sync_excluded_mirror_ports();
         if let Some(mut prev) = old {
             prev.stop_and_join();
         }
         Ok(())
     }
 
+    /// Live-replace all published host TCP/UDP ports for `inst_id` (e.g. toggling Dropbear SSH
+    /// or its `bind_lan` switch on a running Desktop host) without restarting the instance.
+    /// Synchronously stops old listeners before binding new ones and keeps `excluded_mirror_ports`
+    /// synchronized so `mirror.rs` never collides with explicitly published ports.
+    pub fn replace_published_ports(
+        &self,
+        inst_id: u32,
+        ports: &[OciPortMapping],
+    ) -> Result<(), String> {
+        if self.stop.load(Ordering::SeqCst) {
+            return Err("network bridge already stopped".into());
+        }
+        validate_port_slice(ports)?;
+        // Pre-exclude incoming TCP ports AND synchronously release any active mirror listener
+        // before unbinding/rebinding published sockets so `PortMirror` can never cause EADDRINUSE.
+        {
+            let mut ex = lock_or_recover(&self.excluded_mirror_ports);
+            insert_excluded_tcp_ports(&mut ex, ports);
+        }
+        if let Some(ref eng) = *lock_or_recover(&self.tproxy_engine) {
+            eng.sync_mirror_exclusions();
+        }
+        let prev = lock_or_recover(&self.member_ports).remove(&inst_id);
+        if let Some(mut grp) = prev {
+            grp.stop_and_join();
+        }
+        let res = if ports.is_empty() {
+            Ok(())
+        } else {
+            self.publish_member_ports(inst_id, ports)
+        };
+        self.sync_excluded_mirror_ports();
+        if let Some(ref eng) = *lock_or_recover(&self.tproxy_engine) {
+            eng.sync_mirror_exclusions();
+        }
+        res
+    }
+
     pub fn unpublish_member_ports(&self, member_id: u32) {
         let removed = lock_or_recover(&self.member_ports).remove(&member_id);
+        self.sync_excluded_mirror_ports();
         if let Some(mut grp) = removed {
             grp.stop_and_join();
         }
     }
 
-    /// Synchronously stop all published-port listeners, `aegis0` TUN engine, and background threads.
+    /// Synchronously stop all published-port listeners, `TproxyEngine`, and background threads.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let mut groups: Vec<MemberPortGroup> = {
@@ -459,7 +583,7 @@ impl OciNetBridge {
         for g in &mut groups {
             g.stop_and_join();
         }
-        if let Ok(mut tg) = self.tun_engine.lock() {
+        if let Ok(mut tg) = self.tproxy_engine.lock() {
             if let Some(eng) = tg.take() {
                 eng.stop();
             }

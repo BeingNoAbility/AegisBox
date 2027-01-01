@@ -57,6 +57,46 @@ class LocalNetworkGuardTest {
         assertTrue(LocalNetworkGuard.isDisallowedIpv4Bytes(v4(10, 88, 0, 1), blockAegisTunSubnet = true, checkLocalInterfaces = false))
         assertTrue(LocalNetworkGuard.isDisallowedIpv4Bytes(v4(10, 88, 0, 2), blockAegisTunSubnet = true, checkLocalInterfaces = false))
         assertFalse(LocalNetworkGuard.isDisallowedIpv4Bytes(v4(10, 88, 1, 2), blockAegisTunSubnet = true, checkLocalInterfaces = false))
+        // IPv6 AegisBox AnyIP-lo subnet fd88:ae61::/64 (including fd88:ae61::2) MUST be blocked when blockAegisTunSubnet = true!
+        assertTrue(LocalNetworkGuard.isAegisIpv6Subnet(addr("fd88:ae61::2").address))
+        assertTrue(LocalNetworkGuard.isAegisIpv6Subnet(addr("fd88:ae61::1").address))
+        assertFalse(LocalNetworkGuard.isAegisIpv6Subnet(addr("fd88:ae62::2").address))
+        assertTrue(
+            LocalNetworkGuard.isDisallowedAddress(
+                addr = addr("fd88:ae61::2"),
+                blockPrivate = false,
+                blockAegisTunSubnet = true,
+                checkLocalInterfaces = false,
+            )
+        )
+        assertFalse(
+            LocalNetworkGuard.isDisallowedAddress(
+                addr = addr("fd88:ae62::2"),
+                blockPrivate = false,
+                blockAegisTunSubnet = true,
+                checkLocalInterfaces = false,
+            )
+        )
+    }
+
+    @Test
+    fun allowsRfc2544FakeIpRangeForVpnCompatibility() {
+        assertFalse(
+            LocalNetworkGuard.isDisallowedAddress(
+                addr = addr("198.18.0.1"),
+                blockPrivate = false,
+                blockAegisTunSubnet = true,
+                checkLocalInterfaces = false,
+            )
+        )
+        assertFalse(
+            LocalNetworkGuard.isDisallowedAddress(
+                addr = addr("198.19.255.254"),
+                blockPrivate = true,
+                blockAegisTunSubnet = true,
+                checkLocalInterfaces = false,
+            )
+        )
     }
 
     @Test

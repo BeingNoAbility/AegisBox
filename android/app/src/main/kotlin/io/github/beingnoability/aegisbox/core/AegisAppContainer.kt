@@ -68,6 +68,7 @@ interface VaultStore {
     fun updateInstanceSsh(id: Int, ssh: InstanceSshConfig): InstanceConfig? = null
     fun updateInstanceClipboardSync(id: Int, enabled: Boolean): InstanceConfig? = null
     fun updateInstanceGuestLocale(id: Int, guestLocale: String): InstanceConfig? = null
+    fun updateInstanceNetworkMode(id: Int, networkMode: String): InstanceConfig? = null
     fun listDriverProfiles(): List<String>
     fun driverProfileDir(profile: String): File?
     fun importDriverProfile(fileName: String, input: InputStream): String
@@ -215,8 +216,14 @@ class AegisAppContainer(appContext: Context) {
     val mirrorSpeedCache: MirrorSpeedCache = MirrorSpeedCache()
     val ociSecrets: OciSecretStore = OciSecretStore(vault)
     val dnsServer: AegisDnsServer = AegisDnsServer(context)
+    val networkMonitor: AegisNetworkMonitor = AegisNetworkMonitor(context)
     val vpnProxy: AegisVpnProxy = AegisVpnProxy(context, tokenManager, vault)
-    val netRelay: AegisNetRelay = AegisNetRelay(context, vault, tokenManager)
+    val netRelay: AegisNetRelay = AegisNetRelay(
+        context = context,
+        vault = vault,
+        tokenManager = tokenManager,
+        networkGenerationProvider = { networkMonitor.state.value.networkGeneration },
+    )
     val daemon: DaemonClient = DaemonClient(
         context = context,
         vault = vault,
@@ -224,6 +231,21 @@ class AegisAppContainer(appContext: Context) {
         liveDnsPortProvider = { dnsServer.boundPort },
         onReconnected = { client, _ -> syncLiveBridgesOnReconnect(client) },
     )
+
+    init {
+        networkMonitor.setOnChangeListener { snap ->
+            if (daemon.isConnected) {
+                runCatching {
+                    daemon.updateHostNetworkState(
+                        hasIpv6 = snap.hasIpv6,
+                        networkGeneration = snap.networkGeneration,
+                        systemHttpProxy = snap.systemHttpProxy,
+                    )
+                }
+            }
+        }
+        networkMonitor.start()
+    }
 
     val vaultStore: VaultStore get() = vault
     val secretVault: SecretVault get() = ociSecrets
@@ -237,27 +259,42 @@ class AegisAppContainer(appContext: Context) {
             client.updateNetRelay(relaySock, relayTok)
         }
         runCatching {
+            val snap = networkMonitor.state.value
+            client.updateHostNetworkState(
+                hasIpv6 = snap.hasIpv6,
+                networkGeneration = snap.networkGeneration,
+                systemHttpProxy = snap.systemHttpProxy,
+            )
+        }
+        runCatching {
             val vpnUp = vpnProxy.isAndroidVpnActive()
-            // Android 15+ (SDK >= 35) netd BACKGROUND_MATCH blocks non-lo egress for desktop UID 60000+
-            val desktopLoopbackProxy = vpnUp || Build.VERSION.SDK_INT >= 35
             val liveInstances = client.listInstances()
-            val needAlwaysProxy = desktopLoopbackProxy || liveInstances.any {
-                it.isOci && it.ociNetworkMode == "isolated_net_ns"
+            // Keep AegisVpnProxy completely dormant when all running hosts/containers use Transparent mode!
+            val needsFallbackProxy = liveInstances.any { inst ->
+                inst.state != "Stopped" && !inst.transparentNetActive && (
+                    (!inst.isOci && (vpnUp || Build.VERSION.SDK_INT >= 35)) ||
+                        (inst.isOci && inst.ociNetworkMode == "isolated_net_ns") ||
+                        (inst.isOci && vpnUp)
+                    )
             }
-            if (needAlwaysProxy && (vpnProxy.boundPort <= 0 || vpnProxy.unixBridgeEndpoint() == null)) {
+            if (needsFallbackProxy && (vpnProxy.boundPort <= 0 || vpnProxy.unixBridgeEndpoint() == null)) {
                 vpnProxy.start()
             }
-            vpnProxy.unixBridgeEndpoint()?.let { (sockPath, tok) ->
-                runCatching { client.updateVpnProxyBridge(sockPath, tok) }
+            if (needsFallbackProxy) {
+                vpnProxy.unixBridgeEndpoint()?.let { (sockPath, tok) ->
+                    runCatching { client.updateVpnProxyBridge(sockPath, tok) }
+                }
             }
-            val proxyUrl = vpnProxy.httpProxyUrl().takeIf { it.isNotBlank() }
+            val proxyUrl = if (needsFallbackProxy) vpnProxy.httpProxyUrl().takeIf { it.isNotBlank() } else null
             for (inst in liveInstances) {
                 if (!inst.isOci && inst.state != "Stopped") {
                     runCatching { audioBridges.ensureForInstance(inst.id) }
                 }
                 val urlForInst = when {
+                    inst.transparentNetActive -> null
                     inst.isOci && inst.ociNetworkMode == "isolated_net_ns" -> proxyUrl
-                    desktopLoopbackProxy -> proxyUrl
+                    !inst.isOci && (vpnUp || Build.VERSION.SDK_INT >= 35) -> proxyUrl
+                    inst.isOci && vpnUp -> proxyUrl
                     else -> null
                 }
                 runCatching { client.updateProxyUrl(inst.id, urlForInst) }
@@ -280,6 +317,7 @@ class AegisAppContainer(appContext: Context) {
     }
 
     fun onDeviceShutdown() {
+        runCatching { networkMonitor.stop() }
         runCatching { audioBridges.stopAll() }
         runCatching { daemon.updateVpnProxyBridge(null, null) }
         runCatching { daemon.shutdownDaemon() }
@@ -310,6 +348,7 @@ object AegisRuntimeHolder {
     val tokenManager: KeystoreTokenManager get() = container.tokenManager
     val ociSecrets: OciSecretStore get() = container.ociSecrets
     val dnsServer: AegisDnsServer get() = container.dnsServer
+    val networkMonitor: AegisNetworkMonitor get() = container.networkMonitor
     val vpnProxy: AegisVpnProxy get() = container.vpnProxy
     val netRelay: AegisNetRelay get() = container.netRelay
     val daemon: DaemonClient get() = container.daemon

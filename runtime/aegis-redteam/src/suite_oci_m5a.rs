@@ -1,10 +1,11 @@
-//! M5a (v1.2.0) red-team suite:
-//! - Test 7: Non-root (`200_308_000`) `smoltcp` `aegis0` TUN transparent TCP/UDP/anti-SSRF/mutual-auth
+//! M5a (v1.2.x) red-team suite:
+//! - Test 7: Non-root (`200_308_000`) `TproxyEngine` (AnyIP-`lo` + `mangle PREROUTING TPROXY` + v2 `SCM_RIGHTS` FD broker)
 //! - Test 8: Opt-In Pod Shared NetNS + Sibling DNS + Command & TCP HEALTHCHECK + Opt-In `oci-ctl` CLI
 
 #![cfg(unix)]
 
 use crate::harness::RedTeamCtx;
+use crate::mock_broker::run_mock_broker_process;
 use aegis_proto::{
     oci_uid_block_for_instance, ControlRequest, ControlResponse, ExecResult, InstanceState,
     OciHealthCheckSpec, OciHealthStatus, OciNetworkMode, OciRestartPolicy, OciRunSpec,
@@ -13,21 +14,17 @@ use aegis_proto::{
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub fn run(ctx: &mut RedTeamCtx) {
     ctx.ensure_oci_fixture();
-    run_test7_smoltcp_tun0(ctx);
+    run_test7_tproxy_transparent(ctx);
     run_test8_pod_healthcheck_and_oci_ctl(ctx);
 }
 
-fn run_test7_smoltcp_tun0(ctx: &mut RedTeamCtx) {
+fn run_test7_tproxy_transparent(ctx: &mut RedTeamCtx) {
     let shell_bin = ctx.shell_bin.clone();
     let work_dir = ctx.work_dir.clone();
     let oci_img1 = ctx.oci_fixture.as_ref().unwrap().oci_img1.clone();
@@ -35,10 +32,7 @@ fn run_test7_smoltcp_tun0(ctx: &mut RedTeamCtx) {
     let app_run_dir = format!("{}/cache/run", ctx.app_data_dir);
     let _ = fs::create_dir_all(&app_run_dir);
     let relay_sock = format!("{app_run_dir}/rt_net_relay.sock");
-    let _ = fs::remove_file(&relay_sock);
-    let relay_listener = UnixListener::bind(&relay_sock).expect("bind rt_net_relay.sock");
-    let _ = fs::set_permissions(&relay_sock, fs::Permissions::from_mode(0o600));
-    let _ = relay_listener.set_nonblocking(true);
+    let bad_relay_sock = format!("{app_run_dir}/rt_net_relay_bad.sock");
     let relay_tok = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
 
     let r_bad_relay = ctx
@@ -50,83 +44,20 @@ fn run_test7_smoltcp_tun0(ctx: &mut RedTeamCtx) {
         .expect("bad net relay path");
     let bad_relay_rejected = matches!(r_bad_relay, ControlResponse::Err { .. });
 
-    let relay_stop = Arc::new(AtomicBool::new(false));
-    let relay_stop_bg = Arc::clone(&relay_stop);
-    let relay_tok_s = relay_tok.to_string();
-
-    let relay_thread = thread::spawn(move || {
-        while !relay_stop_bg.load(Ordering::Relaxed) {
-            match relay_listener.accept() {
-                Ok((mut s, _)) => {
-                    let tok_c = relay_tok_s.clone();
-                    thread::spawn(move || {
-                        let _ = s.set_nonblocking(false);
-                        let _ = s.set_read_timeout(Some(Duration::from_secs(4)));
-                        let _ = s.set_write_timeout(Some(Duration::from_secs(4)));
-                        let mut hdr = [0u8; 75];
-                        if s.read_exact(&mut hdr).is_err() {
-                            return;
-                        }
-                        if &hdr[..64] != tok_c.as_bytes() {
-                            return;
-                        }
-                        let op = hdr[64];
-                        let dst_ip = [hdr[69], hdr[70], hdr[71], hdr[72]];
-                        let dst_port = u16::from_be_bytes([hdr[73], hdr[74]]);
-                        let mut reply = [0u8; 65];
-                        reply[..64].copy_from_slice(tok_c.as_bytes());
-                        if dst_ip == [198, 51, 100, 77] && op == 0x01 && dst_port == 8081 {
-                            reply[64] = 0x00;
-                            if s.write_all(&reply).is_err() {
-                                return;
-                            }
-                            let mut buf = [0u8; 64];
-                            if let Ok(n) = s.read(&mut buf) {
-                                if &buf[..n] == b"HELLO_TUN_TCP" {
-                                    let mut resp = Vec::with_capacity(16 + 16384);
-                                    resp.extend_from_slice(b"REPLY_TUN_TCP_OK");
-                                    resp.resize(16 + 16384, b'Z');
-                                    let _ = s.write_all(&resp);
-                                    let _ = s.flush();
-                                    let _ = s.shutdown(std::net::Shutdown::Write);
-                                }
-                            }
-                        } else if dst_ip == [198, 51, 100, 77] && op == 0x01 && dst_port == 8082 {
-                            reply[..64].fill(b'X');
-                            reply[64] = 0x00;
-                            let _ = s.write_all(&reply);
-                        } else if dst_ip == [198, 51, 100, 77] && op == 0x02 && dst_port == 9091 {
-                            reply[64] = 0x00;
-                            if s.write_all(&reply).is_err() {
-                                return;
-                            }
-                            let mut lbuf = [0u8; 2];
-                            if s.read_exact(&mut lbuf).is_ok() {
-                                let dlen = u16::from_be_bytes(lbuf) as usize;
-                                let mut p = vec![0u8; dlen];
-                                if s.read_exact(&mut p).is_ok() && p == b"PING_TUN_UDP" {
-                                    let resp = b"PONG_TUN_UDP_OK";
-                                    let mut frame = Vec::with_capacity(2 + resp.len());
-                                    frame.extend_from_slice(&(resp.len() as u16).to_be_bytes());
-                                    frame.extend_from_slice(resp);
-                                    let _ = s.write_all(&frame);
-                                    let _ = s.flush();
-                                    thread::sleep(Duration::from_millis(150));
-                                }
-                            }
-                        } else {
-                            reply[64] = 0x01; // SSRF_BLOCKED
-                            let _ = s.write_all(&reply);
-                        }
-                    });
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(_) => break,
-            }
-        }
-    });
+    // Launch isolated v2 mock FD broker + echo servers inside a disposable CLONE_NEWNET.
+    let (mut ready_p, mut stop_p) = ([-1i32; 2], [-1i32; 2]);
+    assert_eq!(unsafe { libc::pipe2(ready_p.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    assert_eq!(unsafe { libc::pipe2(stop_p.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    let broker_pid = unsafe { libc::fork() };
+    if broker_pid == 0 {
+        unsafe { libc::close(ready_p[0]); libc::close(stop_p[1]); }
+        run_mock_broker_process(&relay_sock, &bad_relay_sock, relay_tok, ready_p[1], stop_p[0]);
+    }
+    unsafe { libc::close(ready_p[1]); libc::close(stop_p[0]); }
+    let mut ready_b = [0u8; 1];
+    let _ = unsafe { libc::read(ready_p[0], ready_b.as_mut_ptr().cast(), 1) };
+    unsafe { libc::close(ready_p[0]); }
+    let mock_ready = ready_b[0] == b'1';
 
     let ct103_dir = format!("{work_dir}/ct_103");
     let _ = fs::create_dir_all(&ct103_dir);
@@ -163,7 +94,7 @@ fn run_test7_smoltcp_tun0(ctx: &mut RedTeamCtx) {
         ControlResponse::Ok { instances: Some(v), .. } => {
             let i = v.first();
             (
-                i.map(|x| x.oci_tun_active).unwrap_or(false),
+                i.map(|x| x.transparent_net_active).unwrap_or(false),
                 i.and_then(|x| x.leader_pid),
             )
         }
@@ -189,95 +120,143 @@ fn run_test7_smoltcp_tun0(ctx: &mut RedTeamCtx) {
     let mut tun_udp_ok = false;
     let mut tun_ssrf_rst_ok = false;
     let mut tun_bad_tok_rst_ok = false;
-    if let Some(lpid) = leader_103 {
-        let test_uid = oci_uid_block_for_instance(103).0;
-        let mut p = [0i32; 2];
-        if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
-            let cpid = unsafe { libc::fork() };
-            if cpid == 0 {
-                unsafe { libc::close(p[0]); }
-                let ns_c = std::ffi::CString::new(format!("/proc/{lpid}/ns/net")).unwrap();
-                let nfd = unsafe { libc::open(ns_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-                let mut drop_ok = false;
-                let mut tcp_ok = false;
-                let mut udp_ok = false;
-                let mut ssrf_ok = false;
-                let mut bad_tok_ok = false;
-                if nfd >= 0 && unsafe { libc::setns(nfd, libc::CLONE_NEWNET) } == 0 {
-                    unsafe { libc::close(nfd); }
-                    let gids: [libc::gid_t; 2] = [test_uid as libc::gid_t, AID_INET_GID as libc::gid_t];
-                    drop_ok = unsafe {
-                        libc::setgroups(gids.len() as _, gids.as_ptr()) == 0
-                            && libc::setresgid(test_uid, test_uid, test_uid) == 0
-                            && libc::setresuid(test_uid, test_uid, test_uid) == 0
-                    };
-                    if drop_ok {
-                        if let Ok(mut ts) = TcpStream::connect_timeout(
-                            &"198.51.100.77:8081".parse().unwrap(),
-                            Duration::from_secs(4),
-                        ) {
-                            let _ = ts.set_read_timeout(Some(Duration::from_secs(4)));
-                            if ts.write_all(b"HELLO_TUN_TCP").is_ok() {
-                                let _ = ts.shutdown(std::net::Shutdown::Write);
-                                let mut out = Vec::new();
-                                let _ = ts.read_to_end(&mut out);
-                                tcp_ok = out.len() == 16 + 16384
-                                    && out.starts_with(b"REPLY_TUN_TCP_OK")
-                                    && out[16..].iter().all(|&b| b == b'Z');
-                            }
-                        }
-                        if let Ok(us) = UdpSocket::bind("0.0.0.0:0") {
-                            let _ = us.set_read_timeout(Some(Duration::from_secs(3)));
-                            if us.send_to(b"PING_TUN_UDP", "198.51.100.77:9091").is_ok() {
-                                let mut rb = [0u8; 64];
-                                if let Ok((rn, _)) = us.recv_from(&mut rb) {
-                                    udp_ok = &rb[..rn] == b"PONG_TUN_UDP_OK";
+    if mock_ready {
+        if let Some(lpid) = leader_103 {
+            let test_uid = oci_uid_block_for_instance(103).0;
+            let mut p = [0i32; 2];
+            if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
+                let cpid = unsafe { libc::fork() };
+                if cpid == 0 {
+                    unsafe { libc::close(p[0]); }
+                    let ns_c = std::ffi::CString::new(format!("/proc/{lpid}/ns/net")).unwrap();
+                    let nfd = unsafe { libc::open(ns_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                    let (mut drop_ok, mut tcp_ok, mut udp_ok, mut ssrf_ok) = (false, false, false, false);
+                    if nfd >= 0 && unsafe { libc::setns(nfd, libc::CLONE_NEWNET) } == 0 {
+                        unsafe { libc::close(nfd); }
+                        let gids: [libc::gid_t; 2] = [test_uid as libc::gid_t, AID_INET_GID as libc::gid_t];
+                        drop_ok = unsafe {
+                            libc::setgroups(gids.len() as _, gids.as_ptr()) == 0
+                                && libc::setresgid(test_uid, test_uid, test_uid) == 0
+                                && libc::setresuid(test_uid, test_uid, test_uid) == 0
+                        };
+                        if drop_ok {
+                            if let Ok(mut ts) = TcpStream::connect_timeout(
+                                &"198.51.100.77:8081".parse().unwrap(),
+                                Duration::from_secs(4),
+                            ) {
+                                let _ = ts.set_read_timeout(Some(Duration::from_secs(4)));
+                                if ts.write_all(b"HELLO_TUN_TCP").is_ok() {
+                                    let _ = ts.shutdown(std::net::Shutdown::Write);
+                                    let mut out = Vec::new();
+                                    let _ = ts.read_to_end(&mut out);
+                                    tcp_ok = out.len() == 16 + 16384
+                                        && out.starts_with(b"REPLY_TUN_TCP_OK")
+                                        && out[16..].iter().all(|&b| b == b'Z');
                                 }
                             }
-                        }
-                        let t_ssrf = Instant::now();
-                        if let Err(e) = TcpStream::connect_timeout(
-                            &"169.254.169.254:80".parse().unwrap(),
-                            Duration::from_secs(2),
-                        ) {
-                            ssrf_ok = e.kind() == std::io::ErrorKind::ConnectionRefused
-                                && t_ssrf.elapsed() < Duration::from_secs(1);
-                        }
-                        let t_bt = Instant::now();
-                        if let Err(e) = TcpStream::connect_timeout(
-                            &"198.51.100.77:8082".parse().unwrap(),
-                            Duration::from_secs(2),
-                        ) {
-                            bad_tok_ok = e.kind() == std::io::ErrorKind::ConnectionRefused
-                                && t_bt.elapsed() < Duration::from_secs(1);
+                            if let Ok(us) = UdpSocket::bind("0.0.0.0:0") {
+                                let _ = us.set_read_timeout(Some(Duration::from_secs(3)));
+                                if us.send_to(b"PING_TUN_UDP", "198.51.100.77:9091").is_ok() {
+                                    let mut rb = [0u8; 64];
+                                    if let Ok((rn, peer)) = us.recv_from(&mut rb) {
+                                        udp_ok = &rb[..rn] == b"PONG_TUN_UDP_OK"
+                                            && peer == "198.51.100.77:9091".parse().unwrap();
+                                    }
+                                }
+                            }
+                            let t_ssrf = Instant::now();
+                            if let Ok(mut ts) = TcpStream::connect_timeout(
+                                &"169.254.169.254:80".parse().unwrap(),
+                                Duration::from_secs(2),
+                            ) {
+                                let _ = ts.set_read_timeout(Some(Duration::from_secs(1)));
+                                let mut b = [0u8; 8];
+                                if let Err(e) = ts.read(&mut b) {
+                                    ssrf_ok = e.kind() == std::io::ErrorKind::ConnectionReset
+                                        && t_ssrf.elapsed() < Duration::from_secs(1);
+                                }
+                            } else {
+                                ssrf_ok = t_ssrf.elapsed() < Duration::from_secs(1);
+                            }
                         }
                     }
+                    let msg = format!("{drop_ok},{tcp_ok},{udp_ok},{ssrf_ok}");
+                    unsafe {
+                        let _ = libc::write(p[1], msg.as_ptr().cast(), msg.len());
+                        libc::close(p[1]);
+                        libc::_exit(0);
+                    }
                 }
-                let msg = format!("{drop_ok},{tcp_ok},{udp_ok},{ssrf_ok},{bad_tok_ok}");
+                unsafe { libc::close(p[1]); }
+                let mut rb = [0u8; 64];
+                let n = unsafe { libc::read(p[0], rb.as_mut_ptr().cast(), rb.len()) };
                 unsafe {
-                    let _ = libc::write(p[1], msg.as_ptr() as *const libc::c_void, msg.len());
-                    libc::close(p[1]);
-                    libc::_exit(0);
+                    libc::close(p[0]);
+                    let mut st: libc::c_int = 0;
+                    let _ = libc::waitpid(cpid, &mut st, 0);
+                }
+                let parts: Vec<&str> = std::str::from_utf8(&rb[..n.max(0) as usize]).unwrap_or("").split(',').collect();
+                if parts.len() == 4 {
+                    tun_uid_drop_ok = parts[0] == "true";
+                    tun_tcp_ok = parts[1] == "true";
+                    tun_udp_ok = parts[2] == "true";
+                    tun_ssrf_rst_ok = parts[3] == "true";
                 }
             }
-            unsafe { libc::close(p[1]); }
-            let mut rb = [0u8; 64];
-            let n = unsafe { libc::read(p[0], rb.as_mut_ptr() as *mut libc::c_void, rb.len()) };
-            unsafe {
-                libc::close(p[0]);
-                let mut st: libc::c_int = 0;
-                let _ = libc::waitpid(cpid, &mut st, 0);
-            }
-            let parts: Vec<&str> = std::str::from_utf8(&rb[..n.max(0) as usize])
-                .unwrap_or("")
-                .split(',')
-                .collect();
-            if parts.len() == 5 {
-                tun_uid_drop_ok = parts[0] == "true";
-                tun_tcp_ok = parts[1] == "true";
-                tun_udp_ok = parts[2] == "true";
-                tun_ssrf_rst_ok = parts[3] == "true";
-                tun_bad_tok_rst_ok = parts[4] == "true";
+
+            // Switch broker to bad-echo mock socket and verify mutual-auth failure triggers immediate RST.
+            let _ = ctx.client.rpc(&ControlRequest::UpdateNetRelay {
+                sock_path: Some(bad_relay_sock.clone()),
+                token: Some(relay_tok.to_string()),
+            });
+            let mut p2 = [0i32; 2];
+            if unsafe { libc::pipe2(p2.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
+                let cpid = unsafe { libc::fork() };
+                if cpid == 0 {
+                    unsafe { libc::close(p2[0]); }
+                    let ns_c = std::ffi::CString::new(format!("/proc/{lpid}/ns/net")).unwrap();
+                    let nfd = unsafe { libc::open(ns_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                    let mut bad_ok = false;
+                    if nfd >= 0 && unsafe { libc::setns(nfd, libc::CLONE_NEWNET) } == 0 {
+                        unsafe { libc::close(nfd); }
+                        let gids: [libc::gid_t; 2] = [test_uid as libc::gid_t, AID_INET_GID as libc::gid_t];
+                        if unsafe {
+                            libc::setgroups(gids.len() as _, gids.as_ptr()) == 0
+                                && libc::setresgid(test_uid, test_uid, test_uid) == 0
+                                && libc::setresuid(test_uid, test_uid, test_uid) == 0
+                        } {
+                            let t_bt = Instant::now();
+                            if let Ok(mut ts) = TcpStream::connect_timeout(
+                                &"198.51.100.77:8081".parse().unwrap(),
+                                Duration::from_secs(2),
+                            ) {
+                                let _ = ts.set_read_timeout(Some(Duration::from_secs(1)));
+                                let mut b = [0u8; 8];
+                                if let Err(e) = ts.read(&mut b) {
+                                    bad_ok = e.kind() == std::io::ErrorKind::ConnectionReset
+                                        && t_bt.elapsed() < Duration::from_secs(1);
+                                }
+                            } else {
+                                bad_ok = t_bt.elapsed() < Duration::from_secs(1);
+                            }
+                        }
+                    }
+                    let b = if bad_ok { b"1" } else { b"0" };
+                    unsafe {
+                        let _ = libc::write(p2[1], b.as_ptr().cast(), 1);
+                        libc::close(p2[1]);
+                        libc::_exit(0);
+                    }
+                }
+                unsafe { libc::close(p2[1]); }
+                let mut b = [0u8; 1];
+                let _ = unsafe { libc::read(p2[0], b.as_mut_ptr().cast(), 1) };
+                unsafe {
+                    libc::close(p2[0]);
+                    let mut st: libc::c_int = 0;
+                    let _ = libc::waitpid(cpid, &mut st, 0);
+                }
+                tun_bad_tok_rst_ok = b[0] == b'1';
             }
         }
     }
@@ -287,14 +266,20 @@ fn run_test7_smoltcp_tun0(ctx: &mut RedTeamCtx) {
         sock_path: None,
         token: None,
     });
-    relay_stop.store(true, Ordering::SeqCst);
-    let _ = relay_thread.join();
+    unsafe {
+        let _ = libc::write(stop_p[1], b"Q".as_ptr().cast(), 1);
+        libc::close(stop_p[1]);
+        let mut st: libc::c_int = 0;
+        let _ = libc::waitpid(broker_pid, &mut st, 0);
+    }
     let _ = fs::remove_file(&relay_sock);
+    let _ = fs::remove_file(&bad_relay_sock);
 
-    let probe_tun = ctx.probe.has_netns_tun;
+    let probe_tun = ctx.probe.has_netns_tproxy;
     ctx.record(
-        "M5a-SmoltcpTun0TransparentTcpUdpAndSsrf",
+        "M5a-TproxyTransparentTcpUdpAndSsrf",
         probe_tun
+            && mock_ready
             && bad_relay_rejected
             && tun_reported
             && r_no_proxy.stdout.contains("NO_PROXY_OK")
@@ -304,7 +289,7 @@ fn run_test7_smoltcp_tun0(ctx: &mut RedTeamCtx) {
             && tun_ssrf_rst_ok
             && tun_bad_tok_rst_ok,
         format!(
-            "probe_tun={probe_tun} bad_relay_blk={bad_relay_rejected} tun_active={tun_reported} no_proxy={} nonroot_uid_drop={tun_uid_drop_ok} raw_tcp_halfclose={tun_tcp_ok} raw_udp={tun_udp_ok} ssrf_rst={tun_ssrf_rst_ok} bad_tok_rst={tun_bad_tok_rst_ok}",
+            "probe_tproxy={probe_tun} mock_ready={mock_ready} bad_relay_blk={bad_relay_rejected} tproxy_active={tun_reported} no_proxy={} nonroot_uid_drop={tun_uid_drop_ok} raw_tcp_halfclose={tun_tcp_ok} raw_udp={tun_udp_ok} ssrf_rst={tun_ssrf_rst_ok} bad_tok_rst={tun_bad_tok_rst_ok}",
             r_no_proxy.stdout.trim()
         ),
     );
@@ -468,7 +453,7 @@ fn run_test8_pod_healthcheck_and_oci_ctl(ctx: &mut RedTeamCtx) {
                             let mut rb = [0u8; 128];
                             if let Ok((rn, _)) = us.recv_from(&mut rb) {
                                 if rn >= 16 && rb[0] == 0xAB && rb[1] == 0xCD && rb[7] == 1 {
-                                    ok = &rb[rn - 4..rn] == &[127, 0, 0, 1];
+                                    ok = rb[rn - 4..rn] == [127, 0, 0, 1];
                                 }
                             }
                         }

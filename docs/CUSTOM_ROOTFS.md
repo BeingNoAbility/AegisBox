@@ -4,7 +4,7 @@ This guide covers how AegisBox runs everyday Linux desktop applications across b
 
 ## 1. Design Principle: Uniform Runtime vs. Zero Rootfs Mutation
 
-- **Uniform process-level compatibility**: `aegisd` applies runtime compatibility environment variables identically to **every** Linux host (`!is_oci`, official and custom rootfs alike) strictly inside unprivileged **Lane A** (`UID 60000 + id`). It never mutates guest configuration files (such as `/etc/chromium.d/` or `.desktop` launchers), never leaks desktop variables into **Lane B** (`aegis-sudo`, `UID 0`) or **OCI containers** (`is_oci`), and keeps App Settings free of low-level toolkit toggles.
+- **Uniform process-level compatibility**: `aegisd` applies runtime compatibility environment variables identically to **every** Linux host (`!is_oci`, official and custom rootfs alike) strictly inside unprivileged **Lane A** (`UID 8000 + id`, `8001..=8999`). It never mutates guest configuration files (such as `/etc/chromium.d/` or `.desktop` launchers), never leaks desktop variables into **Lane B** (`aegis-sudo`, `UID 0`) or **OCI containers** (`is_oci`), and keeps App Settings free of low-level toolkit toggles.
 - **No silent package-manager mutation**: Package-manager workflows (one-click desktop installation, mirror switching, automatic Dropbear SSH install) stay scoped to first-party distros (`apk`, `apt`, `pacman`). Custom rootfs images are never silently modified after the one-time tarball import bootstrap.
 
 | Layer | Applies To | Mutates Rootfs? |
@@ -18,7 +18,7 @@ This guide covers how AegisBox runs everyday Linux desktop applications across b
 AegisBox targets stock OEM Android GKI **5.15 – 6.12+** (Android 13 – 16+, including GRF devices) and probes kernel features dynamically at runtime rather than inferring support from `Build.VERSION.SDK_INT`:
 
 - **No `CONFIG_USER_NS` or `CONFIG_PID_NS`**: Stock OEM GKI kernels disable user and PID namespaces. Every container process runs with `PR_SET_NO_NEW_PRIVS=1`, disabling traditional SUID binaries—use AegisBox's injected non-SUID proxy `/run/aegis/bin/aegis-sudo` (symlinked at `/usr/local/bin/sudo` and `/usr/local/bin/su`).
-- **UID & 16 KB page-size awareness**: Ordinary Lane A processes run as **`UID 60000 + inst_id`** (plus supplementary `AID_INET` `3003`), avoiding Android `AID_SYSTEM` (`1000`). On Android 15/16+ 16 KB devices (`AEGIS_PAGE_SIZE=16384`), avoid legacy 4 KB-only ELF binaries or older `jemalloc` builds compiled with a fixed 4 KB page size.
+- **UID & 16 KB page-size awareness**: Ordinary Lane A processes run as **`UID 8000 + inst_id`** (`8001..=8999`, inside AOSP unassigned `8000..=9996`, plus supplementary `AID_INET` `3003`), avoiding Android `AID_SYSTEM` (`1000`) while passing all Android 15+ `netd` firewall chains. On Android 15/16+ 16 KB devices (`AEGIS_PAGE_SIZE=16384`), avoid legacy 4 KB-only ELF binaries or older `jemalloc` builds compiled with a fixed 4 KB page size.
 
 | Path | Backing Store & Flags | Notes |
 | :--- | :--- | :--- |
@@ -50,7 +50,7 @@ All session and compatibility variables below are injected in process memory by 
 | `DBUS_SESSION_BUS_ADDRESS` | `unix:path=/run/user/<uid>/bus` (Lane A) | Path-based session D-Bus shared between DE and Terminal |
 | `PULSE_SERVER`, `PULSE_CLIENTCONFIG` | `unix:/run/user/<uid>/pulse/native` / `/run/user/<uid>/pulse/client.conf` (Lane A) | Headless PulseAudio socket and client config bridged to Android AAudio |
 | `LD_PRELOAD` | `/run/aegis/bin/libaegis-sysvshm.so` | Conditional (Lane A, `!has_sysvipc` and unset): zero-`libc` SysV SHM shim |
-| `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | `http://127.0.53.1:<port>` (and lowercase) | Conditional (when VPN proxy bridge is active); routes through Android `VpnService` |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | `http://127.0.53.1:<port>` (or upstream Wi-Fi proxy) | Default **Transparent** mode routes TCP/UDP/IPv6 transparently via `AnyIP-lo + TPROXY + App-Minted Socket FD Broker` with no `HTTP_PROXY` needed; injected only in opt-in **HostShared** mode, on kernels without `has_netns_tproxy` (dormant `VpnProxyBridge` fallback), or when Android reports an upstream non-VPN HTTP proxy |
 | `AEGIS_PAGE_SIZE` | `4096` or `16384` | Exposes live host kernel page size |
 
 #### Zero-Warning Safe Probing (Container System Language)
@@ -78,7 +78,7 @@ All session and compatibility variables below are injected in process memory by 
 Verify Lane A vs. Lane B scoping at any time with `env | grep -E 'ELECTRON|QTWEBENGINE|GVFS|NO_AT_BRIDGE|APPIMAGE'` vs. `sudo env`.
 
 > [!WARNING]
-> **In-Container Security Boundary**: Disabling Electron or QtWebEngine's inner renderer sandbox **never** weakens AegisBox's host Android isolation (private Mount NS, `pivot_root`, `UID 60000 + id`, zero capabilities, `PR_SET_NO_NEW_PRIVS`, Seccomp-BPF, Landlock L2/L3, no `/sdcard`). However, a compromised renderer inside the container can access everything reachable by that Lane A user: `/home/aegis`, `~/Exchange`, `$DISPLAY`, `$AEGIS_AUDIO_TOKEN` (in shells where it is retained; desktop session launchers unset it after starting the audio bridge), and—if the opt-in `aegis-oci` CLI bridge is enabled on that host—`$AEGIS_OCI_CTL_TOKEN`. **Do not run untrusted web or chat Electron apps on hosts with `aegis-oci` enabled.**
+> **In-Container Security Boundary**: Disabling Electron or QtWebEngine's inner renderer sandbox **never** weakens AegisBox's host Android isolation (private Mount NS, `pivot_root`, `UID 8000 + id`, zero capabilities, `PR_SET_NO_NEW_PRIVS`, Seccomp-BPF, Landlock L2/L3, no `/sdcard`). However, a compromised renderer inside the container can access everything reachable by that Lane A user: `/home/aegis`, `~/Exchange`, `$DISPLAY`, `$AEGIS_AUDIO_TOKEN` (in shells where it is retained; desktop session launchers unset it after starting the audio bridge), and—if the opt-in `aegis-oci` CLI bridge is enabled on that host—`$AEGIS_OCI_CTL_TOKEN`. **Do not run untrusted web or chat Electron apps on hosts with `aegis-oci` enabled.**
 
 ## 4. Explicit Opt-In Recipes (Intentionally Not Auto-Injected)
 
@@ -183,7 +183,7 @@ Because `/tmp` resides on the container's executable `ext4` rootfs (`MS_NOATIME`
   tar --numeric-owner --exclude='./dev/*' --exclude='./proc/*' --exclude='./sys/*' \
       --exclude='./tmp/*' --exclude='./run/*' -C /path/to/rootfs -cpf - . | zstd -T0 -o custom-aarch64.tar.zst
   ```
-- **One-time import bootstrap**: On import, AegisBox automatically creates `/home/aegis` and `~/Exchange`, appends user `aegis` (`UID 60000 + id`, `GID 60000 + id`, supplementary `aid_inet` `3003`) to `/etc/passwd`, `/etc/shadow`, and `/etc/group` if absent, seeds `/etc/resolv.conf` (`nameserver 127.0.53.1`), `/etc/machine-id`, and host CA certificates, and links `/usr/local/bin/sudo` (plus `/usr/local/bin/su` on boot) to `/run/aegis/bin/aegis-sudo`.
+- **One-time import bootstrap**: On import, AegisBox automatically creates `/home/aegis` and `~/Exchange`, appends user `aegis` (`UID 8000 + id`, `GID 8000 + id`, supplementary `aid_inet` `3003`) to `/etc/passwd`, `/etc/shadow`, and `/etc/group` if absent, seeds `/etc/resolv.conf` (`nameserver 127.0.53.1`), `/etc/machine-id`, and host CA certificates, and links `/usr/local/bin/sudo` (plus `/usr/local/bin/su` on boot) to `/run/aegis/bin/aegis-sudo`.
 
 ### Graphical Desktop (`~/.xinitrc` & Raw X11 `:0`)
 

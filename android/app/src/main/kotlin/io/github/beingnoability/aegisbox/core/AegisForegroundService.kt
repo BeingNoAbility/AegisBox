@@ -152,6 +152,7 @@ class AegisForegroundService : Service() {
         super.onCreate()
         serviceActive = true
         AegisRuntimeHolder.init(applicationContext)
+        runCatching { AegisRuntimeHolder.networkMonitor.start() }
         ensureChannel()
         ContextCompat.registerReceiver(
             this,
@@ -174,9 +175,9 @@ class AegisForegroundService : Service() {
         AegisRuntimeHolder.init(applicationContext)
         if (intent == null) {
             // Self-recovery after Android START_STICKY process restart (DaemonClient's reconnect hook
-            // automatically re-syncs live DNS port, net_relay.sock, and VPN/A15 proxy URLs!)
+            // automatically re-syncs live DNS port, net_relay.sock, host network state, and fallback proxy!)
             val port = AegisRuntimeHolder.dnsServer.start()
-            runCatching { AegisRuntimeHolder.vpnProxy.start() }
+            runCatching { AegisRuntimeHolder.networkMonitor.start() }
             runCatching { AegisRuntimeHolder.netRelay.start() }
             if (!AegisRuntimeHolder.daemon.isConnected) {
                 AegisRuntimeHolder.daemon.startServerAndConnect(port)
@@ -406,8 +407,8 @@ class AegisForegroundService : Service() {
             return
         }
         val dnsPort = AegisRuntimeHolder.dnsServer.start()
+        runCatching { AegisRuntimeHolder.networkMonitor.start() }
         val proxy = AegisRuntimeHolder.vpnProxy
-        runCatching { proxy.start() }
         val (relaySock, relayTok) = runCatching { AegisRuntimeHolder.netRelay.start() }.getOrNull() ?: (null to null)
         if (!AegisRuntimeHolder.daemon.isConnected) {
             AegisRuntimeHolder.daemon.startServerAndConnect(dnsPort, null)
@@ -422,15 +423,42 @@ class AegisForegroundService : Service() {
             updateNotification(getString(R.string.notif_boot_failed))
             return
         }
-        proxy.unixBridgeEndpoint()?.let { (sockPath, tok) ->
-            runCatching { AegisRuntimeHolder.daemon.updateVpnProxyBridge(sockPath, tok) }
+        if (relaySock != null && relayTok != null) {
+            runCatching { AegisRuntimeHolder.daemon.updateNetRelay(relaySock, relayTok) }
         }
-        val proxyUrl = if (proxy.isAndroidVpnActive() || android.os.Build.VERSION.SDK_INT >= 35) {
+        val netSnap = AegisRuntimeHolder.networkMonitor.state.value
+        runCatching {
+            AegisRuntimeHolder.daemon.updateHostNetworkState(
+                hasIpv6 = netSnap.hasIpv6,
+                networkGeneration = netSnap.networkGeneration,
+                systemHttpProxy = netSnap.systemHttpProxy,
+            )
+        }
+        val probeHasTproxy = runCatching {
+            org.json.JSONObject(AegisRuntimeHolder.daemon.probeRawJson()).optBoolean("has_netns_tproxy", false)
+        }.getOrDefault(false)
+        val vpnUp = proxy.isAndroidVpnActive()
+        val needsFallbackProxy = targets.any { it.networkMode == "host_shared" || !probeHasTproxy } ||
+            ociTargets.any {
+                (it.networkMode == "isolated_net_ns" && !probeHasTproxy) ||
+                    (it.networkMode != "isolated_net_ns" && vpnUp)
+            }
+        if (needsFallbackProxy) {
+            runCatching { proxy.start() }
+            proxy.unixBridgeEndpoint()?.let { (sockPath, tok) ->
+                runCatching { AegisRuntimeHolder.daemon.updateVpnProxyBridge(sockPath, tok) }
+            }
+        }
+        val hostSharedProxyUrl = if (needsFallbackProxy && (vpnUp || android.os.Build.VERSION.SDK_INT >= 35)) {
             proxy.httpProxyUrl().takeIf { it.isNotBlank() }
         } else {
             null
         }
-        val ociAlwaysProxyUrl = proxy.httpProxyUrl().takeIf { it.isNotBlank() }
+        val ociFallbackProxyUrl = if (needsFallbackProxy && !probeHasTproxy) {
+            proxy.httpProxyUrl().takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
         val masterToken = AegisRuntimeHolder.tokenManager.getOrCreateToken()
         var started = 0
         for (cfg in targets) {
@@ -447,20 +475,30 @@ class AegisForegroundService : Service() {
                 } else {
                     null
                 }
+                val validSshKeys = SshKeyTools.sanitizeAuthorizedKeys(cfg.ssh.authorizedKeys)
+                val usedPorts = SshKeyTools.collectUsedTcpPortsExcluding(cfg.id, allLinuxConfigs, allOciContainers)
+                val effPort = SshKeyTools.resolveEffectivePort(cfg.id, cfg.ssh.port)
+                val willStartSsh = cfg.ssh.enabled && validSshKeys.isNotEmpty() && effPort !in usedPorts
+                val useTransparent = cfg.networkMode != "host_shared" && probeHasTproxy
+                val publishedPorts = if (useTransparent && willStartSsh) {
+                    listOf(OciPortConfig(hostPort = effPort, containerPort = effPort, protocol = "tcp", bindLan = cfg.ssh.bindLan))
+                } else {
+                    emptyList()
+                }
                 AegisRuntimeHolder.daemon.startInstance(
                     cfg = cfg,
                     dnsPort = dnsPort,
                     audioToken = audioTok,
                     driverOverlayDir = drvDir,
                     sudoToken = sudoTok,
-                    proxyUrl = proxyUrl,
+                    proxyUrl = if (useTransparent) null else hostSharedProxyUrl,
                     ociCtlToken = ociCtlTok,
+                    netRelaySockPath = relaySock,
+                    netRelayToken = relayTok,
+                    publishedPorts = publishedPorts,
                 )
                 runCatching { DistroMirrorApplier.syncInstanceMirrorIfNeeded(AegisRuntimeHolder.daemon, vault, cfg) }
-                val validSshKeys = SshKeyTools.sanitizeAuthorizedKeys(cfg.ssh.authorizedKeys)
-                val usedPorts = SshKeyTools.collectUsedTcpPortsExcluding(cfg.id, allLinuxConfigs, allOciContainers)
-                val effPort = SshKeyTools.resolveEffectivePort(cfg.id, cfg.ssh.port)
-                if (cfg.ssh.enabled && validSshKeys.isNotEmpty() && effPort !in usedPorts) {
+                if (willStartSsh) {
                     runCatching {
                         val probeRes = AegisRuntimeHolder.daemon.execCommand(
                             id = cfg.id,
@@ -475,7 +513,13 @@ class AegisForegroundService : Service() {
                                 argv = listOf("/bin/sh", "-c", DistroSshProfiles.buildSyncAuthorizedKeysScript(validSshKeys)),
                             )
                             if (!probe.running) {
-                                DistroSshProfiles.buildStartDropbearScript(cfg.id, effPort, cfg.ssh.bindLan, validSshKeys)?.let { script ->
+                                DistroSshProfiles.buildStartDropbearScript(
+                                    instanceId = cfg.id,
+                                    port = effPort,
+                                    bindLan = cfg.ssh.bindLan,
+                                    authorizedKeys = validSshKeys,
+                                    inPrivateNetNs = useTransparent,
+                                )?.let { script ->
                                     AegisRuntimeHolder.daemon.execCommand(
                                         id = cfg.id,
                                         laneB = false,
@@ -502,13 +546,13 @@ class AegisForegroundService : Service() {
                         podId = pid,
                         name = podRecordsById[pid]?.name ?: pid,
                         dnsPort = dnsPort,
-                        proxyUrl = ociAlwaysProxyUrl,
+                        proxyUrl = ociFallbackProxyUrl,
                         netRelaySockPath = relaySock,
                         netRelayToken = relayTok,
                     )
                 }
                 val mergedEnv = AegisRuntimeHolder.ociSecrets.resolveContainerEnv(oct)
-                val effProxy = if (oct.networkMode == "isolated_net_ns") ociAlwaysProxyUrl else proxyUrl
+                val effProxy = if (oct.networkMode == "isolated_net_ns") ociFallbackProxyUrl else hostSharedProxyUrl
                 AegisRuntimeHolder.daemon.startOciContainer(
                     cfg = oct,
                     dnsPort = dnsPort,

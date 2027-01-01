@@ -70,7 +70,11 @@ object GuestScripts {
 
     /** On-device security & subsystem self-check probes. */
     fun isolationSelfCheckSpecs(): List<IsolationCheckSpec> = listOf(
-        IsolationCheckSpec("Lane A UID 60000+", false, "id"),
+        IsolationCheckSpec(
+            "Lane A UID 8000+",
+            false,
+            "u=\$(id -u); id; [ \"\$u\" -ge 8000 ] && echo UID_OK || { echo UID_LOW; exit 1; }",
+        ),
         IsolationCheckSpec("Lane B sudo proxy", false, "sudo id"),
         IsolationCheckSpec("Host Page Size env", false, "echo AEGIS_PAGE_SIZE=\$AEGIS_PAGE_SIZE"),
         IsolationCheckSpec("DNS 127.0.53.1", false, "cat /etc/resolv.conf"),

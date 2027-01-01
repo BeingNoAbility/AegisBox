@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use crate::container::ContainerRuntime;
 use crate::unix_util::{constant_time_eq, verify_peer_uid, zeroize_string};
 
-const MAX_BRIDGE_TUNNELS: usize = 64;
+const MAX_BRIDGE_TUNNELS: usize = 256;
 const IDLE_TIMEOUT_SECS: u64 = 120;
 const POLL_SLICE_SECS: u64 = 20;
 const HANDSHAKE_TIMEOUT_SECS: u64 = 5;
@@ -750,8 +750,8 @@ mod tests {
         let sample = format!(
             "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
                0: {peer_hex}:C001 {local_hex}:9999 06 00000000:00000000 03:00000010 00000000     0        0 0\n\
-               1: {peer_hex}:C002 {local_hex}:9999 01 00000000:00000000 00:00000000 00000000 60001        0 12345\n\
-               2: {peer_hex}:C003 {local_hex}:9999 04 00000000:00000000 00:00000000 00000000 10245        0 12346\n"
+               1: {peer_hex}:C002 {local_hex}:9999 01 00000000:00000000 00:00000000 00000000  8001        0 12345\n\
+               2: {peer_hex}:C003 {local_hex}:9999 04 00000000:00000000 00:00000000 00:00000000 10245        0 12346\n"
         );
 
         // TIME_WAIT (06) with uid=0 MUST return None!
@@ -759,10 +759,10 @@ mod tests {
             parse_proc_net_tcp_uid(&sample, &format!("{peer_hex}:C001"), &format!("{local_hex}:9999")),
             None
         );
-        // ESTABLISHED (01) container Lane A UID 60001 -> Some(60001)
+        // ESTABLISHED (01) container Lane A UID 8001 -> Some(8001)
         assert_eq!(
             parse_proc_net_tcp_uid(&sample, &format!("{peer_hex}:C002"), &format!("{local_hex}:9999")),
-            Some(60001)
+            Some(8001)
         );
         // FIN_WAIT1 (04) third-party app UID 10245 -> returns Some(10245) (rejected by allowlist!)
         assert_eq!(
@@ -785,11 +785,11 @@ mod tests {
 
         let sample = format!(
             "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
-               0: {peer6}:D431 {local6}:A001 01 00000000:00000000 00:00000000 00000000 60001        0 99999\n"
+               0: {peer6}:D431 {local6}:A001 01 00000000:00000000 00:00000000 00000000  8001        0 99999\n"
         );
         assert_eq!(
             parse_proc_net_tcp_uid(&sample, &format!("{peer6}:D431"), &format!("{local6}:A001")),
-            Some(60001)
+            Some(8001)
         );
     }
 }

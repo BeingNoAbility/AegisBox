@@ -2,8 +2,8 @@
 //! Rollback guard and stop logic live in `teardown.rs`.
 
 use aegis_proto::{
-    instance_uid, GpuMode, InstanceState, InstanceSummary, OciHealthStatus, OciRestartPolicy,
-    SecurityTier, StartInstanceParams,
+    instance_uid, DesktopNetworkMode, GpuMode, InstanceState, InstanceSummary, OciHealthStatus,
+    OciRestartPolicy, SecurityTier, StartInstanceParams, DESKTOP_MAX_INSTANCE_ID,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
+use crate::oci_net::validate_port_slice;
 use crate::storage::{check_host_data_reserve, file_allocated_and_logical_bytes, run_e2fsck};
 use crate::sys::{
     bind_container_unix_listener, chmod_cstr, lock_or_recover, pipe2_cloexec, read_fd,
@@ -23,7 +24,7 @@ use crate::trust::{
     discover_driver_overlay, resolve_guest_tz_in_root, sanitize_posix_tz_str, sanitize_proxy_url,
     sanitize_timezone_str,
 };
-use crate::unix_util::{reap_pid_blocking, recv_single_fd, WakePipe};
+use crate::unix_util::{reap_pid_blocking, recv_single_fd};
 
 use super::bootstrap::run_container_leader_child;
 use super::display_gpu::{select_effective_gpu_mode, spawn_virgl_server};
@@ -31,44 +32,12 @@ use super::health::spawn_oci_health_monitor;
 use super::mounts::collect_host_uid0_pids;
 use super::oci_ctl_srv::serve_oci_ctl_socket;
 use super::start_oci::{
-    build_saved_oci_restart_params, prepare_oci_start, spawn_oci_reaper,
-    spawn_oci_seccomp_receiver, wire_oci_net_bridge,
+    build_saved_oci_restart_params, make_wake_pair, parse_ready_signal, prepare_oci_start,
+    spawn_oci_reaper, spawn_oci_seccomp_receiver, wire_desktop_net_bridge, wire_oci_net_bridge,
 };
 use super::sudo_srv::serve_sudo_socket;
 use super::teardown::StartRollbackGuard;
 use super::{zeroize_start_params, ContainerRuntime, OciRestartTracker, RunningInstance};
-
-fn make_wake_pair(enabled: bool) -> (Option<fs::File>, Option<fs::File>) {
-    if !enabled {
-        return (None, None);
-    }
-    WakePipe::new()
-        .ok()
-        .map(|w| {
-            let (r, wr) = w.into_parts();
-            (Some(r), Some(wr))
-        })
-        .unwrap_or((None, None))
-}
-
-fn parse_ready_signal(ready_str: &str, default_uid: u32) -> Result<(u32, u32), String> {
-    if ready_str == "OK" {
-        Ok((default_uid, default_uid))
-    } else if let Some(ug_str) = ready_str.strip_prefix("OK:") {
-        let mut parts = ug_str.trim().split(':');
-        let u = parts
-            .next()
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(default_uid);
-        let g = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(u);
-        Ok((u, g))
-    } else {
-        Err(format!(
-            "container start failed: {}",
-            ready_str.strip_prefix("ERR:").unwrap_or(ready_str)
-        ))
-    }
-}
 
 /// Write an error message to `ready_wr_fd` in a post-fork leader child, close it, and `_exit(1)`.
 fn fail_leader_child_and_exit(ready_wr_fd: libc::c_int, msg: &str) -> ! {
@@ -159,6 +128,15 @@ impl ContainerRuntime {
         }
 
         let is_oci = params.oci.is_some();
+        if !is_oci && (params.id < 1 || params.id > DESKTOP_MAX_INSTANCE_ID) {
+            return Err(format!(
+                "invalid desktop instance id {} (must be 1..={DESKTOP_MAX_INSTANCE_ID} for UID 8001..=8999)",
+                params.id
+            ));
+        }
+        if !is_oci && !params.published_ports.is_empty() {
+            validate_port_slice(&params.published_ports)?;
+        }
         if params.net_relay_sock_path.is_some() && params.net_relay_token.is_some() {
             self.update_net_relay(
                 params.net_relay_sock_path.clone(),
@@ -261,6 +239,14 @@ impl ContainerRuntime {
 
         let oci_uid_range = prepared_oci.as_ref().map(|o| o.uid_range);
         let oci_isolated_net = prepared_oci.as_ref().map(|o| o.isolated_net).unwrap_or(false);
+        let desktop_isolated_net = !is_oci
+            && params.desktop_network_mode == DesktopNetworkMode::Transparent
+            && self.probe.has_netns_tproxy
+            && self.has_net_relay();
+        let isolated_net = oci_isolated_net || desktop_isolated_net;
+        let system_http_proxy = lock_or_recover(&self.host_net_state)
+            .system_http_proxy
+            .clone();
         let lane_a_uid = oci_uid_range
             .map(|(b, _)| b)
             .unwrap_or_else(|| instance_uid(params.id));
@@ -275,8 +261,8 @@ impl ContainerRuntime {
                 Vec::new()
             };
 
-        let oci_net_sync_pipe = if oci_isolated_net {
-            Some(pipe2_cloexec().map_err(|_| "pipe2 for OCI netns sync failed".to_string())?)
+        let net_sync_pipe = if isolated_net {
+            Some(pipe2_cloexec().map_err(|_| "pipe2 for netns sync failed".to_string())?)
         } else {
             None
         };
@@ -357,7 +343,7 @@ impl ContainerRuntime {
                 drop(p);
                 c.into_raw_fd()
             });
-            let oci_net_rd_fd = oci_net_sync_pipe.map(|(r, w)| {
+            let net_sync_rd_fd = net_sync_pipe.map(|(r, w)| {
                 drop(w);
                 r.into_raw_fd()
             });
@@ -428,8 +414,10 @@ impl ContainerRuntime {
                     .unwrap_or(empty_argv),
                 &oci_host_root_pids,
                 validated_proxy_url.as_deref(),
+                system_http_proxy.as_deref(),
+                isolated_net,
                 pod_net_fd,
-                oci_net_rd_fd,
+                net_sync_rd_fd,
                 oci_notif_wr_fd,
             );
             if let Err(e) = res {
@@ -454,7 +442,7 @@ impl ContainerRuntime {
             drop(c);
             p
         });
-        let oci_net_wr = oci_net_sync_pipe.map(|(r, w)| {
+        let net_sync_wr = net_sync_pipe.map(|(r, w)| {
             drop(r);
             w
         });
@@ -530,30 +518,44 @@ impl ContainerRuntime {
         let (oci_target_uid, oci_target_gid) = parse_ready_signal(&ready_str, lane_a_uid)?;
 
         let mut oci_net_bridge = None;
-        let mut oci_tun_active = false;
+        let mut transparent_net_active = false;
         let mut oci_pod_id = None;
-        if let Some(sync_wr) = oci_net_wr {
-            let ports = params
-                .oci
-                .as_ref()
-                .map(|o| o.ports.as_slice())
-                .unwrap_or(&[]);
-            let pod_ref = prepared_oci.as_ref().and_then(|o| o.pod_state.as_ref());
-            let sname_ref = prepared_oci.as_ref().and_then(|o| o.service_name.as_ref());
-            let (bridge, tun_active, pod_id) = wire_oci_net_bridge(
-                self,
-                params.id,
-                leader_pid,
-                ports,
-                validated_proxy_url.as_deref(),
-                pod_ref,
-                sname_ref,
-                sync_wr.as_raw_fd(),
-            )?;
-            drop(sync_wr);
-            oci_net_bridge = Some(bridge);
-            oci_tun_active = tun_active;
-            oci_pod_id = pod_id;
+        if let Some(sync_wr) = net_sync_wr {
+            if is_oci {
+                let ports = params
+                    .oci
+                    .as_ref()
+                    .map(|o| o.ports.as_slice())
+                    .unwrap_or(&[]);
+                let pod_ref = prepared_oci.as_ref().and_then(|o| o.pod_state.as_ref());
+                let sname_ref = prepared_oci.as_ref().and_then(|o| o.service_name.as_ref());
+                let (bridge, active, pod_id) = wire_oci_net_bridge(
+                    self,
+                    params.id,
+                    leader_pid,
+                    ports,
+                    validated_proxy_url.as_deref(),
+                    pod_ref,
+                    sname_ref,
+                    sync_wr.as_raw_fd(),
+                )?;
+                drop(sync_wr);
+                oci_net_bridge = Some(bridge);
+                transparent_net_active = active;
+                oci_pod_id = pod_id;
+            } else {
+                let (bridge, active) = wire_desktop_net_bridge(
+                    self,
+                    params.id,
+                    leader_pid,
+                    &params.published_ports,
+                    validated_proxy_url.as_deref(),
+                    sync_wr.as_raw_fd(),
+                )?;
+                drop(sync_wr);
+                oci_net_bridge = Some(bridge);
+                transparent_net_active = active;
+            }
         }
 
         if let Some(notif_rd) = oci_notif_rd {
@@ -662,7 +664,17 @@ impl ContainerRuntime {
             oci_net_bridge,
             oci_pod_id: oci_pod_id.clone(),
             oci_service_name: oci_service_name.clone(),
-            oci_tun_active,
+            transparent_net_active,
+            desktop_network_mode: if is_oci {
+                DesktopNetworkMode::default()
+            } else {
+                params.desktop_network_mode
+            },
+            desktop_published_ports: if is_oci {
+                Vec::new()
+            } else {
+                params.published_ports.clone()
+            },
             oci_health_status: Arc::clone(&oci_health_status),
             oci_health_failing_streak: Arc::clone(&oci_health_failing_streak),
             cancel_health: Arc::clone(&cancel_health),
@@ -699,6 +711,12 @@ impl ContainerRuntime {
             0
         };
 
+        let summary_desktop_net_mode = inst.desktop_network_mode;
+        let summary_mirrored_ports = inst
+            .oci_net_bridge
+            .as_ref()
+            .map(|b| b.mirrored_ports())
+            .unwrap_or_default();
         {
             lock_or_recover(&self.exited_oci_codes).remove(&summary_id);
             let mut guard = lock_or_recover(&self.instances);
@@ -788,7 +806,9 @@ impl ContainerRuntime {
             oci_crash_loop: false,
             oci_pod_id,
             oci_service_name,
-            oci_tun_active,
+            transparent_net_active,
+            desktop_network_mode: summary_desktop_net_mode,
+            mirrored_ports: summary_mirrored_ports,
             oci_health_status: initial_health_status,
             oci_health_failing_streak: 0,
             oci_ctl_enabled: enable_oci_ctl,

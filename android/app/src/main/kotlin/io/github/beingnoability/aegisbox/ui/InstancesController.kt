@@ -23,7 +23,9 @@ import io.github.beingnoability.aegisbox.core.GuestScripts
 import io.github.beingnoability.aegisbox.core.HostTimezoneHelper
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.KeystoreTokenManager
+import io.github.beingnoability.aegisbox.core.OciPortConfig
 import io.github.beingnoability.aegisbox.core.SharedExchangeItem
+import io.github.beingnoability.aegisbox.core.SshKeyTools
 import io.github.beingnoability.aegisbox.core.TokenDeriver
 import io.github.beingnoability.aegisbox.core.VaultStore
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
@@ -227,16 +229,51 @@ class InstancesController(
             val sudoTok = if (cfg.sudoPolicy == "require_token") TokenDeriver.deriveSudoToken(master, cfg.id) else null
             val ociCtlTok = if (cfg.enableOciCtl) TokenDeriver.deriveOciCtlToken(master, cfg.id) else null
             val (tzId, tzPosix) = HostTimezoneHelper.currentTimezonePair()
+            val isTransparent = !cfg.networkMode.equals("host_shared", ignoreCase = true)
+            val normalizedCfg = cfg.copy(networkMode = if (isTransparent) "transparent" else "host_shared")
+            val relayPair = if (isTransparent) {
+                runCatching { container.netRelay.start() }.getOrNull().also { pair ->
+                    if (pair != null) stateFlow.update { it.copy(netRelayActive = true) }
+                }
+            } else {
+                null
+            }
+            val publishedPorts = if (isTransparent && normalizedCfg.ssh.enabled) {
+                val effPort = SshKeyTools.resolveEffectivePort(normalizedCfg.id, normalizedCfg.ssh.port)
+                listOf(
+                    OciPortConfig(
+                        hostPort = effPort,
+                        containerPort = effPort,
+                        protocol = "tcp",
+                        bindLan = normalizedCfg.ssh.bindLan,
+                    ),
+                )
+            } else {
+                emptyList()
+            }
+            val hasTproxy = stateFlow.value.probeJson?.optBoolean("has_netns_tproxy", true) ?: true
+            val proxyUrl = if (isTransparent && hasTproxy) {
+                container.networkMonitor.state.value.systemHttpProxy
+            } else {
+                val url = effectiveProxyUrlProvider()
+                container.vpnProxy.unixBridgeEndpoint()?.let { (sockPath, tok) ->
+                    runCatching { daemon.updateVpnProxyBridge(sockPath, tok) }
+                }
+                url
+            }
             daemon.startInstance(
-                cfg = cfg,
+                cfg = normalizedCfg,
                 dnsPort = container.dnsServer.boundPort,
                 audioToken = audioToken,
                 driverOverlayDir = drvDir,
                 sudoToken = sudoTok,
-                proxyUrl = effectiveProxyUrlProvider(),
+                proxyUrl = proxyUrl,
                 ociCtlToken = ociCtlTok,
                 timezone = tzId,
                 tzPosix = tzPosix,
+                netRelaySockPath = relayPair?.first,
+                netRelayToken = relayPair?.second,
+                publishedPorts = publishedPorts,
             )
             val fresh = runCatching { vault.listConfigs().firstOrNull { it.id == cfg.id } }.getOrNull() ?: cfg
             runCatching {
@@ -411,6 +448,22 @@ class InstancesController(
                 it.withBanner(UiText.Res(R.string.msg_power_profile_set, cfg.name, UiMessageMapper.powerProfileLabel(profile)))
             }
         }
+    }
+
+    fun updateInstanceNetworkMode(id: Int, mode: String) {
+        val safeMode = if (mode.equals("host_shared", ignoreCase = true)) "host_shared" else "transparent"
+        val existing = vault.listConfigs().firstOrNull { it.id == id } ?: return
+        if (existing.networkMode.equals(safeMode, ignoreCase = true)) return
+        val updated = vault.updateInstanceNetworkMode(id, safeMode) ?: existing.copy(networkMode = safeMode)
+        refreshConfigs()
+        val live = stateFlow.value.liveStatuses[id]
+        val running = live != null && !live.state.equals("Stopped", ignoreCase = true)
+        val label = UiText.Res(
+            if (safeMode == "host_shared") R.string.detail_network_mode_host_shared
+            else R.string.detail_network_mode_transparent,
+        )
+        val resId = if (running) R.string.msg_network_mode_set_restart else R.string.msg_network_mode_set
+        stateFlow.update { it.withBanner(UiText.Res(resId, updated.name, label)) }
     }
 
     fun setInstanceGuestLocale(cfg: InstanceConfig, locale: String) {

@@ -148,6 +148,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             id in container.activeMaintenanceIds ||
                 desktopController.desktopState.value.desktopInstallInstanceId == id
         },
+        liveStatusesProvider = { _state.value.liveStatuses },
         onConfigsMutated = { refreshConfigs() },
         onStatusBanner = { msg -> _state.update { it.withBanner(msg) } },
     )
@@ -213,7 +214,19 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         refreshConfigs()
-        _state.update { it.copy(displayRefreshHz = desktopController.detectDeviceRefreshHz()) }
+        _state.update {
+            it.copy(
+                displayRefreshHz = desktopController.detectDeviceRefreshHz(),
+                hostHasIpv6 = container.networkMonitor.state.value.hasIpv6,
+            )
+        }
+        viewModelScope.launch {
+            container.networkMonitor.state.collect { snap ->
+                _state.update { cur ->
+                    if (cur.hostHasIpv6 == snap.hasIpv6) cur else cur.copy(hostHasIpv6 = snap.hasIpv6)
+                }
+            }
+        }
         registerVpnNetworkCallback()
         container.addRuntimeListener(runtimeEventListener)
         if (container.daemonGateway.isConnected) {
@@ -257,12 +270,16 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             val prevUp = _state.value.vpnActive
             _state.update { it.copy(vpnActive = vpnUp, vpnProxyPort = proxy.boundPort) }
             if (vpnUp != prevUp && _state.value.vpnProxyMode == "auto" && container.daemonGateway.isConnected) {
-                val url = effectiveProxyUrl()
-                proxy.unixBridgeEndpoint()?.let { (s, t) -> runCatching { container.daemonGateway.updateVpnProxyBridge(s, t) } }
-                _state.update { it.copy(vpnProxyPort = proxy.boundPort) }
-                for ((id, st) in _state.value.liveStatuses.entries.toList()) {
-                    if (st.isOci && st.ociNetworkMode == "isolated_net_ns") continue
-                    runCatching { container.daemonGateway.updateProxyUrl(id, url) }
+                val targets = _state.value.liveStatuses.entries.filter { (_, st) ->
+                    st.state != "Stopped" && !st.transparentNetActive && !(st.isOci && st.ociNetworkMode == "isolated_net_ns")
+                }
+                if (targets.isNotEmpty()) {
+                    val url = effectiveProxyUrl()
+                    proxy.unixBridgeEndpoint()?.let { (s, t) -> runCatching { container.daemonGateway.updateVpnProxyBridge(s, t) } }
+                    _state.update { it.copy(vpnProxyPort = proxy.boundPort) }
+                    for ((id, _) in targets) {
+                        runCatching { container.daemonGateway.updateProxyUrl(id, url) }
+                    }
                 }
             }
         }
@@ -324,7 +341,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             }
             val url = effectiveProxyUrl()
             for ((id, st) in _state.value.liveStatuses.entries.toList()) {
-                if (st.isOci && st.ociNetworkMode == "isolated_net_ns") continue
+                if (st.transparentNetActive || (st.isOci && st.ociNetworkMode == "isolated_net_ns")) continue
                 runCatching { container.daemonGateway.updateProxyUrl(id, url) }
             }
             val label = UiMessageMapper.vpnModeLabel(mode)
@@ -389,8 +406,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.withBusy(UiText.Res(R.string.msg_daemon_connecting)) }
         viewModelScope.launch(Dispatchers.IO) {
             val port = container.dnsServer.start()
-            val proxyPort = container.vpnProxy.start()
             val netRelayOk = runCatching { container.netRelay.start(); true }.getOrDefault(false)
+            val proxyPort = if (!netRelayOk) container.vpnProxy.start() else container.vpnProxy.boundPort
             val vpnUp = container.vpnProxy.isAndroidVpnActive()
             _state.update {
                 it.copy(
@@ -480,6 +497,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         instancesController.setInstanceSudoPolicy(cfg, policy)
     fun setInstancePowerProfile(cfg: InstanceConfig, profile: String) =
         instancesController.setInstancePowerProfile(cfg, profile)
+    fun updateInstanceNetworkMode(id: Int, mode: String) =
+        instancesController.updateInstanceNetworkMode(id, mode)
     fun setInstanceGuestLocale(cfg: InstanceConfig, locale: String) =
         instancesController.setInstanceGuestLocale(cfg, locale)
     fun applyInstanceLocalePackages(cfg: InstanceConfig) =

@@ -427,7 +427,7 @@ class AegisSafetyConfirmationsUiTest {
             id = 1,
             name = "ubuntu-dev",
             state = "Frozen",
-            laneAUid = 60001,
+            laneAUid = 8001,
             securityTier = "L3LandlockV6",
             leaderPid = 1001,
             taskCount = 2,

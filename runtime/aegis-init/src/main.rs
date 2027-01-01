@@ -2,7 +2,7 @@
 //!
 //! Two operating modes:
 //! 1. **Desktop Subreaper Mode** (zero arguments):
-//!    - Runs as UID `60000+inst_id` inside the isolated container Mount NS.
+//!    - Runs as UID `8000+inst_id` inside the isolated container Mount NS.
 //!    - Sets `PR_SET_CHILD_SUBREAPER`, writes `/run/aegis/init.ready`, and reaps orphaned
 //!      child processes with zero idle polling (`sigsuspend` + `WNOHANG`) until `SIGTERM`/`SIGINT`.
 //! 2. **OCI Supervisor Mode** (`--oci-log <path> [--workdir <dir>] -- <cmd> [args...]`):
@@ -17,7 +17,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::undocumented_unsafe_blocks))]
 
 //! 3. **On-Demand Audio Bridge Mode** (`--audio-bridge <fifo_path>`):
-//!    - Runs inside the desktop `setsid()` PGID as Lane A (`UID 60000+id`) with `PR_SET_DUMPABLE=0`,
+//!    - Runs inside the desktop `setsid()` PGID as Lane A (`UID 8000+id`) with `PR_SET_DUMPABLE=0`,
 //!      forwarding PulseAudio `module-pipe-sink` PCM on-demand to `/run/aegis/host/pulse.sock`.
 
 mod audio_bridge;
@@ -166,9 +166,9 @@ mod unix_impl {
             }
         }
 
-        // Forward SIGTERM to our own process group on shutdown (safe: Lane A is setsid + UID 60000+id).
+        // Forward SIGTERM to our own process group on shutdown (safe: Lane A is setsid + UID 8000+id).
         // SAFETY: `kill(0, SIGTERM)` signals only our own container process group (Lane A runs in
-        // a dedicated `setsid()` session as UID 60000+id).
+        // a dedicated `setsid()` session as UID 8000+id).
         unsafe {
             let _ = libc::kill(0, libc::SIGTERM);
         }

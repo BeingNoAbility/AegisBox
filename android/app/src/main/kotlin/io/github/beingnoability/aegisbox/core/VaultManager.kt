@@ -96,6 +96,8 @@ class VaultManager(
         instanceVault.updateInstanceClipboardSync(id, enabled)
     override fun updateInstanceGuestLocale(id: Int, guestLocale: String): InstanceConfig? =
         instanceVault.updateInstanceGuestLocale(id, guestLocale)
+    override fun updateInstanceNetworkMode(id: Int, networkMode: String): InstanceConfig? =
+        instanceVault.updateInstanceNetworkMode(id, networkMode)
     override fun listDriverProfiles(): List<String> = instanceVault.listDriverProfiles()
     override fun driverProfileDir(profile: String): File? = instanceVault.driverProfileDir(profile)
     override fun importDriverProfile(fileName: String, input: InputStream): String =

@@ -23,6 +23,10 @@ class InstanceVault(private val paths: VaultPaths) {
         )
         private val ALLOWED_SUDO_POLICIES = setOf("passwordless", "require_token", "disabled")
         private val ALLOWED_THEME_MODES = setOf("system", "light", "dark")
+        private val ALLOWED_NETWORK_MODES = setOf("transparent", "host_shared")
+
+        fun normalizeNetworkMode(mode: String): String =
+            mode.trim().lowercase().takeIf { it in ALLOWED_NETWORK_MODES } ?: "transparent"
     }
 
     /* ==================== Global Settings & 2-Strike Boot Circuit Breaker ==================== */
@@ -145,6 +149,7 @@ class InstanceVault(private val paths: VaultPaths) {
                     deltaImagePath = deltaFile.absolutePath,
                     hasCheckpoint = deltaFile.exists() && deltaFile.length() > 0L,
                     hostSocketDir = paths.instanceSocketDir(cfg.id).absolutePath,
+                    networkMode = normalizeNetworkMode(cfg.networkMode),
                 )
             }
         }.getOrElse { emptyList() }
@@ -278,6 +283,17 @@ class InstanceVault(private val paths: VaultPaths) {
         var target: InstanceConfig? = null
         val updated = listConfigs().map { cfg ->
             if (cfg.id == id) cfg.copy(guestLocale = safe).also { target = it } else cfg
+        }
+        if (target != null) saveConfigs(updated)
+        return target
+    }
+
+    @Synchronized
+    fun updateInstanceNetworkMode(id: Int, networkMode: String): InstanceConfig? {
+        val safe = normalizeNetworkMode(networkMode)
+        var target: InstanceConfig? = null
+        val updated = listConfigs().map { cfg ->
+            if (cfg.id == id) cfg.copy(networkMode = safe).also { target = it } else cfg
         }
         if (target != null) saveConfigs(updated)
         return target

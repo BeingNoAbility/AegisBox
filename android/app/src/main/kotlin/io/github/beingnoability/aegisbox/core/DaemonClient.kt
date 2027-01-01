@@ -71,6 +71,26 @@ class DaemonClient(
         )
     }
 
+    override fun updateHostNetworkState(
+        hasIpv6: Boolean,
+        networkGeneration: Long,
+        systemHttpProxy: String?,
+    ) {
+        requireOk(
+            transport.sendRpc(
+                DaemonWireBuilder.updateHostNetworkState(hasIpv6, networkGeneration, systemHttpProxy)
+            ),
+            "update_host_network_state failed",
+        )
+    }
+
+    override fun updatePublishedPorts(id: Int, ports: List<OciPortConfig>) {
+        requireOk(
+            transport.sendRpc(DaemonWireBuilder.updatePublishedPorts(id, ports)),
+            "update_published_ports failed",
+        )
+    }
+
     override fun createPod(
         podId: String,
         name: String,
@@ -203,6 +223,9 @@ class DaemonClient(
         ociCtlToken: String?,
         timezone: String?,
         tzPosix: String?,
+        netRelaySockPath: String?,
+        netRelayToken: String?,
+        publishedPorts: List<OciPortConfig>,
     ) {
         val (defaultTz, defaultPosix) = HostTimezoneHelper.currentTimezonePair()
         val payload = DaemonWireBuilder.startInstance(
@@ -217,6 +240,9 @@ class DaemonClient(
             timezone = timezone ?: defaultTz,
             tzPosix = tzPosix ?: defaultPosix,
             locale = DistroLocaleScripts.normalizeLocale(cfg.guestLocale),
+            netRelaySockPath = netRelaySockPath,
+            netRelayToken = netRelayToken,
+            publishedPorts = publishedPorts,
         )
         requireOk(transport.sendRpc(payload), "start_instance failed")
     }

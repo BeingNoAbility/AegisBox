@@ -5,6 +5,8 @@
 #[cfg(unix)]
 mod harness;
 #[cfg(unix)]
+mod mock_broker;
+#[cfg(unix)]
 mod suite_core;
 #[cfg(unix)]
 mod suite_elastic_storage;

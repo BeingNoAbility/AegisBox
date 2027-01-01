@@ -136,7 +136,7 @@ class ComposeDeployCoordinatorTest {
                 id = cfg.id,
                 name = cfg.name,
                 state = "Running",
-                laneAUid = 60000 + cfg.id,
+                laneAUid = 8000 + cfg.id,
                 securityTier = "L3LandlockV6",
                 leaderPid = 5000 + cfg.id,
                 taskCount = 1,
@@ -159,7 +159,7 @@ class ComposeDeployCoordinatorTest {
         override fun probeRawJson(): String = "{}"
         override fun updateNetRelay(sockPath: String?, token: String?) {}
         override fun extractRootfs(imagePath: String, tarPath: String, instId: Int, username: String) {}
-        override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?, timezone: String?, tzPosix: String?) {}
+        override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?, timezone: String?, tzPosix: String?, netRelaySockPath: String?, netRelayToken: String?, publishedPorts: List<OciPortConfig>) {}
         override fun updateProxyUrl(id: Int, proxyUrl: String?) {}
         override fun updateInstanceLocale(id: Int, locale: String?): Boolean = true
         override fun setPowerProfile(id: Int, profile: String) {}

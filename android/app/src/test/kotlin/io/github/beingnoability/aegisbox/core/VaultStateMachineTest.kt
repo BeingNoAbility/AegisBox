@@ -360,6 +360,15 @@ class VaultStateMachineTest {
         assertEquals(DistroLocaleScripts.LOCALE_EN, normalizedBad?.guestLocale)
         val cfgZh = vault.allocateSparseInstance("zh-host", "Ubuntu 24.04.5 LTS", 1, guestLocale = DistroLocaleScripts.LOCALE_ZH_CN)
         assertEquals(DistroLocaleScripts.LOCALE_ZH_CN, cfgZh.guestLocale)
+
+        // Desktop networkMode defaults to "transparent", persists "host_shared", and sanitizes invalid values
+        assertEquals("transparent", reloaded.networkMode)
+        val shared = vault.updateInstanceNetworkMode(cfg.id, "host_shared")
+        assertEquals("host_shared", shared?.networkMode)
+        assertEquals("host_shared", vault.listConfigs().first { it.id == cfg.id }.networkMode)
+        val badNet = vault.updateInstanceNetworkMode(cfg.id, "bogus_mode")
+        assertEquals("transparent", badNet?.networkMode)
+        assertNull(vault.updateInstanceNetworkMode(999, "host_shared"))
     }
 
     @Test

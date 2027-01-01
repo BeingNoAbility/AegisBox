@@ -133,7 +133,11 @@ fun SystemDiagnosticsScreen(
                         modifier = Modifier.padding(AegisSpacing.lg),
                     )
                 } else {
-                    CapabilityChecklist(probe = probe, netRelayActive = state.netRelayActive)
+                    CapabilityChecklist(
+                        probe = probe,
+                        netRelayActive = state.netRelayActive,
+                        hostHasIpv6 = state.hostHasIpv6,
+                    )
                 }
             }
 
@@ -268,20 +272,30 @@ fun SystemDiagnosticsScreen(
 }
 
 @Composable
-private fun CapabilityChecklist(probe: JSONObject, netRelayActive: Boolean) {
+private fun CapabilityChecklist(
+    probe: JSONObject,
+    netRelayActive: Boolean,
+    hostHasIpv6: Boolean,
+) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
     val selinuxEnforcing = probe.optBoolean("selinux_enforcing", false)
     val pageKb = probe.optLong("page_size", 4096L) / 1024L
     val tier = probe.optString("security_tier", "L1")
     val kernel = probe.optString("kernel_release", stringResource(R.string.diag_val_unknown))
-    val hasTun = probe.optBoolean("has_netns_tun", false)
+    val hasTproxy = probe.optBoolean("has_netns_tproxy", false)
+    val hasTproxyV6 = probe.optBoolean("has_netns_tproxy_v6", false)
     val hasUts = probe.optBoolean("has_uts_ns", false)
     val hasPidNs = probe.optBoolean("has_pid_ns", false)
     val hasResize2fs = probe.optBoolean("has_resize2fs", false)
     val reserveBytes = probe.optLong("data_reserve_bytes", 0L).takeIf { it > 0L }
         ?: DiskStorageStats.hostReserveBytes(probe.optLong("data_total_bytes", 0L))
     val selinuxLabel = stringResource(if (selinuxEnforcing) R.string.diag_val_enforcing else R.string.diag_val_permissive)
+    val networkEngineLabel = when {
+        hasTproxy && hasTproxyV6 && netRelayActive -> stringResource(R.string.diag_val_tproxy_v4_v6)
+        hasTproxy && netRelayActive -> stringResource(R.string.diag_val_tproxy_v4)
+        else -> stringResource(R.string.diag_val_tproxy_fallback)
+    }
 
     // Protection Tier header (2 lines allowed so SELinux Enforcing never truncates at 1.3x)
     Row(
@@ -321,12 +335,22 @@ private fun CapabilityChecklist(probe: JSONObject, netRelayActive: Boolean) {
 
     StackedCapabilityRow(
         label = stringResource(R.string.diag_cap_tunnel),
-        value = stringResource(
-            if (hasTun && netRelayActive) R.string.diag_val_tunnel_direct else R.string.diag_val_tunnel_proxy,
-        ),
+        value = networkEngineLabel,
         labelTag = "diag_cap_tunnel_label",
         valueTag = "diag_cap_tunnel_value",
     )
+
+    val netDetailRows = listOf(
+        stringResource(R.string.diag_cap_upstream_ipv6) to stringResource(
+            if (hostHasIpv6) R.string.diag_val_ipv6_active else R.string.diag_val_ipv6_unavailable,
+        ),
+        stringResource(R.string.diag_cap_fd_broker) to stringResource(
+            if (netRelayActive) R.string.diag_val_active else R.string.diag_val_inactive,
+        ),
+    )
+    netDetailRows.forEach { (label, value) ->
+        CompactCapabilityRow(label = label, value = value)
+    }
 
     val nsRows = listOf(
         stringResource(R.string.diag_cap_uts) to stringResource(if (hasUts) R.string.diag_val_supported else R.string.diag_val_unavailable),

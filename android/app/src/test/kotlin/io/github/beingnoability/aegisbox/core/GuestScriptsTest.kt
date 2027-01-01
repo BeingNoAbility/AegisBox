@@ -87,6 +87,9 @@ class GuestScriptsTest {
     fun isolationSelfCheckCoversCoreSecurityRedLines() {
         val specs = GuestScripts.isolationSelfCheckSpecs()
         assertTrue(specs.size >= 12)
+        val uidSpec = specs.first { !it.laneB && it.title.contains("UID") }
+        assertTrue("Lane A UID check must reflect 8000+ range", uidSpec.title.contains("8000+"))
+        assertTrue("Lane A UID check must validate >= 8000", uidSpec.command.contains("8000"))
         assertTrue(specs.any { it.command.contains("mknod") && it.laneB })
         assertTrue(specs.any { it.command.contains("kill -9 1") && it.laneB })
         assertTrue(specs.any { it.command.contains("/etc/resolv.conf") && !it.laneB })

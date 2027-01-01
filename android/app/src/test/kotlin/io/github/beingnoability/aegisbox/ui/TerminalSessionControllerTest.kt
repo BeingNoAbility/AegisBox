@@ -11,6 +11,7 @@ import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.LivePodStatus
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
+import io.github.beingnoability.aegisbox.core.OciPortConfig
 import io.github.beingnoability.aegisbox.core.PtyHandle
 import io.github.beingnoability.aegisbox.core.StorageOpResultDto
 import io.github.beingnoability.aegisbox.core.VaultStore
@@ -61,7 +62,7 @@ class TerminalSessionControllerTest {
                 id = 1,
                 name = "ubuntu-dev",
                 state = "Running",
-                laneAUid = 60001,
+                laneAUid = 8001,
                 securityTier = "L3LandlockV6",
                 leaderPid = 1234,
                 taskCount = 2,
@@ -104,7 +105,7 @@ class TerminalSessionControllerTest {
             // Verify concise non-clipped terminal banner uses host display name (not raw #1)
             val bannerText = String(controller.replayBytesFor(1), Charsets.UTF_8)
             val visibleBanner = bannerText.replace(Regex("\u001B\\[[0-9;]*m"), "").trim()
-            assertEquals("[AegisBox] ubuntu-dev (UID 60001)", visibleBanner)
+            assertEquals("[AegisBox] ubuntu-dev (UID 8001)", visibleBanner)
             assertTrue("Banner should fit comfortably within 36 columns (was ${visibleBanner.length})", visibleBanner.length <= 36)
             assertFalse("Banner must not include verbose Connecting PTY session prefix", visibleBanner.contains("Connecting PTY session"))
             assertFalse("Banner must not leak raw #1: $bannerText", bannerText.contains("#1"))
@@ -140,7 +141,7 @@ class TerminalSessionControllerTest {
                 id = 2,
                 name = "alpine-legacy",
                 state = "Running",
-                laneAUid = 60002,
+                laneAUid = 8002,
                 securityTier = "L3LandlockV6",
                 leaderPid = 2222,
                 taskCount = 1,
@@ -320,7 +321,7 @@ class TerminalSessionControllerTest {
                 id = 5,
                 name = "ubuntu",
                 state = "Running",
-                laneAUid = 60005,
+                laneAUid = 8005,
                 securityTier = "L2",
                 leaderPid = 5555,
                 taskCount = 2,
@@ -362,10 +363,10 @@ class TerminalSessionControllerTest {
             controller.attachTerminal(5, cols = 36, rows = 20)
             assertTrue("PTY should open promptly", openedLatch.await(3, TimeUnit.SECONDS))
             val out = String(controller.replayBytesFor(5), Charsets.UTF_8)
-            assertTrue("Localized ZH banner missing: $out", out.contains("已连接 ubuntu (UID 60005)"))
+            assertTrue("Localized ZH banner missing: $out", out.contains("已连接 ubuntu (UID 8005)"))
             assertEquals(1, formattedCalls.size)
             assertEquals(R.string.terminal_connecting_banner, formattedCalls[0].first)
-            assertEquals(listOf<Any>("ubuntu", 60005), formattedCalls[0].second)
+            assertEquals(listOf<Any>("ubuntu", 8005), formattedCalls[0].second)
         } finally {
             scope.cancel()
         }
@@ -446,7 +447,7 @@ class TerminalSessionControllerTest {
         override fun applyOciLayers(imagePath: String, layers: List<Pair<String, String>>, instId: Int, ociUidBase: Int) {}
         override fun formatVolume(volumeName: String, volumeImagePath: String) {}
         override fun startOciContainer(cfg: OciContainerConfig, dnsPort: Int, proxyUrl: String?, vaultMgr: VaultStore, resolvedEnv: List<String>, netRelaySockPath: String?, netRelayToken: String?, timezone: String?, tzPosix: String?) {}
-        override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?, timezone: String?, tzPosix: String?) {}
+        override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?, timezone: String?, tzPosix: String?, netRelaySockPath: String?, netRelayToken: String?, publishedPorts: List<OciPortConfig>) {}
         override fun updateProxyUrl(id: Int, proxyUrl: String?) {}
         override fun updateInstanceLocale(id: Int, locale: String?): Boolean = true
         override fun setPowerProfile(id: Int, profile: String) {}

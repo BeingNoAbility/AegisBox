@@ -18,6 +18,24 @@
       "sock_path": "/data/user/0/io.github.beingnoability.aegisbox/cache/run/vpn_proxy.sock",
       "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     },
+    "update_host_network_state": {
+      "op": "update_host_network_state",
+      "has_ipv6": true,
+      "network_generation": 3,
+      "system_http_proxy": "http://192.168.1.2:8080"
+    },
+    "update_published_ports": {
+      "op": "update_published_ports",
+      "id": 1,
+      "ports": [
+        {
+          "host_port": 2222,
+          "container_port": 2222,
+          "protocol": "tcp",
+          "bind_lan": true
+        }
+      ]
+    },
     "update_instance_locale": {
       "op": "update_instance_locale",
       "id": 1,
@@ -107,7 +125,16 @@
       "oci_ctl_token": "ctl_tok",
       "timezone": "Asia/Shanghai",
       "tz_posix": "<+08>-8",
-      "locale": "zh_CN.UTF-8"
+      "locale": "zh_CN.UTF-8",
+      "desktop_network_mode": "transparent",
+      "published_ports": [
+        {
+          "host_port": 2222,
+          "container_port": 2222,
+          "protocol": "tcp",
+          "bind_lan": false
+        }
+      ]
     },
     "start_oci": {
       "op": "start_instance",
@@ -195,7 +222,14 @@
           "oci_crash_loop": false,
           "oci_pod_id": "pod_web",
           "oci_service_name": "cache",
-          "oci_tun_active": true,
+          "transparent_net_active": true,
+          "desktop_network_mode": "transparent",
+          "mirrored_ports": [
+            {
+              "port": 5173,
+              "conflict": false
+            }
+          ],
           "oci_health_status": "healthy",
           "oci_health_failing_streak": 0,
           "oci_ctl_enabled": false,
@@ -212,7 +246,7 @@
           "holder_pid": 4321,
           "member_ids": [100],
           "service_hosts": ["cache"],
-          "tun_active": true
+          "transparent_net_active": true
         }
       ],
       "exec": {

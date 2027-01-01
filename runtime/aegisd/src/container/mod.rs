@@ -27,9 +27,10 @@ mod volume_lock;
 mod tests;
 
 use aegis_proto::{
-    compute_safe_max_disk_gb, host_data_reserve_bytes, GpuMode, InstanceState, InstanceSummary,
-    OciHealthStatus, OciNetworkMode, OciPortMapping, OciRestartPolicy, PowerProfile, ProbeReport,
-    StartInstanceParams, SudoPolicy, DISK_LINUX_MAX_GB, HOST_DATA_LOW_WARNING_BUFFER_BYTES,
+    compute_safe_max_disk_gb, host_data_reserve_bytes, DesktopNetworkMode, GpuMode, InstanceState,
+    InstanceSummary, OciHealthStatus, OciNetworkMode, OciPortMapping, OciRestartPolicy,
+    PowerProfile, ProbeReport, StartInstanceParams, SudoPolicy, DISK_LINUX_MAX_GB,
+    HOST_DATA_LOW_WARNING_BUFFER_BYTES,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -40,14 +41,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use crate::cgroup::HybridCgroupManager;
-use crate::oci_net::{extract_proxy_port, OciNetBridge};
-use crate::oci_tun::NetRelayConfig;
+use crate::oci_net::OciNetBridge;
 use crate::probe::statvfs_data;
 use crate::storage::{check_host_data_reserve, file_allocated_and_logical_bytes};
 use crate::sys::{lock_or_recover, read_fd, waitpid_status};
+use crate::tproxy::{HostNetworkState, HostNicCache, NetRelayConfig};
 use crate::trust::{
-    sanitize_proxy_url, validate_helper_bin_dir, validate_presenter_bin,
-    validate_trusted_helper_exe,
+    validate_helper_bin_dir, validate_presenter_bin, validate_trusted_helper_exe,
 };
 use crate::unix_util::zeroize_string;
 use crate::vpn_bridge::VpnProxyBridge;
@@ -204,7 +204,9 @@ pub struct RunningInstance {
     pub oci_net_bridge: Option<Arc<OciNetBridge>>,
     pub oci_pod_id: Option<String>,
     pub oci_service_name: Option<String>,
-    pub oci_tun_active: bool,
+    pub transparent_net_active: bool,
+    pub desktop_network_mode: DesktopNetworkMode,
+    pub desktop_published_ports: Vec<OciPortMapping>,
     pub oci_health_status: Arc<Mutex<Option<OciHealthStatus>>>,
     pub oci_health_failing_streak: Arc<AtomicU32>,
     pub cancel_health: Arc<AtomicBool>,
@@ -325,6 +327,8 @@ pub struct ContainerRuntime {
     pub native_lib_dir: Option<PathBuf>,
     pub dns_app_port: Arc<AtomicU16>,
     pub net_relay_cfg: Arc<Mutex<Option<NetRelayConfig>>>,
+    pub host_net_state: Arc<Mutex<HostNetworkState>>,
+    pub host_nic_cache: Arc<HostNicCache>,
     pub vpn_bridge: Mutex<Option<Arc<VpnProxyBridge>>>,
     pub(super) next_inst_gen: AtomicU64,
     pub(super) next_pod_seq: AtomicU32,
@@ -360,6 +364,8 @@ impl ContainerRuntime {
             native_lib_dir,
             dns_app_port,
             net_relay_cfg: Arc::new(Mutex::new(None)),
+            host_net_state: Arc::new(Mutex::new(HostNetworkState::default())),
+            host_nic_cache: HostNicCache::new(),
             vpn_bridge: Mutex::new(None),
             next_inst_gen: AtomicU64::new(1),
             next_pod_seq: AtomicU32::new(1),
@@ -437,9 +443,22 @@ impl ContainerRuntime {
                 continue;
             }
             if self.cgroups.freeze(id).is_ok() {
-                if let Some(inst) = lock_or_recover(&self.instances).get_mut(&id) {
-                    inst.state = InstanceState::Frozen;
-                    inst.storage_guard_frozen = true;
+                let bridge = {
+                    let mut guard = lock_or_recover(&self.instances);
+                    if let Some(inst) = guard.get_mut(&id) {
+                        inst.state = InstanceState::Frozen;
+                        inst.storage_guard_frozen = true;
+                        if inst.oci_pod_id.is_none() {
+                            inst.oci_net_bridge.clone()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(br) = bridge {
+                    br.set_frozen(true);
                 }
                 frozen += 1;
             }
@@ -504,77 +523,6 @@ impl ContainerRuntime {
         )
     }
 
-    /// Validate and update the active App `0700` reverse-connect `AF_UNIX` net relay config.
-    pub fn update_net_relay(
-        &self,
-        sock_path: Option<String>,
-        token: Option<String>,
-    ) -> Result<(), String> {
-        let Some(sp) = sock_path
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        else {
-            *lock_or_recover(&self.net_relay_cfg) = None;
-            return Ok(());
-        };
-        let Some(tok) = token
-            .map(|t| t.trim().to_string())
-            .filter(|t| t.len() == 64)
-        else {
-            return Err("net_relay_token must be a 64-char hex 256-bit token".into());
-        };
-        let run_root = PathBuf::from(&self.app_data_dir).join("cache/run");
-        let run_canon = fs::canonicalize(&run_root)
-            .map_err(|e| format!("canonicalize cache/run failed: {e}"))?;
-        let sock_p = Path::new(&sp);
-        let parent = sock_p
-            .parent()
-            .ok_or_else(|| "invalid net_relay_sock_path".to_string())?;
-        let parent_canon = fs::canonicalize(parent)
-            .map_err(|e| format!("canonicalize net_relay_sock parent failed: {e}"))?;
-        if !parent_canon.starts_with(&run_canon) {
-            return Err(format!(
-                "net_relay_sock_path {} escapes {}",
-                sp,
-                run_canon.display()
-            ));
-        }
-        let fname = sock_p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| !n.is_empty() && !n.contains('/') && *n != "." && *n != "..")
-            .ok_or_else(|| "invalid net_relay_sock filename".to_string())?;
-        let safe_path = parent_canon.join(fname).to_string_lossy().into_owned();
-        *lock_or_recover(&self.net_relay_cfg) = Some(NetRelayConfig {
-            sock_path: safe_path,
-            token: tok,
-            expected_app_uid: self.expected_app_uid,
-        });
-        Ok(())
-    }
-
-    pub fn set_vpn_bridge(&self, bridge: Arc<VpnProxyBridge>) {
-        *lock_or_recover(&self.vpn_bridge) = Some(bridge);
-    }
-
-    pub fn vpn_bridge_url(&self) -> Option<String> {
-        lock_or_recover(&self.vpn_bridge)
-            .as_ref()
-            .map(|b| b.proxy_url())
-    }
-
-    pub fn update_vpn_proxy_bridge(
-        &self,
-        sock_path: Option<String>,
-        token: Option<String>,
-    ) -> Result<(), String> {
-        let bridge = lock_or_recover(&self.vpn_bridge).clone();
-        let Some(b) = bridge else {
-            return Err("vpn proxy bridge is not active".into());
-        };
-        b.update_target(&self.app_data_dir, self.expected_app_uid, sock_path, token)
-    }
-
     pub fn list_instances(&self) -> Vec<InstanceSummary> {
         let mut out: Vec<InstanceSummary> = {
             let guard = lock_or_recover(&self.instances);
@@ -615,7 +563,13 @@ impl ContainerRuntime {
                         oci_crash_loop: false,
                         oci_pod_id: inst.oci_pod_id.clone(),
                         oci_service_name: inst.oci_service_name.clone(),
-                        oci_tun_active: inst.oci_tun_active,
+                        transparent_net_active: inst.transparent_net_active,
+                        desktop_network_mode: inst.desktop_network_mode,
+                        mirrored_ports: inst
+                            .oci_net_bridge
+                            .as_ref()
+                            .map(|b| b.mirrored_ports())
+                            .unwrap_or_default(),
                         oci_health_status: *lock_or_recover(&inst.oci_health_status),
                         oci_health_failing_streak: inst
                             .oci_health_failing_streak
@@ -660,7 +614,9 @@ impl ContainerRuntime {
                 oci_crash_loop: rec.crash_loop,
                 oci_pod_id: rec.oci_pod_id.clone(),
                 oci_service_name: rec.oci_service_name.clone(),
-                oci_tun_active: false,
+                transparent_net_active: false,
+                desktop_network_mode: DesktopNetworkMode::default(),
+                mirrored_ports: Vec::new(),
                 oci_health_status: None,
                 oci_health_failing_streak: 0,
                 oci_ctl_enabled: false,
@@ -697,23 +653,6 @@ impl ContainerRuntime {
         lock_or_recover(&self.instances).contains_key(&id)
     }
 
-    pub fn update_proxy_url(&self, id: u32, proxy_url: Option<String>) -> Result<(), String> {
-        let validated = sanitize_proxy_url(proxy_url)?;
-        let mut guard = lock_or_recover(&self.instances);
-        let inst = guard
-            .get_mut(&id)
-            .ok_or_else(|| format!("instance {id} is not running"))?;
-        if let Some(ref br) = inst.oci_net_bridge {
-            let host_port = extract_proxy_port(validated.as_deref()).unwrap_or(0);
-            br.update_host_proxy_port(host_port);
-        }
-        if let Some(ref mut rp) = inst.oci_restart_params {
-            rp.proxy_url = validated.clone();
-        }
-        inst.proxy_url = validated;
-        Ok(())
-    }
-
     pub fn set_power_profile(&self, id: u32, profile: PowerProfile) -> Result<(), String> {
         {
             let mut guard = lock_or_recover(&self.instances);
@@ -732,8 +671,21 @@ impl ContainerRuntime {
         let lc_mu = self.lifecycle_mutex(id);
         let _lc_guard = lock_or_recover(&lc_mu);
         self.cgroups.freeze(id)?;
-        if let Some(inst) = lock_or_recover(&self.instances).get_mut(&id) {
-            inst.state = InstanceState::Frozen;
+        let bridge = {
+            let mut guard = lock_or_recover(&self.instances);
+            if let Some(inst) = guard.get_mut(&id) {
+                inst.state = InstanceState::Frozen;
+                if inst.oci_pod_id.is_none() {
+                    inst.oci_net_bridge.clone()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(br) = bridge {
+            br.set_frozen(true);
         }
         Ok(())
     }
@@ -749,9 +701,22 @@ impl ContainerRuntime {
             return Err(format!("STORAGE_GUARD_LOW_SPACE: {e}"));
         }
         self.cgroups.thaw(id)?;
-        if let Some(inst) = lock_or_recover(&self.instances).get_mut(&id) {
-            inst.state = InstanceState::Running;
-            inst.storage_guard_frozen = false;
+        let bridge = {
+            let mut guard = lock_or_recover(&self.instances);
+            if let Some(inst) = guard.get_mut(&id) {
+                inst.state = InstanceState::Running;
+                inst.storage_guard_frozen = false;
+                if inst.oci_pod_id.is_none() {
+                    inst.oci_net_bridge.clone()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(br) = bridge {
+            br.set_frozen(false);
         }
         self.wake_storage_guard();
         Ok(())

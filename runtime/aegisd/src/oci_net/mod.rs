@@ -13,7 +13,7 @@ mod port_fwd;
 #[cfg(test)]
 mod tests;
 
-pub use bridge::OciNetBridge;
+pub use bridge::{OciNetBridge, OciNetBridgeOpts};
 
 use aegis_proto::OciPortMapping;
 use std::collections::HashSet;
@@ -119,10 +119,8 @@ pub fn rewrite_proxy_url_for_netns(proxy_url: &str, egress_port: u16) -> Option<
     let trimmed = proxy_url.trim();
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
         ("http://", r)
-    } else if let Some(r) = trimmed.strip_prefix("socks5h://") {
-        ("socks5h://", r)
     } else {
-        return None;
+        ("socks5h://", trimmed.strip_prefix("socks5h://")?)
     };
     if let Some((userinfo, _)) = rest.rsplit_once('@') {
         Some(format!("{scheme}{userinfo}@127.0.53.2:{egress_port}"))

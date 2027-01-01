@@ -125,6 +125,8 @@ internal data class StartInstanceRpc(
     val timezone: String? = null,
     @SerialName("tz_posix") val tzPosix: String? = null,
     val locale: String? = null,
+    @SerialName("desktop_network_mode") val desktopNetworkMode: String? = null,
+    @SerialName("published_ports") val publishedPorts: List<OciPortMappingWire>? = null,
 )
 
 @Serializable
@@ -304,4 +306,19 @@ internal data class UpdateVpnProxyBridgeRpc(
     val op: String = "update_vpn_proxy_bridge",
     @SerialName("sock_path") val sockPath: String? = null,
     val token: String? = null,
+)
+
+@Serializable
+internal data class UpdateHostNetworkStateRpc(
+    val op: String = "update_host_network_state",
+    @SerialName("has_ipv6") val hasIpv6: Boolean,
+    @SerialName("network_generation") val networkGeneration: Long,
+    @SerialName("system_http_proxy") val systemHttpProxy: String? = null,
+)
+
+@Serializable
+internal data class UpdatePublishedPortsRpc(
+    val op: String = "update_published_ports",
+    val id: Int,
+    val ports: List<OciPortMappingWire>,
 )

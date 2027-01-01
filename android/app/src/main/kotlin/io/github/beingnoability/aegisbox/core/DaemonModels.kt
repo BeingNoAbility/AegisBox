@@ -42,6 +42,11 @@ data class ExchangeExportResult(
     @SerialName("bytes_exported") val bytesExported: Long = 0L,
 )
 
+data class MirroredPortEntry(
+    val port: Int,
+    val conflict: Boolean = false,
+)
+
 data class LiveInstanceStatus(
     val id: Int,
     val name: String,
@@ -66,7 +71,9 @@ data class LiveInstanceStatus(
     val ociCrashLoop: Boolean = false,
     val ociPodId: String? = null,
     val ociServiceName: String? = null,
-    val ociTunActive: Boolean = false,
+    val transparentNetActive: Boolean = false,
+    val desktopNetworkMode: String = "transparent",
+    val mirroredPorts: List<MirroredPortEntry> = emptyList(),
     val ociHealthStatus: String? = null, // "starting" | "healthy" | "unhealthy"
     val ociHealthFailingStreak: Int = 0,
     val ociCtlEnabled: Boolean = false,
@@ -82,7 +89,7 @@ data class LivePodStatus(
     val holderPid: Int,
     val memberIds: List<Int>,
     val serviceHosts: List<String>,
-    val tunActive: Boolean,
+    val transparentNetActive: Boolean = false,
 )
 
 interface PtyHandle {
@@ -153,6 +160,12 @@ interface DaemonGateway {
     fun listInstances(): List<LiveInstanceStatus>
     fun updateNetRelay(sockPath: String?, token: String?)
     fun updateVpnProxyBridge(sockPath: String?, token: String?) {}
+    fun updateHostNetworkState(
+        hasIpv6: Boolean,
+        networkGeneration: Long,
+        systemHttpProxy: String? = null,
+    ) {}
+    fun updatePublishedPorts(id: Int, ports: List<OciPortConfig>) {}
     fun createPod(
         podId: String,
         name: String,
@@ -192,6 +205,9 @@ interface DaemonGateway {
         ociCtlToken: String? = null,
         timezone: String? = null,
         tzPosix: String? = null,
+        netRelaySockPath: String? = null,
+        netRelayToken: String? = null,
+        publishedPorts: List<OciPortConfig> = emptyList(),
     )
     fun updateProxyUrl(id: Int, proxyUrl: String?)
     fun updateInstanceLocale(id: Int, locale: String?): Boolean = false
@@ -257,6 +273,49 @@ data class ExecResultWire(
 }
 
 @Serializable
+data class ProbeReportWire(
+    @SerialName("kernel_release") val kernelRelease: String = "",
+    val arch: String = "",
+    @SerialName("page_size") val pageSize: Long = 4096L,
+    @SerialName("selinux_enforcing") val selinuxEnforcing: Boolean = false,
+    @SerialName("selinux_label") val selinuxLabel: String = "",
+    @SerialName("landlock_abi") val landlockAbi: Int = 0,
+    @SerialName("security_tier") val securityTier: String = "",
+    @SerialName("has_uts_ns") val hasUtsNs: Boolean = false,
+    @SerialName("has_pid_ns") val hasPidNs: Boolean = false,
+    @SerialName("has_ipc_ns") val hasIpcNs: Boolean = false,
+    @SerialName("has_net_ns") val hasNetNs: Boolean = false,
+    @SerialName("has_netns_tproxy") val hasNetnsTproxy: Boolean = false,
+    @SerialName("has_netns_tproxy_v6") val hasNetnsTproxyV6: Boolean = false,
+    @SerialName("has_user_ns") val hasUserNs: Boolean = false,
+    @SerialName("has_sysvipc") val hasSysvipc: Boolean = false,
+    @SerialName("has_seccomp_unotify") val hasSeccompUnotify: Boolean = false,
+    @SerialName("has_binfmt_misc") val hasBinfmtMisc: Boolean = false,
+    @SerialName("has_kgsl") val hasKgsl: Boolean = false,
+    @SerialName("has_mali") val hasMali: Boolean = false,
+    @SerialName("has_dma_heap_system") val hasDmaHeapSystem: Boolean = false,
+    @SerialName("has_dma_heap_qcom") val hasDmaHeapQcom: Boolean = false,
+    @SerialName("gpu_egl_hardware") val gpuEglHardware: String = "",
+    @SerialName("recommended_gpu_mode") val recommendedGpuMode: String = "auto",
+    @SerialName("data_total_bytes") val dataTotalBytes: Long = 0L,
+    @SerialName("data_avail_bytes") val dataAvailBytes: Long = 0L,
+    @SerialName("data_reserve_bytes") val dataReserveBytes: Long = 0L,
+    @SerialName("safe_max_disk_gb") val safeMaxDiskGb: Int = 0,
+    @SerialName("has_resize2fs") val hasResize2fs: Boolean = false,
+    @SerialName("host_low_storage") val hostLowStorage: Boolean = false,
+    @SerialName("daemon_protocol_rev") val daemonProtocolRev: Int = 1,
+    @SerialName("daemon_exe_deleted") val daemonExeDeleted: Boolean = false,
+)
+
+@Serializable
+data class MirroredPortEntryWire(
+    val port: Int,
+    val conflict: Boolean = false,
+) {
+    fun toDomain(): MirroredPortEntry = MirroredPortEntry(port = port, conflict = conflict)
+}
+
+@Serializable
 data class InstanceSummaryWire(
     val id: Int,
     val name: String,
@@ -281,7 +340,9 @@ data class InstanceSummaryWire(
     @SerialName("oci_crash_loop") val ociCrashLoop: Boolean = false,
     @SerialName("oci_pod_id") val ociPodId: String? = null,
     @SerialName("oci_service_name") val ociServiceName: String? = null,
-    @SerialName("oci_tun_active") val ociTunActive: Boolean = false,
+    @SerialName("transparent_net_active") val transparentNetActive: Boolean = false,
+    @SerialName("desktop_network_mode") val desktopNetworkMode: String = "transparent",
+    @SerialName("mirrored_ports") val mirroredPorts: List<MirroredPortEntryWire> = emptyList(),
     @SerialName("oci_health_status") val ociHealthStatus: String? = null,
     @SerialName("oci_health_failing_streak") val ociHealthFailingStreak: Int = 0,
     @SerialName("oci_ctl_enabled") val ociCtlEnabled: Boolean = false,
@@ -314,7 +375,9 @@ data class InstanceSummaryWire(
         ociCrashLoop = ociCrashLoop,
         ociPodId = ociPodId?.takeIf { it.isNotBlank() },
         ociServiceName = ociServiceName?.takeIf { it.isNotBlank() },
-        ociTunActive = ociTunActive,
+        transparentNetActive = transparentNetActive,
+        desktopNetworkMode = desktopNetworkMode,
+        mirroredPorts = mirroredPorts.map { it.toDomain() },
         ociHealthStatus = ociHealthStatus?.takeIf { it.isNotBlank() },
         ociHealthFailingStreak = ociHealthFailingStreak,
         ociCtlEnabled = ociCtlEnabled,
@@ -345,7 +408,7 @@ data class PodSummaryWire(
     @SerialName("holder_pid") val holderPid: Int = 0,
     @SerialName("member_ids") val memberIds: List<Int> = emptyList(),
     @SerialName("service_hosts") val serviceHosts: List<String> = emptyList(),
-    @SerialName("tun_active") val tunActive: Boolean = false,
+    @SerialName("transparent_net_active") val transparentNetActive: Boolean = false,
 ) {
     fun toDomain(): LivePodStatus = LivePodStatus(
         podId = podId,
@@ -353,7 +416,7 @@ data class PodSummaryWire(
         holderPid = holderPid,
         memberIds = memberIds,
         serviceHosts = serviceHosts.filter { it.isNotEmpty() },
-        tunActive = tunActive,
+        transparentNetActive = transparentNetActive,
     )
 }
 

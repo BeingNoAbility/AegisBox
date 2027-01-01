@@ -8,7 +8,9 @@ import io.github.beingnoability.aegisbox.core.DistroSshProfiles
 import io.github.beingnoability.aegisbox.core.GeneratedSshKeyPair
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.InstanceSshConfig
+import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
+import io.github.beingnoability.aegisbox.core.OciPortConfig
 import io.github.beingnoability.aegisbox.core.SshKeyTools
 import io.github.beingnoability.aegisbox.core.VaultStore
 import kotlinx.coroutines.CancellationException
@@ -45,6 +47,7 @@ class InstanceSshController(
     private val vault: VaultStore,
     private val activeMaintenanceIds: MutableSet<Int>,
     private val isInstanceMaintenanceBusy: (Int) -> Boolean = { it in activeMaintenanceIds },
+    private val liveStatusesProvider: () -> Map<Int, LiveInstanceStatus> = { emptyMap() },
     private val onConfigsMutated: () -> Unit = {},
     private val onStatusBanner: (UiText) -> Unit = {},
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -149,6 +152,9 @@ class InstanceSshController(
                         execSh(inst.id, laneB = false, DistroSshProfiles.buildStopScript())
                         execSh(inst.id, laneB = false, DistroSshProfiles.buildSyncAuthorizedKeysScript(saved.ssh.authorizedKeys))
                     }
+                    if (isRunningInTransparentNet(saved)) {
+                        runCatching { daemon.updatePublishedPorts(saved.id, emptyList()) }
+                    }
                     updateState(inst.id) { it.copy(running = false, busy = false, stage = SshBusyStage.IDLE, activePort = 0, lastError = null) }
                     onStatusBanner(UiText.Res(R.string.ssh_msg_stopped, saved.name))
                     return@launch
@@ -157,6 +163,9 @@ class InstanceSshController(
                     runCatching {
                         execSh(inst.id, laneB = false, DistroSshProfiles.buildStopScript())
                         execSh(inst.id, laneB = false, DistroSshProfiles.buildSyncAuthorizedKeysScript(emptyList()))
+                    }
+                    if (isRunningInTransparentNet(saved)) {
+                        runCatching { daemon.updatePublishedPorts(saved.id, emptyList()) }
                     }
                     updateState(inst.id) { it.copy(running = false, busy = false, stage = SshBusyStage.IDLE, activePort = 0, lastError = ERR_CODE_NO_KEYS) }
                     onStatusBanner(UiText.Res(R.string.ssh_err_no_keys))
@@ -228,6 +237,18 @@ class InstanceSshController(
             val bind = if (inst.ssh.bindLan) "0.0.0.0" else "127.0.0.1"
             if (probe.running) {
                 runCatching { execSh(inst.id, laneB = false, DistroSshProfiles.buildSyncAuthorizedKeysScript(validKeys)) }
+                if (isRunningInTransparentNet(inst)) {
+                    try {
+                        daemon.updatePublishedPorts(
+                            inst.id,
+                            listOf(OciPortConfig(effectivePort, effectivePort, "tcp", inst.ssh.bindLan)),
+                        )
+                    } catch (e: Exception) {
+                        val detail = e.message?.take(140).orEmpty().ifBlank { "host port publish failed" }
+                        updateState(inst.id) { it.copy(installed = true, running = false, busy = false, stage = SshBusyStage.IDLE, activePort = 0, lastError = detail) }
+                        return@withContext false
+                    }
+                }
                 updateState(inst.id) { it.copy(installed = true, running = true, busy = false, stage = SshBusyStage.IDLE, activePort = effectivePort, activeBind = bind, lastError = null) }
                 return@withContext true
             }
@@ -253,6 +274,9 @@ class InstanceSshController(
                 updateState(inst.id) { it.copy(busy = true, stage = SshBusyStage.STOPPING, lastError = null) }
                 val res = execSh(inst.id, laneB = false, DistroSshProfiles.buildStopScript())
                 if (res.exitCode == 0) {
+                    if (isRunningInTransparentNet(inst)) {
+                        runCatching { daemon.updatePublishedPorts(inst.id, emptyList()) }
+                    }
                     updateState(inst.id) { it.copy(running = false, busy = false, stage = SshBusyStage.IDLE, activePort = 0, lastError = null) }
                     onStatusBanner(UiText.Res(R.string.ssh_msg_stopped, inst.name))
                 } else {
@@ -272,8 +296,18 @@ class InstanceSshController(
         }
     }
 
+    private fun isRunningInTransparentNet(cfg: InstanceConfig): Boolean {
+        val live = liveStatusesProvider()[cfg.id]
+        return if (live != null && !live.state.equals("Stopped", ignoreCase = true)) {
+            live.transparentNetActive
+        } else {
+            !cfg.networkMode.equals("host_shared", ignoreCase = true)
+        }
+    }
+
     private fun startDropbearOnRunningHost(cfg: InstanceConfig, effectivePort: Int, notifyBanner: Boolean): Boolean {
         val bind = if (cfg.ssh.bindLan) "0.0.0.0" else "127.0.0.1"
+        val inPrivateNetNs = isRunningInTransparentNet(cfg)
         updateState(cfg.id) { it.copy(installed = true, busy = true, stage = SshBusyStage.STARTING, lastError = null) }
         val syncRes = execSh(cfg.id, laneB = false, DistroSshProfiles.buildSyncAuthorizedKeysScript(cfg.ssh.authorizedKeys))
         if (syncRes.exitCode != 0) {
@@ -282,13 +316,37 @@ class InstanceSshController(
             if (notifyBanner) onStatusBanner(UiText.Res(R.string.ssh_msg_failed, detail))
             return false
         }
-        val startScript = DistroSshProfiles.buildStartDropbearScript(cfg.id, cfg.ssh.port, cfg.ssh.bindLan, cfg.ssh.authorizedKeys) ?: run {
+        val startScript = DistroSshProfiles.buildStartDropbearScript(
+            instanceId = cfg.id,
+            port = cfg.ssh.port,
+            bindLan = cfg.ssh.bindLan,
+            authorizedKeys = cfg.ssh.authorizedKeys,
+            inPrivateNetNs = inPrivateNetNs,
+        ) ?: run {
             updateState(cfg.id) { it.copy(installed = true, running = false, busy = false, stage = SshBusyStage.IDLE, activePort = 0, lastError = ERR_CODE_NO_KEYS) }
             if (notifyBanner) onStatusBanner(UiText.Res(R.string.ssh_err_no_keys))
             return false
         }
+        // Publish host listener BEFORE starting Dropbear so PortMirror never races for the port,
+        // and surface bind errors honestly instead of reporting a blackholed SSH endpoint.
+        if (inPrivateNetNs) {
+            try {
+                daemon.updatePublishedPorts(
+                    cfg.id,
+                    listOf(OciPortConfig(effectivePort, effectivePort, "tcp", cfg.ssh.bindLan)),
+                )
+            } catch (e: Exception) {
+                val detail = e.message?.take(140).orEmpty().ifBlank { "host port publish failed" }
+                updateState(cfg.id) { it.copy(installed = true, running = false, busy = false, stage = SshBusyStage.IDLE, activePort = 0, lastError = detail) }
+                if (notifyBanner) onStatusBanner(UiText.Res(R.string.ssh_msg_failed, detail))
+                return false
+            }
+        }
         val startRes = execSh(cfg.id, laneB = false, startScript)
         if (startRes.exitCode != 0 || !startRes.stdout.contains(DistroSshProfiles.MARKER_STARTED)) {
+            if (inPrivateNetNs) {
+                runCatching { daemon.updatePublishedPorts(cfg.id, emptyList()) }
+            }
             val detail = extractErrorDetail(startRes.stderr, startRes.stdout, "dropbear exited (${startRes.exitCode})")
             updateState(cfg.id) { it.copy(installed = true, running = false, busy = false, stage = SshBusyStage.IDLE, activePort = 0, lastError = detail) }
             if (notifyBanner) onStatusBanner(UiText.Res(R.string.ssh_msg_failed, detail))

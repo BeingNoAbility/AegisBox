@@ -10,10 +10,12 @@ static pthread_mutex_t g_ipc_umask_mtx = PTHREAD_MUTEX_INITIALIZER;
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #define IPC_STACK_BUF_SIZE 16384
+#define IPC_CTRL_BUF_MAX 1024
 
 static void throw_io_class(JNIEnv *env, const char *cls_name, const char *msg, int err) {
     jclass cls = (*env)->FindClass(env, cls_name);
@@ -194,7 +196,7 @@ Java_io_github_beingnoability_aegisbox_core_NativeUnixSocket_nativeWriteAll(
 
         jint sent = 0;
         while (sent < chunk) {
-            ssize_t n = write(fd, tmp + sent, (size_t)(chunk - sent));
+            ssize_t n = send(fd, tmp + sent, (size_t)(chunk - sent), MSG_NOSIGNAL);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 throw_io(env, "write failed", errno);
@@ -203,6 +205,79 @@ Java_io_github_beingnoability_aegisbox_core_NativeUnixSocket_nativeWriteAll(
             sent += (jint)n;
         }
         written += chunk;
+    }
+}
+
+/* Send a small binary control frame (1..1024 bytes) with an optional SCM_RIGHTS file descriptor.
+ * Copies into a stack buffer via GetByteArrayRegion so Java heap is NEVER pinned across sendmsg().
+ * Never closes sendFd — caller retains ownership (e.g. via ParcelFileDescriptor.use). */
+JNIEXPORT void JNICALL
+Java_io_github_beingnoability_aegisbox_core_NativeUnixSocket_nativeSendWithFd(
+        JNIEnv *env, jclass clazz, jint fd, jbyteArray jbuf, jint off, jint len, jint sendFd) {
+    (void)clazz;
+    if (fd < 0) {
+        throw_io(env, "invalid fd", EBADF);
+        return;
+    }
+    if (!jbuf) {
+        throw_io_class(env, "java/lang/IllegalArgumentException", "null send buffer", EINVAL);
+        return;
+    }
+    jsize cap = (*env)->GetArrayLength(env, jbuf);
+    if (off < 0 || len <= 0 || len > IPC_CTRL_BUF_MAX || off > cap - len) {
+        throw_io_class(env, "java/lang/IllegalArgumentException", "sendWithFd buffer bounds invalid", EINVAL);
+        return;
+    }
+
+    jbyte tmp[IPC_CTRL_BUF_MAX];
+    (*env)->GetByteArrayRegion(env, jbuf, off, len, tmp);
+    if ((*env)->ExceptionCheck(env)) return;
+
+    struct iovec iov;
+    iov.iov_base = tmp;
+    iov.iov_len = (size_t)len;
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } cmsg_u;
+    if (sendFd >= 0) {
+        memset(&cmsg_u, 0, sizeof(cmsg_u));
+        msg.msg_control = cmsg_u.buf;
+        msg.msg_controllen = sizeof(cmsg_u.buf);
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+        if (!cmsg) {
+            throw_io(env, "CMSG_FIRSTHDR failed", EINVAL);
+            return;
+        }
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+        int fd_to_send = (int)sendFd;
+        memcpy(CMSG_DATA(cmsg), &fd_to_send, sizeof(int));
+    }
+
+    ssize_t n;
+    do {
+        n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        int e = errno;
+        if (e == EAGAIN || e == EWOULDBLOCK) {
+            throw_io_class(env, "java/net/SocketTimeoutException", "sendmsg timed out", e);
+        } else {
+            throw_io(env, "sendmsg failed", e);
+        }
+        return;
+    }
+    if (n != (ssize_t)len) {
+        throw_io(env, "sendmsg short write", EIO);
+        return;
     }
 }
 

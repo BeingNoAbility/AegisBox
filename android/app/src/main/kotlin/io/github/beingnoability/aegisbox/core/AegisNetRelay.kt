@@ -3,64 +3,135 @@ package io.github.beingnoability.aegisbox.core
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
 import android.system.Os
+import android.system.OsConstants
 import java.io.File
-import java.io.IOException
-import java.net.DatagramPacket
-import java.net.DatagramSocket
+import java.io.FileDescriptor
+import java.net.Inet6Address
 import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.Socket
-import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
+
+internal data class BrokerMintRequest(
+    val op: Byte,
+    val instId: Int,
+    val af: Byte,
+    val ip: ByteArray,
+    val port: Int,
+) {
+    fun toInetAddress(): InetAddress? = runCatching {
+        when (af) {
+            AegisNetRelay.AF_INET -> InetAddress.getByAddress(ip.copyOfRange(0, 4))
+            AegisNetRelay.AF_INET6 -> InetAddress.getByAddress(ip.copyOfRange(0, 16))
+            else -> null
+        }
+    }.getOrNull()
+
+    override fun equals(other: Any?): Boolean =
+        other is BrokerMintRequest && op == other.op && instId == other.instId &&
+            af == other.af && port == other.port && ip.contentEquals(other.ip)
+
+    override fun hashCode(): Int =
+        (((op * 31 + instId) * 31 + af) * 31 + ip.contentHashCode()) * 31 + port
+}
 
 /**
- * M5a (v1.2a): Unprivileged App-UID Reverse-Connect `AF_UNIX` Raw TCP/UDP Outbound Relay.
+ * v2 Persistent App-Minted Socket FD Broker (`net_relay.sock`) — ZERO JVM data-plane threads or byte copies.
  *
- * Replaces any insecure loopback RFC 1928 `UDP ASSOCIATE` socket:
- * 1. Binds strictly at `<app_cache>/run/net_relay.sock` (mode `0600` inside App-owned `0700` dir).
- * 2. Accepts ONLY root daemon (`SO_PEERCRED == 0`) + mutual constant-time 256-bit Keystore token auth.
- * 3. Enforces anti-SSRF on raw destination IPv4 (blocks `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`,
- *    `224.0.0.0/4`, `240.0.0.0/4`, `10.88.0.0/24`, AND all live Android `NetworkInterface` IPs!).
- * 4. Enforces fair concurrency quotas: global cap `128`, per-container `instId` cap `64`.
- * 5. Binds outbound `Socket` / `DatagramSocket` to `ConnectivityManager.activeNetwork` so Android's
- *    `VpnService` (`tun0` `uidrange 10xxx`) routes raw container TCP/UDP seamlessly with ZERO host `iptables`!
+ * 1. Binds `<app_cache>/run/net_relay.sock` (`0600` inside App-owned `0700` dir); accepts ONLY root `aegisd`
+ *    (`SO_PEERCRED == 0`) with up to 8 concurrent persistent channels, authenticated once via 64B mutual token.
+ * 2. Per-flow 24B request `[op(1) | inst_id(4 BE) | af(1) | ip(16) | port(2 BE)]`:
+ *    - `0x01` (`OP_MINT_TCP`): anti-SSRF via [LocalNetworkGuard] (incl. `10.88.0.0/24` & `fd88:ae61::/64`),
+ *      mints non-blocking `SOCK_STREAM`, binds `activeNetwork`, initiates non-blocking `Os.connect()`,
+ *      hands App-UID FD to `aegisd` via `SCM_RIGHTS` (`ParcelFileDescriptor.dup`).
+ *    - `0x02` (`OP_MINT_UDP_EIM`): mints unconnected non-blocking `SOCK_DGRAM` bound to `activeNetwork`
+ *      for Endpoint-Independent Mapping in `aegisd`'s `epoll` loop.
+ * 3. Every reply is strictly 5 bytes `[status(1) | net_gen(4 BE)]` (+ optional 1 `SCM_RIGHTS` FD).
  */
 class AegisNetRelay(
     private val context: Context,
     private val vault: VaultManager,
     private val tokenManager: KeystoreTokenManager,
+    private val networkGenerationProvider: () -> Long = { 1L },
 ) {
     companion object {
-        const val OP_TCP_OPEN: Byte = 0x01
-        const val OP_UDP_SESSION: Byte = 0x02
+        const val OP_MINT_TCP: Byte = 0x01
+        const val OP_MINT_UDP_EIM: Byte = 0x02
+
+        const val AF_INET: Byte = 4
+        const val AF_INET6: Byte = 6
 
         const val STATUS_OK: Byte = 0x00
         const val STATUS_SSRF_BLOCKED: Byte = 0x01
         const val STATUS_QUOTA_EXCEEDED: Byte = 0x02
         const val STATUS_CONNECT_ERR: Byte = 0x03
 
-        private const val GLOBAL_MAX_TUNNELS = 128
-        private const val PER_CONTAINER_MAX_TUNNELS = 64
-        private const val CONNECT_TIMEOUT_MS = 8_000
-        private const val TCP_POLL_TIMEOUT_MS = 20_000
-        private const val TCP_IDLE_TIMEOUT_MS = 120_000L
-        private const val UDP_IDLE_TIMEOUT_MS = 60_000L
+        const val REQ_FRAME_BYTES: Int = 24
+        const val REPLY_FRAME_BYTES: Int = 5
+
+        private const val MAX_BROKER_CHANNELS = 64
+        private const val HANDSHAKE_TIMEOUT_MS = 5_000
+        private const val WRITE_TIMEOUT_MS = 5_000
+
+        /** Parse fixed 24-byte broker request `[op(1) | inst_id(4 BE) | af(1) | ip(16) | port(2 BE)]`. */
+        internal fun parseBrokerRequest(buf: ByteArray): BrokerMintRequest? {
+            if (buf.size != REQ_FRAME_BYTES) return null
+            val op = buf[0]
+            if (op != OP_MINT_TCP && op != OP_MINT_UDP_EIM) return null
+            val instId = ((buf[1].toInt() and 0xFF) shl 24) or
+                ((buf[2].toInt() and 0xFF) shl 16) or
+                ((buf[3].toInt() and 0xFF) shl 8) or
+                (buf[4].toInt() and 0xFF)
+            val af = buf[5]
+            if (af != AF_INET && af != AF_INET6) return null
+            val ip = buf.copyOfRange(6, 22)
+            val port = ((buf[22].toInt() and 0xFF) shl 8) or (buf[23].toInt() and 0xFF)
+            return BrokerMintRequest(op = op, instId = instId, af = af, ip = ip, port = port)
+        }
+
+        /** Encode fixed 5-byte broker reply `[status(1) | net_gen(4 BE)]`. */
+        internal fun encodeBrokerReply(status: Byte, netGen: Long): ByteArray {
+            val g = (netGen and 0xFFFF_FFFFL).toInt()
+            return byteArrayOf(
+                status,
+                ((g ushr 24) and 0xFF).toByte(),
+                ((g ushr 16) and 0xFF).toByte(),
+                ((g ushr 8) and 0xFF).toByte(),
+                (g and 0xFF).toByte(),
+            )
+        }
+
+        internal fun isDisallowedBrokerTarget(
+            req: BrokerMintRequest,
+            checkLocalInterfaces: Boolean = true,
+            localIpsOverride: Set<IpBytesKey>? = null,
+        ): Boolean {
+            if (req.port !in 1..65535) return true
+            val addr = req.toInetAddress() ?: return true
+            if (req.af == AF_INET6 && addr !is Inet6Address) return true
+            return LocalNetworkGuard.isDisallowedAddress(
+                addr = addr,
+                blockPrivate = false,
+                blockAegisTunSubnet = true,
+                checkLocalInterfaces = checkLocalInterfaces,
+                localIpsOverride = localIpsOverride,
+            )
+        }
     }
 
     private val running = AtomicBoolean(false)
-    private val acceptExec = Executors.newSingleThreadExecutor()
-    private val workerExec = Executors.newCachedThreadPool()
-    private val globalSlots = Semaphore(GLOBAL_MAX_TUNNELS)
-    private val perContainerCounts = ConcurrentHashMap<Int, Int>()
+    private val acceptExec = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "aegis-net-broker-accept").apply { isDaemon = true }
+    }
+    private val workerExec = Executors.newCachedThreadPool { r ->
+        Thread(r, "aegis-net-broker-ch").apply { isDaemon = true }
+    }
+    private val channelSlots = Semaphore(MAX_BROKER_CHANNELS)
     private val activeClients = ConcurrentHashMap.newKeySet<UnixClientSocket>()
-    private val activeTcpSockets = ConcurrentHashMap.newKeySet<Socket>()
-    private val activeUdpSockets = ConcurrentHashMap.newKeySet<DatagramSocket>()
 
     @Volatile
     private var serverSocket: UnixServerSocket? = null
@@ -78,12 +149,10 @@ class AegisNetRelay(
         if (running.get() && serverSocket != null && sockPath.isNotEmpty() && relayToken.isNotEmpty()) {
             return sockPath to relayToken
         }
-        val base = tokenManager.getOrCreateToken()
-        val derived = TokenDeriver.deriveNetRelayToken(base) // exact 64 hex ASCII bytes
-
+        val derived = TokenDeriver.deriveNetRelayToken(tokenManager.getOrCreateToken())
         val runDir = vault.runRoot
         runDir.mkdirs()
-        runCatching { Os.chmod(runDir.absolutePath, 0b111_000_000 /* 0700 */) }
+        try { Os.chmod(runDir.absolutePath, 0b111_000_000 /* 0700 */) } catch (_: Throwable) {}
         val file = File(runDir, "net_relay.sock")
         if (file.exists()) file.delete()
 
@@ -92,7 +161,6 @@ class AegisNetRelay(
         sockPath = file.absolutePath
         relayToken = derived
         running.set(true)
-
         acceptExec.execute { acceptLoop(ss, derived.toByteArray(Charsets.US_ASCII)) }
         return sockPath to relayToken
     }
@@ -100,19 +168,11 @@ class AegisNetRelay(
     @Synchronized
     fun stop() {
         running.set(false)
-        runCatching { serverSocket?.close() }
+        try { serverSocket?.close() } catch (_: Throwable) {}
         serverSocket = null
         for (c in activeClients.toList()) {
             activeClients.remove(c)
-            runCatching { c.close() }
-        }
-        for (s in activeTcpSockets.toList()) {
-            activeTcpSockets.remove(s)
-            runCatching { s.close() }
-        }
-        for (u in activeUdpSockets.toList()) {
-            activeUdpSockets.remove(u)
-            runCatching { u.close() }
+            try { c.close() } catch (_: Throwable) {}
         }
     }
 
@@ -120,39 +180,33 @@ class AegisNetRelay(
         try {
             while (running.get()) {
                 val client = try {
-                    // Strictly accept ONLY root aegisd (`SO_PEERCRED == 0`)!
                     ss.accept(expectedPeerUid = 0)
                 } catch (e: Exception) {
                     if (!running.get()) break
                     val msg = e.message.orEmpty()
-                    val isFatalClosed = !msg.contains("SO_PEERCRED") && (
-                        msg.contains("invalid server fd") ||
-                            msg.contains("errno=9:") ||
-                            msg.contains("errno=22:") ||
-                            msg.contains("errno=88:")
+                    val isFatal = !msg.contains("SO_PEERCRED") && (
+                        msg.contains("invalid server fd") || msg.contains("errno=9:") ||
+                            msg.contains("errno=22:") || msg.contains("errno=88:")
                         )
-                    if (isFatalClosed) break
-                    // SO_PEERCRED rejection or transient accept4 errors (EINTR/EAGAIN/ECONNABORTED/EMFILE)
-                    // MUST NOT permanently kill the relay accept loop!
+                    if (isFatal) break
                     if (msg.contains("errno=24:") || msg.contains("errno=23:")) {
-                        runCatching { Thread.sleep(20L) }
+                        try { Thread.sleep(20L) } catch (_: InterruptedException) {}
                     }
                     continue
                 }
-                if (!running.get() || !globalSlots.tryAcquire()) {
-                    runCatching { client.close() }
+                if (!running.get() || !channelSlots.tryAcquire()) {
+                    try { client.close() } catch (_: Throwable) {}
                     continue
                 }
                 activeClients.add(client)
                 workerExec.execute {
                     try {
-                        handleRelayClient(client, expectedToken)
+                        handleBrokerChannel(client, expectedToken)
                     } catch (_: Exception) {
-                        // Disconnected / invalid auth / closed
                     } finally {
                         activeClients.remove(client)
-                        runCatching { client.close() }
-                        globalSlots.release()
+                        try { client.close() } catch (_: Throwable) {}
+                        channelSlots.release()
                     }
                 }
             }
@@ -160,249 +214,94 @@ class AegisNetRelay(
             synchronized(this) {
                 if (serverSocket === ss) {
                     running.set(false)
-                    runCatching { ss.close() }
+                    try { ss.close() } catch (_: Throwable) {}
                     serverSocket = null
                 }
             }
         }
     }
 
-    private fun tryAcquireContainerSlot(instId: Int): Boolean {
-        var acquired = false
-        perContainerCounts.compute(instId) { _, cur ->
-            val n = cur ?: 0
-            if (n >= PER_CONTAINER_MAX_TUNNELS) {
-                acquired = false
-                n
-            } else {
-                acquired = true
-                n + 1
+    private fun handleBrokerChannel(client: UnixClientSocket, expectedToken: ByteArray) {
+        client.setTimeouts(readTimeoutMs = HANDSHAKE_TIMEOUT_MS, writeTimeoutMs = WRITE_TIMEOUT_MS)
+        val recvToken = ByteArray(64)
+        client.readExact(recvToken, 0, 64)
+        if (!TokenDeriver.constantTimeEquals(recvToken, expectedToken)) return
+        client.outputStream.write(expectedToken)
+        client.setTimeouts(readTimeoutMs = 0, writeTimeoutMs = WRITE_TIMEOUT_MS)
+
+        val reqBuf = ByteArray(REQ_FRAME_BYTES)
+        while (running.get()) {
+            client.readExact(reqBuf, 0, REQ_FRAME_BYTES)
+            val req = parseBrokerRequest(reqBuf)
+            when (req?.op) {
+                OP_MINT_TCP -> mintTcpSocket(client, req)
+                OP_MINT_UDP_EIM -> mintUdpEimSocket(client, req)
+                else -> client.sendWithFd(encodeBrokerReply(STATUS_CONNECT_ERR, currentNetGen()))
             }
         }
-        return acquired
     }
 
-    private fun releaseContainerSlot(instId: Int) {
-        perContainerCounts.compute(instId) { _, cur ->
-            val next = (cur ?: 0) - 1
-            if (next <= 0) null else next
-        }
-    }
-
-    private fun handleRelayClient(client: UnixClientSocket, expectedToken: ByteArray) {
-        // Read 64-byte token + 11-byte command header = 75 bytes
-        val hdr = ByteArray(75)
-        client.readExact(hdr, 0, 75)
-        val recvToken = hdr.copyOfRange(0, 64)
-        if (!TokenDeriver.constantTimeEquals(recvToken, expectedToken)) {
-            return
-        }
-
-        val op = hdr[64]
-        val instId = ((hdr[65].toInt() and 0xFF) shl 24) or
-            ((hdr[66].toInt() and 0xFF) shl 16) or
-            ((hdr[67].toInt() and 0xFF) shl 8) or
-            (hdr[68].toInt() and 0xFF)
-        val ipBytes = hdr.copyOfRange(69, 73)
-        val dstPort = ((hdr[73].toInt() and 0xFF) shl 8) or (hdr[74].toInt() and 0xFF)
-
-        if (!tryAcquireContainerSlot(instId)) {
-            sendReply(client, expectedToken, STATUS_QUOTA_EXCEEDED)
-            return
-        }
-        try {
-            if (dstPort !in 1..65535 || isDisallowedIpv4(ipBytes)) {
-                sendReply(client, expectedToken, STATUS_SSRF_BLOCKED)
-                return
-            }
-
-            val targetAddr = InetAddress.getByAddress(ipBytes)
-            when (op) {
-                OP_TCP_OPEN -> serveTcpTunnel(client, expectedToken, targetAddr, dstPort)
-                OP_UDP_SESSION -> serveUdpSession(client, expectedToken, targetAddr, dstPort)
-                else -> sendReply(client, expectedToken, STATUS_CONNECT_ERR)
-            }
-        } finally {
-            releaseContainerSlot(instId)
-        }
-    }
-
-    private fun sendReply(client: UnixClientSocket, token: ByteArray, status: Byte) {
-        val resp = ByteArray(65)
-        System.arraycopy(token, 0, resp, 0, 64)
-        resp[64] = status
-        client.outputStream.write(resp)
-    }
+    private fun currentNetGen(): Long = networkGenerationProvider()
 
     private fun activeNetwork(): Network? =
         context.getSystemService(ConnectivityManager::class.java)?.activeNetwork
 
-    internal fun isDisallowedIpv4(b: ByteArray): Boolean =
-        LocalNetworkGuard.isDisallowedIpv4Bytes(
-            b = b,
-            blockAegisTunSubnet = true,
-            blockPrivate = false,
-            checkLocalInterfaces = true,
-        )
-
-    private fun serveTcpTunnel(
-        client: UnixClientSocket,
-        token: ByteArray,
-        target: InetAddress,
-        port: Int,
-    ) {
-        val upstream = Socket()
-        var upToClient: java.util.concurrent.Future<*>? = null
+    private fun sendMintedOrError(client: UnixClientSocket, sockFd: FileDescriptor?) {
+        if (sockFd == null) {
+            client.sendWithFd(encodeBrokerReply(STATUS_CONNECT_ERR, currentNetGen()))
+            return
+        }
         try {
-            try {
-                activeNetwork()?.let { net -> runCatching { net.bindSocket(upstream) } }
-                upstream.tcpNoDelay = true
-                upstream.connect(InetSocketAddress(target, port), CONNECT_TIMEOUT_MS)
-                upstream.soTimeout = TCP_POLL_TIMEOUT_MS
-                activeTcpSockets.add(upstream)
-                if (!running.get()) {
-                    runCatching { sendReply(client, token, STATUS_CONNECT_ERR) }
-                    return
-                }
-                sendReply(client, token, STATUS_OK)
-            } catch (_: Exception) {
-                runCatching { sendReply(client, token, STATUS_CONNECT_ERR) }
-                return
-            }
-
-            val lastActiveMs = AtomicLong(System.currentTimeMillis())
-            val uIn = upstream.getInputStream()
-            val uOut = upstream.getOutputStream()
-            val cIn = client.inputStream
-            val cOut = client.outputStream
-
-            val pumpFuture = workerExec.submit {
-                val buf = ByteArray(16384)
-                try {
-                    while (running.get()) {
-                        val n = try {
-                            uIn.read(buf)
-                        } catch (_: SocketTimeoutException) {
-                            if (System.currentTimeMillis() - lastActiveMs.get() >= TCP_IDLE_TIMEOUT_MS) break
-                            continue
-                        }
-                        if (n <= 0) break
-                        lastActiveMs.set(System.currentTimeMillis())
-                        cOut.write(buf, 0, n)
-                    }
-                } catch (_: Exception) {
-                } finally {
-                    runCatching { client.close() }
-                }
-            }
-            upToClient = pumpFuture
-
-            var clientEofClean = false
-            val buf = ByteArray(16384)
-            while (running.get()) {
-                val n = cIn.read(buf)
-                if (n <= 0) {
-                    clientEofClean = true
-                    break
-                }
-                lastActiveMs.set(System.currentTimeMillis())
-                uOut.write(buf, 0, n)
-                uOut.flush()
-            }
-            // Honor TCP half-close cleanly: propagate guest FIN to upstream and wait for upstream
-            // to finish streaming its full response before closing sockets!
-            if (clientEofClean && running.get()) {
-                runCatching { upstream.shutdownOutput() }
-                runCatching { pumpFuture.get(30L, TimeUnit.SECONDS) }
-            }
-        } catch (_: Exception) {
+            val reply = encodeBrokerReply(STATUS_OK, currentNetGen())
+            ParcelFileDescriptor.dup(sockFd).use { pfd -> client.sendWithFd(reply, pfd.fd) }
         } finally {
-            runCatching { upstream.shutdownOutput() }
-            activeTcpSockets.remove(upstream)
-            runCatching { upstream.close() }
-            runCatching { client.close() }
-            // Synchronously join child pump thread BEFORE returning so quota slots never release early!
-            upToClient?.let { runCatching { it.get(5L, TimeUnit.SECONDS) } }
+            try { Os.close(sockFd) } catch (_: Throwable) {}
         }
     }
 
-    private fun serveUdpSession(
-        client: UnixClientSocket,
-        token: ByteArray,
-        target: InetAddress,
-        port: Int,
-    ) {
-        val dgramSock = DatagramSocket()
-        val closed = AtomicBoolean(false)
-        var rxThread: java.util.concurrent.Future<*>? = null
-        try {
-            try {
-                activeNetwork()?.let { net -> runCatching { net.bindSocket(dgramSock) } }
-                dgramSock.connect(InetSocketAddress(target, port))
-                dgramSock.soTimeout = 5_000
-                activeUdpSockets.add(dgramSock)
-                if (!running.get()) {
-                    runCatching { sendReply(client, token, STATUS_CONNECT_ERR) }
-                    return
-                }
-                sendReply(client, token, STATUS_OK)
-            } catch (_: Exception) {
-                runCatching { sendReply(client, token, STATUS_CONNECT_ERR) }
-                return
-            }
-
-            val lastActiveMs = AtomicLong(System.currentTimeMillis())
-            val cOut = client.outputStream
-
-            rxThread = workerExec.submit {
-                val rxBuf = ByteArray(65535)
-                val pkt = DatagramPacket(rxBuf, rxBuf.size)
-                val frameHdr = ByteArray(2)
-                try {
-                    while (running.get() && !closed.get()) {
-                        try {
-                            dgramSock.receive(pkt)
-                        } catch (_: SocketTimeoutException) {
-                            if (System.currentTimeMillis() - lastActiveMs.get() >= UDP_IDLE_TIMEOUT_MS) break
-                            continue
-                        }
-                        val len = pkt.length
-                        if (len <= 0 || len > 65507) continue
-                        lastActiveMs.set(System.currentTimeMillis())
-                        frameHdr[0] = ((len ushr 8) and 0xFF).toByte()
-                        frameHdr[1] = (len and 0xFF).toByte()
-                        synchronized(cOut) {
-                            cOut.write(frameHdr, 0, 2)
-                            cOut.write(rxBuf, 0, len)
-                        }
-                    }
-                } catch (_: Exception) {
-                } finally {
-                    closed.set(true)
-                    runCatching { client.close() }
-                }
-            }
-
-            val lenBuf = ByteArray(2)
-            while (running.get() && !closed.get()) {
-                client.readExact(lenBuf, 0, 2)
-                val len = ((lenBuf[0].toInt() and 0xFF) shl 8) or (lenBuf[1].toInt() and 0xFF)
-                if (len > 65507) throw IOException("UDP frame too large: $len")
-                val payload = ByteArray(len)
-                if (len > 0) {
-                    client.readExact(payload, 0, len)
-                }
-                lastActiveMs.set(System.currentTimeMillis())
-                dgramSock.send(DatagramPacket(payload, len, target, port))
-            }
-        } catch (_: Exception) {
-        } finally {
-            closed.set(true)
-            activeUdpSockets.remove(dgramSock)
-            runCatching { dgramSock.close() }
-            runCatching { client.close() }
-            // Synchronously join UDP RX thread BEFORE returning so quota slots never release early!
-            rxThread?.let { runCatching { it.get(5L, TimeUnit.SECONDS) } }
+    private fun mintTcpSocket(client: UnixClientSocket, req: BrokerMintRequest) {
+        if (isDisallowedBrokerTarget(req, checkLocalInterfaces = true)) {
+            client.sendWithFd(encodeBrokerReply(STATUS_SSRF_BLOCKED, currentNetGen()))
+            return
         }
+        val targetAddr = req.toInetAddress() ?: run {
+            client.sendWithFd(encodeBrokerReply(STATUS_SSRF_BLOCKED, currentNetGen()))
+            return
+        }
+        val domain = if (req.af == AF_INET6) OsConstants.AF_INET6 else OsConstants.AF_INET
+        var sockFd: FileDescriptor? = null
+        val minted = try {
+            val fd = Os.socket(domain, OsConstants.SOCK_STREAM or OsConstants.SOCK_NONBLOCK or OsConstants.SOCK_CLOEXEC, 0)
+            sockFd = fd
+            activeNetwork()?.let { net -> try { net.bindSocket(fd) } catch (_: Throwable) {} }
+            try { Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, OsConstants.TCP_NODELAY, 1) } catch (_: Throwable) {}
+            if (req.af == AF_INET6) Os.setsockoptInt(fd, OsConstants.IPPROTO_IPV6, OsConstants.IPV6_V6ONLY, 1)
+            try {
+                Os.connect(fd, targetAddr, req.port)
+            } catch (e: ErrnoException) {
+                if (e.errno != OsConstants.EINPROGRESS) throw e
+            }
+            fd
+        } catch (_: Exception) {
+            sockFd?.let { try { Os.close(it) } catch (_: Throwable) {} }
+            null
+        }
+        sendMintedOrError(client, minted)
+    }
+
+    private fun mintUdpEimSocket(client: UnixClientSocket, req: BrokerMintRequest) {
+        val domain = if (req.af == AF_INET6) OsConstants.AF_INET6 else OsConstants.AF_INET
+        var sockFd: FileDescriptor? = null
+        val minted = try {
+            val fd = Os.socket(domain, OsConstants.SOCK_DGRAM or OsConstants.SOCK_NONBLOCK or OsConstants.SOCK_CLOEXEC, 0)
+            sockFd = fd
+            if (req.af == AF_INET6) Os.setsockoptInt(fd, OsConstants.IPPROTO_IPV6, OsConstants.IPV6_V6ONLY, 1)
+            activeNetwork()?.let { net -> try { net.bindSocket(fd) } catch (_: Throwable) {} }
+            fd
+        } catch (_: Exception) {
+            sockFd?.let { try { Os.close(it) } catch (_: Throwable) {} }
+            null
+        }
+        sendMintedOrError(client, minted)
     }
 }

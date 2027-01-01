@@ -11,6 +11,7 @@ import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.LivePodStatus
 import io.github.beingnoability.aegisbox.core.OciContainerConfig
+import io.github.beingnoability.aegisbox.core.OciPortConfig
 import io.github.beingnoability.aegisbox.core.ProgressEvent
 import io.github.beingnoability.aegisbox.core.PtyHandle
 import io.github.beingnoability.aegisbox.core.StorageOpResultDto
@@ -556,7 +557,7 @@ class Phase3WorkstationUnitTest {
         override fun trimInstanceOffline(id: Int, imagePath: String): StorageOpResultDto = StorageOpResultDto()
         override fun trimOciVolume(volumeName: String, volumeImagePath: String): StorageOpResultDto = StorageOpResultDto()
         override fun extractRootfs(imagePath: String, tarPath: String, instId: Int, username: String) {}
-        override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?, timezone: String?, tzPosix: String?) {}
+        override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?, timezone: String?, tzPosix: String?, netRelaySockPath: String?, netRelayToken: String?, publishedPorts: List<OciPortConfig>) {}
         override fun updateProxyUrl(id: Int, proxyUrl: String?) {}
         override fun updateInstanceLocale(id: Int, locale: String?): Boolean = true
         override fun setPowerProfile(id: Int, profile: String) {}

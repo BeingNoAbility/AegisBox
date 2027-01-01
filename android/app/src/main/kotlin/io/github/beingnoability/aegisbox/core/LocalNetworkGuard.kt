@@ -22,7 +22,8 @@ class IpBytesKey(val bytes: ByteArray) {
  *   link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), multicast (`224.0.0.0/4`, `ff00::/8`),
  *   reserved/broadcast (`240.0.0.0/4`, `255.255.255.255`), and IPv4-mapped IPv6 (`::ffff:a.b.c.d`).
  * - Blocks live local device `NetworkInterface` IPs (e.g. `wlan0:5555`) with a 2-second TTL cache.
- * - Optionally blocks AegisBox internal TUN subnet (`10.88.0.0/24`) and private RFC1918/CGNAT/ULA ranges.
+ * - Optionally blocks AegisBox internal AnyIP-`lo`/TUN subnets (`10.88.0.0/24` and `fd88:ae61::/64`)
+ *   and private RFC1918/CGNAT/ULA ranges, while preserving RFC 2544 VPN Fake-IP (`198.18.0.0/15`).
  */
 object LocalNetworkGuard {
     private const val LOCAL_IFACE_CACHE_MS = 2_000L
@@ -97,6 +98,18 @@ object LocalNetworkGuard {
         return false
     }
 
+    /** True when raw 16-byte IPv6 address belongs to AegisBox's internal AnyIP-`lo` subnet (`fd88:ae61::/64`). */
+    fun isAegisIpv6Subnet(raw: ByteArray): Boolean =
+        raw.size == 16 &&
+            (raw[0].toInt() and 0xFF) == 0xFD &&
+            (raw[1].toInt() and 0xFF) == 0x88 &&
+            (raw[2].toInt() and 0xFF) == 0xAE &&
+            (raw[3].toInt() and 0xFF) == 0x61 &&
+            raw[4].toInt() == 0 &&
+            raw[5].toInt() == 0 &&
+            raw[6].toInt() == 0 &&
+            raw[7].toInt() == 0
+
     fun isDisallowedAddress(
         addr: InetAddress,
         blockPrivate: Boolean = false,
@@ -124,9 +137,12 @@ object LocalNetworkGuard {
                 localIpsOverride = localIps,
             )
         }
-        if (raw.size == 16 && blockPrivate) {
-            val isUla = (raw[0].toInt() and 0xFE) == 0xFC
-            if (isUla) return true
+        if (raw.size == 16) {
+            if (blockAegisTunSubnet && isAegisIpv6Subnet(raw)) return true
+            if (blockPrivate) {
+                val isUla = (raw[0].toInt() and 0xFE) == 0xFC
+                if (isUla) return true
+            }
         }
         return false
     }

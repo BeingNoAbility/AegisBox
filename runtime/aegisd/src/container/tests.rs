@@ -1,4 +1,6 @@
-use aegis_proto::{GpuMode, OciRunSpec, PowerProfile, StartInstanceParams, SudoPolicy};
+use aegis_proto::{
+    DesktopNetworkMode, GpuMode, OciRunSpec, PowerProfile, StartInstanceParams, SudoPolicy,
+};
 use std::ffi::CString;
 use std::fs;
 use std::io::Read;
@@ -11,6 +13,7 @@ use super::exchange::{
     validate_exchange_guest_filename,
 };
 use super::exec::prepare_exec;
+use super::pod::sanitize_system_http_proxy;
 use super::teardown::StartRollbackGuard;
 use super::{sanitize_oci_env, zeroize_start_params};
 
@@ -104,10 +107,10 @@ fn prepare_exec_protects_lane_b_secure_path_and_identity() {
         "HOME=/tmp/fake".into(),
         "USER=attacker".into(),
         "AEGIS_LANE=A".into(),
-        "AEGIS_UID=60001".into(),
+        "AEGIS_UID=8001".into(),
         "TERM=xterm-256color".into(),
     ];
-    let prep = prepare_exec(&["sh".into(), "-c".into(), "id".into()], "/tmp", &extra, true, 60001)
+    let prep = prepare_exec(&["sh".into(), "-c".into(), "id".into()], "/tmp", &extra, true, 8001)
         .unwrap();
     let envs: Vec<String> = prep
         .c_envs
@@ -122,7 +125,7 @@ fn prepare_exec_protects_lane_b_secure_path_and_identity() {
     assert!(!envs.iter().any(|e| e.contains("/tmp/evil")));
     // Unqualified command generates standard search candidates
     assert!(prep.candidates.len() >= 5);
-    assert!(prepare_exec(&[], "/", &[], false, 60001).is_err());
+    assert!(prepare_exec(&[], "/", &[], false, 8001).is_err());
 }
 
 #[test]
@@ -165,6 +168,8 @@ fn zeroize_start_params_clears_all_secret_fields() {
         timezone: Some("Asia/Shanghai".into()),
         tz_posix: Some("UTC-8".into()),
         locale: Some("zh_CN.UTF-8".into()),
+        desktop_network_mode: DesktopNetworkMode::Transparent,
+        published_ports: vec![],
     };
     zeroize_start_params(&mut params);
     assert!(params.audio_token.as_deref().unwrap().is_empty());
@@ -298,7 +303,7 @@ fn prepare_exec_with_desktop_compat_env_preserves_caller_overrides() {
         "NO_AT_BRIDGE_EXTRA=1".to_string(),
     ];
     aegis_proto::desktop_env::append_desktop_compat_env(&mut merged, false, false);
-    let prep = prepare_exec(&["/bin/sh".into()], "/home/aegis", &merged, false, 60001).unwrap();
+    let prep = prepare_exec(&["/bin/sh".into()], "/home/aegis", &merged, false, 8001).unwrap();
     let envs: Vec<String> = prep
         .c_envs
         .iter()
@@ -321,7 +326,7 @@ fn prepare_exec_locale_override_leaves_lc_all_unset_and_respects_caller_lang() {
         "LANGUAGE=zh_CN:zh".to_string(),
         "MUSL_LOCPATH=/usr/share/i18n/locales/musl".to_string(),
     ];
-    let prep = prepare_exec(&["/bin/sh".into()], "/home/aegis", &base_locale, false, 60001).unwrap();
+    let prep = prepare_exec(&["/bin/sh".into()], "/home/aegis", &base_locale, false, 8001).unwrap();
     let envs: Vec<String> = prep
         .c_envs
         .iter()
@@ -341,7 +346,7 @@ fn prepare_exec_locale_override_leaves_lc_all_unset_and_respects_caller_lang() {
     let mut with_caller = base_locale.clone();
     with_caller.push("LANG=C".to_string());
     let prep2 =
-        prepare_exec(&["/bin/sh".into()], "/home/aegis", &with_caller, true, 60001).unwrap();
+        prepare_exec(&["/bin/sh".into()], "/home/aegis", &with_caller, true, 8001).unwrap();
     let envs2: Vec<String> = prep2
         .c_envs
         .iter()
@@ -351,4 +356,32 @@ fn prepare_exec_locale_override_leaves_lc_all_unset_and_respects_caller_lang() {
     assert!(!envs2.iter().any(|e| e == "LANG=zh_CN.UTF-8"));
     assert!(envs2.iter().any(|e| e == "LANGUAGE=zh_CN:zh"));
     assert!(!envs2.iter().any(|e| e.starts_with("LC_ALL=")));
+}
+
+#[test]
+fn sanitize_system_http_proxy_validates_scheme_and_rejects_control_chars() {
+    assert_eq!(sanitize_system_http_proxy(None).unwrap(), None);
+    assert_eq!(sanitize_system_http_proxy(Some("   ".into())).unwrap(), None);
+    assert_eq!(
+        sanitize_system_http_proxy(Some("http://192.168.1.10:8080".into())).unwrap(),
+        Some("http://192.168.1.10:8080".into())
+    );
+    assert_eq!(
+        sanitize_system_http_proxy(Some("https://proxy.corp.local:3128".into())).unwrap(),
+        Some("https://proxy.corp.local:3128".into())
+    );
+    for bad in [
+        "socks5://127.0.0.1:1080",
+        "ftp://proxy:21",
+        "http://",
+        "https://",
+        "http://bad host:8080",
+        "http://bad\nproxy:8080",
+        "http://bad\0proxy:8080",
+    ] {
+        assert!(
+            sanitize_system_http_proxy(Some(bad.into())).is_err(),
+            "system_http_proxy '{bad}' must be rejected"
+        );
+    }
 }

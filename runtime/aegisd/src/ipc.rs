@@ -5,7 +5,10 @@
 //! - If App is killed by OEM or restarted during APK upgrade (`adb install -r`), containers stay alive
 //!   and aegisd seamlessly reconnects as soon as App re-binds ctrl.sock!
 
-use aegis_proto::{ControlRequest, ControlResponse};
+use aegis_proto::{
+    BackupManifest, ControlRequest, ControlResponse, ExchangeExportResult, ExchangeFileEntry,
+    ExecResult, InstanceSummary, PodSummary, ProbeReport, StorageOpResult,
+};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -46,7 +49,9 @@ pub fn run_reverse_connect_loop(
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
                 // Authenticate daemon -> App with 256-bit token
-                let auth_req = ControlRequest::Auth { token: auth_token.to_string() };
+                let auth_req = ControlRequest::Auth {
+                    token: auth_token.to_string(),
+                };
                 let Ok(auth_msg) = serde_json::to_string(&auth_req) else {
                     thread::sleep(Duration::from_millis(250));
                     continue;
@@ -80,6 +85,112 @@ fn ok_msg(message: impl Into<String>) -> ControlResponse {
     }
 }
 
+fn err_resp(code: &str, message: impl Into<String>) -> ControlResponse {
+    ControlResponse::Err {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+fn res_ok_msg(res: Result<(), String>, ok: impl Into<String>, code: &str) -> ControlResponse {
+    match res {
+        Ok(()) => ok_msg(ok),
+        Err(e) => err_resp(code, e),
+    }
+}
+
+fn ok_probe(probe: ProbeReport) -> ControlResponse {
+    let mut r = ok_msg("ok");
+    if let ControlResponse::Ok { probe: ref mut p, .. } = r {
+        *p = Some(probe);
+    }
+    r
+}
+
+fn ok_instances(msg: impl Into<String>, list: Vec<InstanceSummary>) -> ControlResponse {
+    let mut r = ok_msg(msg);
+    if let ControlResponse::Ok { instances: ref mut v, .. } = r {
+        *v = Some(list);
+    }
+    r
+}
+
+fn ok_storage(msg: impl Into<String>, res: StorageOpResult) -> ControlResponse {
+    let mut r = ok_msg(msg);
+    if let ControlResponse::Ok { storage_result: ref mut s, .. } = r {
+        *s = Some(res);
+    }
+    r
+}
+
+fn ok_exec(exec: ExecResult) -> ControlResponse {
+    let mut r = ok_msg("executed");
+    if let ControlResponse::Ok { exec: ref mut ex, .. } = r {
+        *ex = Some(exec);
+    }
+    r
+}
+
+fn ok_backup(msg: impl Into<String>, manifest: BackupManifest) -> ControlResponse {
+    let mut r = ok_msg(msg);
+    if let ControlResponse::Ok { backup_manifest: ref mut b, .. } = r {
+        *b = Some(manifest);
+    }
+    r
+}
+
+fn ok_pods(msg: impl Into<String>, pods: Vec<PodSummary>) -> ControlResponse {
+    let mut r = ok_msg(msg);
+    if let ControlResponse::Ok { pods: ref mut p, .. } = r {
+        *p = Some(pods);
+    }
+    r
+}
+
+fn ok_exchange_files(files: Vec<ExchangeFileEntry>) -> ControlResponse {
+    let mut r = ok_msg(format!("listed {} exchange files", files.len()));
+    if let ControlResponse::Ok { exchange_files: ref mut ef, .. } = r {
+        *ef = Some(files);
+    }
+    r
+}
+
+fn ok_exchange_export(res: ExchangeExportResult) -> ControlResponse {
+    let mut r = ok_msg(format!(
+        "exported {} ({} bytes)",
+        res.guest_filename, res.bytes_exported
+    ));
+    if let ControlResponse::Ok { exchange_export: ref mut ee, .. } = r {
+        *ee = Some(res);
+    }
+    r
+}
+
+fn validate_idle_vault_image(
+    runtime: &ContainerRuntime,
+    image_path: &str,
+    busy_msg: &str,
+) -> Result<String, String> {
+    let canon = validate_confined_vault_image_path(&runtime.app_data_dir, image_path)?
+        .to_string_lossy()
+        .into_owned();
+    if runtime.is_image_in_use(&canon) {
+        return Err(busy_msg.into());
+    }
+    Ok(canon)
+}
+
+fn update_dns_port_shared(
+    runtime: &ContainerRuntime,
+    dns: &Option<Arc<DnsForwarder>>,
+    port: u16,
+) {
+    if let Some(d) = dns {
+        d.update_app_port(port);
+    }
+    runtime.dns_app_port.store(port, Ordering::SeqCst);
+}
+
 fn serve_connection(
     mut writer: UnixStream,
     expected_token: &str,
@@ -109,13 +220,7 @@ fn serve_connection(
                 let req: ControlRequest = match req_res {
                     Ok(r) => r,
                     Err(e) => {
-                        let _ = send_resp(
-                            &mut writer,
-                            &ControlResponse::Err {
-                                code: "BAD_JSON".into(),
-                                message: e.to_string(),
-                            },
-                        );
+                        let _ = send_resp(&mut writer, &err_resp("BAD_JSON", e.to_string()));
                         continue;
                     }
                 };
@@ -123,7 +228,9 @@ fn serve_connection(
                 // Require App -> Daemon token confirmation as first command (mutual auth!)
                 if !authenticated {
                     match req {
-                        ControlRequest::Auth { token } if constant_time_eq(&token, expected_token) => {
+                        ControlRequest::Auth { token }
+                            if constant_time_eq(&token, expected_token) =>
+                        {
                             authenticated = true;
                             let _ = send_resp(&mut writer, &ok_msg("authenticated"));
                             continue;
@@ -131,10 +238,7 @@ fn serve_connection(
                         _ => {
                             let _ = send_resp(
                                 &mut writer,
-                                &ControlResponse::Err {
-                                    code: "UNAUTHORIZED".into(),
-                                    message: "invalid auth token".into(),
-                                },
+                                &err_resp("UNAUTHORIZED", "invalid auth token"),
                             );
                             break;
                         }
@@ -166,139 +270,59 @@ pub fn handle_request(
     match req {
         ControlRequest::Auth { .. } => ok_msg("already authenticated"),
         ControlRequest::Ping => ok_msg("pong"),
-        ControlRequest::Probe => ControlResponse::Ok {
-            message: "ok".into(),
-            probe: Some(runtime.fresh_probe_report()),
-            instances: None,
-            exec: None,
-            backup_manifest: None,
-            pods: None,
-            storage_result: None,
-            exchange_files: None,
-            exchange_export: None,
-        },
-        ControlRequest::ListInstances => ControlResponse::Ok {
-            message: "ok".into(),
-            probe: None,
-            instances: Some(runtime.list_instances()),
-            exec: None,
-            backup_manifest: None,
-            pods: None,
-            storage_result: None,
-            exchange_files: None,
-            exchange_export: None,
-        },
+        ControlRequest::Probe => ok_probe(runtime.fresh_probe_report()),
+        ControlRequest::ListInstances => ok_instances("ok", runtime.list_instances()),
         ControlRequest::UpdateDnsPort { port } => {
-            if let Some(d) = dns {
-                d.update_app_port(port);
-            }
-            runtime
-                .dns_app_port
-                .store(port, std::sync::atomic::Ordering::SeqCst);
+            update_dns_port_shared(runtime, dns, port);
             ok_msg(format!("dns port updated to {port}"))
         }
         ControlRequest::FormatExt4 {
             image_path,
             label,
             reserved_blocks_pct,
-        } => {
-            let canon = match validate_confined_vault_image_path(&runtime.app_data_dir, &image_path) {
-                Ok(p) => p.to_string_lossy().into_owned(),
-                Err(e) => {
-                    return ControlResponse::Err {
-                        code: "FORMAT_ERR".into(),
-                        message: e,
-                    };
-                }
-            };
-            if runtime.is_image_in_use(&canon) {
-                return ControlResponse::Err {
-                    code: "FORMAT_ERR".into(),
-                    message: "cannot format an image currently mounted by a running instance".into(),
-                };
-            }
-            match format_ext4_image_with_opts(&canon, &label, reserved_blocks_pct) {
-                Ok(()) => ok_msg("formatted ext4 -b 4096"),
-                Err(e) => ControlResponse::Err {
-                    code: "FORMAT_ERR".into(),
-                    message: e,
-                },
-            }
-        }
+        } => match validate_idle_vault_image(
+            runtime,
+            &image_path,
+            "cannot format an image currently mounted by a running instance",
+        ) {
+            Ok(canon) => res_ok_msg(
+                format_ext4_image_with_opts(&canon, &label, reserved_blocks_pct),
+                "formatted ext4 -b 4096",
+                "FORMAT_ERR",
+            ),
+            Err(e) => err_resp("FORMAT_ERR", e),
+        },
         ControlRequest::ResizeImage {
             target,
             new_size_gb,
         } => match runtime.resize_image_target(&target, new_size_gb) {
-            Ok(res) => ControlResponse::Ok {
-                message: format!("resized to {new_size_gb} GiB"),
-                probe: None,
-                instances: None,
-                exec: None,
-                backup_manifest: None,
-                pods: None,
-                storage_result: Some(res),
-                exchange_files: None,
-                exchange_export: None,
-            },
-            Err(e) => ControlResponse::Err {
-                code: "RESIZE_ERR".into(),
-                message: e,
-            },
+            Ok(res) => ok_storage(format!("resized to {new_size_gb} GiB"), res),
+            Err(e) => err_resp("RESIZE_ERR", e),
         },
         ControlRequest::TrimImage { target } => match runtime.trim_offline_target(&target) {
-            Ok(res) => ControlResponse::Ok {
-                message: format!("reclaimed {} bytes", res.reclaimed_bytes),
-                probe: None,
-                instances: None,
-                exec: None,
-                backup_manifest: None,
-                pods: None,
-                storage_result: Some(res),
-                exchange_files: None,
-                exchange_export: None,
-            },
-            Err(e) => ControlResponse::Err {
-                code: "TRIM_ERR".into(),
-                message: e,
-            },
+            Ok(res) => ok_storage(format!("reclaimed {} bytes", res.reclaimed_bytes), res),
+            Err(e) => err_resp("TRIM_ERR", e),
         },
         ControlRequest::ExtractRootfs {
             image_path,
             tar_path,
             inst_id,
             username,
-        } => {
-            let canon = match validate_confined_vault_image_path(&runtime.app_data_dir, &image_path) {
-                Ok(p) => p.to_string_lossy().into_owned(),
-                Err(e) => {
-                    return ControlResponse::Err {
-                        code: "EXTRACT_ERR".into(),
-                        message: e,
-                    };
-                }
-            };
-            if runtime.is_image_in_use(&canon) {
-                return ControlResponse::Err {
-                    code: "EXTRACT_ERR".into(),
-                    message: "cannot extract into an image currently mounted by a running instance".into(),
-                };
-            }
-            match extract_rootfs_into_image(&canon, &tar_path, inst_id, &username) {
-                Ok(()) => ok_msg("extracted rootfs"),
-                Err(e) => ControlResponse::Err {
-                    code: "EXTRACT_ERR".into(),
-                    message: e,
-                },
-            }
-        }
+        } => match validate_idle_vault_image(
+            runtime,
+            &image_path,
+            "cannot extract into an image currently mounted by a running instance",
+        ) {
+            Ok(canon) => res_ok_msg(
+                extract_rootfs_into_image(&canon, &tar_path, inst_id, &username),
+                "extracted rootfs",
+                "EXTRACT_ERR",
+            ),
+            Err(e) => err_resp("EXTRACT_ERR", e),
+        },
         ControlRequest::StartInstance(mut params) => {
             if let Some(port) = params.app_dns_port {
-                if let Some(d) = dns {
-                    d.update_app_port(port);
-                }
-                runtime
-                    .dns_app_port
-                    .store(port, std::sync::atomic::Ordering::SeqCst);
+                update_dns_port_shared(runtime, dns, port);
             }
             match runtime.validate_helper_bin_dir(&params.helper_bin_dir) {
                 Ok(canon_dir) => {
@@ -306,71 +330,34 @@ pub fn handle_request(
                 }
                 Err(e) => {
                     zeroize_start_params(&mut params);
-                    return ControlResponse::Err {
-                        code: "INVALID_HELPER_DIR".into(),
-                        message: e,
-                    };
+                    return err_resp("INVALID_HELPER_DIR", e);
                 }
             }
             match runtime.start_instance(params) {
-                Ok(summary) => ControlResponse::Ok {
-                    message: "started".into(),
-                    probe: None,
-                    instances: Some(vec![summary]),
-                    exec: None,
-                    backup_manifest: None,
-                    pods: None,
-                    storage_result: None,
-                    exchange_files: None,
-                    exchange_export: None,
-                },
-                Err(e) => ControlResponse::Err {
-                    code: "START_ERR".into(),
-                    message: e,
-                },
+                Ok(summary) => ok_instances("started", vec![summary]),
+                Err(e) => err_resp("START_ERR", e),
             }
         }
-        ControlRequest::StopInstance { id } => match runtime.stop_instance_with_trim(id, 2500, true) {
-            Ok(()) => ok_msg("stopped"),
-            Err(e) => ControlResponse::Err {
-                code: "STOP_ERR".into(),
-                message: e,
-            },
-        },
-        ControlRequest::FreezeInstance { id } => match runtime.freeze_instance(id) {
-            Ok(()) => ok_msg("frozen"),
-            Err(e) => ControlResponse::Err {
-                code: "FREEZE_ERR".into(),
-                message: e,
-            },
-        },
+        ControlRequest::StopInstance { id } => {
+            res_ok_msg(runtime.stop_instance_with_trim(id, 2500, true), "stopped", "STOP_ERR")
+        }
+        ControlRequest::FreezeInstance { id } => {
+            res_ok_msg(runtime.freeze_instance(id), "frozen", "FREEZE_ERR")
+        }
         ControlRequest::ThawInstance { id } => match runtime.thaw_instance(id) {
             Ok(()) => ok_msg("thawed"),
-            Err(e) => ControlResponse::Err {
-                code: if e.starts_with("STORAGE_GUARD_LOW_SPACE") {
-                    "STORAGE_GUARD_LOW_SPACE".into()
+            Err(e) => {
+                let code = if e.starts_with("STORAGE_GUARD_LOW_SPACE") {
+                    "STORAGE_GUARD_LOW_SPACE"
                 } else {
-                    "THAW_ERR".into()
-                },
-                message: e,
-            },
+                    "THAW_ERR"
+                };
+                err_resp(code, e)
+            }
         },
         ControlRequest::TrimInstance { id } => match runtime.trim_instance(id) {
-            Ok(res) => ControlResponse::Ok {
-                message: format!("reclaimed {} bytes", res.reclaimed_bytes),
-                probe: None,
-                instances: None,
-                exec: None,
-                backup_manifest: None,
-                pods: None,
-                storage_result: Some(res),
-                exchange_files: None,
-                exchange_export: None,
-            },
-            Err(e) => ControlResponse::Err {
-                code: "TRIM_ERR".into(),
-                message: e,
-            },
+            Ok(res) => ok_storage(format!("reclaimed {} bytes", res.reclaimed_bytes), res),
+            Err(e) => err_resp("TRIM_ERR", e),
         },
         ControlRequest::ExecCommand {
             id,
@@ -378,21 +365,8 @@ pub fn handle_request(
             argv,
             cwd,
         } => match runtime.exec_command(id, lane_b, argv, cwd) {
-            Ok(exec) => ControlResponse::Ok {
-                message: "executed".into(),
-                probe: None,
-                instances: None,
-                exec: Some(exec),
-                backup_manifest: None,
-                pods: None,
-                storage_result: None,
-                exchange_files: None,
-                exchange_export: None,
-            },
-            Err(e) => ControlResponse::Err {
-                code: "EXEC_ERR".into(),
-                message: e,
-            },
+            Ok(exec) => ok_exec(exec),
+            Err(e) => err_resp("EXEC_ERR", e),
         },
         ControlRequest::ExecStream {
             id,
@@ -412,14 +386,14 @@ pub fn handle_request(
             exclusive,
         ) {
             Ok(()) => ok_msg("exec stream started"),
-            Err(e) => ControlResponse::Err {
-                code: if e.starts_with("TASK_BUSY") {
-                    "TASK_BUSY".into()
+            Err(e) => {
+                let code = if e.starts_with("TASK_BUSY") {
+                    "TASK_BUSY"
                 } else {
-                    "EXEC_STREAM_ERR".into()
-                },
-                message: e,
-            },
+                    "EXEC_STREAM_ERR"
+                };
+                err_resp(code, e)
+            }
         },
         ControlRequest::RefreshXlorieXkb { id } => match runtime.refresh_xlorie_xkb(id) {
             Ok(restarted) => ok_msg(if restarted {
@@ -427,10 +401,7 @@ pub fn handle_request(
             } else {
                 "xlorie_xkb_unchanged"
             }),
-            Err(e) => ControlResponse::Err {
-                code: "XLORIE_XKB_ERR".into(),
-                message: e,
-            },
+            Err(e) => err_resp("XLORIE_XKB_ERR", e),
         },
         ControlRequest::OpenPty {
             id,
@@ -438,76 +409,52 @@ pub fn handle_request(
             cols,
             rows,
             shell,
-        } => match runtime.open_pty(id, pty_socket_path, cols, rows, shell) {
-            Ok(()) => ok_msg("pty attached"),
-            Err(e) => ControlResponse::Err {
-                code: "PTY_ERR".into(),
-                message: e,
-            },
+        } => res_ok_msg(
+            runtime.open_pty(id, pty_socket_path, cols, rows, shell),
+            "pty attached",
+            "PTY_ERR",
+        ),
+        ControlRequest::CreateCheckpoint { delta_path, label } => match validate_idle_vault_image(
+            runtime,
+            &delta_path,
+            "cannot initialize checkpoint over an actively mounted delta image",
+        ) {
+            Ok(canon) => res_ok_msg(
+                prepare_overlay_delta(&canon, &label),
+                "checkpoint delta.img initialized",
+                "CHECKPOINT_ERR",
+            ),
+            Err(e) => err_resp("CHECKPOINT_ERR", e),
         },
-        ControlRequest::CreateCheckpoint { delta_path, label } => {
-            let canon = match validate_confined_vault_image_path(&runtime.app_data_dir, &delta_path) {
-                Ok(p) => p.to_string_lossy().into_owned(),
-                Err(e) => {
-                    return ControlResponse::Err {
-                        code: "CHECKPOINT_ERR".into(),
-                        message: e,
-                    };
-                }
-            };
-            if runtime.is_image_in_use(&canon) {
-                return ControlResponse::Err {
-                    code: "CHECKPOINT_ERR".into(),
-                    message: "cannot initialize checkpoint over an actively mounted delta image".into(),
-                };
-            }
-            match prepare_overlay_delta(&canon, &label) {
-                Ok(()) => ok_msg("checkpoint delta.img initialized"),
-                Err(e) => ControlResponse::Err {
-                    code: "CHECKPOINT_ERR".into(),
-                    message: e,
-                },
-            }
-        }
         ControlRequest::CommitCheckpoint {
             id,
             image_path,
             delta_path,
         } => {
-            let canon_img = match validate_confined_vault_image_path(&runtime.app_data_dir, &image_path) {
-                Ok(p) => p.to_string_lossy().into_owned(),
-                Err(e) => {
-                    return ControlResponse::Err {
-                        code: "COMMIT_ERR".into(),
-                        message: e,
-                    };
-                }
-            };
-            let canon_delta = match validate_confined_vault_image_path(&runtime.app_data_dir, &delta_path) {
-                Ok(p) => p.to_string_lossy().into_owned(),
-                Err(e) => {
-                    return ControlResponse::Err {
-                        code: "COMMIT_ERR".into(),
-                        message: e,
-                    };
-                }
-            };
+            let canon_img =
+                match validate_confined_vault_image_path(&runtime.app_data_dir, &image_path) {
+                    Ok(p) => p.to_string_lossy().into_owned(),
+                    Err(e) => return err_resp("COMMIT_ERR", e),
+                };
+            let canon_delta =
+                match validate_confined_vault_image_path(&runtime.app_data_dir, &delta_path) {
+                    Ok(p) => p.to_string_lossy().into_owned(),
+                    Err(e) => return err_resp("COMMIT_ERR", e),
+                };
             if runtime.is_running(id) {
                 let _ = runtime.stop_instance(id, 2500);
             }
             if runtime.is_image_in_use(&canon_img) || runtime.is_image_in_use(&canon_delta) {
-                return ControlResponse::Err {
-                    code: "COMMIT_ERR".into(),
-                    message: "cannot commit checkpoint while base or delta image is still mounted".into(),
-                };
+                return err_resp(
+                    "COMMIT_ERR",
+                    "cannot commit checkpoint while base or delta image is still mounted",
+                );
             }
-            match commit_overlay_delta(&canon_img, &canon_delta) {
-                Ok(()) => ok_msg("checkpoint committed cleanly to base.img"),
-                Err(e) => ControlResponse::Err {
-                    code: "COMMIT_ERR".into(),
-                    message: e,
-                },
-            }
+            res_ok_msg(
+                commit_overlay_delta(&canon_img, &canon_delta),
+                "checkpoint committed cleanly to base.img",
+                "COMMIT_ERR",
+            )
         }
         ControlRequest::CopyExchangeFile {
             id,
@@ -515,31 +462,18 @@ pub fn handle_request(
             guest_filename,
         } => match runtime.copy_exchange_file(id, &host_src_path, &guest_filename) {
             Ok(guest_path) => ok_msg(format!("copied to {guest_path}")),
-            Err(e) => ControlResponse::Err {
-                code: "EXCHANGE_ERR".into(),
-                message: e,
-            },
+            Err(e) => err_resp("EXCHANGE_ERR", e),
         },
         ControlRequest::ListExchangeFiles { id } => match runtime.list_exchange_files(id) {
-            Ok(files) => ControlResponse::Ok {
-                message: format!("listed {} exchange files", files.len()),
-                probe: None,
-                instances: None,
-                exec: None,
-                backup_manifest: None,
-                pods: None,
-                storage_result: None,
-                exchange_files: Some(files),
-                exchange_export: None,
-            },
-            Err(e) => ControlResponse::Err {
-                code: if e.starts_with("INSTANCE_FROZEN") {
-                    "INSTANCE_FROZEN".into()
+            Ok(files) => ok_exchange_files(files),
+            Err(e) => {
+                let code = if e.starts_with("INSTANCE_FROZEN") {
+                    "INSTANCE_FROZEN"
                 } else {
-                    "EXCHANGE_ERR".into()
-                },
-                message: e,
-            },
+                    "EXCHANGE_ERR"
+                };
+                err_resp(code, e)
+            }
         },
         ControlRequest::ExportExchangeFile {
             id,
@@ -547,25 +481,15 @@ pub fn handle_request(
             export_sock_path,
             token,
         } => match runtime.export_exchange_file(id, &guest_filename, &export_sock_path, token) {
-            Ok(res) => ControlResponse::Ok {
-                message: format!("exported {} ({} bytes)", res.guest_filename, res.bytes_exported),
-                probe: None,
-                instances: None,
-                exec: None,
-                backup_manifest: None,
-                pods: None,
-                storage_result: None,
-                exchange_files: None,
-                exchange_export: Some(res),
-            },
-            Err(e) => ControlResponse::Err {
-                code: if e.starts_with("INSTANCE_FROZEN") {
-                    "INSTANCE_FROZEN".into()
+            Ok(res) => ok_exchange_export(res),
+            Err(e) => {
+                let code = if e.starts_with("INSTANCE_FROZEN") {
+                    "INSTANCE_FROZEN"
                 } else {
-                    "EXCHANGE_ERR".into()
-                },
-                message: e,
-            },
+                    "EXCHANGE_ERR"
+                };
+                err_resp(code, e)
+            }
         },
         ControlRequest::LaunchPresenter {
             id,
@@ -580,12 +504,7 @@ pub fn handle_request(
         } => {
             let canon_presenter = match runtime.validate_presenter_bin(&presenter_bin) {
                 Ok(p) => p,
-                Err(e) => {
-                    return ControlResponse::Err {
-                        code: "INVALID_PRESENTER_BIN".into(),
-                        message: e,
-                    };
-                }
+                Err(e) => return err_resp("INVALID_PRESENTER_BIN", e),
             };
             match runtime.launch_presenter(
                 id,
@@ -599,41 +518,25 @@ pub fn handle_request(
                 dpi,
             ) {
                 Ok(pid) => ok_msg(format!("presenter started (pid={pid})")),
-                Err(e) => ControlResponse::Err {
-                    code: "PRESENTER_ERR".into(),
-                    message: e,
-                },
+                Err(e) => err_resp("PRESENTER_ERR", e),
             }
         }
-        ControlRequest::StopPresenter { id } => match runtime.stop_presenter(id) {
-            Ok(()) => ok_msg("presenter stopped"),
-            Err(e) => ControlResponse::Err {
-                code: "PRESENTER_ERR".into(),
-                message: e,
-            },
-        },
+        ControlRequest::StopPresenter { id } => {
+            res_ok_msg(runtime.stop_presenter(id), "presenter stopped", "PRESENTER_ERR")
+        }
         ControlRequest::UpdateProxyUrl { id, proxy_url } => {
-            match runtime.update_proxy_url(id, proxy_url) {
-                Ok(()) => ok_msg("proxy updated"),
-                Err(e) => ControlResponse::Err {
-                    code: "PROXY_ERR".into(),
-                    message: e,
-                },
-            }
+            res_ok_msg(runtime.update_proxy_url(id, proxy_url), "proxy updated", "PROXY_ERR")
         }
-        ControlRequest::UpdateInstanceLocale { id, locale } => match runtime.update_instance_locale(id, locale) {
-            Ok(()) => ok_msg("locale updated"),
-            Err(e) => ControlResponse::Err { code: "LOCALE_ERR".into(), message: e },
-        },
-        ControlRequest::SetPowerProfile { id, profile } => {
-            match runtime.set_power_profile(id, profile) {
-                Ok(()) => ok_msg(format!("power profile set to {profile:?}")),
-                Err(e) => ControlResponse::Err {
-                    code: "POWER_ERR".into(),
-                    message: e,
-                },
-            }
-        }
+        ControlRequest::UpdateInstanceLocale { id, locale } => res_ok_msg(
+            runtime.update_instance_locale(id, locale),
+            "locale updated",
+            "LOCALE_ERR",
+        ),
+        ControlRequest::SetPowerProfile { id, profile } => res_ok_msg(
+            runtime.set_power_profile(id, profile),
+            format!("power profile set to {profile:?}"),
+            "POWER_ERR",
+        ),
         ControlRequest::ExportBackup {
             id,
             image_path,
@@ -646,10 +549,10 @@ pub fn handle_request(
             sudo_policy,
         } => {
             if runtime.is_running(id) || runtime.is_image_in_use(&image_path) {
-                return ControlResponse::Err {
-                    code: "BACKUP_ERR".into(),
-                    message: format!("instance {id} / image must be stopped before .abox backup export"),
-                };
+                return err_resp(
+                    "BACKUP_ERR",
+                    format!("instance {id} / image must be stopped before .abox backup export"),
+                );
             }
             match export_abox_backup(
                 &runtime.app_data_dir,
@@ -665,24 +568,11 @@ pub fn handle_request(
                 gpu_mode,
                 sudo_policy,
             ) {
-                Ok(manifest) => ControlResponse::Ok {
-                    message: format!(
-                        "exported .abox backup (sha256={}...)",
-                        &manifest.rootfs_sha256[..manifest.rootfs_sha256.len().min(12)]
-                    ),
-                    probe: None,
-                    instances: None,
-                    exec: None,
-                    backup_manifest: Some(manifest),
-                    pods: None,
-                    storage_result: None,
-                    exchange_files: None,
-                    exchange_export: None,
-                },
-                Err(e) => ControlResponse::Err {
-                    code: "BACKUP_ERR".into(),
-                    message: e,
-                },
+                Ok(manifest) => {
+                    let prefix = &manifest.rootfs_sha256[..manifest.rootfs_sha256.len().min(12)];
+                    ok_backup(format!("exported .abox backup (sha256={prefix}...)"), manifest)
+                }
+                Err(e) => err_resp("BACKUP_ERR", e),
             }
         }
         ControlRequest::ImportBackup {
@@ -691,10 +581,10 @@ pub fn handle_request(
             token,
         } => {
             if runtime.is_image_in_use(&image_path) {
-                return ControlResponse::Err {
-                    code: "BACKUP_ERR".into(),
-                    message: "cannot import .abox over an actively mounted instance image".into(),
-                };
+                return err_resp(
+                    "BACKUP_ERR",
+                    "cannot import .abox over an actively mounted instance image",
+                );
             }
             match import_abox_backup(
                 &runtime.app_data_dir,
@@ -704,21 +594,11 @@ pub fn handle_request(
                 &backup_sock_path,
                 &token,
             ) {
-                Ok(manifest) => ControlResponse::Ok {
-                    message: format!("imported .abox backup '{}'", manifest.name),
-                    probe: None,
-                    instances: None,
-                    exec: None,
-                    backup_manifest: Some(manifest),
-                    pods: None,
-                    storage_result: None,
-                    exchange_files: None,
-                    exchange_export: None,
-                },
-                Err(e) => ControlResponse::Err {
-                    code: "BACKUP_ERR".into(),
-                    message: e,
-                },
+                Ok(manifest) => {
+                    let msg = format!("imported .abox backup '{}'", manifest.name);
+                    ok_backup(msg, manifest)
+                }
+                Err(e) => err_resp("BACKUP_ERR", e),
             }
         }
         ControlRequest::ApplyOciLayers {
@@ -726,30 +606,18 @@ pub fn handle_request(
             layers,
             inst_id: _,
             oci_uid_base,
-        } => {
-            let canon = match validate_confined_vault_image_path(&runtime.app_data_dir, &image_path) {
-                Ok(p) => p.to_string_lossy().into_owned(),
-                Err(e) => {
-                    return ControlResponse::Err {
-                        code: "OCI_APPLY_ERR".into(),
-                        message: e,
-                    };
-                }
-            };
-            if runtime.is_image_in_use(&canon) {
-                return ControlResponse::Err {
-                    code: "OCI_APPLY_ERR".into(),
-                    message: "cannot apply OCI layers onto an image currently mounted by a running instance".into(),
-                };
-            }
-            match apply_oci_layers_into_image(&runtime.app_data_dir, &canon, &layers, oci_uid_base) {
-                Ok(()) => ok_msg(format!("applied {} OCI layers cleanly", layers.len())),
-                Err(e) => ControlResponse::Err {
-                    code: "OCI_APPLY_ERR".into(),
-                    message: e,
-                },
-            }
-        }
+        } => match validate_idle_vault_image(
+            runtime,
+            &image_path,
+            "cannot apply OCI layers onto an image currently mounted by a running instance",
+        ) {
+            Ok(canon) => res_ok_msg(
+                apply_oci_layers_into_image(&runtime.app_data_dir, &canon, &layers, oci_uid_base),
+                format!("applied {} OCI layers cleanly", layers.len()),
+                "OCI_APPLY_ERR",
+            ),
+            Err(e) => err_resp("OCI_APPLY_ERR", e),
+        },
         ControlRequest::FormatVolume {
             volume_name,
             volume_image_path,
@@ -759,26 +627,19 @@ pub fn handle_request(
                 &volume_image_path,
             ) {
                 Ok(p) => p.to_string_lossy().into_owned(),
-                Err(e) => {
-                    return ControlResponse::Err {
-                        code: "VOLUME_ERR".into(),
-                        message: e,
-                    };
-                }
+                Err(e) => return err_resp("VOLUME_ERR", e),
             };
             if runtime.is_volume_in_use(&canon) {
-                return ControlResponse::Err {
-                    code: "VOLUME_BUSY".into(),
-                    message: format!("volume '{volume_name}' is currently mounted by a running container"),
-                };
+                return err_resp(
+                    "VOLUME_BUSY",
+                    format!("volume '{volume_name}' is currently mounted by a running container"),
+                );
             }
-            match format_volume_image(&canon, &volume_name) {
-                Ok(()) => ok_msg(format!("formatted named volume '{volume_name}' (ext4 -b 4096)")),
-                Err(e) => ControlResponse::Err {
-                    code: "VOLUME_ERR".into(),
-                    message: e,
-                },
-            }
+            res_ok_msg(
+                format_volume_image(&canon, &volume_name),
+                format!("formatted named volume '{volume_name}' (ext4 -b 4096)"),
+                "VOLUME_ERR",
+            )
         }
         ControlRequest::CreatePod {
             pod_id,
@@ -790,12 +651,7 @@ pub fn handle_request(
         } => {
             if let Some(port) = app_dns_port {
                 if port > 0 {
-                    if let Some(d) = dns {
-                        d.update_app_port(port);
-                    }
-                    runtime
-                        .dns_app_port
-                        .store(port, std::sync::atomic::Ordering::SeqCst);
+                    update_dns_port_shared(runtime, dns, port);
                 }
             }
             let res = runtime.create_pod(
@@ -813,41 +669,16 @@ pub fn handle_request(
                 zeroize_string(p);
             }
             match res {
-                Ok(pod) => ControlResponse::Ok {
-                    message: format!("pod '{}' created", pod.pod_id),
-                    probe: None,
-                    instances: None,
-                    exec: None,
-                    backup_manifest: None,
-                    pods: Some(vec![pod]),
-                    storage_result: None,
-                    exchange_files: None,
-                    exchange_export: None,
-                },
-                Err(e) => ControlResponse::Err {
-                    code: "POD_ERR".into(),
-                    message: e,
-                },
+                Ok(pod) => ok_pods(format!("pod '{}' created", pod.pod_id), vec![pod]),
+                Err(e) => err_resp("POD_ERR", e),
             }
         }
-        ControlRequest::StopPod { pod_id } => match runtime.stop_pod(&pod_id) {
-            Ok(()) => ok_msg(format!("pod '{pod_id}' stopped")),
-            Err(e) => ControlResponse::Err {
-                code: "POD_ERR".into(),
-                message: e,
-            },
-        },
-        ControlRequest::ListPods => ControlResponse::Ok {
-            message: "ok".into(),
-            probe: None,
-            instances: None,
-            exec: None,
-            backup_manifest: None,
-            pods: Some(runtime.list_pods()),
-            storage_result: None,
-            exchange_files: None,
-            exchange_export: None,
-        },
+        ControlRequest::StopPod { pod_id } => res_ok_msg(
+            runtime.stop_pod(&pod_id),
+            format!("pod '{pod_id}' stopped"),
+            "POD_ERR",
+        ),
+        ControlRequest::ListPods => ok_pods("ok", runtime.list_pods()),
         ControlRequest::UpdateNetRelay {
             sock_path,
             mut token,
@@ -856,13 +687,7 @@ pub fn handle_request(
             if let Some(ref mut t) = token {
                 zeroize_string(t);
             }
-            match res {
-                Ok(()) => ok_msg("net relay updated"),
-                Err(e) => ControlResponse::Err {
-                    code: "NET_RELAY_ERR".into(),
-                    message: e,
-                },
-            }
+            res_ok_msg(res, "net relay updated", "NET_RELAY_ERR")
         }
         ControlRequest::UpdateVpnProxyBridge {
             sock_path,
@@ -872,14 +697,32 @@ pub fn handle_request(
             if let Some(ref mut t) = token {
                 zeroize_string(t);
             }
-            match res {
-                Ok(()) => ok_msg("vpn proxy bridge updated"),
-                Err(e) => ControlResponse::Err {
-                    code: "VPN_BRIDGE_ERR".into(),
-                    message: e,
-                },
-            }
+            res_ok_msg(res, "vpn proxy bridge updated", "VPN_BRIDGE_ERR")
         }
+        ControlRequest::UpdateHostNetworkState {
+            has_ipv6,
+            network_generation,
+            mut system_http_proxy,
+        } => {
+            let res = runtime.update_host_network_state(
+                has_ipv6,
+                network_generation,
+                system_http_proxy.clone(),
+            );
+            if let Some(ref mut p) = system_http_proxy {
+                zeroize_string(p);
+            }
+            res_ok_msg(
+                res,
+                format!("host network state updated (ipv6={has_ipv6}, gen={network_generation})"),
+                "NET_STATE_ERR",
+            )
+        }
+        ControlRequest::UpdatePublishedPorts { id, ports } => res_ok_msg(
+            runtime.update_published_ports(id, ports),
+            format!("published ports updated for instance {id}"),
+            "PORT_FWD_ERR",
+        ),
         ControlRequest::ShutdownDaemon => {
             runtime.stop_all(2500);
             runtime.cgroups.cleanup_all_root_slices();

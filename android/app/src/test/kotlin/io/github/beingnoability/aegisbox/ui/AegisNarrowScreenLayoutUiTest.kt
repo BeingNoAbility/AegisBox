@@ -126,7 +126,7 @@ class AegisNarrowScreenLayoutUiTest {
             id = 1,
             name = longName,
             state = "Running",
-            laneAUid = 60001,
+            laneAUid = 8001,
             securityTier = "L2",
             leaderPid = 1234,
             taskCount = 12,
@@ -320,7 +320,7 @@ class AegisNarrowScreenLayoutUiTest {
         val activeView = mutableStateOf(0)
         val linuxCfg = InstanceConfig(id = 1, name = "ubuntu-workstation-production-01", distro = "Ubuntu 24.04", sizeGb = 16, hasCheckpoint = true)
         val linuxLive = LiveInstanceStatus(
-            id = 1, name = linuxCfg.name, state = "Running", laneAUid = 60001, securityTier = "L2",
+            id = 1, name = linuxCfg.name, state = "Running", laneAUid = 8001, securityTier = "L2",
             leaderPid = 1001, taskCount = 8, memoryBytes = 192L * 1024 * 1024, gpuModeActive = "track1_adreno_turnip",
         )
         val ociCfg = OciContainerConfig(
@@ -538,7 +538,8 @@ class AegisNarrowScreenLayoutUiTest {
             .put("page_size", 16384L)
             .put("security_tier", "L3")
             .put("kernel_release", longKernel)
-            .put("has_netns_tun", true)
+            .put("has_netns_tproxy", true)
+            .put("has_netns_tproxy_v6", true)
             .put("has_uts_ns", true)
             .put("has_pid_ns", false)
             .put("has_resize2fs", true)
@@ -618,7 +619,7 @@ class AegisNarrowScreenLayoutUiTest {
             id = 1,
             name = cfg.name,
             state = "frozen",
-            laneAUid = 60001,
+            laneAUid = 8001,
             securityTier = "L2",
             leaderPid = 4321,
             taskCount = 1,

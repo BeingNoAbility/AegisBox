@@ -4,8 +4,8 @@
 
 use aegis_proto::locale::{resolve_guest_locale_in_root, ResolvedGuestLocale};
 use aegis_proto::{
-    is_allowed_oci_gid, is_allowed_oci_uid, GpuMode, OciNetworkMode, OciRunSpec, ProbeReport,
-    SecurityTier, StartInstanceParams, AID_INET_GID, OCI_UID_BLOCK_SIZE,
+    is_allowed_oci_gid, is_allowed_oci_uid, GpuMode, OciRunSpec, ProbeReport, SecurityTier,
+    StartInstanceParams, AID_INET_GID, OCI_UID_BLOCK_SIZE,
 };
 use std::ffi::CString;
 use std::fs;
@@ -51,9 +51,30 @@ fn mount_loop_ext4(image_path: &str, target: &str, read_only: bool) -> Result<()
     }
 }
 
-/// Set up isolated Mount NS (+ optional `CLONE_NEWNET` for OCI), synthetic `/dev`, RO `/sys`,
-/// `hidepid=2,gid=65533` `/proc`, Named Volumes, `pivot_root`, and launch either L3 shared-domain
-/// `aegis-anchor`, OCI `LaneBOciService`/mapped-user `aegis-init`, or Lane A desktop `aegis-init`.
+fn wait_net_sync_pipe(net_sync_rd: Option<RawFd>) -> Result<(u16, bool), String> {
+    let Some(sync_rd_raw) = net_sync_rd else {
+        return Ok((0, false));
+    };
+    // SAFETY: Parent handed exclusive ownership of `net_sync_rd` to this leader child;
+    // `sync_rd` drops and closes strictly before Step 9's `close_fds_from`.
+    let sync_rd = unsafe { OwnedFd::from_raw_fd(sync_rd_raw) };
+    let mut pb = [0u8; 3];
+    let mut off = 0usize;
+    while off < 3 {
+        match read_fd(sync_rd.as_fd(), &mut pb[off..]) {
+            Ok(0) => return Err("parent aborted netns bridge setup".into()),
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("parent aborted netns bridge setup".into()),
+        }
+    }
+    Ok((u16::from_ne_bytes([pb[0], pb[1]]), pb[2] != 0))
+}
+
+/// Set up isolated Mount NS (+ optional `CLONE_NEWNET` for Desktop Transparent or OCI/Pod),
+/// synthetic `/dev`, RO `/sys`, `hidepid=2,gid=65533` `/proc`, Named Volumes, `pivot_root`, and
+/// launch either L3 shared-domain `aegis-anchor`, OCI `LaneBOciService`/mapped-user `aegis-init`,
+/// or Lane A desktop `aegis-init`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_container_leader_child(
     probe: &ProbeReport,
@@ -69,14 +90,13 @@ pub(super) fn run_container_leader_child(
     oci_cmd_argv: &[String],
     oci_host_root_pids: &[i32],
     host_proxy_url: Option<&str>,
+    system_http_proxy: Option<&str>,
+    isolated_net: bool,
     pod_net_fd: Option<RawFd>,
-    oci_net_sync_rd: Option<RawFd>,
+    net_sync_rd: Option<RawFd>,
     oci_notif_send_fd: Option<RawFd>,
 ) -> Result<(), String> {
     let oci_spec = params.oci.as_ref();
-    let oci_isolated_net = oci_spec
-        .map(|o| o.network_mode == OciNetworkMode::IsolatedNetNs)
-        .unwrap_or(false);
 
     // 1. New session & isolated Mount NS (+ UTS NS + Pod setns(CLONE_NEWNET) OR fresh unshare(CLONE_NEWNET)!)
     let _ = setsid();
@@ -84,7 +104,7 @@ pub(super) fn run_container_leader_child(
     if probe.has_uts_ns {
         ns_flags |= libc::CLONE_NEWUTS;
     }
-    if oci_isolated_net && pod_net_fd.is_none() {
+    if isolated_net && pod_net_fd.is_none() {
         ns_flags |= libc::CLONE_NEWNET;
     }
     unshare(ns_flags).map_err(|e| format!("unshare failed: {e}"))?;
@@ -94,7 +114,7 @@ pub(super) fn run_container_leader_child(
         let pfd_owned = unsafe { OwnedFd::from_raw_fd(pfd) };
         setns(pfd_owned.as_fd(), libc::CLONE_NEWNET)
             .map_err(|e| format!("setns(pod_net_fd, CLONE_NEWNET) failed: {e}"))?;
-    } else if oci_isolated_net {
+    } else if isolated_net {
         bring_up_loopback()?;
     }
     if probe.has_uts_ns {
@@ -415,7 +435,7 @@ pub(super) fn run_container_leader_child(
         return exec_oci_leader(
             probe,
             oci,
-            oci_isolated_net,
+            isolated_net,
             use_pid_ns,
             target_uid,
             target_gid,
@@ -424,11 +444,16 @@ pub(super) fn run_container_leader_child(
             oci_cmd_argv,
             oci_host_root_pids,
             host_proxy_url,
+            system_http_proxy,
             guest_tz.as_deref(),
-            oci_net_sync_rd,
+            net_sync_rd,
             oci_notif_send_fd,
         );
     }
+
+    // Wait for parent `aegisd` to finish installing TPROXY + DNS + published ports in our NetNS
+    // before launching desktop `aegis-init` or L3 `aegis-anchor`.
+    let (_desktop_egress_port, desktop_transparent_active) = wait_net_sync_pipe(net_sync_rd)?;
 
     // 9A. L3 (Landlock ABI >= 6): become shared-domain aegis-anchor!
     if let Some(ctrl_fd) = l3_anchor_ctrl {
@@ -449,7 +474,13 @@ pub(super) fn run_container_leader_child(
             unsafe {
                 libc::close(3);
             }
-            let _ = exec_lane_a_init(lane_a_uid, guest_tz.as_deref(), guest_locale);
+            let _ = exec_lane_a_init(
+                lane_a_uid,
+                guest_tz.as_deref(),
+                guest_locale,
+                desktop_transparent_active,
+                system_http_proxy,
+            );
             // SAFETY: Child exits immediately if `exec_lane_a_init` returns an error.
             unsafe {
                 libc::_exit(1);
@@ -466,14 +497,20 @@ pub(super) fn run_container_leader_child(
 
     // 9B. L1/L2 (GKI 5.15-6.6): drop directly into unprivileged Lane A aegis-init
     close_fds_from(3);
-    exec_lane_a_init(lane_a_uid, guest_tz.as_deref(), guest_locale)
+    exec_lane_a_init(
+        lane_a_uid,
+        guest_tz.as_deref(),
+        guest_locale,
+        desktop_transparent_active,
+        system_http_proxy,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn exec_oci_leader(
     probe: &ProbeReport,
     oci: &OciRunSpec,
-    oci_isolated_net: bool,
+    isolated_net: bool,
     use_pid_ns: bool,
     target_uid: u32,
     target_gid: u32,
@@ -482,29 +519,12 @@ fn exec_oci_leader(
     oci_cmd_argv: &[String],
     oci_host_root_pids: &[i32],
     host_proxy_url: Option<&str>,
+    system_http_proxy: Option<&str>,
     guest_tz: Option<&str>,
-    oci_net_sync_rd: Option<RawFd>,
+    net_sync_rd: Option<RawFd>,
     oci_notif_send_fd: Option<RawFd>,
 ) -> Result<(), String> {
-    let mut egress_port: u16 = 0;
-    let mut tun_active = false;
-    if let Some(sync_rd_raw) = oci_net_sync_rd {
-        // SAFETY: Parent handed exclusive ownership of `oci_net_sync_rd` to this OCI leader child;
-        // `sync_rd` drops and closes before `close_fds_from` below.
-        let sync_rd = unsafe { OwnedFd::from_raw_fd(sync_rd_raw) };
-        let mut pb = [0u8; 3];
-        let mut off = 0usize;
-        while off < 3 {
-            match read_fd(sync_rd.as_fd(), &mut pb[off..]) {
-                Ok(0) => return Err("parent aborted OCI netns bridge setup".into()),
-                Ok(n) => off += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return Err("parent aborted OCI netns bridge setup".into()),
-            }
-        }
-        egress_port = u16::from_ne_bytes([pb[0], pb[1]]);
-        tun_active = pb[2] != 0;
-    }
+    let (egress_port, transparent_net_active) = wait_net_sync_pipe(net_sync_rd)?;
 
     if target_uid == 0 && !use_pid_ns && probe.security_tier == SecurityTier::L1Stock515 {
         mask_host_uid0_proc_dirs(oci_host_root_pids);
@@ -556,12 +576,12 @@ fn exec_oci_leader(
         close_fds_from(3);
     }
 
-    let effective_proxy = if oci_isolated_net && tun_active {
-        None
-    } else if oci_isolated_net && egress_port > 0 {
+    let effective_proxy = if isolated_net && transparent_net_active {
+        system_http_proxy.map(str::to_string)
+    } else if isolated_net && egress_port > 0 {
         host_proxy_url.and_then(|u| rewrite_proxy_url_for_netns(u, egress_port))
     } else {
-        host_proxy_url.map(|u| u.to_string())
+        host_proxy_url.map(str::to_string)
     };
 
     let mut env_list: Vec<String> = Vec::new();
@@ -570,6 +590,9 @@ fn exec_oci_leader(
     let mut has_tz = false;
     for kv in &oci.env {
         if let Some((k, _)) = kv.split_once('=') {
+            if k == "AEGIS_NET_MODE" {
+                continue;
+            }
             if effective_proxy.is_some()
                 && matches!(
                     k.to_ascii_uppercase().as_str(),
@@ -600,6 +623,14 @@ fn exec_oci_leader(
     }
     env_list.push(format!("AEGIS_PAGE_SIZE={}", probe.page_size));
     env_list.push("AEGIS_OCI=1".into());
+    env_list.push(format!(
+        "AEGIS_NET_MODE={}",
+        if transparent_net_active {
+            "transparent"
+        } else {
+            "host_shared"
+        }
+    ));
     if !probe.has_sysvipc
         && !has_ld_preload
         && Path::new("/run/aegis/bin/libaegis-sysvshm.so").exists()
@@ -703,6 +734,8 @@ pub(super) fn exec_lane_a_init(
     lane_a_uid: u32,
     guest_tz: Option<&str>,
     guest_locale: ResolvedGuestLocale,
+    transparent_net_active: bool,
+    system_http_proxy: Option<&str>,
 ) -> Result<(), String> {
     drop_to_lane_a(lane_a_uid, &[lane_a_uid, 3003])?;
     install_seccomp(SeccompProfile::LaneA)?;
@@ -736,6 +769,36 @@ pub(super) fn exec_lane_a_init(
     match guest_locale.musl_locpath {
         Some(mloc) => set_env("MUSL_LOCPATH", mloc),
         None => unset_env("MUSL_LOCPATH"),
+    }
+    set_env(
+        "AEGIS_NET_MODE",
+        if transparent_net_active {
+            "transparent"
+        } else {
+            "host_shared"
+        },
+    );
+    if transparent_net_active {
+        if let Some(sys_proxy) = system_http_proxy {
+            for k in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                set_env(k, sys_proxy);
+            }
+            set_env(
+                "NO_PROXY",
+                "localhost,127.0.0.1,127.0.53.1,127.0.53.2,::1",
+            );
+            set_env(
+                "no_proxy",
+                "localhost,127.0.0.1,127.0.53.1,127.0.53.2,::1",
+            );
+        }
     }
 
     const INIT_BIN: &str = "/run/aegis/bin/aegis-init";

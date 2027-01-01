@@ -281,7 +281,7 @@ impl ContainerRuntime {
         Ok(())
     }
 
-    /// Execute a command inside Lane A (UID 60000+id) or Lane B (UID 0) capturing stdout & stderr.
+    /// Execute a command inside Lane A (UID 8000+id) or Lane B (UID 0) capturing stdout & stderr.
     pub fn exec_command(
         self: &std::sync::Arc<Self>,
         id: u32,
@@ -349,6 +349,9 @@ impl ContainerRuntime {
         set_ctty: bool,
     ) -> Result<SpawnHandle, String> {
         let vpn_bridge_url = self.vpn_bridge_url();
+        let system_http_proxy = lock_or_recover(&self.host_net_state)
+            .system_http_proxy
+            .clone();
 
         // Re-probe degraded desktop locale outside `self.instances` lock before building spawn env.
         let reprobed_locale = {
@@ -401,28 +404,28 @@ impl ContainerRuntime {
                     inst.guest_locale = loc;
                 }
             }
-            let oci_net_iso = inst.oci_network_mode == Some(OciNetworkMode::IsolatedNetNs);
-            let oci_eport = inst.oci_net_bridge.as_ref().map(|b| b.egress_port);
-            let effective_proxy = match (
-                inst.proxy_url.as_deref(),
-                oci_net_iso,
-                oci_eport,
-                inst.oci_tun_active,
-            ) {
-                (_, true, _, true) => None,
-                (Some(u), true, Some(eport), false) => rewrite_proxy_url_for_netns(u, eport),
-                (Some(u), false, _, _) => {
-                    // Desktop Linux workloads (`!is_oci`) route through aegisd's kernel-UID-gated
-                    // passwordless 127.0.53.1:<port> bridge (fixing Firefox/Electron 407 loops and
-                    // keeping credentials out of /proc/*/environ). HostWithWarning OCI keeps 127.0.0.1
-                    // auth URL since its synthetic UID 200_008_000+ is outside desktop UID allowlist.
-                    if !inst.is_oci {
-                        vpn_bridge_url.clone().or_else(|| Some(u.to_string()))
-                    } else {
-                        Some(u.to_string())
-                    }
+            let net_isolated = inst.oci_network_mode == Some(OciNetworkMode::IsolatedNetNs)
+                || (!inst.is_oci && inst.oci_net_bridge.is_some());
+            let bridge_eport = inst.oci_net_bridge.as_ref().map(|b| b.egress_port);
+            let effective_proxy = if inst.transparent_net_active {
+                // Transparent mode: NEVER inject VpnProxyBridge HTTP_PROXY/HTTPS_PROXY/ALL_PROXY;
+                // ONLY inject sanitized non-VPN Android Wi-Fi HTTP proxy when configured on host.
+                system_http_proxy.clone()
+            } else if net_isolated {
+                match (inst.proxy_url.as_deref(), bridge_eport) {
+                    (Some(u), Some(eport)) if eport > 0 => rewrite_proxy_url_for_netns(u, eport),
+                    _ => None,
                 }
-                _ => None,
+            } else if let Some(u) = inst.proxy_url.as_deref() {
+                // HostShared desktop workloads (`!is_oci`) route through aegisd's kernel-UID-gated
+                // passwordless 127.0.53.1:<port> bridge; HostWithWarning OCI keeps 127.0.0.1 auth URL.
+                if !inst.is_oci {
+                    vpn_bridge_url.clone().or_else(|| Some(u.to_string()))
+                } else {
+                    Some(u.to_string())
+                }
+            } else {
+                None
             };
 
             if inst.is_oci {
@@ -515,6 +518,14 @@ impl ContainerRuntime {
                 }
             }
             merged_env.push(format!("AEGIS_PAGE_SIZE={}", self.probe.page_size));
+            merged_env.push(format!(
+                "AEGIS_NET_MODE={}",
+                if inst.transparent_net_active {
+                    "transparent"
+                } else {
+                    "host_shared"
+                }
+            ));
             if let Some(ref purl) = effective_proxy {
                 append_proxy_env(&mut merged_env, purl);
             }
@@ -541,7 +552,7 @@ impl ContainerRuntime {
                 inst.anchor_ctrl_fd.clone(),
                 inst.pid_ns_active,
                 inst.oci_uid_range,
-                oci_net_iso,
+                net_isolated,
             )
         };
 

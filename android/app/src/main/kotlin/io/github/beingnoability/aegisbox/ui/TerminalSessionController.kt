@@ -153,7 +153,7 @@ class TerminalSessionController(
                 entries.remove(id)?.handle?.close()
             }
             val live = liveStatusesProvider()[id]
-            val uidLabel = live?.laneAUid ?: (60000 + id)
+            val uidLabel = live?.laneAUid ?: (8000 + id)
             val hostLabel = live?.name?.takeIf { it.isNotBlank() } ?: "linux-$id"
             val entry = SessionEntry(id = id, cols = cols.coerceIn(20, 400), rows = rows.coerceIn(8, 200))
             entries[id] = entry

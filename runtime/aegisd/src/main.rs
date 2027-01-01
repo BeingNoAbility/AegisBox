@@ -13,11 +13,11 @@ mod ipc;
 mod landlock;
 mod oci;
 mod oci_net;
-mod oci_tun;
 mod probe;
 mod seccomp;
 mod storage;
 mod sys;
+mod tproxy;
 mod trust;
 mod unix_util;
 mod vpn_bridge;
@@ -166,9 +166,28 @@ fn daemonize() -> Result<(), String> {
     Ok(())
 }
 
+/// Raise `RLIMIT_NOFILE` soft limit to `min(rlim_max, 65536)` at startup so unified `epoll`
+/// transparent-networking relays across concurrent containers never hit Android's 1024-FD cap.
+fn raise_nofile_rlimit() {
+    // SAFETY: `libc::rlimit` is a plain C struct of integers for which all-zeroes is valid.
+    let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `&mut lim` points to writable `libc::rlimit` storage for `getrlimit(RLIMIT_NOFILE)`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
+        let target = lim.rlim_max.min(65536);
+        if target > lim.rlim_cur {
+            lim.rlim_cur = target;
+            // SAFETY: `lim` holds a valid `rlim_cur <= rlim_max` pair for `setrlimit(RLIMIT_NOFILE)`.
+            unsafe {
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+            }
+        }
+    }
+}
+
 fn main() {
     // Hard invariant #1: immediately mark daemon non-dumpable to block /proc/self/mem & environ snooping!
     caps::set_non_dumpable();
+    raise_nofile_rlimit();
 
     let args: Vec<String> = env::args().collect();
 

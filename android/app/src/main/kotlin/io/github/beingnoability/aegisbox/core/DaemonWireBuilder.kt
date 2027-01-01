@@ -97,8 +97,13 @@ object DaemonWireBuilder {
         timezone: String? = null,
         tzPosix: String? = null,
         locale: String? = DistroLocaleScripts.normalizeLocale(cfg.guestLocale),
+        netRelaySockPath: String? = null,
+        netRelayToken: String? = null,
+        publishedPorts: List<OciPortConfig> = emptyList(),
     ): String {
         val enableOciCtl = cfg.enableOciCtl && !ociCtlToken.isNullOrBlank()
+        val hasRelay = !netRelaySockPath.isNullOrBlank() && !netRelayToken.isNullOrBlank()
+        val safeNetMode = InstanceVault.normalizeNetworkMode(cfg.networkMode)
         return DaemonJson.encodeToString(
             StartInstanceRpc(
                 id = cfg.id,
@@ -115,11 +120,17 @@ object DaemonWireBuilder {
                 sudoToken = sudoToken?.takeIf { it.isNotBlank() },
                 proxyUrl = proxyUrl?.takeIf { it.isNotBlank() },
                 powerProfile = cfg.powerProfile,
+                netRelaySockPath = if (hasRelay) netRelaySockPath else null,
+                netRelayToken = if (hasRelay) netRelayToken else null,
                 enableOciCtl = enableOciCtl,
                 ociCtlToken = if (enableOciCtl) ociCtlToken else null,
                 timezone = timezone?.takeIf { it.isNotBlank() },
                 tzPosix = tzPosix?.takeIf { it.isNotBlank() },
                 locale = locale?.takeIf { it.isNotBlank() },
+                desktopNetworkMode = safeNetMode,
+                publishedPorts = publishedPorts.map {
+                    OciPortMappingWire(it.hostPort, it.containerPort, it.protocol, it.bindLan)
+                },
             )
         )
     }
@@ -227,6 +238,28 @@ object DaemonWireBuilder {
             )
         )
     }
+
+    fun updateHostNetworkState(
+        hasIpv6: Boolean,
+        networkGeneration: Long,
+        systemHttpProxy: String? = null,
+    ): String = DaemonJson.encodeToString(
+        UpdateHostNetworkStateRpc(
+            hasIpv6 = hasIpv6,
+            networkGeneration = networkGeneration,
+            systemHttpProxy = systemHttpProxy?.takeIf { it.isNotBlank() },
+        )
+    )
+
+    fun updatePublishedPorts(
+        id: Int,
+        ports: List<OciPortConfig>,
+    ): String = DaemonJson.encodeToString(
+        UpdatePublishedPortsRpc(
+            id = id,
+            ports = ports.map { OciPortMappingWire(it.hostPort, it.containerPort, it.protocol, it.bindLan) },
+        )
+    )
 
     fun updateProxyUrl(id: Int, proxyUrl: String?): String =
         DaemonJson.encodeToString(UpdateProxyUrlRpc(id = id, proxyUrl = proxyUrl?.takeIf { it.isNotBlank() }))

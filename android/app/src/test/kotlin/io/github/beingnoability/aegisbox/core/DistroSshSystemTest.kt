@@ -251,6 +251,10 @@ class DistroSshSystemTest {
         assertTrue(startLan.contains("BIND='0.0.0.0'"))
         assertTrue(startLan.contains("PORT='2299'"))
 
+        val startPrivateNetNs = DistroSshProfiles.buildStartDropbearScript(2, 2299, true, listOf(key), inPrivateNetNs = true)!!
+        assertTrue("inPrivateNetNs=true must force Dropbear bind to 127.0.0.1 even when bindLan=true", startPrivateNetNs.contains("BIND='127.0.0.1'"))
+        assertTrue(startPrivateNetNs.contains("PORT='2299'"))
+
         val parsed = DistroSshProfiles.parseProbeOutput("installed=1\nrunning=1\npid=4321\npm=apt\n")
         assertTrue(parsed.installed)
         assertTrue(parsed.running)
@@ -517,7 +521,7 @@ class DistroSshSystemTest {
         override fun applyOciLayers(imagePath: String, layers: List<Pair<String, String>>, instId: Int, ociUidBase: Int) {}
         override fun formatVolume(volumeName: String, volumeImagePath: String) {}
         override fun startOciContainer(cfg: OciContainerConfig, dnsPort: Int, proxyUrl: String?, vaultMgr: VaultStore, resolvedEnv: List<String>, netRelaySockPath: String?, netRelayToken: String?, timezone: String?, tzPosix: String?) {}
-        override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?, timezone: String?, tzPosix: String?) {}
+        override fun startInstance(cfg: InstanceConfig, dnsPort: Int, audioToken: String?, driverOverlayDir: String?, sudoToken: String?, proxyUrl: String?, ociCtlToken: String?, timezone: String?, tzPosix: String?, netRelaySockPath: String?, netRelayToken: String?, publishedPorts: List<OciPortConfig>) {}
         override fun updateProxyUrl(id: Int, proxyUrl: String?) {}
         override fun updateInstanceLocale(id: Int, locale: String?): Boolean = true
         override fun setPowerProfile(id: Int, profile: String) {}

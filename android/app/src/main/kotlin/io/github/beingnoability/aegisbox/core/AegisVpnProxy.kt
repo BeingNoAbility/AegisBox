@@ -34,7 +34,7 @@ internal data class ParsedSocks5Connect(val host: String, val port: Int)
  *    forwards strictly Request #1 (zero pipeline leakage, never half-closing upstream).
  * 4. Concurrent Happy Eyeballs dialing ([AegisVpnProxyDialer]) with anti-SSRF batch validation
  *    via [LocalNetworkGuard] (including Aegis TUN subnet protection) AFTER DNS resolution.
- * 5. Isolated bounded concurrency (`64` TCP + `64` Unix), `SO_RCVTIMEO` anti-Slowloris, and sync join.
+ * 5. Isolated bounded concurrency (`256` TCP + `256` Unix), `SO_RCVTIMEO` anti-Slowloris, and sync join.
  */
 class AegisVpnProxy(
     private val context: Context,
@@ -43,7 +43,7 @@ class AegisVpnProxy(
 ) {
     companion object {
         const val PROXY_USER = "aegis"
-        private const val MAX_CONCURRENT_TUNNELS = 64
+        private const val MAX_CONCURRENT_TUNNELS = 256
         private const val HANDSHAKE_TIMEOUT_MS = 5_000
         private const val REQUEST_HEAD_TIMEOUT_MS = 15_000
         private const val TUNNEL_POLL_TIMEOUT_MS = 20_000

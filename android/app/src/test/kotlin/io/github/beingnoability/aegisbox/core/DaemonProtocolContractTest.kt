@@ -73,6 +73,9 @@ class DaemonProtocolContractTest {
                 sudoToken = "sudo_tok",
                 proxyUrl = "http://aegis:pw@127.0.0.1:44444",
                 ociCtlToken = "ctl_tok",
+                netRelaySockPath = "/data/user/0/io.github.beingnoability.aegisbox/cache/run/net_relay.sock",
+                netRelayToken = "relay_tok_64",
+                publishedPorts = listOf(OciPortConfig(2222, 2222, "tcp", bindLan = false)),
             )
         )
         assertEquals("start_instance", obj["op"]?.jsonPrimitive?.content)
@@ -89,9 +92,17 @@ class DaemonProtocolContractTest {
         assertEquals("aud_tok", obj["audio_token"]?.jsonPrimitive?.content)
         assertEquals("sudo_tok", obj["sudo_token"]?.jsonPrimitive?.content)
         assertEquals("http://aegis:pw@127.0.0.1:44444", obj["proxy_url"]?.jsonPrimitive?.content)
+        assertEquals("/data/user/0/io.github.beingnoability.aegisbox/cache/run/net_relay.sock", obj["net_relay_sock_path"]?.jsonPrimitive?.content)
+        assertEquals("relay_tok_64", obj["net_relay_token"]?.jsonPrimitive?.content)
         assertEquals(true, obj["enable_oci_ctl"]?.jsonPrimitive?.boolean)
         assertEquals("ctl_tok", obj["oci_ctl_token"]?.jsonPrimitive?.content)
         assertEquals("C.UTF-8", obj["locale"]?.jsonPrimitive?.content)
+        assertEquals("transparent", obj["desktop_network_mode"]?.jsonPrimitive?.content)
+        val pub0 = obj["published_ports"]!!.jsonArray.single().jsonObject
+        assertEquals(2222, pub0["host_port"]?.jsonPrimitive?.int)
+        assertEquals(2222, pub0["container_port"]?.jsonPrimitive?.int)
+        assertEquals("tcp", pub0["protocol"]?.jsonPrimitive?.content)
+        assertEquals(false, pub0["bind_lan"]?.jsonPrimitive?.boolean)
         // Legacy removed fields MUST NEVER appear on the wire!
         assertFalse(obj.containsKey("enable_gpu_passthrough"))
         assertFalse(obj.containsKey("enable_systemd"))
@@ -359,7 +370,9 @@ class DaemonProtocolContractTest {
                   "oci_uid_base": 200008000,
                   "oci_pod_id": "pod_demo",
                   "oci_service_name": "cache",
-                  "oci_tun_active": true,
+                  "transparent_net_active": true,
+                  "desktop_network_mode": "transparent",
+                  "mirrored_ports": [{"port": 5173, "conflict": false}, {"port": 8080, "conflict": true}],
                   "oci_health_status": "healthy",
                   "oci_health_failing_streak": 0
                 }
@@ -371,7 +384,7 @@ class DaemonProtocolContractTest {
                   "holder_pid": 4300,
                   "member_ids": [100],
                   "service_hosts": ["cache"],
-                  "tun_active": true
+                  "transparent_net_active": true
                 }
               ],
               "exec": {
@@ -403,14 +416,16 @@ class DaemonProtocolContractTest {
         assertEquals("Running", inst.state)
         assertEquals("L3LandlockV6", inst.securityTier)
         assertTrue(inst.isOci)
-        assertTrue(inst.ociTunActive)
+        assertTrue(inst.transparentNetActive)
+        assertEquals("transparent", inst.desktopNetworkMode)
+        assertEquals(listOf(MirroredPortEntry(5173, false), MirroredPortEntry(8080, true)), inst.mirroredPorts)
         assertEquals("healthy", inst.ociHealthStatus)
         assertEquals("pod_demo", inst.ociPodId)
 
         val pod = resp.pods!!.single().toDomain()
         assertEquals("pod_demo", pod.podId)
         assertEquals(listOf("cache"), pod.serviceHosts)
-        assertTrue(pod.tunActive)
+        assertTrue(pod.transparentNetActive)
 
         val exec = resp.exec!!.toDomain()
         assertEquals(0, exec.exitCode)
@@ -457,12 +472,39 @@ class DaemonProtocolContractTest {
             )
         )
         assertEquals(
+            reqs["update_host_network_state"]!!.jsonObject,
+            parse(
+                DaemonWireBuilder.updateHostNetworkState(
+                    hasIpv6 = true,
+                    networkGeneration = 3L,
+                    systemHttpProxy = "http://192.168.1.2:8080",
+                )
+            )
+        )
+        assertEquals(
+            reqs["update_published_ports"]!!.jsonObject,
+            parse(
+                DaemonWireBuilder.updatePublishedPorts(
+                    id = 1,
+                    ports = listOf(OciPortConfig(2222, 2222, "tcp", bindLan = true)),
+                )
+            )
+        )
+        assertEquals(
             reqs["update_instance_locale"]!!.jsonObject,
             parse(DaemonWireBuilder.updateInstanceLocale(1, DistroLocaleScripts.LOCALE_ZH_CN)),
         )
         assertEquals(
             reqs["start_desktop"]!!.jsonObject["locale"]?.jsonPrimitive?.content,
             DistroLocaleScripts.LOCALE_ZH_CN,
+        )
+        assertEquals(
+            "transparent",
+            reqs["start_desktop"]!!.jsonObject["desktop_network_mode"]?.jsonPrimitive?.content,
+        )
+        assertEquals(
+            2222,
+            reqs["start_desktop"]!!.jsonObject["published_ports"]!!.jsonArray.single().jsonObject["host_port"]?.jsonPrimitive?.int,
         )
         assertFalse(
             "Golden start_oci fixture must not contain locale",
@@ -551,6 +593,9 @@ class DaemonProtocolContractTest {
         assertEquals(4096L, okResp.exchangeExport!!.bytesExported)
         val goldenInst = okResp.instances!!.single().toDomain()
         assertEquals("web-cache", goldenInst.name)
+        assertTrue(goldenInst.transparentNetActive)
+        assertEquals("transparent", goldenInst.desktopNetworkMode)
+        assertEquals(listOf(MirroredPortEntry(5173, false)), goldenInst.mirroredPorts)
         assertEquals(134217728L, goldenInst.diskUsedBytes)
         assertEquals(2147483648L, goldenInst.diskLogicalBytes)
         assertFalse(goldenInst.storageGuardFrozen)
@@ -561,6 +606,7 @@ class DaemonProtocolContractTest {
         val goldenPod = okResp.pods!!.single().toDomain()
         assertEquals("pod_web", goldenPod.podId)
         assertEquals(4321, goldenPod.holderPid)
+        assertTrue(goldenPod.transparentNetActive)
         assertEquals("ok\n", okResp.exec!!.toDomain().stdout)
 
         val errResp = DaemonWireBuilder.decodeResponse(resps["err_sample"]!!.toString())
@@ -684,5 +730,35 @@ class DaemonProtocolContractTest {
         )
         val startZh = parse(DaemonWireBuilder.startInstance(zhCfg, dnsPort = 53000, helperBinDir = "/lib/arm64"))
         assertEquals("zh_CN.UTF-8", startZh["locale"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun serializesHostNetworkStatePublishedPortsAndDecodesProbeReportWireTproxyFlags() {
+        val noProxy = parse(DaemonWireBuilder.updateHostNetworkState(hasIpv6 = false, networkGeneration = 7L, systemHttpProxy = null))
+        assertEquals("update_host_network_state", noProxy["op"]?.jsonPrimitive?.content)
+        assertEquals(false, noProxy["has_ipv6"]?.jsonPrimitive?.boolean)
+        assertEquals(7L, noProxy["network_generation"]?.jsonPrimitive?.long)
+        assertFalse("Null system_http_proxy must be omitted on wire", noProxy.containsKey("system_http_proxy"))
+
+        val withProxy = parse(DaemonWireBuilder.updateHostNetworkState(hasIpv6 = true, networkGeneration = 8L, systemHttpProxy = "http://192.168.1.2:8080"))
+        assertEquals("http://192.168.1.2:8080", withProxy["system_http_proxy"]?.jsonPrimitive?.content)
+
+        val ports = parse(
+            DaemonWireBuilder.updatePublishedPorts(
+                id = 2,
+                ports = listOf(OciPortConfig(2202, 2202, "tcp", bindLan = true)),
+            )
+        )
+        assertEquals("update_published_ports", ports["op"]?.jsonPrimitive?.content)
+        assertEquals(2, ports["id"]?.jsonPrimitive?.int)
+        assertEquals(1, ports["ports"]!!.jsonArray.size)
+
+        val probeWire = DaemonJson.decodeFromString<ProbeReportWire>(
+            """{"kernel_release":"6.6.30","has_netns_tproxy":true,"has_netns_tproxy_v6":true,"daemon_protocol_rev":6,"daemon_exe_deleted":false}"""
+        )
+        assertTrue(probeWire.hasNetnsTproxy)
+        assertTrue(probeWire.hasNetnsTproxyV6)
+        assertEquals(6, probeWire.daemonProtocolRev)
+        assertFalse(probeWire.daemonExeDeleted)
     }
 }

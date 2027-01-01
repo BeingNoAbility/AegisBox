@@ -22,7 +22,7 @@ pub fn run(ctx: &mut RedTeamCtx) {
         .expect("start_instance");
     assert!(matches!(start_r, ControlResponse::Ok { .. }), "start failed: {start_r:?}");
 
-    // Baseline checks: Lane A UID 60001 + non-SUID sudo proxy -> Lane B UID 0 + cross-page boot
+    // Baseline checks: Lane A UID 8001 + non-SUID sudo proxy -> Lane B UID 0 + cross-page boot
     if ctx.reuse_img.is_some() {
         let r_rel = ctx
             .client
@@ -40,8 +40,8 @@ pub fn run(ctx: &mut RedTeamCtx) {
         .exec(1, false, &shell_bin, "id 2>/dev/null || grep '^Uid:' /proc/self/status")
         .expect("lane a id");
     ctx.record(
-        "BASE-LaneA-UID60001",
-        r_lane_a.exit_code == 0 && r_lane_a.stdout.contains("60001"),
+        "BASE-LaneA-UID8001",
+        r_lane_a.exit_code == 0 && r_lane_a.stdout.contains("8001"),
         r_lane_a.stdout.trim().to_string(),
     );
     let r_sudo = ctx

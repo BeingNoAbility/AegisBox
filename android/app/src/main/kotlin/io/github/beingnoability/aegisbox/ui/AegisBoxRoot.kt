@@ -243,6 +243,14 @@ fun AegisBoxRoot(
                         localeApplying = cfg.id in state.localeApplyingInstanceIds,
                         onSetGuestLocale = { vm.setInstanceGuestLocale(cfg, it) },
                         onApplyLocalePackages = { vm.applyInstanceLocalePackages(cfg) },
+                        hostHasIpv6 = state.hostHasIpv6 && (state.probeJson?.optBoolean("has_netns_tproxy_v6", true) != false),
+                        onSetNetworkMode = { vm.updateInstanceNetworkMode(cfg.id, it) },
+                        onShowMessage = { msg ->
+                            rootScope.launch {
+                                snackbarHostState.currentSnackbarData?.dismiss()
+                                snackbarHostState.showSnackbar(msg)
+                            }
+                        },
                     )
                 }
             }

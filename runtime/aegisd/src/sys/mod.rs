@@ -59,7 +59,7 @@ pub(crate) fn to_cstr(value: &str, label: &str) -> Result<CString, String> {
 /// `0:<lane_a_uid> 0o660` permissions (never transient `0o666`):
 /// - Owner `UID 0` lets Lane B connect even without `CAP_DAC_OVERRIDE` AND prevents a
 ///   compromised Lane A process from `chmod`ing the socket back to `0o666`.
-/// - Group `GID lane_a_uid` permits Lane A (`UID 60000+id`) while blocking other container UIDs.
+/// - Group `GID lane_a_uid` permits Lane A (`UID 8000+id`) while blocking other container UIDs.
 /// - `chown` + `chmod` preserve the parent directory's `app_data_file` MCS SELinux xattr.
 pub(crate) fn bind_container_unix_listener(
     path: &str,

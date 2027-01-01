@@ -67,6 +67,7 @@ data class InstanceConfig(
     val ssh: InstanceSshConfig = InstanceSshConfig(),
     val clipboardSync: Boolean = false,
     val guestLocale: String = DistroLocaleScripts.LOCALE_EN,
+    val networkMode: String = "transparent", // "transparent" | "host_shared"
 )
 
 @Serializable

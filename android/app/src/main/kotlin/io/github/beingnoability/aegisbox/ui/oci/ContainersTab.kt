@@ -129,7 +129,7 @@ fun ContainersTab(
     }
 
     val probe = state.probeJson
-    val showProxyFallback = probe != null && !(probe.optBoolean("has_netns_tun", false) && state.netRelayActive)
+    val showProxyFallback = probe != null && !(probe.optBoolean("has_netns_tproxy", false) && state.netRelayActive)
     val allPodIds = remember(state.ociPods, state.livePods) {
         (state.ociPods.map { it.podId } + state.livePods.keys).distinct()
     }

@@ -355,7 +355,7 @@ fn dispatch_oci_ctl_action(rt: &Arc<ContainerRuntime>, req: &OciCtlRequest) -> O
                         "pod_id": summary.oci_pod_id,
                         "service_name": summary.oci_service_name,
                         "network_mode": summary.oci_network_mode,
-                        "tun0_active": summary.oci_tun_active,
+                        "transparent_net_active": summary.transparent_net_active,
                         "ports": summary.oci_ports,
                         "health_status": summary.oci_health_status,
                         "health_failing_streak": summary.oci_health_failing_streak,

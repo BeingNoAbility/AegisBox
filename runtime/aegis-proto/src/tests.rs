@@ -25,13 +25,23 @@ fn sample_start_params() -> StartInstanceParams {
         timezone: Some("Asia/Shanghai".into()),
         tz_posix: Some("UTC-8".into()),
         locale: Some("zh_CN.UTF-8".into()),
+        desktop_network_mode: DesktopNetworkMode::Transparent,
+        published_ports: vec![OciPortMapping {
+            host_port: 2222,
+            container_port: 2222,
+            protocol: OciPortProtocol::Tcp,
+            bind_lan: false,
+        }],
     }
 }
 
 #[test]
 fn uid_and_security_constants_never_collide_with_android() {
-    assert_eq!(instance_uid(1), 60001);
+    assert_eq!(instance_uid(1), 8001);
     assert_ne!(instance_uid(1), 1000); // Never AID_SYSTEM!
+    assert!((instance_uid(1) % ANDROID_AID_USER_OFFSET) < ANDROID_AID_APP_START);
+    assert_eq!(DESKTOP_MAX_INSTANCE_ID, 999);
+    assert_eq!(DAEMON_PROTOCOL_REV, 6);
     assert_eq!(PROCFS_HIDEPID_GID, 65533); // Non-zero unused gid
     assert_eq!(NOBODY_UID_GID, 65534);
     assert_eq!(AID_INET_GID, 3003);
@@ -41,12 +51,14 @@ fn uid_and_security_constants_never_collide_with_android() {
     assert_eq!(GpuMode::default(), GpuMode::Auto);
     assert_eq!(PowerProfile::default(), PowerProfile::Balanced);
     assert_eq!(SudoPolicy::default(), SudoPolicy::Passwordless);
+    assert_eq!(DesktopNetworkMode::default(), DesktopNetworkMode::Transparent);
 }
 
 #[test]
 fn instance_uid_computation_and_saturation() {
-    assert_eq!(instance_uid(0), 60000);
-    assert_eq!(instance_uid(42), 60042);
+    assert_eq!(instance_uid(0), 8000);
+    assert_eq!(instance_uid(42), 8042);
+    assert_eq!(instance_uid(DESKTOP_MAX_INSTANCE_ID), 8999);
     assert_eq!(instance_uid(u32::MAX), u32::MAX);
 }
 
@@ -251,6 +263,26 @@ fn control_rpc_core_variants_roundtrip() {
                 token: Some("e".repeat(64)),
             },
             "\"op\":\"update_vpn_proxy_bridge\"",
+        ),
+        (
+            ControlRequest::UpdateHostNetworkState {
+                has_ipv6: true,
+                network_generation: 7,
+                system_http_proxy: Some("http://192.168.1.2:8080".into()),
+            },
+            "\"op\":\"update_host_network_state\"",
+        ),
+        (
+            ControlRequest::UpdatePublishedPorts {
+                id: 1,
+                ports: vec![OciPortMapping {
+                    host_port: 2222,
+                    container_port: 2222,
+                    protocol: OciPortProtocol::Tcp,
+                    bind_lan: true,
+                }],
+            },
+            "\"op\":\"update_published_ports\"",
         ),
         (ControlRequest::ShutdownDaemon, "\"op\":\"shutdown_daemon\""),
     ];
@@ -725,12 +757,12 @@ fn backup_manifest_and_pod_summary_roundtrip() {
         holder_pid: 4321,
         member_ids: vec![101, 102],
         service_hosts: vec!["db".into(), "web".into()],
-        tun_active: true,
+        transparent_net_active: true,
     };
     let p_raw = serde_json::to_string(&pod).unwrap();
     let p_dec: PodSummary = serde_json::from_str(&p_raw).unwrap();
     assert_eq!(p_dec.member_ids, vec![101, 102]);
-    assert!(p_dec.tun_active);
+    assert!(p_dec.transparent_net_active);
 }
 
 #[test]
@@ -747,7 +779,8 @@ fn probe_report_and_instance_summary_full_roundtrip() {
         has_pid_ns: false,
         has_ipc_ns: false,
         has_net_ns: true,
-        has_netns_tun: true,
+        has_netns_tproxy: true,
+        has_netns_tproxy_v6: true,
         has_user_ns: false,
         has_sysvipc: false,
         has_seccomp_unotify: true,
@@ -783,7 +816,8 @@ fn probe_report_and_instance_summary_full_roundtrip() {
     let pr_dec: ProbeReport = serde_json::from_str(&pr_raw).unwrap();
     assert_eq!(pr_dec.page_size, 16384);
     assert_eq!(pr_dec.security_tier, SecurityTier::L3LandlockV6);
-    assert!(pr_dec.has_netns_tun);
+    assert!(pr_dec.has_netns_tproxy);
+    assert!(pr_dec.has_netns_tproxy_v6);
     assert_eq!(pr_dec.daemon_protocol_rev, DAEMON_PROTOCOL_REV);
     assert!(!pr_dec.daemon_exe_deleted);
 
@@ -817,7 +851,12 @@ fn probe_report_and_instance_summary_full_roundtrip() {
         oci_crash_loop: false,
         oci_pod_id: Some("cache_pod".into()),
         oci_service_name: Some("redis".into()),
-        oci_tun_active: true,
+        transparent_net_active: true,
+        desktop_network_mode: DesktopNetworkMode::Transparent,
+        mirrored_ports: vec![MirroredPortEntry {
+            port: 5173,
+            conflict: false,
+        }],
         oci_health_status: Some(OciHealthStatus::Healthy),
         oci_health_failing_streak: 0,
         oci_ctl_enabled: false,

@@ -3,8 +3,8 @@
 #![cfg(unix)]
 
 use aegis_proto::{
-    oci_uid_block_for_instance, ControlRequest, ControlResponse, ExecResult, GpuMode,
-    OciLayerSpec, OciRunSpec, PowerProfile, ProbeReport, StartInstanceParams, SudoPolicy,
+    oci_uid_block_for_instance, ControlRequest, ControlResponse, DesktopNetworkMode, ExecResult,
+    GpuMode, OciLayerSpec, OciRunSpec, PowerProfile, ProbeReport, StartInstanceParams, SudoPolicy,
 };
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -155,6 +155,8 @@ impl RedTeamCtx {
             timezone: None,
             tz_posix: None,
             locale: None,
+            desktop_network_mode: DesktopNetworkMode::Transparent,
+            published_ports: Vec::new(),
             oci: None,
         }
     }
@@ -190,6 +192,8 @@ impl RedTeamCtx {
             timezone: None,
             tz_posix: None,
             locale: None,
+            desktop_network_mode: DesktopNetworkMode::default(),
+            published_ports: Vec::new(),
             oci: Some(oci),
         }
     }

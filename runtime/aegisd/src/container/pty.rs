@@ -423,12 +423,12 @@ mod tests {
     fn parse_passwd_shell_finds_aegis_and_skips_nologin() {
         let passwd = "root:x:0:0:root:/root:/bin/bash\n\
                       nobody:x:65534:65534:nobody:/:/sbin/nologin\n\
-                      aegis:x:60001:60001::/home/aegis:/bin/bash\n";
+                      aegis:x:8001:8001::/home/aegis:/bin/bash\n";
         assert_eq!(parse_passwd_shell(passwd, "aegis").as_deref(), Some("/bin/bash"));
         assert_eq!(parse_passwd_shell(passwd, "nobody"), None);
         assert_eq!(parse_passwd_shell(passwd, "missing"), None);
 
-        let false_shell = "aegis:x:60001:60001::/home/aegis:/bin/false\n";
+        let false_shell = "aegis:x:8001:8001::/home/aegis:/bin/false\n";
         assert_eq!(parse_passwd_shell(false_shell, "aegis"), None);
     }
 }

@@ -350,7 +350,7 @@ pub(crate) fn write_file_no_symlink(path: &Path, content: &[u8]) -> Result<(), S
 }
 
 /// Extract a rootfs tarball into an ext4 image inside an isolated child Mount NS
-/// (`pivot_root` + detached old root) and provision Lane A user `UID 60000+inst_id` + DNS + non-SUID sudo.
+/// (`pivot_root` + detached old root) and provision Lane A user `UID 8000+inst_id` + DNS + non-SUID sudo.
 pub fn extract_rootfs_into_image(
     image_path: &str,
     tar_path: &str,
@@ -375,6 +375,12 @@ pub fn extract_rootfs_into_image(
     } else {
         safe_user
     };
+    if !(1..=aegis_proto::DESKTOP_MAX_INSTANCE_ID).contains(&inst_id) {
+        return Err(format!(
+            "invalid instance id {inst_id}: must be in 1..={}",
+            aegis_proto::DESKTOP_MAX_INSTANCE_ID
+        ));
+    }
     let uid = instance_uid(inst_id);
 
     let (rd, wr) = pipe2_cloexec().map_err(|e| format!("pipe2 failed: {e}"))?;

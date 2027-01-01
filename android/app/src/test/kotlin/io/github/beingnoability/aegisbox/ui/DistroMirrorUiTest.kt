@@ -70,7 +70,7 @@ class DistroMirrorUiTest {
                 )
             }
         }
-        rule.onNodeWithTag("detail_mirror_row").assertIsDisplayed()
+        rule.onNodeWithTag("detail_mirror_row").performScrollTo().assertIsDisplayed()
     }
 
     @Test

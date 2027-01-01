@@ -138,7 +138,7 @@
     <string name="oci_action_import_archive">Import Archive</string>
     <string name="oci_action_create_volume">Create Volume</string>
     <string name="oci_action_cancel_deploy">Cancel Deploy</string>
-    <string name="oci_proxy_fallback_notice">Direct tunnel unavailable on this kernel; containers are using the local HTTP proxy fallback.</string>
+    <string name="oci_proxy_fallback_notice">Transparent networking is unavailable on this kernel; containers are using the fallback proxy bridge.</string>
     <string name="oci_standalone_containers">Standalone Containers</string>
     <string name="oci_empty_containers_title">No Containers Yet</string>
     <string name="oci_empty_containers_body">Pull an image from the Images tab or deploy a multi-service Compose stack to get started.</string>
@@ -340,7 +340,7 @@
     <string name="diag_cap_page_size">Memory Page Size</string>
     <string name="diag_cap_selinux">SELinux Mode</string>
     <string name="diag_cap_tier">Isolation Level</string>
-    <string name="diag_cap_tunnel">Container Tunnel</string>
+    <string name="diag_cap_tunnel">Transparent Network</string>
     <string name="diag_cap_uts">Hostname Isolation</string>
     <string name="diag_cap_pid_ns">PID Namespace</string>
     <string name="diag_val_unknown">Unknown</string>
@@ -1012,4 +1012,30 @@
     <string name="msg_guest_locale_packages_applied">Chinese locale installed for \'%1$s\'. Reopen terminal or restart desktop to apply.</string>
     <string name="msg_guest_locale_packages_failed">Locale package install failed: %1$s</string>
     <string name="msg_guest_locale_unsupported_distro">Automatic locale install is not supported for this custom rootfs. Install zh_CN.UTF-8 manually inside Linux.</string>
+
+    <!-- Unified Transparent Networking (Linux Hosts & Diagnostics) -->
+    <string name="detail_network_title">Network</string>
+    <string name="detail_network_subtitle">Transparent routes all TCP, UDP, and IPv6 apps through Android\'s network and VPN without HTTP_PROXY, and auto-mirrors localhost ports.</string>
+    <string name="detail_network_mode_transparent">Transparent (Recommended)</string>
+    <string name="detail_network_mode_host_shared">Shared Android network (Legacy)</string>
+    <string name="detail_network_status_transparent_v4_v6">Transparent · IPv4 + IPv6</string>
+    <string name="detail_network_status_transparent_v4">Transparent · IPv4</string>
+    <string name="detail_network_status_host_shared">Shared Android network</string>
+    <string name="detail_network_restart_hint">Restart host to apply network mode change.</string>
+    <string name="detail_network_mirrored_ports_title">Mirrored Localhost Ports</string>
+    <string name="detail_network_mirrored_ports_hint">Tap a port to copy its local address.</string>
+    <string name="detail_network_port_copied">Copied %1$s</string>
+    <string name="detail_network_port_conflict_cd">Port %1$d conflict on host</string>
+    <string name="detail_network_port_conflict_hint">Highlighted ports are already in use on Android.</string>
+    <string name="msg_network_mode_set">Network mode for \'%1$s\' set to %2$s</string>
+    <string name="msg_network_mode_set_restart">Network mode for \'%1$s\' set to %2$s (restart host to apply)</string>
+    <string name="diag_val_tproxy_v4_v6">Transparent TPROXY (IPv4 + IPv6)</string>
+    <string name="diag_val_tproxy_v4">Transparent TPROXY (IPv4)</string>
+    <string name="diag_val_tproxy_fallback">Fallback proxy bridge</string>
+    <string name="diag_cap_upstream_ipv6">Upstream IPv6</string>
+    <string name="diag_val_ipv6_active">Active</string>
+    <string name="diag_val_ipv6_unavailable">Unavailable</string>
+    <string name="diag_cap_fd_broker">Socket FD Broker</string>
+    <string name="diag_val_active">Active</string>
+    <string name="diag_val_inactive">Inactive</string>
 </resources>

@@ -476,7 +476,7 @@ class OciUiTest {
             id = id,
             name = "host-$id",
             state = state,
-            laneAUid = if (isOci) 200_008_000 else 60000 + id,
+            laneAUid = if (isOci) 200_008_000 else 8000 + id,
             securityTier = "L2",
             leaderPid = 100 + id,
             taskCount = 1,

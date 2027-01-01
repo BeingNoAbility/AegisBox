@@ -192,12 +192,12 @@ class UiMessageMapperTest {
         assertEquals("已将“notes.txt”（1.5 KB）发送至“ubuntu-dev”~/Exchange", zhExchange)
 
         assertEquals(
-            "[ubuntu-dev] UID 60001",
-            String.format(en.getValue("terminal_connecting_banner"), "ubuntu-dev", 60001),
+            "[ubuntu-dev] UID 8001",
+            String.format(en.getValue("terminal_connecting_banner"), "ubuntu-dev", 8001),
         )
         assertEquals(
-            "已连接 ubuntu-dev (UID 60001)",
-            String.format(zh.getValue("terminal_connecting_banner"), "ubuntu-dev", 60001),
+            "已连接 ubuntu-dev (UID 8001)",
+            String.format(zh.getValue("terminal_connecting_banner"), "ubuntu-dev", 8001),
         )
 
         assertEquals(

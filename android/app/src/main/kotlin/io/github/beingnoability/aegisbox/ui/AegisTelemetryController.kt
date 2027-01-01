@@ -22,7 +22,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal const val REQUIRED_DAEMON_PROTOCOL_REV: Int = 5
+internal const val REQUIRED_DAEMON_PROTOCOL_REV: Int = 6
 
 internal fun isStaleDaemonProbe(probe: JSONObject): Boolean =
     probe.optInt("daemon_protocol_rev", 1) < REQUIRED_DAEMON_PROTOCOL_REV ||
@@ -165,16 +165,40 @@ internal class AegisTelemetryController(
                 if (relayPair != null) {
                     runCatching { container.daemonGateway.updateNetRelay(relayPair.first, relayPair.second) }
                 }
-                container.vpnProxy.unixBridgeEndpoint()?.let { (sockPath, tok) ->
-                    runCatching { container.daemonGateway.updateVpnProxyBridge(sockPath, tok) }
+                val netSnap = container.networkMonitor.state.value
+                runCatching {
+                    container.daemonGateway.updateHostNetworkState(
+                        hasIpv6 = netSnap.hasIpv6,
+                        networkGeneration = netSnap.networkGeneration,
+                        systemHttpProxy = netSnap.systemHttpProxy,
+                    )
                 }
                 val vault = container.vaultStore
-                val freshProxyUrl = effectiveProxyUrlProvider()
-                val ociAlwaysProxyUrl = ociEgressProxyUrlProvider()
+                // Keep AegisVpnProxy completely dormant when all running hosts/containers use Transparent mode!
+                val nonTransparentRunning = live.values.filter { it.state != "Stopped" && !it.transparentNetActive }
+                val freshProxyUrl = if (nonTransparentRunning.any { !it.isOci || it.ociNetworkMode != "isolated_net_ns" }) {
+                    effectiveProxyUrlProvider()
+                } else {
+                    null
+                }
+                val ociAlwaysProxyUrl = if (nonTransparentRunning.any { it.isOci && it.ociNetworkMode == "isolated_net_ns" }) {
+                    ociEgressProxyUrlProvider()
+                } else {
+                    null
+                }
+                if (freshProxyUrl != null || ociAlwaysProxyUrl != null) {
+                    container.vpnProxy.unixBridgeEndpoint()?.let { (sockPath, tok) ->
+                        runCatching { container.daemonGateway.updateVpnProxyBridge(sockPath, tok) }
+                    }
+                }
                 for ((runningId, st) in live) {
                     if (st.state == "Stopped") continue
                     if (!st.isOci) desktopController.ensureAudioBridgeForInstance(runningId)
-                    val targetProxy = if (st.isOci && st.ociNetworkMode == "isolated_net_ns") ociAlwaysProxyUrl else freshProxyUrl
+                    val targetProxy = when {
+                        st.transparentNetActive -> null
+                        st.isOci && st.ociNetworkMode == "isolated_net_ns" -> ociAlwaysProxyUrl
+                        else -> freshProxyUrl
+                    }
                     runCatching { container.daemonGateway.updateProxyUrl(runningId, targetProxy) }
                 }
                 postForegroundNotification(live, force = true)

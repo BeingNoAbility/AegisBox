@@ -14,7 +14,7 @@ data class GuestSshProbe(
  * Security & Lifecycle Invariants:
  * - Lane B (`laneB = true`) is used STRICTLY for package installation and `/usr/libexec/sftp-server`
  *   compatibility symlinking (never installs Debian's `dropbear` metapackage or enables `sshd`).
- * - Lane A (`UID 60000 + inst_id`) runs Dropbear permanently unprivileged with `-w -s -e -K 30`
+ * - Lane A (`UID 8000 + inst_id`) runs Dropbear permanently unprivileged with `-w -s -e -K 30`
  *   (key-only, no root login, no passwords).
  * - `unset AEGIS_AUDIO_TOKEN AEGIS_SUDO_TOKEN` ALWAYS runs before `dropbear -e` so SSH clients
  *   inherit proxy/timezone/PATH/DISPLAY without leaking host-bridge auth tokens.
@@ -149,17 +149,20 @@ object DistroSshProfiles {
      * Lane A Dropbear launcher script. Returns `null` if [authorizedKeys] has no valid public keys!
      * Clears `AEGIS_AUDIO_TOKEN` & `AEGIS_SUDO_TOKEN`, ensures persistent ed25519 host key,
      * stops any prior managed Dropbear PID cleanly, and launches Dropbear with EOF-safe redirection.
+     * When [inPrivateNetNs] is `true`, Dropbear always binds `127.0.0.1:<port>` inside the isolated
+     * container NetNS while `aegisd` owns host `127.0.0.1:<port>` or `0.0.0.0:<port>` via `published_ports`.
      */
     fun buildStartDropbearScript(
         instanceId: Int,
         port: Int,
         bindLan: Boolean,
         authorizedKeys: List<String>,
+        inPrivateNetNs: Boolean = false,
     ): String? {
         val validKeys = SshKeyTools.sanitizeAuthorizedKeys(authorizedKeys)
         if (validKeys.isEmpty()) return null
         val safePort = SshKeyTools.resolveEffectivePort(instanceId, port)
-        val bind = if (bindLan) "0.0.0.0" else "127.0.0.1"
+        val bind = if (bindLan && !inPrivateNetNs) "0.0.0.0" else "127.0.0.1"
 
         return buildString {
             appendLine("set -e")
