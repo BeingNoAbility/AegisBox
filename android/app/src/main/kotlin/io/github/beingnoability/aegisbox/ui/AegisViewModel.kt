@@ -51,6 +51,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Thin AndroidViewModel facade wiring [AegisAppContainer] and domain controllers
@@ -65,6 +66,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private val container: AegisAppContainer = AegisRuntimeHolder.init(application)
+    private val wipeEpoch = AtomicLong(0L)
 
     private val _state = MutableStateFlow(
         AegisUiState(appLanguageMode = AppLocaleHelper.getCurrentLanguageMode(application))
@@ -122,6 +124,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         ociEgressProxyUrlProvider = { ensureOciEgressProxyUrl() },
         netRelayProvider = { ensureNetRelayPair() },
         onUpgradeStaleDaemon = { upgradeStaleDaemon() },
+        wipeEpoch = wipeEpoch,
     )
 
     private val ociController: OciController = OciController(
@@ -174,6 +177,17 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         refreshDaemonState = { refreshDaemonState() },
         onInstanceStarted = { sshController.autoStartSshIfReady(it) },
         onInstanceStopped = { sshController.onInstanceStopped(it) },
+        wipeEpoch = wipeEpoch,
+        onCancelActiveOperations = {
+            ociController.cancelOciPull()
+            ociController.cancelComposeDeploy()
+            incomingShareJob?.cancel()
+            incomingShareJob = null
+        },
+        onResetSubControllers = {
+            sshController.resetAll()
+            telemetryController.resetNotificationCache()
+        },
     )
 
     private val distroMirrorController: DistroMirrorController = DistroMirrorController(
@@ -422,10 +436,13 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             }
             runCatching { AegisForegroundService.start(ctx, ctx.getString(R.string.notif_connecting, port)) }
 
+            val connectEpoch = wipeEpoch.get()
             val statusCb: (Boolean, String) -> Unit = { connected, msg ->
-                val localized = UiMessageMapper.mapDaemonStatus(connected, msg)
-                _state.update { it.withBanner(localized, busy = false).copy(daemonConnected = connected) }
-                if (connected) refreshDaemonState()
+                if (wipeEpoch.get() == connectEpoch) {
+                    val localized = UiMessageMapper.mapDaemonStatus(connected, msg)
+                    _state.update { it.withBanner(localized, busy = false).copy(daemonConnected = connected) }
+                    if (connected) refreshDaemonState()
+                }
             }
             daemonStatusCallback = statusCb
             container.daemonGateway.startServerAndConnect(port, statusCb)
@@ -574,7 +591,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun importDriverOverlayViaSaf(uri: Uri) = instancesController.importDriverOverlayViaSaf(uri)
     fun deleteDriverProfile(profile: String) = instancesController.deleteDriverProfile(profile)
     fun runIsolationSelfCheck(instId: Int) = instancesController.runIsolationSelfCheck(instId)
-    fun prepareTracelessUninstall(onReady: (Intent) -> Unit) = instancesController.prepareTracelessUninstall(onReady)
+    fun prepareTracelessUninstall(onReady: (TracelessUninstallPayload) -> Unit) =
+        instancesController.prepareTracelessUninstall(onReady)
 
     fun cancelBusyOperation() {
         instancesController.cancelDeploy()

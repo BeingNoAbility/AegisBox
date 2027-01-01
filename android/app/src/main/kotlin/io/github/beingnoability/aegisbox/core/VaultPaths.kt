@@ -5,8 +5,16 @@ import android.os.Build
 import android.system.Os
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.MessageDigest
 import java.security.SecureRandom
+
+/** Result of [VaultPaths.wipeAllVaultData] reporting any files that could not be unlinked by the App UID. */
+data class VaultWipeResult(
+    val allDeleted: Boolean,
+    val remainingPaths: List<String> = emptyList(),
+)
 
 /**
  * Directory layout, socket/image/blob/volume path builders, atomic file persistence,
@@ -135,9 +143,10 @@ class VaultPaths(
         }
     }
 
-    fun wipeAllVaultData() {
-        vaultRoot.deleteRecursively()
-        runRoot.deleteRecursively()
+    fun wipeAllVaultData(): VaultWipeResult {
+        val remaining = mutableListOf<String>()
+        wipeDirectoryChildrenNoFollow(vaultRoot, remaining)
+        wipeDirectoryChildrenNoFollow(runRoot, remaining)
         vaultRoot.mkdirs()
         instancesRoot.mkdirs()
         driversRoot.mkdirs()
@@ -146,5 +155,59 @@ class VaultPaths(
         ociBlobsDir.mkdirs()
         volumesRoot.mkdirs()
         runRoot.mkdirs()
+        return VaultWipeResult(
+            allDeleted = remaining.isEmpty(),
+            remainingPaths = remaining.toList(),
+        )
+    }
+
+    private fun wipeDirectoryChildrenNoFollow(dir: File, remaining: MutableList<String>) {
+        val dirPath = dir.toPath()
+        if (!Files.exists(dirPath, LinkOption.NOFOLLOW_LINKS)) return
+        if (Files.isSymbolicLink(dirPath)) {
+            if (!dir.delete() && Files.exists(dirPath, LinkOption.NOFOLLOW_LINKS)) {
+                remaining.add(dir.absolutePath)
+            }
+            return
+        }
+        val children = dir.listFiles()
+        if (children == null) {
+            if (Files.exists(dirPath, LinkOption.NOFOLLOW_LINKS)) {
+                remaining.add(dir.absolutePath)
+            }
+            return
+        }
+        for (child in children) {
+            deleteEntryNoFollow(child, remaining)
+        }
+    }
+
+    private fun deleteEntryNoFollow(entry: File, remaining: MutableList<String>) {
+        val p = entry.toPath()
+        if (!Files.exists(p, LinkOption.NOFOLLOW_LINKS)) return
+        if (Files.isSymbolicLink(p)) {
+            if (!entry.delete() && Files.exists(p, LinkOption.NOFOLLOW_LINKS)) {
+                remaining.add(entry.absolutePath)
+            }
+            return
+        }
+        if (entry.isDirectory) {
+            val beforeCount = remaining.size
+            val children = entry.listFiles()
+            if (children == null) {
+                remaining.add(entry.absolutePath)
+                return
+            }
+            for (child in children) {
+                deleteEntryNoFollow(child, remaining)
+            }
+            if (!entry.delete() && Files.exists(p, LinkOption.NOFOLLOW_LINKS) && remaining.size == beforeCount) {
+                remaining.add(entry.absolutePath)
+            }
+        } else {
+            if (!entry.delete() && Files.exists(p, LinkOption.NOFOLLOW_LINKS)) {
+                remaining.add(entry.absolutePath)
+            }
+        }
     }
 }

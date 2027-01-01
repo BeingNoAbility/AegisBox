@@ -35,10 +35,16 @@ if with_merged:
 for mpath in manifests:
     tree = ET.parse(mpath)
     mroot = tree.getroot()
+    declared_perms = set()
     for perm_el in mroot.findall(".//uses-permission"):
         pname = perm_el.attrib.get(f"{android_ns}name", "")
+        declared_perms.add(pname)
         if re.search(r"MANAGE_EXTERNAL_STORAGE|READ_MEDIA_|READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE", pname):
             failures.append(f"Red Line #2 violation: {mpath} declares forbidden permission {pname}")
+    if "android.permission.REQUEST_DELETE_PACKAGES" not in declared_perms:
+        failures.append(
+            f"Red Line #3 violation: {mpath} missing android.permission.REQUEST_DELETE_PACKAGES (required for ACTION_DELETE uninstall prompt on API 28+)"
+        )
     app_el = mroot.find("application")
     if app_el is None or app_el.attrib.get(f"{android_ns}allowBackup") != "false":
         failures.append(f'Red Line #3 violation: {mpath} missing android:allowBackup="false"')

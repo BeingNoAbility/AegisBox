@@ -35,7 +35,7 @@ interface VaultStore {
     fun allocateOciUidBase(instId: Int): Int
     fun newSessionToken64(): String
     fun deviceArch(): String
-    fun wipeAllVaultData()
+    fun wipeAllVaultData(): VaultWipeResult
 
     fun getScreenOffFreezeDelaySec(): Int
     fun setScreenOffFreezeDelaySec(sec: Int)
@@ -152,6 +152,7 @@ interface SecretVault {
     fun getRegistryCredential(host: String, effectivePort: Int): Pair<String, String>?
     fun saveRegistryCredential(rawHost: String, username: String, password: String): String
     fun deleteRegistryCredential(hostPortKey: String)
+    fun wipeKeystoreKey() {}
 }
 
 /**

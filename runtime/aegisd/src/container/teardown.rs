@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::os::unix::io::RawFd;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use crate::storage::{offline_trim_ext4_image_minlen, restore_parent_selinux_context};
@@ -280,5 +281,131 @@ impl ContainerRuntime {
             let _ = self.stop_instance(id, graceful_ms);
         }
         self.stop_all_pods();
+    }
+
+    /// Confined non-symlink sweep run on `ShutdownDaemon` after `stop_all()` so unprivileged
+    /// App-side `wipeAllVaultData()` succeeds with zero SELinux AVC denials even if a previous
+    /// crash left `media_rw_data_file`-labeled disk images or root-owned `01777` `X11-unix/` dirs.
+    pub fn prepare_vault_for_app_wipe(&self) {
+        if self.app_data_dir.is_empty() {
+            return;
+        }
+        prepare_vault_for_app_wipe_at(Path::new(&self.app_data_dir));
+    }
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn is_real_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+pub(crate) fn prepare_vault_for_app_wipe_at(app_data_dir: &Path) {
+    if !is_real_dir(app_data_dir) {
+        return;
+    }
+    let files_dir = app_data_dir.join("files");
+    let vault_dir = files_dir.join("vault");
+    if is_real_dir(&files_dir) && is_real_dir(&vault_dir) {
+        let instances_dir = vault_dir.join("instances");
+        if is_real_dir(&instances_dir) {
+            if let Ok(entries) = fs::read_dir(&instances_dir) {
+                for entry in entries.flatten() {
+                    let inst_path = entry.path();
+                    if !is_real_dir(&inst_path) {
+                        continue;
+                    }
+                    for img_name in ["rootfs.img", "rootfs.img.bak", "delta.img"] {
+                        let img = inst_path.join(img_name);
+                        if is_real_file(&img) {
+                            restore_parent_selinux_context(&img.to_string_lossy());
+                        }
+                    }
+                }
+            }
+        }
+        let volumes_dir = vault_dir.join("volumes");
+        if is_real_dir(&volumes_dir) {
+            if let Ok(entries) = fs::read_dir(&volumes_dir) {
+                for entry in entries.flatten() {
+                    let vol = entry.path();
+                    let is_img = vol
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.ends_with(".img") || n.ends_with(".img.bak"))
+                        .unwrap_or(false);
+                    if is_img && is_real_file(&vol) {
+                        restore_parent_selinux_context(&vol.to_string_lossy());
+                    }
+                }
+            }
+        }
+    }
+
+    let cache_dir = app_data_dir.join("cache");
+    let run_dir = cache_dir.join("run");
+    if is_real_dir(&cache_dir) && is_real_dir(&run_dir) {
+        if let Ok(entries) = fs::read_dir(&run_dir) {
+            for entry in entries.flatten() {
+                let ct_path = entry.path();
+                let is_ct = ct_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("ct_"))
+                    .unwrap_or(false);
+                if !is_ct || !is_real_dir(&ct_path) {
+                    continue;
+                }
+                let ct_str = ct_path.to_string_lossy();
+                for name in [
+                    "X11-unix",
+                    ".xaux",
+                    "sudo.sock",
+                    "oci-ctl.sock",
+                    "virgl.sock",
+                    "dmabuf.sock",
+                    ".X0-lock",
+                    "oci.log",
+                ] {
+                    remove_non_symlink_subdir(&ct_str, name);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod wipe_tests {
+    use super::*;
+
+    #[test]
+    fn prepare_vault_for_app_wipe_cleans_ct_runtime_without_following_symlinks() {
+        let base = std::env::temp_dir().join(format!("aegis_wipe_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let app_dir = base.join("app");
+        let victim = base.join("victim");
+        let ct1 = app_dir.join("cache/run/ct_1");
+        let ct2 = app_dir.join("cache/run/ct_2");
+        fs::create_dir_all(ct1.join("X11-unix")).unwrap();
+        fs::create_dir_all(&ct2).unwrap();
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(ct1.join("X11-unix/X0"), b"sock").unwrap();
+        fs::write(ct1.join("oci.log"), b"log").unwrap();
+        fs::write(victim.join("keep.txt"), b"safe").unwrap();
+        std::os::unix::fs::symlink(&victim, ct2.join("X11-unix")).unwrap();
+
+        prepare_vault_for_app_wipe_at(&app_dir);
+
+        assert!(!ct1.join("X11-unix").exists());
+        assert!(!ct1.join("oci.log").exists());
+        assert!(fs::symlink_metadata(ct2.join("X11-unix")).is_err());
+        assert!(victim.join("keep.txt").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

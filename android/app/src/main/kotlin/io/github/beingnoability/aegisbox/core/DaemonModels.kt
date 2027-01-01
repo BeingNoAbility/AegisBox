@@ -258,7 +258,21 @@ interface DaemonGateway {
         onExit: (Int) -> Unit,
     ): PtyHandle
     fun shutdownDaemon()
+    fun shutdownDaemonOrCatchOrphan(catchTimeoutMs: Long = 1500L): DaemonShutdownOutcome {
+        shutdownDaemon()
+        return DaemonShutdownOutcome.STOPPED_BY_RPC
+    }
     fun closeLocalServer()
+}
+
+/** Deterministic outcome of daemon shutdown during traceless uninstall preparation. */
+enum class DaemonShutdownOutcome {
+    /** Active or passively-caught `aegisd` acknowledged `ShutdownDaemon` cleanly. */
+    STOPPED_BY_RPC,
+    /** No `.aegisd.lock` or auth token existed; no background daemon was running. */
+    NO_DAEMON_LOCK_PRESENT,
+    /** Lock + token existed, but no daemon connected within the passive catch window. */
+    NO_PEER_CONNECTED_ON_LOCK,
 }
 
 /* ==================== Wire Response DTOs (exact match to runtime/aegis-proto/src/lib.rs) ==================== */

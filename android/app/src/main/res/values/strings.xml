@@ -499,6 +499,10 @@
     <string name="msg_driver_import_failed">Driver import failed: %1$s</string>
     <string name="msg_driver_removed">Removed GPU driver \'%1$s\'</string>
     <string name="msg_uninstall_cleaning">Stopping services and clearing app data…</string>
+    <string name="msg_uninstall_cancelled">Local data cleared. Uninstall was cancelled.</string>
+    <string name="msg_uninstall_partial_warning">%1$d locked file(s) could not be removed; complete Android uninstall to finish cleanup.</string>
+    <string name="msg_uninstall_fallback_app_info">Local data cleared. Tap Uninstall in Android App Info to finish.</string>
+    <string name="msg_uninstall_launch_failed">Local data cleared, but could not open Android uninstaller. Uninstall AegisBox from system settings.</string>
     <string name="msg_oci_yaml_failed">Failed to load Compose YAML: %1$s</string>
     <string name="msg_oci_compose_in_progress">A Compose deployment is already in progress.</string>
     <string name="msg_oci_compose_online">Compose stack \'%1$s\' is online (%2$d services)</string>

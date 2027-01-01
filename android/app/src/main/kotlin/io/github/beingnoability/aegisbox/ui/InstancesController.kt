@@ -40,6 +40,7 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InterruptedIOException
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Owns desktop Linux instance lifecycle, verified multi-distro deployment, per-instance policy
@@ -62,6 +63,9 @@ class InstancesController(
     private val refreshDaemonState: () -> Unit,
     private val onInstanceStarted: (InstanceConfig) -> Unit = {},
     private val onInstanceStopped: (Int) -> Unit = {},
+    private val wipeEpoch: AtomicLong = AtomicLong(0L),
+    private val onCancelActiveOperations: () -> Unit = {},
+    private val onResetSubControllers: () -> Unit = {},
 ) {
     @Volatile
     private var activeDeployJob: Job? = null
@@ -686,10 +690,20 @@ class InstancesController(
         }
     }
 
-    fun prepareTracelessUninstall(onReady: (Intent) -> Unit) {
-        stateFlow.update { it.withBusy(UiText.Res(R.string.msg_uninstall_cleaning)) }
-        scope.launch(Dispatchers.IO) {
-            runCatching { daemon.shutdownDaemon() }
+    private val uninstallCoordinator = TracelessUninstallCoordinator(
+        packageName = app.packageName,
+        scope = scope,
+        stateFlow = stateFlow,
+        wipeEpoch = wipeEpoch,
+        daemon = daemon,
+        vault = vault,
+        secretVault = container.secretVault,
+        onCancelActiveOperations = {
+            cancelDeploy()
+            container.activeMaintenanceIds.clear()
+            onCancelActiveOperations()
+        },
+        onStopLocalRuntime = {
             runCatching { terminalController.closeAllPtys() }
             runCatching { desktopController.detachDesktopSurfaceSync() }
             withContext(Dispatchers.Main) { desktopController.stopWatchingExternalDisplays() }
@@ -698,17 +712,17 @@ class InstancesController(
             runCatching { container.netRelay.stop() }
             runCatching { container.dnsServer.stop() }
             AegisForegroundService.stop(app)
-            vault.wipeAllVaultData()
+        },
+        onWipeControlToken = { tokenManager.wipeTokenAndKey() },
+        onResetSubControllers = {
+            desktopController.resetAfterWipe()
+            onResetSubControllers()
+            refreshConfigs()
+        },
+    )
 
-            val delIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${app.packageName}")).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            withContext(Dispatchers.Main) {
-                stateFlow.update { it.copy(busy = false, daemonConnected = false) }
-                onReady(delIntent)
-            }
-        }
-    }
+    fun prepareTracelessUninstall(onReady: (TracelessUninstallPayload) -> Unit) =
+        uninstallCoordinator.prepareTracelessUninstall(onReady)
 
     private fun detachResourcesForInstance(id: Int) {
         if (terminalController.hasOpenSession(id)) terminalController.closePty(id)

@@ -28,6 +28,21 @@ class KeystoreTokenManager(private val context: Context) {
     private val tokenFile = File(context.filesDir, "ctrl_token.enc")
 
     @Synchronized
+    fun hasExistingToken(): Boolean = tokenFile.exists()
+
+    @Synchronized
+    fun wipeTokenAndKey() {
+        runCatching { tokenFile.delete() }
+        runCatching { File(context.filesDir, "ctrl_token.enc.tmp").delete() }
+        runCatching {
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (ks.containsAlias(keyAlias)) {
+                ks.deleteEntry(keyAlias)
+            }
+        }
+    }
+
+    @Synchronized
     fun getOrCreateToken(): String {
         if (tokenFile.exists()) {
             return loadExistingToken()

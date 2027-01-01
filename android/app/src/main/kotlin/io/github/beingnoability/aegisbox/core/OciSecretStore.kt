@@ -304,4 +304,16 @@ class OciSecretStore(private val vault: VaultStore) : SecretVault {
             saveRootLocked(root)
         }
     }
+
+    @Synchronized
+    override fun wipeKeystoreKey() {
+        runCatching { secretFile.delete() }
+        runCatching { File(vault.vaultRoot, "$FILE_NAME.tmp").delete() }
+        runCatching {
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (ks.containsAlias(KEY_ALIAS)) {
+                ks.deleteEntry(KEY_ALIAS)
+            }
+        }
+    }
 }

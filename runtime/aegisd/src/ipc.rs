@@ -726,6 +726,7 @@ pub fn handle_request(
         ControlRequest::ShutdownDaemon => {
             runtime.stop_all(2500);
             runtime.cgroups.cleanup_all_root_slices();
+            runtime.prepare_vault_for_app_wipe();
             shutdown.store(true, Ordering::SeqCst);
             ok_msg("daemon shutting down cleanly")
         }

@@ -81,6 +81,11 @@ class InstanceSshController(
         updateState(id) { it.copy(running = false, busy = false, stage = SshBusyStage.IDLE, activePort = 0, lastError = null) }
     }
 
+    fun resetAll() {
+        inFlightOps.clear()
+        _sshStates.value = emptyMap()
+    }
+
     fun probeInstanceSsh(inst: InstanceConfig, isRunning: Boolean) {
         if (!isRunning || !daemon.isConnected) {
             updateState(inst.id) { if (it.busy) it else it.copy(running = false, stage = SshBusyStage.IDLE, activePort = 0) }

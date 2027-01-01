@@ -93,6 +93,9 @@ try {
         if (-not $allowBackup -or $allowBackup.Value -ne "false") {
             $failures.Add("Red Line #3 violation: $manifestPath missing android:allowBackup=`"false`"")
         }
+        if ($declaredPerms -notcontains "android.permission.REQUEST_DELETE_PACKAGES") {
+            $failures.Add("Red Line #3 violation: $manifestPath missing android.permission.REQUEST_DELETE_PACKAGES (required for ACTION_DELETE uninstall prompt on API 28+)")
+        }
     }
 
     $prodFiles = Get-ChildItem -Recurse (Join-Path $RepoRoot "runtime"), (Join-Path $RepoRoot "android\app\src\main") `

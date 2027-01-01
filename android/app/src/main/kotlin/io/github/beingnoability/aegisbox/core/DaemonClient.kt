@@ -405,5 +405,8 @@ class DaemonClient(
         closeLocalServer()
     }
 
+    override fun shutdownDaemonOrCatchOrphan(catchTimeoutMs: Long): DaemonShutdownOutcome =
+        transport.shutdownDaemonOrCatchOrphan(catchTimeoutMs)
+
     override fun closeLocalServer() = transport.closeLocalServer()
 }

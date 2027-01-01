@@ -49,7 +49,7 @@ class VaultManager(
     override fun allocateOciUidBase(instId: Int): Int = VaultPaths.computeOciUidBase(instId)
     override fun newSessionToken64(): String = VaultPaths.newSessionToken64()
     override fun deviceArch(): String = VaultPaths.deviceArch()
-    override fun wipeAllVaultData() = paths.wipeAllVaultData()
+    override fun wipeAllVaultData(): VaultWipeResult = paths.wipeAllVaultData()
 
     // Global settings & boot circuit breaker
     override fun getScreenOffFreezeDelaySec(): Int = instanceVault.getScreenOffFreezeDelaySec()

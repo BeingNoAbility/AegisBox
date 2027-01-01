@@ -769,6 +769,16 @@ class DesktopSessionController(
         installController.cancelAllInstalls()
         bootController.clearAllBootedInstances()
     }
+    fun resetAfterWipe() {
+        clearUiSessionState()
+        val prev = _desktopState.value
+        _desktopState.value = buildInitialDesktopState().copy(
+            surfaceViewWidth = prev.surfaceViewWidth,
+            surfaceViewHeight = prev.surfaceViewHeight,
+            refDisplayLongPx = prev.refDisplayLongPx,
+            refDisplayShortPx = prev.refDisplayShortPx,
+        )
+    }
     fun stopAllAudioBridges() {
         clearUiSessionState()
         audioExternalBridge.stopAllAudioBridges()

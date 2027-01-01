@@ -256,4 +256,125 @@ class DaemonTransport(
         acceptLoopRunning.set(false)
         runCatching { File(vault.runRoot, ".avd_session_token").delete() }
     }
+
+    /**
+     * Deterministically stops a connected `aegisd` (with generous timeout for `stop_all(2500)` +
+     * `prepare_vault_for_app_wipe()`), OR — when disconnected while `.aegisd.lock` and an existing
+     * auth token exist — passively listens on `ctrl.sock` for [catchTimeoutMs] (ZERO `su` spawn!)
+     * to catch an already-running orphan `aegisd` (which polls every 300ms) and shut it down.
+     */
+    fun shutdownDaemonOrCatchOrphan(catchTimeoutMs: Long = 1500L): DaemonShutdownOutcome {
+        val stoppedConnected = synchronized(rpcLock) {
+            val c = activeClient
+            val w = activeWriter
+            val r = activeReader
+            if (c != null && w != null && r != null) {
+                runCatching {
+                    c.setTimeouts(readTimeoutMs = 12_000, writeTimeoutMs = 5_000)
+                    w.write("${DaemonWireBuilder.shutdownDaemon()}\n")
+                    w.flush()
+                    val respLine = r.readLine()
+                    val resp = respLine?.let { DaemonWireBuilder.decodeResponse(it) }
+                    if (resp?.status == "ok") {
+                        runCatching {
+                            c.setTimeouts(readTimeoutMs = 300, writeTimeoutMs = 300)
+                            r.readLine()
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+        }
+        closeLocalServer()
+        if (stoppedConnected) {
+            return DaemonShutdownOutcome.STOPPED_BY_RPC
+        }
+
+        val lockFile = File(vault.vaultRoot, ".aegisd.lock")
+        if (!lockFile.exists() || !tokenManager.hasExistingToken()) {
+            return DaemonShutdownOutcome.NO_DAEMON_LOCK_PRESENT
+        }
+        val token = runCatching { tokenManager.getOrCreateToken() }.getOrNull()
+            ?: return DaemonShutdownOutcome.NO_PEER_CONNECTED_ON_LOCK
+
+        val clampedMs = catchTimeoutMs.coerceIn(300L, 5_000L)
+        val deadlineNs = System.nanoTime() + clampedMs * 1_000_000L
+        val srv = runCatching {
+            UnixServerSocket(vault.controlSocketPath(), 0b110_000_000 /* 0600 */)
+        }.getOrNull() ?: return DaemonShutdownOutcome.NO_PEER_CONNECTED_ON_LOCK
+
+        val done = AtomicBoolean(false)
+        val watchdog = Thread({
+            val sleepMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+            runCatching { Thread.sleep(sleepMs) }
+            if (done.compareAndSet(false, true)) {
+                runCatching { srv.close() }
+            }
+        }, "aegis-orphan-catch-timeout").apply {
+            isDaemon = true
+            start()
+        }
+
+        try {
+            while (!done.get() && System.nanoTime() < deadlineNs) {
+                val client = try {
+                    srv.accept(expectedPeerUid = 0)
+                } catch (_: IOException) {
+                    break
+                }
+                var peerStopped = false
+                try {
+                    client.setTimeouts(readTimeoutMs = 2_000, writeTimeoutMs = 2_000)
+                    val reader = BufferedReader(InputStreamReader(client.inputStream, Charsets.UTF_8))
+                    val writer = OutputStreamWriter(client.outputStream, Charsets.UTF_8)
+                    val firstLine = reader.readLine()
+                    val firstMsg = firstLine?.let {
+                        runCatching { DaemonJson.decodeFromString<PeerAuthHandshake>(it) }.getOrNull()
+                    }
+                    if (firstMsg?.op != "auth" || !TokenDeriver.constantTimeEquals(firstMsg.token, token)) {
+                        continue
+                    }
+                    writer.write("${DaemonWireBuilder.auth(token)}\n")
+                    writer.flush()
+                    val ackLine = reader.readLine()
+                    val ack = ackLine?.let { runCatching { DaemonWireBuilder.decodeResponse(it) }.getOrNull() }
+                    if (ack?.status != "ok") {
+                        continue
+                    }
+                    // Verified orphan aegisd caught; cancel accept timer & close listener before long stop_all RPC
+                    done.set(true)
+                    runCatching { watchdog.interrupt() }
+                    runCatching { srv.close() }
+                    client.setTimeouts(readTimeoutMs = 12_000, writeTimeoutMs = 5_000)
+                    writer.write("${DaemonWireBuilder.shutdownDaemon()}\n")
+                    writer.flush()
+                    val respLine = reader.readLine()
+                    val resp = respLine?.let { runCatching { DaemonWireBuilder.decodeResponse(it) }.getOrNull() }
+                    if (resp?.status == "ok") {
+                        runCatching {
+                            client.setTimeouts(readTimeoutMs = 300, writeTimeoutMs = 300)
+                            reader.readLine()
+                        }
+                        peerStopped = true
+                    }
+                } catch (_: Exception) {
+                    // Reject malformed/broken peer and keep waiting until deadline
+                } finally {
+                    runCatching { client.close() }
+                }
+                if (peerStopped) {
+                    return DaemonShutdownOutcome.STOPPED_BY_RPC
+                }
+            }
+            return DaemonShutdownOutcome.NO_PEER_CONNECTED_ON_LOCK
+        } finally {
+            done.set(true)
+            runCatching { watchdog.interrupt() }
+            runCatching { srv.close() }
+        }
+    }
 }

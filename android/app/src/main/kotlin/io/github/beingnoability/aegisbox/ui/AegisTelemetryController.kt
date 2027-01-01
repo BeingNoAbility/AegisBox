@@ -21,6 +21,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 internal const val REQUIRED_DAEMON_PROTOCOL_REV: Int = 6
 
@@ -88,6 +89,7 @@ internal class AegisTelemetryController(
     private val ociEgressProxyUrlProvider: () -> String?,
     private val netRelayProvider: () -> Pair<String, String>?,
     private val onUpgradeStaleDaemon: () -> Unit = {},
+    private val wipeEpoch: AtomicLong = AtomicLong(0L),
 ) {
     private val liveTelemetryInFlight = AtomicBoolean(false)
     private val upgradeCoordinator = DaemonUpgradeCoordinator()
@@ -152,12 +154,15 @@ internal class AegisTelemetryController(
     }
 
     fun refreshDaemonState(userInitiated: Boolean = false) {
+        val startEpoch = wipeEpoch.get()
         scope.launch(Dispatchers.IO) {
             runCatching {
+                if (wipeEpoch.get() != startEpoch) return@runCatching
                 val probe = JSONObject(container.daemonGateway.probeRawJson())
                 val live = container.daemonGateway.listInstances().associateBy { it.id }
                 val livePods = runCatching { container.daemonGateway.listPods().associateBy { it.podId } }
                     .getOrDefault(stateFlow.value.livePods)
+                if (wipeEpoch.get() != startEpoch) return@runCatching
                 if (handleStaleDaemonHandoff(probe, live, livePods, userInitiated)) {
                     return@runCatching
                 }
@@ -201,6 +206,7 @@ internal class AegisTelemetryController(
                     }
                     runCatching { container.daemonGateway.updateProxyUrl(runningId, targetProxy) }
                 }
+                if (wipeEpoch.get() != startEpoch) return@runCatching
                 postForegroundNotification(live, force = true)
 
                 val hz = desktopController.refreshDeviceHz()
@@ -209,6 +215,7 @@ internal class AegisTelemetryController(
                 val ociVolumes = vault.listOciVolumes()
                 val (instDisk, volAlloc) = computeDualTrackStorageMaps(configs, ociContainers, ociVolumes, live)
                 val hostStorage = DiskStorageStats.fromProbeOrFallback(probe, vault.vaultRoot)
+                if (wipeEpoch.get() != startEpoch) return@runCatching
                 stateFlow.update { cur ->
                     val updated = cur.copy(
                         daemonConnected = true,
@@ -246,6 +253,7 @@ internal class AegisTelemetryController(
                     }
                 }
             }.onFailure { err ->
+                if (wipeEpoch.get() != startEpoch) return@onFailure
                 stateFlow.update { it.withBanner(UiText.Res(R.string.msg_refresh_failed, err.message.orEmpty()), busy = false) }
             }
         }
@@ -254,12 +262,15 @@ internal class AegisTelemetryController(
     fun refreshLiveTelemetry() {
         if (!container.daemonGateway.isConnected || stateFlow.value.busy) return
         if (!liveTelemetryInFlight.compareAndSet(false, true)) return
+        val startEpoch = wipeEpoch.get()
         scope.launch(Dispatchers.IO) {
             try {
+                if (wipeEpoch.get() != startEpoch) return@launch
                 val probe = JSONObject(container.daemonGateway.probeRawJson())
                 val live = container.daemonGateway.listInstances().associateBy { it.id }
                 val livePods = runCatching { container.daemonGateway.listPods().associateBy { it.podId } }
                     .getOrDefault(stateFlow.value.livePods)
+                if (wipeEpoch.get() != startEpoch) return@launch
                 if (handleStaleDaemonHandoff(probe, live, livePods)) {
                     return@launch
                 }
@@ -271,6 +282,7 @@ internal class AegisTelemetryController(
                     live,
                 )
                 val hostStorage = DiskStorageStats.fromProbeOrFallback(probe, container.vaultStore.vaultRoot)
+                if (wipeEpoch.get() != startEpoch) return@launch
                 postForegroundNotification(live, force = false)
                 stateFlow.update {
                     it.copy(
