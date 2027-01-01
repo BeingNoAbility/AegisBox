@@ -10,6 +10,74 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
+/// Build a tiny valid ELF64 `ET_DYN` shared library referencing `libc.so.6` for the host arch
+/// so redteam graphics checks exercise `aegisd`'s real ELF64 ABI classifier.
+fn build_minimal_linux_elf64_so() -> Vec<u8> {
+    #[cfg(target_arch = "aarch64")]
+    let machine: u16 = 183;
+    #[cfg(target_arch = "x86_64")]
+    let machine: u16 = 62;
+
+    let ph_off: u64 = 64;
+    let str_off: u64 = ph_off + 2 * 56;
+    let strtab: &[u8] = b"\0libc.so.6\0";
+    let str_sz = strtab.len() as u64;
+    let dyn_off = (str_off + str_sz + 7) & !7;
+    let mut dyn_sec = Vec::with_capacity(64);
+    for (tag, val) in [(1u64, 1u64), (5u64, str_off), (10u64, str_sz), (0u64, 0u64)] {
+        dyn_sec.extend_from_slice(&tag.to_le_bytes());
+        dyn_sec.extend_from_slice(&val.to_le_bytes());
+    }
+    let dyn_sz = dyn_sec.len() as u64;
+    let load_sz = dyn_off + dyn_sz;
+    let sh_off = (load_sz + 7) & !7;
+
+    let mut out = vec![0u8; 64];
+    out[0..4].copy_from_slice(b"\x7fELF");
+    out[4] = 2; // ELFCLASS64
+    out[5] = 1; // ELFDATA2LSB
+    out[6] = 1; // EV_CURRENT
+    out[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    out[18..20].copy_from_slice(&machine.to_le_bytes());
+    out[20..24].copy_from_slice(&1u32.to_le_bytes());
+    out[32..40].copy_from_slice(&ph_off.to_le_bytes());
+    out[40..48].copy_from_slice(&sh_off.to_le_bytes());
+    out[52..54].copy_from_slice(&64u16.to_le_bytes());
+    out[54..56].copy_from_slice(&56u16.to_le_bytes());
+    out[56..58].copy_from_slice(&2u16.to_le_bytes());
+    out[58..60].copy_from_slice(&64u16.to_le_bytes());
+    out[60..62].copy_from_slice(&3u16.to_le_bytes());
+
+    for (p_type, p_flags, off, sz) in [(1u32, 5u32, 0u64, load_sz), (2u32, 6u32, dyn_off, dyn_sz)] {
+        out.extend_from_slice(&p_type.to_le_bytes());
+        out.extend_from_slice(&p_flags.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&sz.to_le_bytes());
+        out.extend_from_slice(&sz.to_le_bytes());
+        out.extend_from_slice(&4096u64.to_le_bytes());
+    }
+    out.extend_from_slice(strtab);
+    out.resize(dyn_off as usize, 0);
+    out.extend_from_slice(&dyn_sec);
+    out.resize(sh_off as usize, 0);
+    out.extend_from_slice(&[0u8; 64]); // SHT_NULL
+    let mut sh_str = [0u8; 64];
+    sh_str[4..8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+    sh_str[24..32].copy_from_slice(&str_off.to_le_bytes());
+    sh_str[32..40].copy_from_slice(&str_sz.to_le_bytes());
+    out.extend_from_slice(&sh_str);
+    let mut sh_dyn = [0u8; 64];
+    sh_dyn[4..8].copy_from_slice(&6u32.to_le_bytes()); // SHT_DYNAMIC
+    sh_dyn[24..32].copy_from_slice(&dyn_off.to_le_bytes());
+    sh_dyn[32..40].copy_from_slice(&dyn_sz.to_le_bytes());
+    sh_dyn[40..44].copy_from_slice(&1u32.to_le_bytes());
+    sh_dyn[56..64].copy_from_slice(&16u64.to_le_bytes());
+    out.extend_from_slice(&sh_dyn);
+    out
+}
+
 pub fn run(ctx: &mut RedTeamCtx) {
     let shell_bin = ctx.shell_bin.clone();
     let ct1_sock_dir = ctx.ct1_sock_dir.clone();
@@ -19,7 +87,11 @@ pub fn run(ctx: &mut RedTeamCtx) {
     fs::create_dir_all(&mock_drv).expect("mkdir mock_drv");
     fs::write(format!("{mock_drv}/meta.json"), b"{\"name\":\"AdrenoTools meta\"}")
         .expect("write meta.json");
-    fs::write(format!("{mock_drv}/libvulkan_turnip_mock.so"), b"ELF_MOCK").expect("write mock drv");
+    fs::write(
+        format!("{mock_drv}/libvulkan_turnip_mock.so"),
+        build_minimal_linux_elf64_so(),
+    )
+    .expect("write mock drv");
 
     let mut p_gpu = ctx.desktop_params(1, "rt-m2b-virgl", &ctx.img1, &ct1_sock_dir);
     p_gpu.gpu_mode = GpuMode::Track2VirglVenus;

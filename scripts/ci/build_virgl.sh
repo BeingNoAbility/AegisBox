@@ -156,6 +156,78 @@ if "dummy_surface" not in txt:
         txt,
     )
     open(p, "w", encoding="utf-8").write(txt)
+
+# (e1) Clear feat_dual_src_blend on Android GLES + (e2) Fix upstream swapped sRGB blit feature flags
+p = os.path.join(virgl_src, "src", "vrend", "vrend_renderer.c")
+txt = open(p, "r", encoding="utf-8").read()
+changed = False
+if "clear_feature(feat_dual_src_blend);" not in txt:
+    txt, n = re.subn(
+        r"(if \(!vrend_winsys_has_gl_colorspace\(\)\)\r?\n\s*clear_feature\(feat_srgb_write_control\)\s*;)",
+        r"\1\n#ifdef __ANDROID__\n   if (vrend_state.use_gles)\n      clear_feature(feat_dual_src_blend);\n#endif",
+        txt,
+    )
+    assert n == 1, f"Patch (e1) anchor in vrend_renderer.c expected 1 match, got {n}"
+    changed = True
+assert "clear_feature(feat_dual_src_blend);" in txt, "Patch (e1) verification failed in vrend_renderer.c"
+
+if "blit_info.has_srgb_write_control = has_feature(feat_srgb_write_control);" not in txt:
+    txt, n = re.subn(
+        r"blit_info\.has_srgb_write_control = has_feature\(feat_texture_srgb_decode\);\r?\n\s*blit_info\.has_texture_srgb_decode = has_feature\(feat_srgb_write_control\);",
+        "blit_info.has_srgb_write_control = has_feature(feat_srgb_write_control);\n      blit_info.has_texture_srgb_decode = has_feature(feat_texture_srgb_decode);",
+        txt,
+    )
+    assert n == 1, f"Patch (e2) anchor in vrend_renderer.c expected 1 match, got {n}"
+    changed = True
+assert (
+    "blit_info.has_srgb_write_control = has_feature(feat_srgb_write_control);" in txt
+    and "blit_info.has_texture_srgb_decode = has_feature(feat_texture_srgb_decode);" in txt
+    and "blit_info.has_srgb_write_control = has_feature(feat_texture_srgb_decode);" not in txt
+), "Patch (e2) verification failed in vrend_renderer.c"
+if changed:
+    open(p, "w", encoding="utf-8").write(txt)
+
+# (e3) Guard & unbind current EGLContext on teardown in src/vrend/vrend_winsys_egl.c
+p = os.path.join(virgl_src, "src", "vrend", "vrend_winsys_egl.c")
+txt = open(p, "r", encoding="utf-8").read()
+changed = False
+if "if (eglGetCurrentContext() == egl_ctx)" not in txt:
+    txt, n = re.subn(
+        r"void virgl_egl_destroy_context\(struct virgl_egl \*egl, virgl_renderer_gl_context virglctx\)\r?\n\{\r?\n\s*EGLContext egl_ctx = \(EGLContext\)virglctx;\r?\n\s*eglDestroyContext\(egl->egl_display, egl_ctx\);\r?\n\}",
+        (
+            "void virgl_egl_destroy_context(struct virgl_egl *egl, virgl_renderer_gl_context virglctx)\n"
+            "{\n"
+            "   EGLContext egl_ctx = (EGLContext)virglctx;\n"
+            "   if (!egl || egl_ctx == EGL_NO_CONTEXT)\n"
+            "      return;\n"
+            "   if (eglGetCurrentContext() == egl_ctx)\n"
+            "      eglMakeCurrent(egl->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);\n"
+            "   eglDestroyContext(egl->egl_display, egl_ctx);\n"
+            "}"
+        ),
+        txt,
+    )
+    assert n == 1, f"Patch (e3a) virgl_egl_destroy_context anchor expected 1 match, got {n}"
+    changed = True
+assert (
+    "if (!egl || egl_ctx == EGL_NO_CONTEXT)" in txt
+    and "if (eglGetCurrentContext() == egl_ctx)" in txt
+), "Patch (e3a) verification failed in vrend_winsys_egl.c"
+
+if "if (egl->egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(egl->egl_display, egl->egl_ctx);" not in txt:
+    txt, n = re.subn(
+        r"^([ \t]*)eglDestroyContext\(egl->egl_display, egl->egl_ctx\);",
+        r"\1if (egl->egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(egl->egl_display, egl->egl_ctx);",
+        txt,
+        flags=re.M,
+    )
+    assert n == 1, f"Patch (e3b) virgl_egl_destroy anchor expected 1 match, got {n}"
+    changed = True
+assert (
+    "if (egl->egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(egl->egl_display, egl->egl_ctx);" in txt
+), "Patch (e3b) verification failed in vrend_winsys_egl.c"
+if changed:
+    open(p, "w", encoding="utf-8").write(txt)
 print(">>> Applied idempotent Android patches to virglrenderer")
 PYEOF
 

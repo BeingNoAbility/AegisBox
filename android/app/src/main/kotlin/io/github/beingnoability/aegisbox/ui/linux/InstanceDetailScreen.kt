@@ -475,7 +475,10 @@ private fun InstanceAdvancedRuntimeCard(
                         modifier = Modifier.testTag("detail_stop_to_edit_notice"),
                     )
                 }
-                Box(Modifier.testTag("detail_gpu_mode_section")) {
+                Column(
+                    modifier = Modifier.testTag("detail_gpu_mode_section"),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     ChoiceChipSection(
                         label = stringResource(R.string.detail_gpu_mode),
                         options = listOf(
@@ -486,6 +489,20 @@ private fun InstanceAdvancedRuntimeCard(
                         ),
                         selectedKey = cfg.gpuMode, enabled = !running && !busy, onSelect = onSetGpuMode,
                     )
+                    when {
+                        cfg.gpuMode == "auto" -> Text(
+                            stringResource(R.string.detail_gpu_hint_auto),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                            modifier = Modifier.testTag("detail_gpu_hint_auto"),
+                        )
+                        cfg.gpuMode == "track1_adreno_turnip" && cfg.driverProfile.isEmpty() -> Text(
+                            stringResource(R.string.detail_gpu_hint_turnip_missing),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantic.statusPaused,
+                            modifier = Modifier.testTag("detail_gpu_hint_turnip_missing"),
+                        )
+                    }
                 }
                 if (driverProfiles.isNotEmpty() || cfg.driverProfile.isNotEmpty()) {
                     val driverChoices = (driverProfiles + listOfNotNull(cfg.driverProfile.takeIf { it.isNotEmpty() })).distinct()

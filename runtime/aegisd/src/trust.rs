@@ -1,6 +1,7 @@
 //! Path confinement, PackageManager nativeLibraryDir anchoring, proxy/env sanitization,
 //! Pod/Service naming validation, and external Vulkan driver overlay discovery.
 
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -408,68 +409,97 @@ pub fn resolve_guest_tz_in_root(
     tz_posix.map(|s| s.to_string())
 }
 
-/// Return true ONLY if `path` is a real Khronos Vulkan ICD JSON manifest (skips AdrenoTools `meta.json`).
-pub fn is_valid_vulkan_icd_json(path: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
-    };
-    text.contains("\"ICD\"") && text.contains("\"library_path\"")
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriverOverlayInfo {
+    pub icd_path: Option<String>,
+    pub has_dri_so: bool,
+    pub has_valid_linux_vk_so: bool,
+    pub synthesized_icd_json: Option<String>,
 }
 
-/// Inspect a host driver overlay directory and return `(VK_ICD_FILENAMES path, has_dri_so)`.
-pub fn discover_driver_overlay(host_driver_dir: &str) -> (Option<String>, bool) {
+impl DriverOverlayInfo {
+    pub fn has_valid_linux_so(&self) -> bool {
+        self.icd_path.is_some() || self.has_dri_so
+    }
+}
+
+/// Inspect a host driver overlay directory, validating every `.so` ELF64 ABI (`glibc`/`musl`)
+/// and rejecting Android Bionic `.adpkg` files, wrong-arch `.so` files, and non-relocatable JSONs.
+pub fn inspect_driver_overlay(host_driver_dir: &str) -> DriverOverlayInfo {
     let Ok(entries) = fs::read_dir(host_driver_dir) else {
-        return (None, false);
+        return DriverOverlayInfo::default();
     };
-    let mut explicit_icd: Option<String> = None;
-    let mut found_vk_so = false;
-    let mut has_dri_so = false;
-    for ent in entries.flatten() {
-        let path = ent.path();
-        let name = ent.file_name().to_string_lossy().to_string();
-        if name.ends_with(".json") && explicit_icd.is_none() && is_valid_vulkan_icd_json(&path) {
-            explicit_icd = Some(format!("/run/aegis/drivers/{name}"));
-        } else if name.ends_with("_dri.so") {
-            has_dri_so = true;
-        } else if name.ends_with(".so")
-            && (name.contains("vulkan") || name.contains("turnip") || name.contains("freedreno"))
-        {
-            found_vk_so = true;
-        }
-    }
-    let icd = explicit_icd.or_else(|| {
-        if found_vk_so {
-            Some("/run/aegis/drivers_icd.json".into())
-        } else {
-            None
-        }
-    });
-    (icd, has_dri_so)
-}
+    let mut items: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .map(|ent| (ent.file_name().to_string_lossy().into_owned(), ent.path()))
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
 
-/// Generate a standard Khronos Vulkan ICD JSON manifest pointing to the first Linux Vulkan/Turnip .so
-/// in /run/aegis/drivers (when no explicit Khronos ICD JSON is already provided — ignores `meta.json`).
-pub fn synthesize_driver_icd_json(host_driver_dir: &str) -> Option<String> {
-    let entries = fs::read_dir(host_driver_dir).ok()?;
-    for ent in entries.flatten() {
-        let path = ent.path();
-        let name = ent.file_name().to_string_lossy().to_string();
-        if name.ends_with(".json") && is_valid_vulkan_icd_json(&path) {
-            return None; // Valid Khronos Vulkan ICD JSON already provided
+    let expected_machine = crate::driver_elf::host_expected_elf_machine();
+    let mut valid_vk_sos: Vec<String> = Vec::new();
+    let mut valid_vk_set: HashSet<String> = HashSet::new();
+    let mut has_dri_so = false;
+
+    for (name, path) in &items {
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".so") {
+            continue;
         }
-    }
-    for ent in fs::read_dir(host_driver_dir).ok()?.flatten() {
-        let name = ent.file_name().to_string_lossy().to_string();
-        if name.ends_with(".so")
-            && !name.ends_with("_dri.so")
-            && (name.contains("vulkan") || name.contains("turnip") || name.contains("freedreno"))
+        let cls = crate::driver_elf::classify_driver_so_path(path, expected_machine);
+        if !cls.is_valid_linux() {
+            eprintln!("[aegisd] ignoring incompatible driver {name}: {cls:?}");
+            continue;
+        }
+        if lower.ends_with("_dri.so") {
+            has_dri_so = true;
+        } else if !lower.starts_with("libdrm")
+            && (lower.contains("vulkan") || lower.contains("turnip") || lower.contains("freedreno"))
         {
-            return Some(format!(
-                "{{\n  \"file_format_version\": \"1.0.0\",\n  \"ICD\": {{\n    \"library_path\": \"/run/aegis/drivers/{name}\",\n    \"api_version\": \"1.3.290\"\n  }}\n}}\n"
-            ));
+            valid_vk_set.insert(name.clone());
+            valid_vk_sos.push(name.clone());
         }
     }
-    None
+
+    if valid_vk_sos.is_empty() {
+        return DriverOverlayInfo { has_dri_so, ..Default::default() };
+    }
+    valid_vk_sos.sort_by_key(|n| {
+        let l = n.to_ascii_lowercase();
+        let rank = if l.contains("vulkan") {
+            0u8
+        } else if l.contains("turnip") {
+            1u8
+        } else {
+            2u8
+        };
+        (rank, n.clone())
+    });
+
+    for (name, path) in &items {
+        if name.to_ascii_lowercase().ends_with(".json")
+            && crate::driver_elf::is_valid_vulkan_icd_json_for_sos(path, &valid_vk_set)
+        {
+            return DriverOverlayInfo {
+                icd_path: Some(format!("/run/aegis/drivers/{name}")),
+                has_dri_so,
+                has_valid_linux_vk_so: true,
+                synthesized_icd_json: None,
+            };
+        }
+    }
+
+    let synth = serde_json::to_string_pretty(&serde_json::json!({
+        "file_format_version": "1.0.0",
+        "ICD": { "library_path": format!("/run/aegis/drivers/{}", valid_vk_sos[0]), "api_version": "1.3.290" }
+    }))
+    .ok()
+    .map(|s| format!("{s}\n"));
+    DriverOverlayInfo {
+        icd_path: synth.as_ref().map(|_| "/run/aegis/drivers_icd.json".to_string()),
+        has_dri_so,
+        has_valid_linux_vk_so: true,
+        synthesized_icd_json: synth,
+    }
 }
 
 #[cfg(test)]
@@ -558,36 +588,75 @@ mod tests {
     }
 
     #[test]
-    fn vulkan_icd_discovery_skips_adrenotools_meta_and_synthesizes_turnip() {
+    fn driver_overlay_rejects_bionic_adpkg_bypasses_host_path_json_and_accepts_valid_icd() {
+        use crate::driver_elf::{build_minimal_test_elf64_so, host_expected_elf_machine};
+        let mach = host_expected_elf_machine();
         let dir = std::env::temp_dir().join(format!("aegis_drv_ut_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // AdrenoTools meta.json must NOT be treated as a valid Khronos Vulkan ICD JSON
-        let meta = dir.join("meta.json");
-        fs::write(&meta, r#"{"name":"Turnip","libraryName":"vulkan.adreno.so"}"#).unwrap();
-        assert!(!is_valid_vulkan_icd_json(&meta));
-
-        // Add Turnip .so + DRI .so -> synthesizes drivers_icd.json and detects DRI
-        fs::write(dir.join("libvulkan_freedreno.so"), b"ELF").unwrap();
-        fs::write(dir.join("zink_dri.so"), b"ELF").unwrap();
-        let (icd, has_dri) = discover_driver_overlay(&dir.to_string_lossy());
-        assert_eq!(icd.as_deref(), Some("/run/aegis/drivers_icd.json"));
-        assert!(has_dri);
-        let synth = synthesize_driver_icd_json(&dir.to_string_lossy()).unwrap();
-        assert!(synth.contains("/run/aegis/drivers/libvulkan_freedreno.so"));
-
-        // Explicit valid Khronos ICD JSON overrides synthesis
-        let khronos = dir.join("freedreno_icd.aarch64.json");
+        // 1. Bionic AdrenoTools .adpkg (meta.json + Bionic .so) MUST be ignored completely!
         fs::write(
-            &khronos,
-            r#"{"file_format_version":"1.0.0","ICD":{"library_path":"/run/aegis/drivers/libvulkan_freedreno.so"}}"#,
+            dir.join("meta.json"),
+            r#"{"name":"Turnip","libraryName":"vulkan.adreno.so"}"#,
         )
         .unwrap();
-        assert!(is_valid_vulkan_icd_json(&khronos));
-        let (icd2, _) = discover_driver_overlay(&dir.to_string_lossy());
-        assert_eq!(icd2.as_deref(), Some("/run/aegis/drivers/freedreno_icd.aarch64.json"));
-        assert!(synthesize_driver_icd_json(&dir.to_string_lossy()).is_none());
+        let bionic_so = build_minimal_test_elf64_so(mach, &["liblog.so", "libc.so"]);
+        fs::write(dir.join("vulkan.adreno.so"), &bionic_so).unwrap();
+        fs::write(dir.join("libvulkan_freedreno.so"), &bionic_so).unwrap();
+        let info_bionic = inspect_driver_overlay(&dir.to_string_lossy());
+        assert_eq!(info_bionic, DriverOverlayInfo::default());
+        assert!(!info_bionic.has_valid_linux_so());
+
+        // 2. Valid Linux glibc Turnip .so + community JSON hardcoding /usr/lib/... -> bypass JSON & synthesize!
+        let linux_so = build_minimal_test_elf64_so(mach, &["libc.so.6"]);
+        fs::write(dir.join("libvulkan_freedreno.so"), &linux_so).unwrap();
+        fs::write(dir.join("zink_dri.so"), &linux_so).unwrap();
+        fs::write(
+            dir.join("community_icd.json"),
+            r#"{"file_format_version":"1.0.0","ICD":{"library_path":"/usr/lib/aarch64-linux-gnu/libvulkan_freedreno.so"}}"#,
+        )
+        .unwrap();
+        let info_comm = inspect_driver_overlay(&dir.to_string_lossy());
+        assert_eq!(
+            info_comm.icd_path.as_deref(),
+            Some("/run/aegis/drivers_icd.json")
+        );
+        assert!(info_comm.has_dri_so);
+        assert!(info_comm.has_valid_linux_vk_so);
+        assert!(info_comm
+            .synthesized_icd_json
+            .as_deref()
+            .unwrap()
+            .contains("/run/aegis/drivers/libvulkan_freedreno.so"));
+
+        // 3. Explicit valid Khronos ICD JSON pointing to /run/aegis/drivers/<valid_so> or ./<valid_so> is accepted!
+        fs::write(dir.join("libvulkan_turnip.so"), &linux_so).unwrap();
+        let icd_json = dir.join("turnip_icd.json");
+        for good_path in [
+            "/run/aegis/drivers/libvulkan_turnip.so",
+            "./libvulkan_turnip.so",
+        ] {
+            fs::write(
+                &icd_json,
+                format!(r#"{{"file_format_version":"1.0.0","ICD":{{"library_path":"{good_path}"}}}}"#),
+            )
+            .unwrap();
+            let info_valid = inspect_driver_overlay(&dir.to_string_lossy());
+            assert_eq!(info_valid.icd_path.as_deref(), Some("/run/aegis/drivers/turnip_icd.json"));
+            assert!(info_valid.has_valid_linux_vk_so);
+            assert!(info_valid.synthesized_icd_json.is_none());
+        }
+        // Traversal or bare library_path must be bypassed in favor of synthesized drivers_icd.json
+        for bad_path in ["libvulkan_turnip.so", "/run/aegis/drivers/../libvulkan_turnip.so"] {
+            fs::write(
+                &icd_json,
+                format!(r#"{{"file_format_version":"1.0.0","ICD":{{"library_path":"{bad_path}"}}}}"#),
+            )
+            .unwrap();
+            let info_bad = inspect_driver_overlay(&dir.to_string_lossy());
+            assert_eq!(info_bad.icd_path.as_deref(), Some("/run/aegis/drivers_icd.json"));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

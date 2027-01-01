@@ -21,8 +21,8 @@ use crate::sys::{
     socketpair_unix_cloexec, to_cstr, unshare, write_all_fd,
 };
 use crate::trust::{
-    discover_driver_overlay, resolve_guest_tz_in_root, sanitize_posix_tz_str, sanitize_proxy_url,
-    sanitize_timezone_str,
+    inspect_driver_overlay, resolve_guest_tz_in_root, sanitize_posix_tz_str, sanitize_proxy_url,
+    sanitize_timezone_str, DriverOverlayInfo,
 };
 use crate::unix_util::{reap_pid_blocking, recv_single_fd};
 
@@ -192,11 +192,22 @@ impl ContainerRuntime {
             )
             .ok()
         };
+        let driver_overlay = if is_oci {
+            DriverOverlayInfo::default()
+        } else {
+            params
+                .driver_overlay_dir
+                .as_deref()
+                .filter(|d| !d.is_empty() && Path::new(d).is_dir())
+                .map(inspect_driver_overlay)
+                .unwrap_or_default()
+        };
         let mut effective_gpu_mode = select_effective_gpu_mode(
             is_oci,
             params.gpu_mode,
             self.probe.has_kgsl,
             virgl_bin_canon.is_some(),
+            driver_overlay.has_valid_linux_vk_so && driver_overlay.icd_path.is_some(),
         );
 
         let mut virgl_pid: Option<i32> = None;
@@ -221,13 +232,6 @@ impl ContainerRuntime {
                 effective_gpu_mode = GpuMode::Track3Software;
             }
         }
-
-        let (driver_icd_in_container, driver_has_dri_so) = params
-            .driver_overlay_dir
-            .as_deref()
-            .filter(|d| !d.is_empty() && Path::new(d).is_dir())
-            .map(discover_driver_overlay)
-            .unwrap_or((None, false));
 
         let mem_active = self
             .cgroups
@@ -399,6 +403,7 @@ impl ContainerRuntime {
                 params,
                 requested_locale.as_deref(),
                 effective_gpu_mode,
+                &driver_overlay,
                 lane_a_uid,
                 use_pid_ns,
                 ready_wr_fd,
@@ -623,8 +628,8 @@ impl ContainerRuntime {
             xlorie_params: None,
             gpu_mode_active: effective_gpu_mode,
             virgl_pid,
-            driver_icd_in_container,
-            driver_has_dri_so,
+            driver_icd_in_container: driver_overlay.icd_path,
+            driver_has_dri_so: driver_overlay.has_dri_so,
             has_sysvshm_shim: !is_oci
                 && fs::metadata(format!(
                     "/proc/{leader_pid}/root/run/aegis/bin/libaegis-sysvshm.so"

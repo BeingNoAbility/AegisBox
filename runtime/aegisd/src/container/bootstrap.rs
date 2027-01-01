@@ -28,7 +28,7 @@ use crate::sys::{
     chdir, chmod_cstr, chown_cstr, dup2_raw, mount, open_cloexec, pivot_root, read_fd, setns,
     setsid, to_cstr, umount2, unshare, waitpid_status, write_all_fd,
 };
-use crate::trust::{resolve_guest_tz_in_root, synthesize_driver_icd_json};
+use crate::trust::{resolve_guest_tz_in_root, DriverOverlayInfo};
 use crate::unix_util::send_single_fd;
 
 use super::exec::append_proxy_env;
@@ -81,6 +81,7 @@ pub(super) fn run_container_leader_child(
     params: &StartInstanceParams,
     requested_locale: Option<&str>,
     effective_gpu_mode: GpuMode,
+    driver_overlay: &DriverOverlayInfo,
     lane_a_uid: u32,
     use_pid_ns: bool,
     ready_fd: RawFd,
@@ -306,16 +307,18 @@ pub(super) fn run_container_leader_child(
         }
     }
 
-    if let Some(drv_dir) = params
-        .driver_overlay_dir
-        .as_deref()
-        .filter(|d| !d.is_empty() && Path::new(d).is_dir())
-    {
-        let drv_dst = format!("{run_dir}/aegis/drivers");
-        let _ = fs::create_dir_all(&drv_dst);
-        let _ = bind_mount(drv_dir, &drv_dst, true, false);
-        if let Some(icd_json) = synthesize_driver_icd_json(drv_dir) {
-            let _ = fs::write(format!("{run_dir}/aegis/drivers_icd.json"), icd_json);
+    if driver_overlay.has_valid_linux_so() {
+        if let Some(drv_dir) = params
+            .driver_overlay_dir
+            .as_deref()
+            .filter(|d| !d.is_empty() && Path::new(d).is_dir())
+        {
+            let drv_dst = format!("{run_dir}/aegis/drivers");
+            let _ = fs::create_dir_all(&drv_dst);
+            let _ = bind_mount(drv_dir, &drv_dst, true, false);
+            if let Some(ref icd_json) = driver_overlay.synthesized_icd_json {
+                let _ = fs::write(format!("{run_dir}/aegis/drivers_icd.json"), icd_json);
+            }
         }
     }
 

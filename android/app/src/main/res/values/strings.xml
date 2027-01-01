@@ -96,6 +96,8 @@
     <string name="detail_gpu_turnip">Adreno Turnip</string>
     <string name="detail_gpu_virgl">VirGL</string>
     <string name="detail_gpu_software">Software</string>
+    <string name="detail_gpu_hint_auto">Uses VirGL hardware acceleration automatically, or Turnip when a Linux driver is selected.</string>
+    <string name="detail_gpu_hint_turnip_missing">No external driver selected — requires a Linux KGSL Turnip driver imported in Settings or installed inside Linux.</string>
     <string name="detail_driver_profile">External GPU Driver</string>
     <string name="detail_driver_default">System Default</string>
     <string name="detail_sudo_policy">Root Elevation (sudo)</string>
@@ -312,7 +314,7 @@
     <string name="settings_boot_autostart_desc">Starts selected hosts after device reboot with automatic crash-loop protection.</string>
     <string name="settings_reset_breaker">Reset Boot Safety Lock</string>
     <string name="settings_graphics_title">Graphics &amp; External Drivers</string>
-    <string name="settings_graphics_desc">Import Linux glibc/musl Vulkan driver packages (.so, ICD .json, or .zip) via the system file picker into a read-only slot. Android Bionic AdrenoTools packages are not compatible with Linux containers.</string>
+    <string name="settings_graphics_desc">Import Linux ARM64 (glibc/musl) Vulkan Turnip drivers (.so or .zip) into a read-only slot. Android Bionic (.adpkg / Winlator) driver packages are incompatible with Linux containers.</string>
     <string name="settings_import_driver">Import GPU Driver</string>
     <string name="settings_no_drivers">No custom drivers installed. Using built-in graphics acceleration.</string>
     <string name="settings_advanced_title">Advanced &amp; Maintenance</string>
@@ -497,6 +499,10 @@
     <string name="msg_driver_importing">Importing external GPU driver…</string>
     <string name="msg_driver_imported">Imported GPU driver \'%1$s\'</string>
     <string name="msg_driver_import_failed">Driver import failed: %1$s</string>
+    <string name="msg_driver_err_bionic">Android Bionic driver (.adpkg / Winlator) is incompatible. Import a Linux glibc or musl Turnip driver instead.</string>
+    <string name="msg_driver_err_arch">Driver architecture does not match this device. Import a matching Linux driver binary.</string>
+    <string name="msg_driver_err_empty">No .so driver library found in the selected file or archive.</string>
+    <string name="msg_driver_err_invalid">Invalid or corrupted Linux ELF shared library. Import a valid Linux glibc/musl .so driver.</string>
     <string name="msg_driver_removed">Removed GPU driver \'%1$s\'</string>
     <string name="msg_uninstall_cleaning">Stopping services and clearing app data…</string>
     <string name="msg_uninstall_cancelled">Local data cleared. Uninstall was cancelled.</string>

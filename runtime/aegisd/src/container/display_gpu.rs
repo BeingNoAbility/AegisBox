@@ -430,13 +430,23 @@ pub(super) fn select_effective_gpu_mode(
     requested: GpuMode,
     has_kgsl: bool,
     has_virgl: bool,
+    has_valid_linux_driver_icd: bool,
 ) -> GpuMode {
     if is_oci {
         return GpuMode::Track3Software;
     }
     match requested {
         GpuMode::Track3Software => GpuMode::Track3Software,
-        GpuMode::Track1AdrenoTurnip | GpuMode::Auto => {
+        GpuMode::Auto => {
+            if has_kgsl && has_valid_linux_driver_icd {
+                GpuMode::Track1AdrenoTurnip
+            } else if has_virgl {
+                GpuMode::Track2VirglVenus
+            } else {
+                GpuMode::Track3Software
+            }
+        }
+        GpuMode::Track1AdrenoTurnip => {
             if has_kgsl {
                 GpuMode::Track1AdrenoTurnip
             } else if has_virgl {
@@ -452,5 +462,43 @@ pub(super) fn select_effective_gpu_mode(
                 GpuMode::Track3Software
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_mode_selection_requires_valid_linux_driver_for_auto_track1() {
+        // Auto + KGSL without valid Linux driver overlay -> falls through to Track 2 VirGL
+        assert_eq!(
+            select_effective_gpu_mode(false, GpuMode::Auto, true, true, false),
+            GpuMode::Track2VirglVenus
+        );
+        // Auto + KGSL with valid Linux driver overlay -> selects Track 1 Turnip
+        assert_eq!(
+            select_effective_gpu_mode(false, GpuMode::Auto, true, true, true),
+            GpuMode::Track1AdrenoTurnip
+        );
+        // Explicit Track 1 + KGSL without host overlay -> preserves power-user in-guest Turnip
+        assert_eq!(
+            select_effective_gpu_mode(false, GpuMode::Track1AdrenoTurnip, true, true, false),
+            GpuMode::Track1AdrenoTurnip
+        );
+        // Explicit Track 1 without KGSL -> falls back to Track 2 VirGL
+        assert_eq!(
+            select_effective_gpu_mode(false, GpuMode::Track1AdrenoTurnip, false, true, true),
+            GpuMode::Track2VirglVenus
+        );
+        // OCI containers always stay on Track 3 Software
+        assert_eq!(
+            select_effective_gpu_mode(true, GpuMode::Auto, true, true, true),
+            GpuMode::Track3Software
+        );
+        assert_eq!(
+            select_effective_gpu_mode(true, GpuMode::Track1AdrenoTurnip, true, true, true),
+            GpuMode::Track3Software
+        );
     }
 }

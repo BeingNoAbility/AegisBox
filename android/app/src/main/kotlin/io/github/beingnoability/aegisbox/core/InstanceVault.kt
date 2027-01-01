@@ -340,7 +340,10 @@ class InstanceVault(private val paths: VaultPaths) {
         targetDir.mkdirs()
 
         try {
-            if (fileName.endsWith(".zip", ignoreCase = true)) {
+            val extractedSos = LinkedHashSet<File>()
+            if (fileName.endsWith(".zip", ignoreCase = true) ||
+                fileName.endsWith(".adpkg", ignoreCase = true)
+            ) {
                 var entryCount = 0
                 var totalBytes = 0L
                 val buf = ByteArray(16384)
@@ -379,7 +382,10 @@ class InstanceVault(private val paths: VaultPaths) {
                                     }
                                 }
                                 outFile.setReadable(true, false)
-                                if (leaf.endsWith(".so")) outFile.setExecutable(true, false)
+                                if (leaf.endsWith(".so")) {
+                                    outFile.setExecutable(true, false)
+                                    extractedSos.add(outFile)
+                                }
                             }
                         }
                         zis.closeEntry()
@@ -409,7 +415,26 @@ class InstanceVault(private val paths: VaultPaths) {
                     }
                 }
                 outFile.setReadable(true, false)
-                if (safeLeaf.endsWith(".so")) outFile.setExecutable(true, false)
+                if (safeLeaf.endsWith(".so")) {
+                    outFile.setExecutable(true, false)
+                    extractedSos.add(outFile)
+                }
+            }
+
+            if (extractedSos.isEmpty()) {
+                throw DriverImportException(DriverImportErrorReason.EMPTY_ARCHIVE, fileName)
+            }
+            for (soFile in extractedSos) {
+                when (ElfDriverInspector.inspectFile(soFile)) {
+                    is ElfDriverClassification.LinuxGlibc,
+                    is ElfDriverClassification.LinuxMusl -> Unit
+                    is ElfDriverClassification.AndroidBionic ->
+                        throw DriverImportException(DriverImportErrorReason.BIONIC_INCOMPATIBLE, soFile.name)
+                    is ElfDriverClassification.WrongArch ->
+                        throw DriverImportException(DriverImportErrorReason.WRONG_ARCH, soFile.name)
+                    is ElfDriverClassification.InvalidElf ->
+                        throw DriverImportException(DriverImportErrorReason.INVALID_ELF, soFile.name)
+                }
             }
         } catch (e: Exception) {
             targetDir.deleteRecursively()

@@ -7,6 +7,8 @@ import android.provider.OpenableColumns
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.core.DaemonGateway
 import io.github.beingnoability.aegisbox.core.DiskStorageStats
+import io.github.beingnoability.aegisbox.core.DriverImportErrorReason
+import io.github.beingnoability.aegisbox.core.DriverImportException
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.IncomingShareParser
 import io.github.beingnoability.aegisbox.core.InstanceConfig
@@ -413,6 +415,15 @@ internal class InstanceExchangeController(
                 val profile = vault.importDriverProfile(displayName, inp)
                 refreshConfigs()
                 stateFlow.update { it.withBanner(UiText.Res(R.string.msg_driver_imported, profile), busy = false) }
+            } catch (e: DriverImportException) {
+                refreshConfigs()
+                val errRes = when (e.reason) {
+                    DriverImportErrorReason.BIONIC_INCOMPATIBLE -> R.string.msg_driver_err_bionic
+                    DriverImportErrorReason.WRONG_ARCH -> R.string.msg_driver_err_arch
+                    DriverImportErrorReason.EMPTY_ARCHIVE -> R.string.msg_driver_err_empty
+                    DriverImportErrorReason.INVALID_ELF -> R.string.msg_driver_err_invalid
+                }
+                stateFlow.update { it.withBanner(UiText.Res(errRes), busy = false) }
             } catch (e: Exception) {
                 stateFlow.update { it.withBanner(UiText.Res(R.string.msg_driver_import_failed, e.message.orEmpty()), busy = false) }
             }

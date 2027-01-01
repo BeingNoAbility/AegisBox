@@ -147,6 +147,72 @@ EGLContext share_ctx = vparams->shared ? eglGetCurrentContext() : EGL_NO_CONTEXT
     Write-Host ">>> Patched virglrenderer/src/vrend/vrend_winsys_egl.c for universal Android EGL (1x1 Pbuffer + GLES3 fallback)" -ForegroundColor Cyan
 }
 
+#    (e1) Clear feat_dual_src_blend on Android GLES (src/vrend/vrend_renderer.c):
+#         Fixes Qualcomm Adreno GLES "Output fsout_c1 location or component exceeds max allowed"
+#         crash and upstream GLES !write_all_cbufs MRT missing layout(location) bug.
+#    (e2) Fix upstream swapped sRGB blit feature flags (src/vrend/vrend_renderer.c).
+$vrendRendererPath = Join-Path $virglSrc 'src\vrend\vrend_renderer.c'
+$vr = Get-Content -Raw $vrendRendererPath
+$vrChanged = $false
+if ($vr -notmatch 'clear_feature\(feat_dual_src_blend\);') {
+    $patE1 = '(if \(!vrend_winsys_has_gl_colorspace\(\)\)\r?\n\s*clear_feature\(feat_srgb_write_control\)\s*;)'
+    $mE1 = [regex]::Matches($vr, $patE1)
+    if ($mE1.Count -ne 1) { throw "Patch (e1) anchor in vrend_renderer.c expected 1 match, got $($mE1.Count)" }
+    $vr = [regex]::Replace($vr, $patE1, "`$1`n#ifdef __ANDROID__`n   if (vrend_state.use_gles)`n      clear_feature(feat_dual_src_blend);`n#endif")
+    $vrChanged = $true
+}
+if ($vr -notmatch 'clear_feature\(feat_dual_src_blend\);') {
+    throw "Patch (e1) verification failed in vrend_renderer.c"
+}
+
+if ($vr -notmatch 'blit_info\.has_srgb_write_control = has_feature\(feat_srgb_write_control\);') {
+    $patE2 = 'blit_info\.has_srgb_write_control = has_feature\(feat_texture_srgb_decode\);\r?\n\s*blit_info\.has_texture_srgb_decode = has_feature\(feat_srgb_write_control\);'
+    $mE2 = [regex]::Matches($vr, $patE2)
+    if ($mE2.Count -ne 1) { throw "Patch (e2) anchor in vrend_renderer.c expected 1 match, got $($mE2.Count)" }
+    $vr = [regex]::Replace($vr, $patE2, "blit_info.has_srgb_write_control = has_feature(feat_srgb_write_control);`n      blit_info.has_texture_srgb_decode = has_feature(feat_texture_srgb_decode);")
+    $vrChanged = $true
+}
+if (($vr -notmatch 'blit_info\.has_srgb_write_control = has_feature\(feat_srgb_write_control\);') -or
+    ($vr -notmatch 'blit_info\.has_texture_srgb_decode = has_feature\(feat_texture_srgb_decode\);') -or
+    ($vr -match 'blit_info\.has_srgb_write_control = has_feature\(feat_texture_srgb_decode\);')) {
+    throw "Patch (e2) verification failed in vrend_renderer.c"
+}
+if ($vrChanged) {
+    Set-Content -Path $vrendRendererPath -Value $vr -NoNewline
+    Write-Host ">>> Patched virglrenderer/src/vrend/vrend_renderer.c (e1: clear feat_dual_src_blend on Android GLES, e2: fix swapped sRGB blit flags)" -ForegroundColor Cyan
+}
+
+#    (e3) Guard & unbind current EGLContext on teardown (src/vrend/vrend_winsys_egl.c)
+$ew = Get-Content -Raw $eglWinsysPath
+$ewChanged = $false
+if ($ew -notmatch 'if \(eglGetCurrentContext\(\) == egl_ctx\)') {
+    $patE3a = 'void virgl_egl_destroy_context\(struct virgl_egl \*egl, virgl_renderer_gl_context virglctx\)\r?\n\{\r?\n\s*EGLContext egl_ctx = \(EGLContext\)virglctx;\r?\n\s*eglDestroyContext\(egl->egl_display, egl_ctx\);\r?\n\}'
+    $mE3a = [regex]::Matches($ew, $patE3a)
+    if ($mE3a.Count -ne 1) { throw "Patch (e3a) virgl_egl_destroy_context anchor expected 1 match, got $($mE3a.Count)" }
+    $repE3a = "void virgl_egl_destroy_context(struct virgl_egl *egl, virgl_renderer_gl_context virglctx)`n{`n   EGLContext egl_ctx = (EGLContext)virglctx;`n   if (!egl || egl_ctx == EGL_NO_CONTEXT)`n      return;`n   if (eglGetCurrentContext() == egl_ctx)`n      eglMakeCurrent(egl->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);`n   eglDestroyContext(egl->egl_display, egl_ctx);`n}"
+    $ew = [regex]::Replace($ew, $patE3a, $repE3a)
+    $ewChanged = $true
+}
+if (($ew -notmatch 'if \(!egl \|\| egl_ctx == EGL_NO_CONTEXT\)') -or
+    ($ew -notmatch 'if \(eglGetCurrentContext\(\) == egl_ctx\)')) {
+    throw "Patch (e3a) verification failed in vrend_winsys_egl.c"
+}
+
+if ($ew -notmatch 'if \(egl->egl_ctx != EGL_NO_CONTEXT\) eglDestroyContext\(egl->egl_display, egl->egl_ctx\);') {
+    $patE3b = '(?m)^([ \t]*)eglDestroyContext\(egl->egl_display, egl->egl_ctx\);'
+    $mE3b = [regex]::Matches($ew, $patE3b)
+    if ($mE3b.Count -ne 1) { throw "Patch (e3b) virgl_egl_destroy anchor expected 1 match, got $($mE3b.Count)" }
+    $ew = [regex]::Replace($ew, $patE3b, '${1}if (egl->egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(egl->egl_display, egl->egl_ctx);')
+    $ewChanged = $true
+}
+if ($ew -notmatch 'if \(egl->egl_ctx != EGL_NO_CONTEXT\) eglDestroyContext\(egl->egl_display, egl->egl_ctx\);') {
+    throw "Patch (e3b) verification failed in vrend_winsys_egl.c"
+}
+if ($ewChanged) {
+    Set-Content -Path $eglWinsysPath -Value $ew -NoNewline
+    Write-Host ">>> Patched virglrenderer/src/vrend/vrend_winsys_egl.c (e3: guard & unbind current EGLContext on teardown)" -ForegroundColor Cyan
+}
+
 # 3. Cross-compile for both arm64-v8a and x86_64
 $targets = @(
     @{ Abi = 'arm64-v8a'; Triple = 'aarch64-linux-android33'; CpuFamily = 'aarch64'; Cpu = 'armv8-a' },

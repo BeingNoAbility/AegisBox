@@ -263,11 +263,7 @@ pub fn probe_system() -> ProbeReport {
         _ if has_mali => "mali".into(),
         _ => "generic-egl".into(),
     };
-    let recommended_gpu_mode = if has_kgsl {
-        GpuMode::Track1AdrenoTurnip
-    } else {
-        GpuMode::Track2VirglVenus
-    };
+    let recommended_gpu_mode = GpuMode::Track2VirglVenus;
 
     let (data_total_bytes, data_avail_bytes) = statvfs_data();
     let data_reserve_bytes = host_data_reserve_bytes(data_total_bytes);

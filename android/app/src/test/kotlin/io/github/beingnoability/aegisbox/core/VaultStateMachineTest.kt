@@ -357,9 +357,13 @@ class VaultStateMachineTest {
     fun importsValidDriverZipAndSkipsMetaJson() {
         val paths = newPaths()
         val vault = InstanceVault(paths)
+        val validLinuxTurnipSo = ElfDriverInspectorTest.buildElf64So(
+            machine = ElfDriverInspector.expectedHostElfMachine(),
+            needed = listOf("libc.so.6"),
+        )
         val zip = buildZip(
             listOf(
-                "turnip/libvulkan_freedreno.so" to "ELF_DATA".toByteArray(),
+                "turnip/libvulkan_freedreno.so" to validLinuxTurnipSo,
                 "turnip/freedreno_icd.json" to """{"ICD":{}}""".toByteArray(),
                 "meta.json" to """{"name":"adrenotools"}""".toByteArray(),
             )
