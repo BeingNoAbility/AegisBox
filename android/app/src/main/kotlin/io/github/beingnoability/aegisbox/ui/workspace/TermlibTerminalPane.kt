@@ -136,13 +136,18 @@ internal fun TermlibTerminalPane(
     state: AegisUiState,
     modifier: Modifier = Modifier,
     onOpenExtraKeyEditor: (String) -> Unit = {},
+    onOpenUsbDevices: (Int) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
     val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val openSessions by vm.terminalSessions.collectAsStateWithLifecycle()
+    val usbState by vm.usbState.collectAsStateWithLifecycle()
     val activeId = state.activePtyInstanceId
+    val isDesktopHostRunning = activeId != null &&
+        state.configs.any { it.id == activeId } &&
+        state.liveStatuses[activeId]?.state.equals("Running", ignoreCase = true)
     val fontSizeSp = state.terminalFontSizeSp.coerceIn(MIN_TERM_FONT_SP, MAX_TERM_FONT_SP)
     var imeVisible by remember { mutableStateOf(false) }
     var imeAllowed by remember { mutableStateOf(false) }
@@ -312,6 +317,10 @@ internal fun TermlibTerminalPane(
             onSelectionSelectScreen = { selectionController?.selectAllVisible() },
             onSelectionClear = { selectionController?.clearSelection() },
             onOpenExtraKeyEditor = { onOpenExtraKeyEditor("terminal") },
+            showUsbAction = isDesktopHostRunning && usbState.hasEligibleDevices,
+            usbAttachedCount = activeId?.let { usbState.attachedCountFor(it) } ?: 0,
+            usbEligibleCount = usbState.devices.size,
+            onOpenUsbDevices = { activeId?.let(onOpenUsbDevices) },
         )
 
         val terminalShape = RoundedCornerShape(12.dp)

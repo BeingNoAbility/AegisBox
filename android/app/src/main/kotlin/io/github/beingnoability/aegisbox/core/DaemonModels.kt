@@ -66,6 +66,43 @@ data class ExternalInputStatusDto(
     val devices: List<ExternalInputDeviceDto> = emptyList(),
 )
 
+@Serializable
+data class UsbActiveHolderDto(
+    @SerialName("pid") val pid: Int,
+    @SerialName("comm") val comm: String = "",
+)
+
+@Serializable
+data class UsbDeviceInfoDto(
+    @SerialName("sysfs_id") val sysfsId: String = "",
+    @SerialName("bus") val bus: Int = 0,
+    @SerialName("devnum") val devnum: Int = 0,
+    @SerialName("vendor_id") val vendorId: Int = 0,
+    @SerialName("product_id") val productId: Int = 0,
+    @SerialName("product_name") val productName: String = "",
+    @SerialName("manufacturer") val manufacturer: String = "",
+    @SerialName("kind") val kind: String = "vendor_raw",
+    @SerialName("dev_node") val devNode: String = "",
+    @SerialName("tty_nodes") val ttyNodes: List<String> = emptyList(),
+    @SerialName("attached_instance_id") val attachedInstanceId: Int? = null,
+    @SerialName("attached_paths") val attachedPaths: List<String> = emptyList(),
+)
+
+@Serializable
+data class UsbDevicesSnapshotDto(
+    @SerialName("generation") val generation: Long = 0L,
+    val devices: List<UsbDeviceInfoDto> = emptyList(),
+)
+
+@Serializable
+data class UsbDetachOutcomeDto(
+    @SerialName("sysfs_id") val sysfsId: String = "",
+    val detached: Boolean = true,
+    @SerialName("nodes_removed") val nodesRemoved: Boolean = true,
+    @SerialName("active_holders") val activeHolders: List<UsbActiveHolderDto> = emptyList(),
+    val snapshot: UsbDevicesSnapshotDto = UsbDevicesSnapshotDto(),
+)
+
 data class MirroredPortEntry(
     val port: Int,
     val conflict: Boolean = false,
@@ -282,6 +319,11 @@ interface DaemonGateway {
         grabMouse: Boolean = true,
         devicePaths: List<String>? = null,
     ): ExternalInputStatusDto = ExternalInputStatusDto()
+    fun listUsbDevices(): UsbDevicesSnapshotDto = UsbDevicesSnapshotDto()
+    fun attachUsbDevice(instanceId: Int, sysfsId: String): UsbDevicesSnapshotDto = UsbDevicesSnapshotDto()
+    fun detachUsbDevice(instanceId: Int, sysfsId: String, forceKillHolders: Boolean = false): UsbDetachOutcomeDto =
+        UsbDetachOutcomeDto(sysfsId = sysfsId)
+    fun lastObservedUsbSignal(): Pair<Long, Int> = 0L to 0
     fun openPty(
         id: Int,
         cols: Int,
@@ -480,4 +522,8 @@ data class RpcResponseWire(
     @SerialName("exchange_files") val exchangeFiles: List<ExchangeFileEntry>? = null,
     @SerialName("exchange_export") val exchangeExport: ExchangeExportResult? = null,
     @SerialName("external_input") val externalInput: ExternalInputStatusDto? = null,
+    val usb: UsbDevicesSnapshotDto? = null,
+    @SerialName("usb_detach") val usbDetach: UsbDetachOutcomeDto? = null,
+    @SerialName("usb_generation") val usbGeneration: Long? = null,
+    @SerialName("usb_eligible_count") val usbEligibleCount: Int? = null,
 )

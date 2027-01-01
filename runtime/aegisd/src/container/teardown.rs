@@ -174,6 +174,7 @@ impl ContainerRuntime {
         }
         lock_or_recover(&self.exited_oci_codes).remove(&id);
         let removed = lock_or_recover(&self.instances).remove(&id);
+        self.usb.release_for_instance(id, true);
         let mut trim_target: Option<String> = None;
         if let Some(mut inst) = removed {
             inst.cancel_restart.store(true, Ordering::SeqCst);
@@ -266,6 +267,7 @@ impl ContainerRuntime {
     pub fn stop_all(&self, graceful_ms: u64) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.external_input.release_all_urgent();
+        self.usb.release_all(true);
         {
             let mut pr = lock_or_recover(&self.pending_restarts);
             for (_, flag) in pr.drain() {

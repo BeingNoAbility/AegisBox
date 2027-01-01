@@ -1122,4 +1122,27 @@
     <string name="desktop_ext_input_release_action">Release external input</string>
     <string name="desktop_ext_input_capture_hint">External input captured — press Right Ctrl + Right Alt or tap the badge to release.</string>
     <string name="desktop_ext_input_released_hotkey">Released external input back to Android.</string>
+
+    <!-- Single-Device USB Passthrough -->
+    <string name="usb_devices_title">USB Devices</string>
+    <string name="usb_devices_subtitle">Pass a connected USB device exclusively to one running Linux system.</string>
+    <string name="usb_devices_empty">No supported USB devices connected.</string>
+    <string name="usb_devices_menu_count_fmt">USB Devices (%1$d)</string>
+    <string name="usb_devices_cd">USB devices</string>
+    <string name="usb_device_fallback_name_fmt">USB Device (%1$s:%2$s)</string>
+    <string name="usb_status_available">Available</string>
+    <string name="usb_status_attached">Attached</string>
+    <string name="usb_status_in_use">In use</string>
+    <string name="usb_in_use_by_fmt">In use by %1$s</string>
+    <string name="usb_action_attach">Attach</string>
+    <string name="usb_action_detach">Detach</string>
+    <string name="usb_copy_path_cd">Copy device path</string>
+    <string name="usb_path_copied_fmt">Copied %1$s</string>
+    <string name="usb_detail_summary_attached_fmt">%1$d attached · %2$s</string>
+    <string name="usb_detail_summary_available_fmt">%1$d available</string>
+    <string name="usb_force_detach_title">Device still in use</string>
+    <string name="usb_force_detach_body_fmt">%1$s is still using this USB device. Force disconnect will stop it.</string>
+    <string name="usb_force_detach_confirm">Force disconnect</string>
+    <string name="usb_msg_attached_fmt">Attached to %1$s: %2$s</string>
+    <string name="usb_msg_detached_fmt">Detached %1$s</string>
 </resources>

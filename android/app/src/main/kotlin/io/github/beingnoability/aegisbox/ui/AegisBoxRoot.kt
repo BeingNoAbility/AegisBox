@@ -35,6 +35,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.beingnoability.aegisbox.R
 import io.github.beingnoability.aegisbox.ui.components.HostOverviewSheet
+import io.github.beingnoability.aegisbox.ui.components.UsbPassthroughSheetHost
 import io.github.beingnoability.aegisbox.ui.linux.InstanceDetailScreen
 import io.github.beingnoability.aegisbox.ui.linux.LinuxTab
 import io.github.beingnoability.aegisbox.ui.linux.ShareToExchangeSheetHost
@@ -80,12 +81,14 @@ fun AegisBoxRoot(
     val mirrorSpeedState by vm.mirrorSpeedState.collectAsStateWithLifecycle()
     val sshStates by vm.sshStates.collectAsStateWithLifecycle()
     val updateState by vm.updateState.collectAsStateWithLifecycle()
+    val usbState by vm.usbState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val rootScope = rememberCoroutineScope()
     var routeStack by remember { mutableStateOf<List<AegisRoute>>(listOf(AegisRoute.Main)) }
     val route = routeStack.last()
     var showHostOverview by remember { mutableStateOf(false) }
+    var usbSheetInstanceId by remember { mutableStateOf<Int?>(null) }
     var composeDraft by remember { mutableStateOf("") }
 
     fun pushRoute(next: AegisRoute) {
@@ -134,11 +137,11 @@ fun AegisBoxRoot(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(isDesktopActive, isResumed, showHostOverview) {
+    LaunchedEffect(isDesktopActive, isResumed, showHostOverview, usbSheetInstanceId) {
         vm.updateExternalInputAppLifecycle(
             desktopTabActive = isDesktopActive,
             activityResumed = isResumed,
-            modalOpen = showHostOverview,
+            modalOpen = showHostOverview || usbSheetInstanceId != null,
         )
     }
 
@@ -186,6 +189,13 @@ fun AegisBoxRoot(
         )
         Box(modifier = Modifier.fillMaxSize()) {
             ShareToExchangeSheetHost(vm = vm, state = state, onConnect = ::connectWithPermission)
+            UsbPassthroughSheetHost(
+                vm = vm,
+                state = state,
+                targetInstanceId = usbSheetInstanceId,
+                onDismiss = { usbSheetInstanceId = null },
+                onShowMessage = ::showMessage,
+            )
             if (showHostOverview) {
                 HostOverviewSheet(
                     state = state,
@@ -257,6 +267,8 @@ fun AegisBoxRoot(
                             onApplyLocalePackages = { vm.applyInstanceLocalePackages(cfg) },
                             hostHasIpv6 = state.hostHasIpv6 && (state.probeJson?.optBoolean("has_netns_tproxy_v6", true) != false),
                             onSetNetworkMode = { vm.updateInstanceNetworkMode(cfg.id, it) },
+                            usbDevices = usbState.devices,
+                            onOpenUsbDevices = { usbSheetInstanceId = cfg.id },
                             onShowMessage = ::showMessage,
                         )
                     }
@@ -459,6 +471,7 @@ fun AegisBoxRoot(
                                 onSelectMode = { vm.selectWorkspaceMode(it) },
                                 onOpenExtraKeyEditor = { target -> pushRoute(AegisRoute.ExtraKeyEditor(target)) },
                                 onOpenDesktopDisplaySettings = { pushRoute(AegisRoute.DesktopDisplaySettings) },
+                                onOpenUsbDevices = { usbSheetInstanceId = it },
                             )
                             else -> SettingsTabHost(
                                 vm = vm,

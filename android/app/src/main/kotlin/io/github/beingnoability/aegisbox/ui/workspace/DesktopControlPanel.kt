@@ -47,6 +47,15 @@ internal data class ExternalInputHudBridge(
 
 internal val LocalExternalInputHudBridge = compositionLocalOf { ExternalInputHudBridge() }
 
+@Immutable
+internal data class UsbHudBridge(
+    val eligibleCount: Int = 0,
+    val attachedCount: Int = 0,
+    val onOpenUsbDevices: () -> Unit = {},
+)
+
+internal val LocalUsbHudBridge = compositionLocalOf { UsbHudBridge() }
+
 private val TRANSFER_ACTION_IDS = listOf(
     DesktopHudActionId.PASTE,
     DesktopHudActionId.CLIPBOARD_SYNC,
@@ -99,6 +108,7 @@ internal fun DesktopControlPanel(
     onOpenDisplaySettings: () -> Unit = {},
     externalInput: ExternalInputUiState = LocalExternalInputHudBridge.current.externalInput,
     onToggleExternalInputCapture: () -> Unit = LocalExternalInputHudBridge.current.onToggleCapture,
+    usbBridge: UsbHudBridge = LocalUsbHudBridge.current,
 ) {
     val semantic = AegisTheme.semantic
     val density = LocalDensity.current
@@ -204,11 +214,17 @@ internal fun DesktopControlPanel(
                         expanded = overflowOpen,
                         showFps = desktop.showFpsOverlay,
                         externalInput = externalInput,
+                        usbBridge = usbBridge,
                         onDismiss = { overflowOpen = false },
                         onToggleExternalInputCapture = {
                             overflowOpen = false
                             onToggleExternalInputCapture()
                             onCollapse()
+                        },
+                        onOpenUsbDevices = {
+                            overflowOpen = false
+                            onCollapse()
+                            usbBridge.onOpenUsbDevices()
                         },
                         onToggleFps = { overflowOpen = false; onToggleFps(); onInteracted() },
                         onReconnect = { overflowOpen = false; onReconnect(); onCollapse() },
@@ -286,8 +302,10 @@ private fun HudOverflowMenu(
     expanded: Boolean,
     showFps: Boolean,
     externalInput: ExternalInputUiState,
+    usbBridge: UsbHudBridge,
     onDismiss: () -> Unit,
     onToggleExternalInputCapture: () -> Unit,
+    onOpenUsbDevices: () -> Unit,
     onToggleFps: () -> Unit,
     onReconnect: () -> Unit,
     onOpenGuide: () -> Unit,
@@ -315,6 +333,14 @@ private fun HudOverflowMenu(
                     )
                 },
                 onClick = onToggleExternalInputCapture,
+            )
+        }
+        if (usbBridge.eligibleCount > 0) {
+            DropdownMenuItem(
+                modifier = Modifier.testTag("desktop_hud_overflow_usb"),
+                leadingIcon = { Icon(Icons.Rounded.Usb, null, Modifier.size(18.dp)) },
+                text = { Text(stringResource(R.string.usb_devices_menu_count_fmt, usbBridge.eligibleCount), fontSize = 13.sp) },
+                onClick = onOpenUsbDevices,
             )
         }
         DropdownMenuItem(

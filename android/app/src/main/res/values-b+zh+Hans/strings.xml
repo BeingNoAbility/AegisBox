@@ -1122,4 +1122,27 @@
     <string name="desktop_ext_input_release_action">释放外接键鼠</string>
     <string name="desktop_ext_input_capture_hint">已接管外接键鼠——按 右Ctrl + 右Alt 或点击左上角徽标随时释放。</string>
     <string name="desktop_ext_input_released_hotkey">已将外接键鼠归还给 Android。</string>
+
+    <!-- 单设备 USB 直通 -->
+    <string name="usb_devices_title">USB 设备</string>
+    <string name="usb_devices_subtitle">将已连接的 USB 设备独占直通给单个运行中的 Linux 系统。</string>
+    <string name="usb_devices_empty">未检测到可直通的 USB 设备。</string>
+    <string name="usb_devices_menu_count_fmt">USB 设备（%1$d）</string>
+    <string name="usb_devices_cd">USB 设备</string>
+    <string name="usb_device_fallback_name_fmt">USB 设备（%1$s:%2$s）</string>
+    <string name="usb_status_available">可直通</string>
+    <string name="usb_status_attached">已直通</string>
+    <string name="usb_status_in_use">占用中</string>
+    <string name="usb_in_use_by_fmt">正被 %1$s 占用</string>
+    <string name="usb_action_attach">连接</string>
+    <string name="usb_action_detach">断开</string>
+    <string name="usb_copy_path_cd">复制设备路径</string>
+    <string name="usb_path_copied_fmt">已复制 %1$s</string>
+    <string name="usb_detail_summary_attached_fmt">已直通 %1$d 台 · %2$s</string>
+    <string name="usb_detail_summary_available_fmt">%1$d 台可直通</string>
+    <string name="usb_force_detach_title">设备仍在使用中</string>
+    <string name="usb_force_detach_body_fmt">%1$s 正在使用此 USB 设备。强制断开将会停止该进程。</string>
+    <string name="usb_force_detach_confirm">强制断开</string>
+    <string name="usb_msg_attached_fmt">已直通至 %1$s：%2$s</string>
+    <string name="usb_msg_detached_fmt">已断开 %1$s</string>
 </resources>

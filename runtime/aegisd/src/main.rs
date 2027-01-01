@@ -21,6 +21,7 @@ mod sys;
 mod tproxy;
 mod trust;
 mod unix_util;
+mod usb;
 mod vpn_bridge;
 mod watchdog;
 

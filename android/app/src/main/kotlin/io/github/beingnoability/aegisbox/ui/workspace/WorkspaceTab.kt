@@ -94,6 +94,7 @@ fun WorkspaceTab(
     onSelectMode: (Int) -> Unit,
     onOpenExtraKeyEditor: (String) -> Unit = {},
     onOpenDesktopDisplaySettings: () -> Unit = {},
+    onOpenUsbDevices: (Int) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val desktop by vm.desktopState.collectAsStateWithLifecycle()
@@ -186,6 +187,7 @@ fun WorkspaceTab(
                 state = state,
                 modifier = Modifier.weight(1f),
                 onOpenExtraKeyEditor = onOpenExtraKeyEditor,
+                onOpenUsbDevices = onOpenUsbDevices,
             )
         } else {
             DesktopWorkspaceView(
@@ -196,6 +198,7 @@ fun WorkspaceTab(
                 hudMenuExpanded = desktopHudOpen,
                 onHudMenuExpandedChange = { desktopHudOpen = it },
                 onOpenDesktopDisplaySettings = onOpenDesktopDisplaySettings,
+                onOpenUsbDevices = onOpenUsbDevices,
             )
         }
     }

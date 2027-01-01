@@ -23,7 +23,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-internal const val REQUIRED_DAEMON_PROTOCOL_REV: Int = 7
+internal const val REQUIRED_DAEMON_PROTOCOL_REV: Int = 8
 
 internal fun isStaleDaemonProbe(probe: JSONObject): Boolean =
     probe.optInt("daemon_protocol_rev", 1) < REQUIRED_DAEMON_PROTOCOL_REV ||
@@ -89,6 +89,7 @@ internal class AegisTelemetryController(
     private val ociEgressProxyUrlProvider: () -> String?,
     private val netRelayProvider: () -> Pair<String, String>?,
     private val onUpgradeStaleDaemon: () -> Unit = {},
+    private val onUsbTelemetrySignal: (Long, Int) -> Unit = { _, _ -> },
     private val wipeEpoch: AtomicLong = AtomicLong(0L),
 ) {
     private val liveTelemetryInFlight = AtomicBoolean(false)
@@ -160,12 +161,14 @@ internal class AegisTelemetryController(
                 if (wipeEpoch.get() != startEpoch) return@runCatching
                 val probe = JSONObject(container.daemonGateway.probeRawJson())
                 val live = container.daemonGateway.listInstances().associateBy { it.id }
+                val (usbGen, usbCount) = container.daemonGateway.lastObservedUsbSignal()
                 val livePods = runCatching { container.daemonGateway.listPods().associateBy { it.podId } }
                     .getOrDefault(stateFlow.value.livePods)
                 if (wipeEpoch.get() != startEpoch) return@runCatching
                 if (handleStaleDaemonHandoff(probe, live, livePods, userInitiated)) {
                     return@runCatching
                 }
+                onUsbTelemetrySignal(usbGen, usbCount)
                 val relayPair = netRelayProvider()
                 if (relayPair != null) {
                     runCatching { container.daemonGateway.updateNetRelay(relayPair.first, relayPair.second) }
@@ -268,12 +271,14 @@ internal class AegisTelemetryController(
                 if (wipeEpoch.get() != startEpoch) return@launch
                 val probe = JSONObject(container.daemonGateway.probeRawJson())
                 val live = container.daemonGateway.listInstances().associateBy { it.id }
+                val (usbGen, usbCount) = container.daemonGateway.lastObservedUsbSignal()
                 val livePods = runCatching { container.daemonGateway.listPods().associateBy { it.podId } }
                     .getOrDefault(stateFlow.value.livePods)
                 if (wipeEpoch.get() != startEpoch) return@launch
                 if (handleStaleDaemonHandoff(probe, live, livePods)) {
                     return@launch
                 }
+                onUsbTelemetrySignal(usbGen, usbCount)
                 val cur = stateFlow.value
                 val (instDisk, volAlloc) = computeDualTrackStorageMaps(
                     cur.configs,

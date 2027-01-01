@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -93,6 +94,10 @@ internal fun TerminalToolbar(
     onSelectionClear: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenExtraKeyEditor: () -> Unit = {},
+    showUsbAction: Boolean = false,
+    usbAttachedCount: Int = 0,
+    usbEligibleCount: Int = 0,
+    onOpenUsbDevices: () -> Unit = {},
 ) {
     Box(
         modifier = modifier.fillMaxWidth().height(TERMINAL_TOOLBAR_HEIGHT).testTag("terminal_toolbar_host"),
@@ -115,6 +120,8 @@ internal fun TerminalToolbar(
                 onReconnect = onReconnect, onCloseSession = onCloseSession,
                 onPaste = onPaste, modifier = Modifier.fillMaxSize(),
                 onOpenExtraKeyEditor = onOpenExtraKeyEditor,
+                showUsbAction = showUsbAction, usbAttachedCount = usbAttachedCount,
+                usbEligibleCount = usbEligibleCount, onOpenUsbDevices = onOpenUsbDevices,
             )
         }
     }
@@ -176,6 +183,10 @@ internal fun TerminalSessionToolbar(
     onPaste: () -> Unit = {},
     modifier: Modifier = Modifier,
     onOpenExtraKeyEditor: () -> Unit = {},
+    showUsbAction: Boolean = false,
+    usbAttachedCount: Int = 0,
+    usbEligibleCount: Int = 0,
+    onOpenUsbDevices: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val noFocus = Modifier.focusProperties { canFocus = false }
@@ -227,6 +238,17 @@ internal fun TerminalSessionToolbar(
                 "terminal_keyboard_btn",
                 onToggleKeyboard,
             )
+            if (showUsbAction) {
+                ToolbarIconBtn(
+                    Icons.Rounded.Usb,
+                    stringResource(R.string.usb_devices_cd),
+                    if (usbAttachedCount > 0) cs.primary else cs.onSurfaceVariant,
+                    true,
+                    34.dp,
+                    "terminal_usb_btn",
+                    onOpenUsbDevices,
+                )
+            }
             Box {
                 ToolbarIconBtn(
                     Icons.Rounded.MoreVert,
@@ -240,9 +262,12 @@ internal fun TerminalSessionToolbar(
                     expanded = menuExpanded,
                     activeId = activeId,
                     fontSizeSp = fontSizeSp,
+                    showUsbAction = showUsbAction,
+                    usbEligibleCount = usbEligibleCount,
                     onDismiss = { menuExpanded = false },
                     onDecreaseFont = onDecreaseFont,
                     onIncreaseFont = onIncreaseFont,
+                    onOpenUsbDevices = { menuExpanded = false; onOpenUsbDevices() },
                     onOpenExtraKeyEditor = { menuExpanded = false; onOpenExtraKeyEditor() },
                     onResetTty = { menuExpanded = false; onResetTty() },
                     onReconnect = { menuExpanded = false; onReconnect() },
@@ -258,9 +283,12 @@ private fun TerminalMoreMenu(
     expanded: Boolean,
     activeId: Int?,
     fontSizeSp: Int,
+    showUsbAction: Boolean,
+    usbEligibleCount: Int,
     onDismiss: () -> Unit,
     onDecreaseFont: () -> Unit,
     onIncreaseFont: () -> Unit,
+    onOpenUsbDevices: () -> Unit,
     onOpenExtraKeyEditor: () -> Unit,
     onResetTty: () -> Unit,
     onReconnect: () -> Unit,
@@ -300,6 +328,14 @@ private fun TerminalMoreMenu(
             }
         }
         HorizontalDivider(thickness = 0.75.dp, color = cs.outlineVariant)
+        if (showUsbAction) {
+            DropdownMenuItem(
+                modifier = Modifier.testTag("terminal_menu_usb_devices"),
+                leadingIcon = { Icon(Icons.Rounded.Usb, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp)) },
+                text = { Text(stringResource(R.string.usb_devices_menu_count_fmt, usbEligibleCount), color = cs.onSurface) },
+                onClick = onOpenUsbDevices,
+            )
+        }
         DropdownMenuItem(
             modifier = Modifier.testTag("terminal_menu_customize_keys"),
             leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp)) },

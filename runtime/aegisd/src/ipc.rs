@@ -8,6 +8,7 @@
 use aegis_proto::{
     BackupManifest, ControlRequest, ControlResponse, ExchangeExportResult, ExchangeFileEntry,
     ExecResult, ExternalInputStatus, InstanceSummary, PodSummary, ProbeReport, StorageOpResult,
+    UsbDetachOutcome, UsbDevicesSnapshot,
 };
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::io::AsRawFd;
@@ -85,6 +86,10 @@ fn ok_msg(message: impl Into<String>) -> ControlResponse {
         exchange_files: None,
         exchange_export: None,
         external_input: None,
+        usb: None,
+        usb_detach: None,
+        usb_generation: None,
+        usb_eligible_count: None,
     }
 }
 
@@ -173,6 +178,22 @@ fn ok_external_input(msg: impl Into<String>, status: ExternalInputStatus) -> Con
     let mut r = ok_msg(msg);
     if let ControlResponse::Ok { external_input: ref mut ei, .. } = r {
         *ei = Some(status);
+    }
+    r
+}
+
+fn ok_usb(msg: impl Into<String>, snap: UsbDevicesSnapshot) -> ControlResponse {
+    let mut r = ok_msg(msg);
+    if let ControlResponse::Ok { usb: ref mut u, .. } = r {
+        *u = Some(snap);
+    }
+    r
+}
+
+fn ok_usb_detach(msg: impl Into<String>, outcome: UsbDetachOutcome) -> ControlResponse {
+    let mut r = ok_msg(msg);
+    if let ControlResponse::Ok { usb_detach: ref mut ud, .. } = r {
+        *ud = Some(outcome);
     }
     r
 }
@@ -282,7 +303,20 @@ pub fn handle_request(
         ControlRequest::Auth { .. } => ok_msg("already authenticated"),
         ControlRequest::Ping => ok_msg("pong"),
         ControlRequest::Probe => ok_probe(runtime.fresh_probe_report()),
-        ControlRequest::ListInstances => ok_instances("ok", runtime.list_instances()),
+        ControlRequest::ListInstances => {
+            let (usb_gen, usb_cnt) = runtime.usb.telemetry_signal();
+            let mut r = ok_instances("ok", runtime.list_instances());
+            if let ControlResponse::Ok {
+                usb_generation: ref mut g,
+                usb_eligible_count: ref mut c,
+                ..
+            } = r
+            {
+                *g = Some(usb_gen);
+                *c = Some(usb_cnt);
+            }
+            r
+        }
         ControlRequest::UpdateDnsPort { port } => {
             update_dns_port_shared(runtime, dns, port);
             ok_msg(format!("dns port updated to {port}"))
@@ -782,8 +816,41 @@ pub fn handle_request(
                 Err(e) => err_resp("EVDEV_ERR", e),
             }
         }
+        ControlRequest::ListUsbDevices => ok_usb("ok", runtime.usb.list_devices()),
+        ControlRequest::AttachUsbDevice {
+            instance_id,
+            sysfs_id,
+        } => match runtime.desktop_usb_target(instance_id) {
+            Ok(target) => match runtime.usb.attach_device(target, &sysfs_id) {
+                Ok(snap) => ok_usb(format!("attached USB device {sysfs_id}"), snap),
+                Err((code, msg)) => err_resp(&code, msg),
+            },
+            Err(e) => err_resp("USB_ERR", e),
+        },
+        ControlRequest::DetachUsbDevice {
+            instance_id,
+            sysfs_id,
+            force_kill_holders,
+        } => match runtime
+            .usb
+            .detach_device(instance_id, &sysfs_id, force_kill_holders)
+        {
+            Ok(outcome) => {
+                let msg = if outcome.detached {
+                    format!("detached USB device {sysfs_id}")
+                } else {
+                    format!(
+                        "USB device {sysfs_id} nodes removed; {} active holder(s)",
+                        outcome.active_holders.len()
+                    )
+                };
+                ok_usb_detach(msg, outcome)
+            }
+            Err((code, msg)) => err_resp(&code, msg),
+        },
         ControlRequest::ShutdownDaemon => {
             runtime.external_input.release_all_urgent();
+            runtime.usb.release_all(true);
             runtime.stop_all(2500);
             runtime.cgroups.cleanup_all_root_slices();
             runtime.prepare_vault_for_app_wipe();

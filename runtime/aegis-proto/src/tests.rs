@@ -41,7 +41,7 @@ fn uid_and_security_constants_never_collide_with_android() {
     assert_ne!(instance_uid(1), 1000); // Never AID_SYSTEM!
     assert!((instance_uid(1) % ANDROID_AID_USER_OFFSET) < ANDROID_AID_APP_START);
     assert_eq!(DESKTOP_MAX_INSTANCE_ID, 999);
-    assert_eq!(DAEMON_PROTOCOL_REV, 7);
+    assert_eq!(DAEMON_PROTOCOL_REV, 8);
     assert_eq!(PROCFS_HIDEPID_GID, 65533); // Non-zero unused gid
     assert_eq!(NOBODY_UID_GID, 65534);
     assert_eq!(AID_INET_GID, 3003);
@@ -468,7 +468,7 @@ fn control_response_ok_and_err_serde() {
         exchange_export: Some(ExchangeExportResult {
             guest_filename: "notes.txt".into(), bytes_exported: 512,
         }),
-        external_input: None,
+        external_input: None, usb: None, usb_detach: None, usb_generation: None, usb_eligible_count: None,
     };
     let raw = serde_json::to_string(&ok).unwrap();
     assert!(raw.contains("\"status\":\"ok\"") && raw.contains("\"exchange_files\"") && raw.contains("\"exchange_export\""));
@@ -880,6 +880,7 @@ fn external_input_rpc_and_status_roundtrip() {
     let ok = ControlResponse::Ok {
         message: "ok".into(), probe: None, instances: None, exec: None, backup_manifest: None, pods: None,
         storage_result: None, exchange_files: None, exchange_export: None, external_input: Some(st.clone()),
+        usb: None, usb_detach: None, usb_generation: None, usb_eligible_count: None,
     };
     let raw = serde_json::to_string(&ok).unwrap();
     assert!(raw.contains("\"bus\":\"usb\"") && raw.contains("\"bus\":\"bluetooth\""));

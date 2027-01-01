@@ -102,35 +102,31 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         onGrabbedMouseChanged = { desktopController.setExternalDisplayHideSystemCursor(it) },
     )
 
+    private val usbController: UsbPassthroughController = UsbPassthroughController(
+        scope = viewModelScope, daemon = container.daemonGateway, context = application, appStateFlow = _state,
+        instanceNameProvider = { id -> _state.value.configs.firstOrNull { it.id == id }?.name ?: _state.value.liveStatuses[id]?.name ?: "Host #$id" },
+        hasRunningDesktopHost = { _state.value.liveStatuses.values.any { !it.isOci && it.state == "Running" } },
+    )
+
     private val terminalController: TerminalSessionController = TerminalSessionController(
-        scope = viewModelScope,
-        daemon = container.daemonGateway,
-        liveStatusesProvider = { _state.value.liveStatuses },
+        scope = viewModelScope, daemon = container.daemonGateway, liveStatusesProvider = { _state.value.liveStatuses },
         onOpenWorkspaceTerminal = { _state.update { it.copy(selectedTab = 2, workspaceMode = 0) } },
-        onActiveSessionChanged = { activeId ->
-            _state.update { st -> st.copy(activePtyInstanceId = activeId) }
-        },
+        onActiveSessionChanged = { activeId -> _state.update { st -> st.copy(activePtyInstanceId = activeId) } },
         pageSizeProvider = ::hostPageSizeBytes,
         stringResolver = { resId -> getApplication<Application>().getString(resId) },
         formatStringResolver = { resId, args -> getApplication<Application>().getString(resId, *args) },
     )
 
     private val workstationPrefs: WorkstationPrefsController = WorkstationPrefsController(
-        vault = container.vaultStore,
-        stateFlow = _state,
-        desktopController = desktopController,
+        vault = container.vaultStore, stateFlow = _state, desktopController = desktopController,
     )
 
     private val telemetryController: AegisTelemetryController = AegisTelemetryController(
-        app = application,
-        scope = viewModelScope,
-        stateFlow = _state,
-        container = container,
-        desktopController = desktopController,
-        effectiveProxyUrlProvider = { effectiveProxyUrl() },
-        ociEgressProxyUrlProvider = { ensureOciEgressProxyUrl() },
-        netRelayProvider = { ensureNetRelayPair() },
+        app = application, scope = viewModelScope, stateFlow = _state, container = container,
+        desktopController = desktopController, effectiveProxyUrlProvider = { effectiveProxyUrl() },
+        ociEgressProxyUrlProvider = { ensureOciEgressProxyUrl() }, netRelayProvider = { ensureNetRelayPair() },
         onUpgradeStaleDaemon = { upgradeStaleDaemon() },
+        onUsbTelemetrySignal = { gen, cnt -> usbController.onTelemetrySignal(gen, cnt) },
         wipeEpoch = wipeEpoch,
     )
 
@@ -165,9 +161,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         onStatusBanner = { msg -> _state.update { it.withBanner(msg) } },
     )
 
-    private val updateController: AppUpdateController = AppUpdateController(
-        scope = viewModelScope,
-    )
+    private val updateController: AppUpdateController = AppUpdateController(scope = viewModelScope)
 
     private val instancesController: InstancesController = InstancesController(
         app = application,
@@ -198,17 +192,13 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private val distroMirrorController: DistroMirrorController = DistroMirrorController(
-        app = application,
-        scope = viewModelScope,
-        stateFlow = _state,
-        container = container,
-        daemon = container.daemonGateway,
-        vault = container.vaultStore,
-        refreshConfigs = { refreshConfigs() },
+        app = application, scope = viewModelScope, stateFlow = _state, container = container,
+        daemon = container.daemonGateway, vault = container.vaultStore, refreshConfigs = { refreshConfigs() },
     )
 
     val desktopState: StateFlow<DesktopUiState> get() = desktopController.desktopState
     val externalInputState: StateFlow<ExternalInputUiState> get() = externalInputController.state
+    val usbState: StateFlow<UsbPassthroughUiState> get() = usbController.state
     val remoteClipboardEvents: SharedFlow<String> get() = desktopController.remoteClipboardEvents
     val mirrorSpeedState: StateFlow<DistroMirrorSpeedUiState> get() = distroMirrorController.speedState
     val sshStates: StateFlow<Map<Int, InstanceSshLiveState>> get() = sshController.sshStates
@@ -473,13 +463,8 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     // Instances & System delegates
     fun deployDistro(
-        distroId: String,
-        name: String,
-        sizeGb: Int = 32,
-        desktopProfile: String = DesktopProfiles.DEFAULT_ID,
-        packageMirrorId: String = "",
-        customMirrorUrl: String = "",
-        sshEnabled: Boolean = false,
+        distroId: String, name: String, sizeGb: Int = 32, desktopProfile: String = DesktopProfiles.DEFAULT_ID,
+        packageMirrorId: String = "", customMirrorUrl: String = "", sshEnabled: Boolean = false,
         guestLocale: String = DistroLocaleScripts.LOCALE_EN,
     ) = instancesController.deployDistro(distroId, name, sizeGb, desktopProfile, packageMirrorId, customMirrorUrl, sshEnabled, guestLocale)
     fun checkForUpdates() = updateController.checkForUpdates()
@@ -622,8 +607,17 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshExternalInputDevices() = externalInputController.refreshDevices()
     fun toggleExternalInputCapture() = externalInputController.toggleCapture()
     fun setExternalInputCaptureRequested(requested: Boolean) = externalInputController.setCaptureRequested(requested)
-    fun updateExternalInputAppLifecycle(desktopTabActive: Boolean, activityResumed: Boolean, modalOpen: Boolean) =
+    fun updateExternalInputAppLifecycle(desktopTabActive: Boolean, activityResumed: Boolean, modalOpen: Boolean) {
         externalInputController.updateAppLifecycle(desktopTabActive, activityResumed, modalOpen)
+        usbController.setActivityResumed(activityResumed)
+    }
+    fun refreshUsbDevices() = usbController.refreshDevices()
+    fun attachUsbDevice(instanceId: Int, sysfsId: String) = usbController.attach(instanceId, sysfsId)
+    fun detachUsbDevice(instanceId: Int, sysfsId: String, forceKillHolders: Boolean = false) =
+        usbController.detach(instanceId, sysfsId, forceKillHolders)
+    fun setUsbSheetVisible(visible: Boolean) = usbController.setSheetVisible(visible)
+    fun dismissUsbForceDetachPrompt() = usbController.dismissForceDetachPrompt()
+    fun consumeUsbBanner(eventId: Long) = usbController.consumeBanner(eventId)
     fun updateExternalInputDesktopLease(hasWindowFocus: Boolean, hudMenuExpanded: Boolean, desktopModalOpen: Boolean) =
         externalInputController.updateDesktopLease(hasWindowFocus, hudMenuExpanded, desktopModalOpen)
     fun setDesktopCutoutSafeArea(enabled: Boolean) = workstationPrefs.setDesktopCutoutSafeArea(enabled)
@@ -732,21 +726,10 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun trimNamedVolume(vol: OciVolumeConfig) = ociController.trimNamedVolume(vol)
     fun deleteNamedVolume(name: String) = ociController.deleteNamedVolume(name)
     fun createAndRunOciContainer(
-        image: OciImageRecord,
-        name: String,
-        networkMode: String,
-        ports: List<OciPortConfig>,
-        volumes: List<OciVolumeMountConfig>,
-        plainEnv: List<String>,
-        secretEnv: Map<String, String>,
-        workingDir: String,
-        user: String,
-        entrypointOverride: List<String>?,
-        cmdOverride: List<String>,
-        memoryLimitMb: Int = 512,
-        powerProfile: String = "server",
-        restartPolicy: String = "no",
-        sizeGb: Int = 2,
+        image: OciImageRecord, name: String, networkMode: String, ports: List<OciPortConfig>,
+        volumes: List<OciVolumeMountConfig>, plainEnv: List<String>, secretEnv: Map<String, String>,
+        workingDir: String, user: String, entrypointOverride: List<String>?, cmdOverride: List<String>,
+        memoryLimitMb: Int = 512, powerProfile: String = "server", restartPolicy: String = "no", sizeGb: Int = 2,
     ) = ociController.createAndRunOciContainer(
         image, name, networkMode, ports, volumes, plainEnv, secretEnv, workingDir, user,
         entrypointOverride, cmdOverride, memoryLimitMb, powerProfile, restartPolicy, sizeGb,
@@ -754,10 +737,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun updateOciContainer(updated: OciContainerConfig, secretEnv: Map<String, String>, restartNow: Boolean) =
         ociController.updateOciContainer(updated, secretEnv, restartNow)
     fun recreateOciContainerRootfs(
-        cfg: OciContainerConfig,
-        newImage: OciImageRecord,
-        keepCustomCmd: Boolean = false,
-        restartAfter: Boolean = true,
+        cfg: OciContainerConfig, newImage: OciImageRecord, keepCustomCmd: Boolean = false, restartAfter: Boolean = true,
     ) = ociController.recreateOciContainerRootfs(cfg, newImage, keepCustomCmd, restartAfter)
     fun startOciContainer(cfg: OciContainerConfig) = ociController.startOciContainer(cfg)
     fun restartOciContainer(cfg: OciContainerConfig) = ociController.restartOciContainer(cfg)
@@ -775,6 +755,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         unregisterVpnNetworkCallback()
         distroMirrorController.cancelSpeedTest()
         externalInputController.close()
+        usbController.close()
         desktopController.stopWatchingExternalDisplays()
         desktopController.clearActiveSurfaceRef()
         val ptysToClose = terminalController.detachAllHandlesForCleanup()

@@ -332,3 +332,18 @@ internal data class SetExternalInputGrabRpc(
     @SerialName("grab_mouse") val grabMouse: Boolean = true,
     @SerialName("device_paths") val devicePaths: List<String>? = null,
 )
+
+@Serializable
+internal data class AttachUsbDeviceRpc(
+    val op: String = "attach_usb_device",
+    @SerialName("instance_id") val instanceId: Int,
+    @SerialName("sysfs_id") val sysfsId: String,
+)
+
+@Serializable
+internal data class DetachUsbDeviceRpc(
+    val op: String = "detach_usb_device",
+    @SerialName("instance_id") val instanceId: Int,
+    @SerialName("sysfs_id") val sysfsId: String,
+    @SerialName("force_kill_holders") val forceKillHolders: Boolean = false,
+)

@@ -315,6 +315,24 @@ object DaemonWireBuilder {
         )
     )
 
+    fun listUsbDevices(): String =
+        DaemonJson.encodeToString(SimpleOpRpc("list_usb_devices"))
+
+    fun attachUsbDevice(instanceId: Int, sysfsId: String): String =
+        DaemonJson.encodeToString(AttachUsbDeviceRpc(instanceId = instanceId, sysfsId = sysfsId))
+
+    fun detachUsbDevice(
+        instanceId: Int,
+        sysfsId: String,
+        forceKillHolders: Boolean = false,
+    ): String = DaemonJson.encodeToString(
+        DetachUsbDeviceRpc(
+            instanceId = instanceId,
+            sysfsId = sysfsId,
+            forceKillHolders = forceKillHolders,
+        )
+    )
+
     fun openPty(id: Int, ptySocketPath: String, cols: Int, rows: Int, shell: String? = null): String =
         DaemonJson.encodeToString(OpenPtyRpc(id = id, ptySocketPath = ptySocketPath, cols = cols, rows = rows, shell = shell))
 

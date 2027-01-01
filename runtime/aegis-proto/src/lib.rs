@@ -6,9 +6,11 @@ pub mod desktop_env;
 pub mod evdev;
 pub mod locale;
 pub mod oci;
+pub mod usb;
 
 pub use evdev::*;
 pub use oci::*;
+pub use usb::*;
 
 /// Base UID for Lane A desktop container users (AOSP unassigned `8000..=9996`, `< AID_APP_START 10_000`).
 /// Satisfies AOSP `netd.h` `is_system_uid(uid)` so desktop containers stay reachable over `lo`
@@ -19,7 +21,7 @@ pub const CONTAINER_UID_BASE: u32 = 8000;
 /// Maximum desktop instance ID (`inst_id in 1..=999` -> Lane A UID strictly in `8001..=8999`).
 pub const DESKTOP_MAX_INSTANCE_ID: u32 = 999;
 /// Monotonic daemon RPC/feature protocol revision checked by the Android app after in-place APK upgrades.
-pub const DAEMON_PROTOCOL_REV: u32 = 7;
+pub const DAEMON_PROTOCOL_REV: u32 = 8;
 /// Explicit unused GID for procfs hidepid=2 so UID 0 / GID 0 cannot silently bypass it.
 pub const PROCFS_HIDEPID_GID: u32 = 65533;
 /// Nobody/nogroup standard unprivileged sentinel UID/GID.
@@ -629,6 +631,20 @@ pub enum ControlRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device_paths: Option<Vec<String>>,
     },
+    /// v1.3 (M2 P1a): Enumerate allowlisted host USB devices (`libusb` + `cdc_acm`) and active leases.
+    ListUsbDevices,
+    /// v1.3 (M2 P1a): Exclusively attach a single allowlisted USB device to a running Desktop Linux host.
+    AttachUsbDevice {
+        instance_id: u32,
+        sysfs_id: String,
+    },
+    /// v1.3 (M2 P1a): Detach an attached USB device (`unlinkat` + `TIOCVHANGUP` + cgroup `usbfs` holder check).
+    DetachUsbDevice {
+        instance_id: u32,
+        sysfs_id: String,
+        #[serde(default)]
+        force_kill_holders: bool,
+    },
     ShutdownDaemon,
 }
 
@@ -660,6 +676,14 @@ pub enum ControlResponse {
         exchange_export: Option<ExchangeExportResult>,
         #[serde(skip_serializing_if = "Option::is_none")]
         external_input: Option<ExternalInputStatus>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usb: Option<UsbDevicesSnapshot>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usb_detach: Option<UsbDetachOutcome>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usb_generation: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usb_eligible_count: Option<u32>,
     },
     Err {
         code: String,

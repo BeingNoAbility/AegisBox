@@ -70,9 +70,11 @@ import io.github.beingnoability.aegisbox.ui.DistroMirrorSpeedUiState
 import io.github.beingnoability.aegisbox.ui.InstanceSshLiveState
 import io.github.beingnoability.aegisbox.ui.UiMessageMapper
 import io.github.beingnoability.aegisbox.ui.UiText
+import io.github.beingnoability.aegisbox.ui.UsbDeviceUiInfo
 import io.github.beingnoability.aegisbox.ui.asString
 import io.github.beingnoability.aegisbox.ui.components.DiskUsageMeter
 import io.github.beingnoability.aegisbox.ui.components.GroupedSettingsCard
+import io.github.beingnoability.aegisbox.ui.components.InstanceUsbSummaryRow
 import io.github.beingnoability.aegisbox.ui.components.SettingsHairlineDivider
 import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
 import io.github.beingnoability.aegisbox.ui.components.StatusPill
@@ -136,6 +138,8 @@ fun InstanceDetailScreen(
     onApplyLocalePackages: () -> Unit = {},
     hostHasIpv6: Boolean = false,
     onSetNetworkMode: (String) -> Unit = {},
+    usbDevices: List<UsbDeviceUiInfo> = emptyList(),
+    onOpenUsbDevices: () -> Unit = {},
     onShowMessage: ((String) -> Unit)? = null,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -281,6 +285,13 @@ fun InstanceDetailScreen(
                 )
                 SettingsHairlineDivider()
                 InstanceClipboardSyncRow(checked = cfg.clipboardSync, enabled = !busy, onCheckedChange = onToggleClipboardSync)
+                InstanceUsbSummaryRow(
+                    instanceId = cfg.id,
+                    devices = usbDevices,
+                    visible = activeRunning,
+                    enabled = !busy,
+                    onClick = onOpenUsbDevices,
+                )
             }
 
             // Card 2 — Collapsible Advanced Hardware & Permissions (collapsed by default)

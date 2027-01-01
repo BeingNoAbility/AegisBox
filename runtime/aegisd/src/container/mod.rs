@@ -51,6 +51,7 @@ use crate::trust::{
     validate_helper_bin_dir, validate_presenter_bin, validate_trusted_helper_exe,
 };
 use crate::unix_util::zeroize_string;
+use crate::usb::{DesktopUsbTarget, UsbPassthroughManager};
 use crate::vpn_bridge::VpnProxyBridge;
 
 pub(super) const RLIMIT_NPROC_DEFAULT: u64 = 4096;
@@ -344,6 +345,7 @@ pub struct ContainerRuntime {
     pub host_low_storage: Arc<AtomicBool>,
     pub(super) active_exclusive_tasks: Arc<Mutex<HashSet<u32>>>,
     pub external_input: Arc<ExternalInputManager>,
+    pub usb: Arc<UsbPassthroughManager>,
 }
 
 impl ContainerRuntime {
@@ -382,7 +384,37 @@ impl ContainerRuntime {
             host_low_storage: Arc::new(AtomicBool::new(false)),
             active_exclusive_tasks: Arc::new(Mutex::new(HashSet::new())),
             external_input: Arc::new(ExternalInputManager::new()),
+            usb: UsbPassthroughManager::new_started(),
         }
+    }
+
+    /// Resolve a running Desktop Linux host target for USB passthrough (strictly rejects OCI).
+    pub fn desktop_usb_target(&self, id: u32) -> Result<DesktopUsbTarget, String> {
+        let guard = lock_or_recover(&self.instances);
+        let inst = guard
+            .get(&id)
+            .ok_or_else(|| format!("instance {id} is not running"))?;
+        if inst.is_oci {
+            return Err(format!(
+                "instance {id} is an OCI container; USB passthrough is only supported for Desktop Linux hosts"
+            ));
+        }
+        if inst.state != InstanceState::Running {
+            return Err(format!(
+                "instance {id} is not running (state={:?})",
+                inst.state
+            ));
+        }
+        Ok(DesktopUsbTarget {
+            instance_id: id,
+            leader_pid: inst.leader_pid,
+            lane_a_uid: inst.lane_a_uid,
+            cgroup_dir: self
+                .cgroups
+                .v2_instance_dir(id)
+                .to_string_lossy()
+                .into_owned(),
+        })
     }
 
     /// Resolve `.xaux/evdev.sock` for a currently running desktop instance.

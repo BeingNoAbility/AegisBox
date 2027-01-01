@@ -53,11 +53,13 @@ internal fun DesktopWorkspaceView(
     hudMenuExpanded: Boolean = false,
     onHudMenuExpandedChange: (Boolean) -> Unit = {},
     onOpenDesktopDisplaySettings: () -> Unit = {},
+    onOpenUsbDevices: (Int) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
     val desktop by vm.desktopState.collectAsStateWithLifecycle()
     val externalInput by vm.externalInputState.collectAsState()
+    val usbState by vm.usbState.collectAsStateWithLifecycle()
     val isWindowFocused = LocalWindowInfo.current.isWindowFocused
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -372,7 +374,17 @@ internal fun DesktopWorkspaceView(
                     onToggleCapture = { vm.toggleExternalInputCapture() },
                 )
             }
-            CompositionLocalProvider(LocalExternalInputHudBridge provides extHudBridge) {
+            val usbHudBridge = remember(usbState.devices, instId, onOpenUsbDevices) {
+                UsbHudBridge(
+                    eligibleCount = usbState.devices.size,
+                    attachedCount = usbState.attachedCountFor(instId),
+                    onOpenUsbDevices = { onOpenUsbDevices(instId) },
+                )
+            }
+            CompositionLocalProvider(
+                LocalExternalInputHudBridge provides extHudBridge,
+                LocalUsbHudBridge provides usbHudBridge,
+            ) {
                 DesktopFloatingControlBall(
                     desktop = desktop, containerWidthPx = containerW, containerHeightPx = containerH,
                     showImeBar = showIme || imeVisible, showExtraKeysBar = showExtraKeysBar, landscapeLocked = isLandscape,

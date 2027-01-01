@@ -29,6 +29,9 @@ class DaemonClient(
     )
     private val streams = DaemonStreams(vault, transport, executor)
 
+    @Volatile
+    private var lastUsbSignal: Pair<Long, Int> = 0L to 0
+
     override val isConnected: Boolean
         get() = transport.isConnected
 
@@ -54,6 +57,7 @@ class DaemonClient(
     override fun listInstances(): List<LiveInstanceStatus> {
         val resp = transport.sendRpc(DaemonWireBuilder.listInstances())
         if (resp.status != "ok") return emptyList()
+        lastUsbSignal = (resp.usbGeneration ?: 0L) to (resp.usbEligibleCount ?: 0)
         return resp.instances.orEmpty().map { it.toDomain() }
     }
 
@@ -422,6 +426,36 @@ class DaemonClient(
         return resp.externalInput ?: ExternalInputStatusDto()
     }
 
+    override fun lastObservedUsbSignal(): Pair<Long, Int> = lastUsbSignal
+
+    override fun listUsbDevices(): UsbDevicesSnapshotDto {
+        val resp = requireOk(
+            transport.sendRpc(DaemonWireBuilder.listUsbDevices()),
+            "list_usb_devices failed",
+        )
+        return resp.usb ?: UsbDevicesSnapshotDto()
+    }
+
+    override fun attachUsbDevice(instanceId: Int, sysfsId: String): UsbDevicesSnapshotDto {
+        val resp = requireOk(
+            transport.sendRpc(DaemonWireBuilder.attachUsbDevice(instanceId, sysfsId)),
+            "attach_usb_device failed",
+        )
+        return resp.usb ?: UsbDevicesSnapshotDto()
+    }
+
+    override fun detachUsbDevice(
+        instanceId: Int,
+        sysfsId: String,
+        forceKillHolders: Boolean,
+    ): UsbDetachOutcomeDto {
+        val resp = requireOk(
+            transport.sendRpc(DaemonWireBuilder.detachUsbDevice(instanceId, sysfsId, forceKillHolders)),
+            "detach_usb_device failed",
+        )
+        return resp.usbDetach ?: UsbDetachOutcomeDto(sysfsId = sysfsId)
+    }
+
     override fun openPty(
         id: Int,
         cols: Int,
@@ -438,5 +472,8 @@ class DaemonClient(
     override fun shutdownDaemonOrCatchOrphan(catchTimeoutMs: Long): DaemonShutdownOutcome =
         transport.shutdownDaemonOrCatchOrphan(catchTimeoutMs)
 
-    override fun closeLocalServer() = transport.closeLocalServer()
+    override fun closeLocalServer() {
+        lastUsbSignal = 0L to 0
+        transport.closeLocalServer()
+    }
 }

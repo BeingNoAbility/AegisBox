@@ -276,3 +276,51 @@ data class ExternalInputUiState(
     val hasExternalKeyboard: Boolean get() = devices.any { it.isKeyboard }
     val hasExternalMouse: Boolean get() = devices.any { it.isMouse }
 }
+
+/** Process inside a Desktop Linux host still holding an open FD to a detaching raw USB device. */
+data class UsbActiveHolderUiInfo(
+    val pid: Int,
+    val comm: String,
+)
+
+/** Single allowlisted USB peripheral eligible for exclusive 1:1 Desktop Linux passthrough. */
+data class UsbDeviceUiInfo(
+    val sysfsId: String,
+    val bus: Int,
+    val devnum: Int,
+    val vendorId: Int,
+    val productId: Int,
+    val productName: String,
+    val manufacturer: String,
+    val kind: String,
+    val devNode: String,
+    val ttyNodes: List<String> = emptyList(),
+    val attachedInstanceId: Int? = null,
+    val attachedPaths: List<String> = emptyList(),
+) {
+    val vidHex: String get() = "%04x".format(vendorId and 0xFFFF)
+    val pidHex: String get() = "%04x".format(productId and 0xFFFF)
+}
+
+/** Confirmation prompt shown when raw USB detach detects active Linux processes holding the device. */
+data class UsbForceDetachPrompt(
+    val instanceId: Int,
+    val device: UsbDeviceUiInfo,
+    val holders: List<UsbActiveHolderUiInfo>,
+)
+
+/**
+ * Isolated UI state for Milestone 2 (P1a) single-device USB passthrough (kept out of [AegisUiState]
+ * so USB hotplug/attach updates never recompose unrelated tabs).
+ */
+data class UsbPassthroughUiState(
+    val generation: Long = 0L,
+    val devices: List<UsbDeviceUiInfo> = emptyList(),
+    val busySysfsId: String? = null,
+    val pendingForceDetach: UsbForceDetachPrompt? = null,
+    val lastBanner: UiText? = null,
+    val lastBannerEventId: Long = 0L,
+) {
+    val hasEligibleDevices: Boolean get() = devices.isNotEmpty()
+    fun attachedCountFor(instanceId: Int): Int = devices.count { it.attachedInstanceId == instanceId }
+}
