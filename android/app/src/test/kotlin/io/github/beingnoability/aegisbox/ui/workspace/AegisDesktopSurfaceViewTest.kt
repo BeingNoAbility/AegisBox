@@ -23,6 +23,9 @@ class AegisDesktopSurfaceViewTest {
         val rawKeys = mutableListOf<Pair<Int, Boolean>>()
         val chords = mutableListOf<Pair<List<Int>, Int>>()
         val pointerButtons = mutableListOf<Pair<Int, Boolean>>()
+        val touchEvents = mutableListOf<DesktopGestureAction.TouchEvent>()
+        var touchCancelAllCount = 0
+        val stylusEvents = mutableListOf<DesktopGestureAction.StylusEvent>()
         val sentTexts = mutableListOf<String>()
         var hudSummons = 0
 
@@ -33,6 +36,25 @@ class AegisDesktopSurfaceViewTest {
         override fun onPointerMoveExact(dx: Float, dy: Float) {}
         override fun onPointerButton(button: Int, pressed: Boolean) {
             pointerButtons += button to pressed
+        }
+        override fun onTouchEvent(touchId: Int, phase: Int, xFp16: Int, yFp16: Int) {
+            touchEvents += DesktopGestureAction.TouchEvent(touchId, phase, xFp16, yFp16)
+        }
+        override fun onTouchCancelAll() {
+            touchCancelAllCount++
+        }
+        override fun onStylusEvent(
+            flags: Int,
+            pressure: Int,
+            tiltX: Int,
+            tiltY: Int,
+            rotation: Int,
+            xFp16: Int,
+            yFp16: Int,
+        ) {
+            stylusEvents += DesktopGestureAction.StylusEvent(
+                flags, pressure, tiltX, tiltY, rotation, xFp16, yFp16,
+            )
         }
         override fun onAtomicPointerClick(modifierKeySyms: List<Int>, button: Int) {}
         override fun onAtomicScroll(modifierKeySyms: List<Int>, button: Int) {}
@@ -106,7 +128,7 @@ class AegisDesktopSurfaceViewTest {
         view.onWindowFocusChanged(false)
         assertEquals(listOf('a'.code to true, 'a'.code to false), cb.rawKeys)
 
-        // Stylus down with barrel button (Button 3), release barrel before pen lift -> must release Button 3.
+        // Stylus down with primary barrel button, then lift without barrel -> native XI2 StylusEvent releases tip & BTN1.
         val props = arrayOf(MotionEvent.PointerProperties().apply {
             id = 0
             toolType = MotionEvent.TOOL_TYPE_STYLUS
@@ -129,7 +151,21 @@ class AegisDesktopSurfaceViewTest {
         view.onTouchEvent(stylusUpNoBarrel)
         stylusDown.recycle()
         stylusUpNoBarrel.recycle()
-        assertEquals(listOf(3 to true, 3 to false), cb.pointerButtons)
+        assertTrue(cb.pointerButtons.isEmpty())
+        assertEquals(2, cb.stylusEvents.size)
+        assertEquals(
+            DesktopStylusFlags.IN_RANGE or DesktopStylusFlags.TIP or DesktopStylusFlags.BTN1,
+            cb.stylusEvents[0].flags,
+        )
+        assertEquals(32768, cb.stylusEvents[0].pressure)
+        assertEquals(DesktopStylusFlags.IN_RANGE, cb.stylusEvents[1].flags)
+        assertEquals(0, cb.stylusEvents[1].pressure)
+
+        // Losing window focus while stylus is in range must emit out-of-range release (flags = 0).
+        view.onWindowFocusChanged(false)
+        assertEquals(3, cb.stylusEvents.size)
+        assertEquals(0, cb.stylusEvents[2].flags)
+        assertEquals(0, cb.stylusEvents[2].pressure)
     }
 
     @Test
@@ -185,5 +221,84 @@ class AegisDesktopSurfaceViewTest {
         val detach = android.view.View::class.java.getDeclaredMethod("onDetachedFromWindow").apply { isAccessible = true }
         detach.invoke(view)
         assertFalse("keepScreenOn must reset to false on detach", view.keepScreenOn)
+    }
+
+    @Test
+    fun stylusDownCancelsPendingCoalesceAndLiveFingerTouchesWithoutLeak() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val view = AegisDesktopSurfaceView(ctx, ::testKeySymResolver)
+        view.layout(0, 0, 1000, 1000)
+        view.syncState(
+            1000,
+            1000,
+            DesktopViewportState(),
+            DesktopGestureConfig(mode = DesktopInputMode.DIRECT_TOUCH, touchPinchMode = DesktopTouchPinchMode.MULTITOUCH),
+            false,
+        )
+        val cb = RecordingCallbacks()
+        view.callbacks = cb
+
+        // 1. MULTITOUCH: finger DOWN starts 35ms coalesce timer; stylus DOWN arrives immediately before timeout.
+        val fingerProps = arrayOf(MotionEvent.PointerProperties().apply {
+            id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER
+        })
+        val fingerCoords = arrayOf(MotionEvent.PointerCoords().apply { x = 400f; y = 400f })
+        val fingerDown = MotionEvent.obtain(0L, 100L, MotionEvent.ACTION_DOWN, 1, fingerProps, fingerCoords, 0, 0, 1f, 1f, 0, 0, 0, 0)
+        view.onTouchEvent(fingerDown)
+        fingerDown.recycle()
+        assertTrue(cb.touchEvents.isEmpty())
+
+        val stylusProps = arrayOf(MotionEvent.PointerProperties().apply {
+            id = 1; toolType = MotionEvent.TOOL_TYPE_STYLUS
+        })
+        val stylusCoords = arrayOf(MotionEvent.PointerCoords().apply { x = 500f; y = 500f; pressure = 0.7f })
+        val stylusDown = MotionEvent.obtain(
+            0L, 110L, MotionEvent.ACTION_DOWN, 1, stylusProps, stylusCoords,
+            0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_STYLUS, 0,
+        )
+        view.onTouchEvent(stylusDown)
+        stylusDown.recycle()
+
+        // Advance main looper past 35ms coalesce window -> stray TouchBegin must NOT fire!
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(100L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertTrue("Stylus DOWN must cancel pending finger coalesce timer, got ${cb.touchEvents}", cb.touchEvents.isEmpty())
+        assertEquals(1, cb.stylusEvents.size)
+
+        // 2. MULTITOUCH: active finger drag (TouchBegin already live) -> stylus DOWN must emit TouchCancelAll!
+        val fingerDown2 = MotionEvent.obtain(0L, 300L, MotionEvent.ACTION_DOWN, 1, fingerProps, fingerCoords, 0, 0, 1f, 1f, 0, 0, 0, 0)
+        val dragCoords = arrayOf(MotionEvent.PointerCoords().apply { x = 480f; y = 400f })
+        val fingerMove2 = MotionEvent.obtain(0L, 310L, MotionEvent.ACTION_MOVE, 1, fingerProps, dragCoords, 0, 0, 1f, 1f, 0, 0, 0, 0)
+        view.onTouchEvent(fingerDown2); view.onTouchEvent(fingerMove2)
+        fingerDown2.recycle(); fingerMove2.recycle()
+        assertTrue(cb.touchEvents.any { it.phase == DesktopTouchPhase.BEGIN })
+        assertEquals(0, cb.touchCancelAllCount)
+
+        val stylusDown2 = MotionEvent.obtain(
+            0L, 320L, MotionEvent.ACTION_DOWN, 1, stylusProps, stylusCoords,
+            0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_STYLUS, 0,
+        )
+        view.onTouchEvent(stylusDown2)
+        stylusDown2.recycle()
+        assertEquals("Stylus DOWN during live touch must cancel active touches", 1, cb.touchCancelAllCount)
+
+        // 3. Default DIRECT_TOUCH + DESKTOP: stylus ACTION_DOWN mid-drag cleanly releases ButtonUp(1) (zero stuck left button!)
+        view.syncState(1000, 1000, DesktopViewportState(), DesktopGestureConfig(mode = DesktopInputMode.DIRECT_TOUCH), false)
+        cb.pointerButtons.clear(); cb.touchEvents.clear(); cb.stylusEvents.clear()
+
+        val fingerDown3 = MotionEvent.obtain(0L, 500L, MotionEvent.ACTION_DOWN, 1, fingerProps, fingerCoords, 0, 0, 1f, 1f, 0, 0, 0, 0)
+        val fingerMove3 = MotionEvent.obtain(0L, 520L, MotionEvent.ACTION_MOVE, 1, fingerProps, dragCoords, 0, 0, 1f, 1f, 0, 0, 0, 0)
+        view.onTouchEvent(fingerDown3); view.onTouchEvent(fingerMove3)
+        fingerDown3.recycle(); fingerMove3.recycle()
+        assertEquals(listOf(1 to true), cb.pointerButtons)
+        assertTrue(cb.touchEvents.isEmpty())
+
+        val stylusDown3 = MotionEvent.obtain(
+            0L, 530L, MotionEvent.ACTION_DOWN, 1, stylusProps, stylusCoords,
+            0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_STYLUS, 0,
+        )
+        view.onTouchEvent(stylusDown3)
+        stylusDown3.recycle()
+        assertEquals("Stylus DOWN mid-drag in DESKTOP mode must emit ButtonUp(1)", listOf(1 to true, 1 to false), cb.pointerButtons)
+        assertEquals(1, cb.stylusEvents.size)
     }
 }

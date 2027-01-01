@@ -19,7 +19,7 @@ pub fn push_env_if_absent(env: &mut Vec<String>, key: &str, value: &str) {
 /// Append desktop Lane A compatibility variables without overwriting caller-supplied `extra_env`.
 ///
 /// - Always adds headless/no-FUSE desktop compat defaults (`GVFS_DISABLE_FUSE`, `NO_AT_BRIDGE`,
-///   `APPIMAGE_EXTRACT_AND_RUN`).
+///   `APPIMAGE_EXTRACT_AND_RUN`, `MOZ_USE_XINPUT2`).
 /// - Conditionally disables Chromium/QtWebEngine sandboxes ONLY when the kernel lacks `USER_NS`
 ///   or `PID_NS` (`!has_user_ns || !has_pid_ns`).
 /// - Intentionally NEVER emits any `WEBKIT_*` overrides.
@@ -27,6 +27,7 @@ pub fn append_desktop_compat_env(env: &mut Vec<String>, has_user_ns: bool, has_p
     push_env_if_absent(env, "GVFS_DISABLE_FUSE", "1");
     push_env_if_absent(env, "NO_AT_BRIDGE", "1");
     push_env_if_absent(env, "APPIMAGE_EXTRACT_AND_RUN", "1");
+    push_env_if_absent(env, "MOZ_USE_XINPUT2", "1");
     if !has_user_ns || !has_pid_ns {
         push_env_if_absent(env, "ELECTRON_DISABLE_SANDBOX", "1");
         push_env_if_absent(env, "QTWEBENGINE_DISABLE_SANDBOX", "1");
@@ -37,10 +38,11 @@ pub fn append_desktop_compat_env(env: &mut Vec<String>, has_user_ns: bool, has_p
 mod tests {
     use super::{append_desktop_compat_env, push_env_if_absent};
 
-    const UNCONDITIONAL: [&str; 3] = [
+    const UNCONDITIONAL: [&str; 4] = [
         "GVFS_DISABLE_FUSE=1",
         "NO_AT_BRIDGE=1",
         "APPIMAGE_EXTRACT_AND_RUN=1",
+        "MOZ_USE_XINPUT2=1",
     ];
     const SANDBOX_COMPAT: [&str; 2] = [
         "ELECTRON_DISABLE_SANDBOX=1",
@@ -68,7 +70,7 @@ mod tests {
             }
 
             if expect_sandbox_vars {
-                assert_eq!(env.len(), 5, "expected 5 vars for ({has_user_ns}, {has_pid_ns})");
+                assert_eq!(env.len(), 6, "expected 6 vars for ({has_user_ns}, {has_pid_ns})");
                 for expected in SANDBOX_COMPAT {
                     assert!(
                         env.iter().any(|e| e == expected),
@@ -76,7 +78,7 @@ mod tests {
                     );
                 }
             } else {
-                assert_eq!(env.len(), 3, "expected 3 vars for ({has_user_ns}, {has_pid_ns})");
+                assert_eq!(env.len(), 4, "expected 4 vars for ({has_user_ns}, {has_pid_ns})");
                 assert!(
                     !env.iter().any(|e| e.starts_with("ELECTRON_DISABLE_SANDBOX=")),
                     "ELECTRON_DISABLE_SANDBOX must be absent when both USER_NS and PID_NS exist"
@@ -121,6 +123,7 @@ mod tests {
         assert!(env.iter().any(|e| e == "FOO_BAR=1"));
         assert!(env.iter().any(|e| e == "FOO=2"));
         assert!(env.iter().any(|e| e == "GVFS_DISABLE_FUSE=1"));
+        assert!(env.iter().any(|e| e == "MOZ_USE_XINPUT2=1"));
         assert!(env.iter().any(|e| e == "QTWEBENGINE_DISABLE_SANDBOX=1"));
         assert!(!env.iter().any(|e| e.starts_with("WEBKIT_")));
     }

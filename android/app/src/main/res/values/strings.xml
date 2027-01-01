@@ -796,7 +796,7 @@
     <string name="desktop_scale_label">Display Scale</string>
     <string name="desktop_zoom_reset">Reset</string>
     <string name="desktop_mode_hint_trackpad">Trackpad: slide to move, tap to click, double-tap &amp; drag windows, 2-finger tap right-click.</string>
-    <string name="desktop_mode_hint_direct">Direct Touch: tap to click at touch point, drag to select or move, long-press or 2-finger tap right-click.</string>
+    <string name="desktop_mode_hint_direct">Direct Touch: tap or double-tap to open, drag windows &amp; files, hold or 2-finger tap for right-click.</string>
 
     <string name="desktop_gesture_guide_title">Desktop Touch Gestures</string>
     <string name="desktop_guide_trackpad_title">Trackpad Mode</string>
@@ -811,17 +811,19 @@
     <string name="desktop_guide_2f_slide">2-finger slide</string>
     <string name="desktop_guide_pinch">2-finger pinch</string>
     <string name="desktop_guide_3f_tap">3-finger tap</string>
+    <string name="desktop_guide_4f_tap">4-finger tap</string>
     <string name="desktop_guide_peripheral">Mouse / Stylus</string>
     <string name="desktop_guide_trackpad_slide">Velocity-accelerated relative cursor move</string>
     <string name="desktop_guide_trackpad_tap">Left-click at cursor</string>
     <string name="desktop_guide_trackpad_drag">Hold left button to drag windows or select text</string>
-    <string name="desktop_guide_direct_tap">Instant left-click at touch point</string>
-    <string name="desktop_guide_direct_drag">Hold left-button drag from initial point</string>
-    <string name="desktop_guide_right_click">Right-click (Button 3)</string>
-    <string name="desktop_guide_scroll_pan">2D scroll wheel (1x) or pan viewport (zoomed)</string>
-    <string name="desktop_guide_pinch_desc">Lossless hardware HWC zoom (1.0x–4.0x)</string>
-    <string name="desktop_guide_middle_click">Tap for middle-click paste</string>
-    <string name="desktop_guide_peripheral_desc">Direct hover, 5 buttons, and scroll wheel</string>
+    <string name="desktop_guide_direct_tap">Left-click or double-tap to open at touch point</string>
+    <string name="desktop_guide_direct_drag">Drag windows, files, or text (switch to Native multi-touch in Input settings for raw touch drag)</string>
+    <string name="desktop_guide_right_click">Right-click</string>
+    <string name="desktop_guide_scroll_pan">Smooth 2D scroll (1x) or pan viewport (zoomed)</string>
+    <string name="desktop_guide_pinch_desc">Magnify screen, or pass raw multi-touch to Linux apps when Native multi-touch is enabled in Input settings</string>
+    <string name="desktop_guide_middle_click">Middle-click or open controls (configurable in Input settings)</string>
+    <string name="desktop_guide_4f_tap_desc">Open floating controls (works even when hidden)</string>
+    <string name="desktop_guide_peripheral_desc">Hover, mouse buttons, scroll wheel, and stylus pressure &amp; tilt</string>
 
     <string name="settings_input_title">Input &amp; Extra Keys</string>
     <string name="settings_extra_keys_title">Extra Keys Layout</string>
@@ -834,6 +836,10 @@
     <string name="settings_zero_latency_tap_desc">Emit click immediately without 130ms double-tap-drag buffer</string>
     <string name="settings_three_finger_label">3-Finger Stationary Tap</string>
     <string name="settings_three_finger_middle">Middle Click</string>
+    <string name="settings_touch_pinch_label">Touchscreen Mode</string>
+    <string name="settings_touch_pinch_desc">Desktop touch supports double-tap, long-press right-click, and drag-and-drop everywhere. Native multi-touch passes raw fingers to touch-ready Linux apps.</string>
+    <string name="settings_touch_pinch_desktop">Desktop touch</string>
+    <string name="settings_touch_pinch_multitouch">Native multi-touch</string>
     <string name="settings_desktop_display_title">Desktop Display</string>
     <string name="settings_desktop_canvas_label">Desktop canvas</string>
     <string name="settings_desktop_canvas_landscape">Landscape</string>

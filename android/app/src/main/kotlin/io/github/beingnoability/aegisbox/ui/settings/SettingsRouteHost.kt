@@ -146,6 +146,7 @@ internal fun SettingsRouteHost(
                 onSetDesktopNaturalScroll = { vm.setDesktopNaturalScroll(it) },
                 onSetDesktopZeroLatencyTap = { vm.setDesktopZeroLatencyTap(it) },
                 onSetDesktopThreeFingerTap = { vm.setDesktopThreeFingerTap(it) },
+                onSetDesktopTouchPinchMode = { vm.setDesktopTouchPinchMode(it) },
             )
         }
 

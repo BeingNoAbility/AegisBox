@@ -237,6 +237,25 @@ object ViewportTransform {
     }
 
     /**
+     * Returns desktop pixels per physical screen pixel `(dxScale, dyScale)` for relative
+     * Trackpad movement so `1.0x` sensitivity preserves consistent visual cursor speed across
+     * `100%–200%` display scales and `1x–4x` viewport zoom levels.
+     */
+    fun desktopPixelsPerScreenPixel(
+        desktopW: Int,
+        desktopH: Int,
+        viewW: Int,
+        viewH: Int,
+        state: DesktopViewportState = DesktopViewportState(),
+    ): Pair<Float, Float> {
+        if (desktopW <= 0 || desktopH <= 0 || viewW <= 0 || viewH <= 0) return 1f to 1f
+        val t = resolve(desktopW, desktopH, viewW, viewH, state)
+        val dxScale = if (t.scaleX.isFinite() && t.scaleX > 0f) (1f / t.scaleX).coerceIn(0.125f, 2.5f) else 1f
+        val dyScale = if (t.scaleY.isFinite() && t.scaleY > 0f) (1f / t.scaleY).coerceIn(0.125f, 2.5f) else 1f
+        return dxScale to dyScale
+    }
+
+    /**
      * Applies a pinch-zoom step anchored at `(focusScreenX, focusScreenY)` while clamping pan
      * bounds so dead void outside the desktop image is never exposed.
      */

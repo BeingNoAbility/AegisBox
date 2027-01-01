@@ -52,6 +52,7 @@ import io.github.beingnoability.aegisbox.ui.components.SingleLineTitle
 import io.github.beingnoability.aegisbox.ui.theme.AegisSpacing
 import io.github.beingnoability.aegisbox.ui.theme.tabular
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopInputMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopTouchPinchMode
 import io.github.beingnoability.aegisbox.ui.workspace.MAX_TERM_FONT_SP
 import io.github.beingnoability.aegisbox.ui.workspace.MIN_TERM_FONT_SP
 import io.github.beingnoability.aegisbox.ui.workspace.ThreeFingerTapAction
@@ -70,6 +71,7 @@ fun InputSettingsScreen(
     onSetDesktopNaturalScroll: (Boolean) -> Unit = {},
     onSetDesktopZeroLatencyTap: (Boolean) -> Unit = {},
     onSetDesktopThreeFingerTap: (String) -> Unit = {},
+    onSetDesktopTouchPinchMode: (String) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val segColors = aegisSegmentedButtonColors()
@@ -158,6 +160,7 @@ fun InputSettingsScreen(
                 onSetDesktopNaturalScroll = onSetDesktopNaturalScroll,
                 onSetDesktopZeroLatencyTap = onSetDesktopZeroLatencyTap,
                 onSetDesktopThreeFingerTap = onSetDesktopThreeFingerTap,
+                onSetDesktopTouchPinchMode = onSetDesktopTouchPinchMode,
             )
 
             Spacer(Modifier.height(16.dp))
@@ -175,6 +178,7 @@ private fun DesktopTouchSettingsCard(
     onSetDesktopNaturalScroll: (Boolean) -> Unit,
     onSetDesktopZeroLatencyTap: (Boolean) -> Unit,
     onSetDesktopThreeFingerTap: (String) -> Unit,
+    onSetDesktopTouchPinchMode: (String) -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
@@ -265,6 +269,19 @@ private fun DesktopTouchSettingsCard(
             ),
             selectedValue = selectedThreeFinger,
             onSelect = { onSetDesktopThreeFingerTap(it.id) },
+        )
+        SettingsHairlineDivider()
+
+        val selectedTouchPinch = DesktopTouchPinchMode.fromId(state.desktopTouchPinchMode)
+        DesktopDisplayChipSection(
+            title = stringResource(R.string.settings_touch_pinch_label),
+            subtitle = stringResource(R.string.settings_touch_pinch_desc),
+            options = listOf(
+                Triple(DesktopTouchPinchMode.DESKTOP, stringResource(R.string.settings_touch_pinch_desktop), "settings_touch_pinch_desktop"),
+                Triple(DesktopTouchPinchMode.MULTITOUCH, stringResource(R.string.settings_touch_pinch_multitouch), "settings_touch_pinch_multitouch"),
+            ),
+            selectedValue = selectedTouchPinch,
+            onSelect = { onSetDesktopTouchPinchMode(it.id) },
         )
     }
 }

@@ -38,6 +38,10 @@ internal class AegisDesktopSurfaceView(
         fun onPointerButton(button: Int, pressed: Boolean)
         fun onAtomicPointerClick(modifierKeySyms: List<Int>, button: Int)
         fun onAtomicScroll(modifierKeySyms: List<Int>, button: Int)
+        fun onSmoothScroll(dx1000: Int, dy1000: Int) {}
+        fun onTouchEvent(touchId: Int, phase: Int, xFp16: Int, yFp16: Int) {}
+        fun onTouchCancelAll() {}
+        fun onStylusEvent(flags: Int, pressure: Int, tiltX: Int, tiltY: Int, rotation: Int, xFp16: Int, yFp16: Int) {}
         fun onAtomicChord(modifierKeySyms: List<Int>, mainKeySym: Int)
         fun onRawKeySym(keySym: Int, pressed: Boolean)
         fun onSendText(text: String)
@@ -58,28 +62,43 @@ internal class AegisDesktopSurfaceView(
     private val atomicallyConsumedKeyCodes = HashSet<Int>()
     private val activeRawKeySyms = HashMap<Int, Int>()
     private val activePeripheralButtons = HashSet<Int>()
-    private var activeStylusButton: Int? = null
+    private var stylusInRange = false
+    private var lastStylusXFp16 = 0; private var lastStylusYFp16 = 0
 
-    private var surfaceAttached = false
-    private var desktopW = 1280
-    private var desktopH = 720
+    private var surfaceAttached = false; private var imeVisible = false
+    private var desktopW = 1280; private var desktopH = 720
     private var viewportState = DesktopViewportState()
-    private var imeVisible = false
-    private var longPressScheduled = false
-    private var expectedLongPressAtMs = 0L
+    private var longPressScheduled = false; private var expectedLongPressAtMs = 0L
     private var expectedDeferredTapAtMs = 0L
+    private var touchCoalesceScheduled = false; private var expectedTouchCoalesceAtMs = 0L
+    private var flingScheduled = false; private var lastFlingFrameMs = 0L
 
     private val longPressRunnable = Runnable {
         longPressScheduled = false
-        val now = maxOf(SystemClock.uptimeMillis(), expectedLongPressAtMs)
-        val actions = gestureEngine.onLongPressTimeout(now)
-        dispatchGestureActions(actions)
+        dispatchGestureActions(gestureEngine.onLongPressTimeout(maxOf(SystemClock.uptimeMillis(), expectedLongPressAtMs)))
     }
 
     private val deferredTapRunnable = Runnable {
-        val now = maxOf(SystemClock.uptimeMillis(), expectedDeferredTapAtMs)
-        val actions = gestureEngine.onDeferredTapTimeout(now)
-        dispatchGestureActions(actions)
+        dispatchGestureActions(gestureEngine.onDeferredTapTimeout(maxOf(SystemClock.uptimeMillis(), expectedDeferredTapAtMs)))
+    }
+
+    private val touchCoalesceRunnable = Runnable {
+        touchCoalesceScheduled = false
+        val now = maxOf(SystemClock.uptimeMillis(), expectedTouchCoalesceAtMs)
+        dispatchGestureActions(gestureEngine.onTouchCoalesceTimeout(now))
+        syncTouchCoalesceTimer(now)
+    }
+
+    private val flingRunnable = object : Runnable {
+        override fun run() {
+            flingScheduled = false
+            if (!gestureEngine.hasActiveFling) return
+            val now = SystemClock.uptimeMillis()
+            val dt = if (lastFlingFrameMs > 0L) (now - lastFlingFrameMs).coerceIn(1L, 64L) else 16L
+            lastFlingFrameMs = now
+            dispatchGestureActions(gestureEngine.onFlingTick(dt))
+            if (gestureEngine.hasActiveFling) { flingScheduled = true; postOnAnimation(this) }
+        }
     }
 
     init {
@@ -142,6 +161,12 @@ internal class AegisDesktopSurfaceView(
         gestureConfig: DesktopGestureConfig,
         isImeVisible: Boolean,
     ) {
+        val modeChanged = gestureConfig.mode != gestureEngine.config.mode ||
+            gestureConfig.touchPinchMode != gestureEngine.config.touchPinchMode
+        if (modeChanged) {
+            cancelTimers()
+            dispatchGestureActions(gestureEngine.reset())
+        }
         desktopW = desktopWidth.coerceAtLeast(1)
         desktopH = desktopHeight.coerceAtLeast(1)
         viewportState = viewport
@@ -165,7 +190,11 @@ internal class AegisDesktopSurfaceView(
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus) releaseHeldInputs()
+        if (!hasWindowFocus) {
+            cancelTimers()
+            dispatchGestureActions(gestureEngine.reset())
+            releaseHeldInputs()
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -178,27 +207,23 @@ internal class AegisDesktopSurfaceView(
         val cb = callbacks
         if (cb != null) {
             if (activeRawKeySyms.isNotEmpty()) {
-                val syms = activeRawKeySyms.values.toList()
-                activeRawKeySyms.clear()
+                val syms = activeRawKeySyms.values.toList(); activeRawKeySyms.clear()
                 syms.forEach { cb.onRawKeySym(it, false) }
             }
             if (activePeripheralButtons.isNotEmpty()) {
-                val btns = activePeripheralButtons.toList()
-                activePeripheralButtons.clear()
+                val btns = activePeripheralButtons.toList(); activePeripheralButtons.clear()
                 btns.forEach { cb.onPointerButton(it, false) }
             }
+            if (stylusInRange) { stylusInRange = false; cb.onStylusEvent(0, 0, 0, 0, 0, lastStylusXFp16, lastStylusYFp16) }
         } else {
-            activeRawKeySyms.clear()
-            activePeripheralButtons.clear()
+            activeRawKeySyms.clear(); activePeripheralButtons.clear(); stylusInRange = false
         }
-        activeStylusButton = null
         atomicallyConsumedKeyCodes.clear()
     }
 
     private fun cleanupGestureAndImeState() {
         cancelTimers()
-        val resetActions = gestureEngine.reset()
-        dispatchGestureActions(resetActions)
+        dispatchGestureActions(gestureEngine.reset())
         releaseHeldInputs()
         callbacks?.onGestureStrokeStart()
         BaseInputConnection.removeComposingSpans(composingEditable)
@@ -208,7 +233,36 @@ internal class AegisDesktopSurfaceView(
     private fun cancelTimers() {
         mainHandler.removeCallbacks(longPressRunnable)
         mainHandler.removeCallbacks(deferredTapRunnable)
-        longPressScheduled = false
+        mainHandler.removeCallbacks(touchCoalesceRunnable)
+        longPressScheduled = false; touchCoalesceScheduled = false
+        cancelFlingTimer()
+    }
+
+    private fun syncTouchCoalesceTimer(nowMs: Long) {
+        if (gestureEngine.hasPendingTouchCoalesce) {
+            val delayMs = gestureEngine.nextTouchCoalesceDelayMs(nowMs)
+            val targetAt = nowMs + delayMs
+            if (!touchCoalesceScheduled || targetAt != expectedTouchCoalesceAtMs) {
+                mainHandler.removeCallbacks(touchCoalesceRunnable)
+                touchCoalesceScheduled = true; expectedTouchCoalesceAtMs = targetAt
+                mainHandler.postDelayed(touchCoalesceRunnable, delayMs)
+            }
+        } else if (touchCoalesceScheduled) {
+            mainHandler.removeCallbacks(touchCoalesceRunnable); touchCoalesceScheduled = false
+        }
+    }
+
+    private fun syncFlingTimer() {
+        if (gestureEngine.hasActiveFling) {
+            if (!flingScheduled) {
+                flingScheduled = true; lastFlingFrameMs = SystemClock.uptimeMillis(); postOnAnimation(flingRunnable)
+            }
+        } else cancelFlingTimer()
+    }
+
+    private fun cancelFlingTimer() {
+        if (flingScheduled) { removeCallbacks(flingRunnable); flingScheduled = false }
+        lastFlingFrameMs = 0L
     }
 
     override fun onCheckIsTextEditor(): Boolean = true
@@ -340,6 +394,17 @@ internal class AegisDesktopSurfaceView(
         return true
     }
 
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT && DesktopGestureEngine.isPeripheralMotionEvent(event)) {
+            val actions = dispatchPeripheralMotionEvent(event, width.coerceAtLeast(1), height.coerceAtLeast(1))
+            if (actions.isNotEmpty()) {
+                dispatchGestureActions(actions)
+                return true
+            }
+        }
+        return super.onHoverEvent(event)
+    }
+
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (!DesktopGestureEngine.isPeripheralMotionEvent(event)) return super.onGenericMotionEvent(event)
         val vw = width.coerceAtLeast(1)
@@ -352,45 +417,14 @@ internal class AegisDesktopSurfaceView(
 
     private fun dispatchPeripheralMotionEvent(event: MotionEvent, vw: Int, vh: Int): List<DesktopGestureAction> {
         val raw = DesktopGestureEngine.mapPeripheralMotionEvent(event, desktopW, desktopH, vw, vh, viewportState)
-        val isStylus = event.pointerCount > 0 && (
-            event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS ||
-                event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER
-            )
-        if (!isStylus) {
-            raw.forEach { act ->
-                when (act) {
-                    is DesktopGestureAction.ButtonDown -> activePeripheralButtons.add(act.button)
-                    is DesktopGestureAction.ButtonUp -> activePeripheralButtons.remove(act.button)
-                    else -> {}
-                }
+        raw.forEach { act ->
+            when (act) {
+                is DesktopGestureAction.ButtonDown -> activePeripheralButtons.add(act.button)
+                is DesktopGestureAction.ButtonUp -> activePeripheralButtons.remove(act.button)
+                else -> {}
             }
-            return raw
         }
-        // Track exact stylus press button so releasing the barrel button before lifting the pen
-        // always releases the originally pressed X11 button instead of sticking Button 3 down.
-        return when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> raw.map { act ->
-                if (act is DesktopGestureAction.ButtonDown) {
-                    activeStylusButton = act.button
-                    activePeripheralButtons.add(act.button)
-                }
-                act
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val releaseBtn = activeStylusButton
-                activeStylusButton = null
-                raw.map { act ->
-                    if (act is DesktopGestureAction.ButtonUp) {
-                        val b = releaseBtn ?: act.button
-                        activePeripheralButtons.remove(b)
-                        DesktopGestureAction.ButtonUp(b)
-                    } else {
-                        act
-                    }
-                }
-            }
-            else -> raw
-        }
+        return raw
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -399,18 +433,36 @@ internal class AegisDesktopSurfaceView(
         gestureEngine.updateViewport(desktopW, desktopH, vw, vh, viewportState)
 
         if (DesktopGestureEngine.isPeripheralMotionEvent(event)) {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                cancelTimers()
+                dispatchGestureActions(gestureEngine.reset())
+                callbacks?.onGestureStrokeStart()
+                if (!hasFocus()) requestFocus()
+            } else {
+                cancelFlingTimer()
+                gestureEngine.cancelFling()
+            }
             val actions = dispatchPeripheralMotionEvent(event, vw, vh)
             dispatchGestureActions(actions)
             return true
         }
 
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            mainHandler.removeCallbacks(deferredTapRunnable)
-            callbacks?.onGestureStrokeStart()
-            if (!hasFocus()) requestFocus()
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                cancelFlingTimer()
+                gestureEngine.cancelFling()
+                mainHandler.removeCallbacks(deferredTapRunnable)
+                callbacks?.onGestureStrokeStart()
+                if (!hasFocus()) requestFocus()
+            }
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> {
+                cancelFlingTimer()
+                gestureEngine.cancelFling()
+            }
         }
 
-        val actions = gestureEngine.onEvent(GestureEvent.fromMotionEvent(event))
+        val hasLatchedMods = callbacks?.getModifiers()?.hasAny == true
+        val actions = gestureEngine.onEvent(GestureEvent.fromMotionEvent(event), hasLatchedModifiers = hasLatchedMods)
 
         if (gestureEngine.hasPendingLongPress) {
             if (!longPressScheduled) {
@@ -422,8 +474,10 @@ internal class AegisDesktopSurfaceView(
             mainHandler.removeCallbacks(longPressRunnable)
             longPressScheduled = false
         }
+        syncTouchCoalesceTimer(event.eventTime)
 
         dispatchGestureActions(actions)
+        syncFlingTimer()
         if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
         return true
     }
@@ -465,6 +519,14 @@ internal class AegisDesktopSurfaceView(
                     cb.onAtomicScroll(mods.toActiveX11ModifierKeySyms(), action.button)
                     if (mods.hasAny) cb.onConsumeLatchedModifiers()
                 }
+                is DesktopGestureAction.SmoothScroll -> cb.onSmoothScroll(action.dx1000, action.dy1000)
+                is DesktopGestureAction.TouchEvent -> cb.onTouchEvent(action.touchId, action.phase, action.xFp16, action.yFp16)
+                DesktopGestureAction.TouchCancelAll -> cb.onTouchCancelAll()
+                is DesktopGestureAction.StylusEvent -> {
+                    stylusInRange = (action.flags and DesktopStylusFlags.IN_RANGE) != 0
+                    lastStylusXFp16 = action.xFp16; lastStylusYFp16 = action.yFp16
+                    cb.onStylusEvent(action.flags, action.pressure, action.tiltX, action.tiltY, action.rotation, action.xFp16, action.yFp16)
+                }
                 is DesktopGestureAction.PinchZoom -> {
                     val nextVp = ViewportTransform.applyPinchZoom(
                         viewportState, action.scaleFactor, action.focusX, action.focusY, desktopW, desktopH, vw, vh,
@@ -488,7 +550,12 @@ internal class AegisDesktopSurfaceView(
                     expectedDeferredTapAtMs = SystemClock.uptimeMillis() + DesktopGestureEngine.DEFERRED_TAP_WINDOW_MS
                     mainHandler.postDelayed(deferredTapRunnable, DesktopGestureEngine.DEFERRED_TAP_WINDOW_MS)
                 }
-                DesktopGestureAction.SummonHud -> cb.onSummonHud()
+                DesktopGestureAction.SummonHud -> {
+                    cancelFlingTimer()
+                    gestureEngine.cancelFling()
+                    cb.onTouchCancelAll()
+                    cb.onSummonHud()
+                }
             }
         }
     }

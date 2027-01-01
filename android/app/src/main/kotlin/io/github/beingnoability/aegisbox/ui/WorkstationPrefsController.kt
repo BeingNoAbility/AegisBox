@@ -9,6 +9,7 @@ import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudPolicy
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudStyle
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopInputMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopOrientationMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopTouchPinchMode
 import io.github.beingnoability.aegisbox.ui.workspace.ExtraKeyLayoutConfig
 import io.github.beingnoability.aegisbox.ui.workspace.MAX_TERM_FONT_SP
 import io.github.beingnoability.aegisbox.ui.workspace.MIN_TERM_FONT_SP
@@ -75,6 +76,12 @@ internal class WorkstationPrefsController(
     fun setDesktopThreeFingerTap(actionId: String) {
         val safe = ThreeFingerTapAction.fromId(actionId).id
         val saved = vault.updateVaultSettings { it.copy(desktopThreeFingerTap = safe) }
+        applyToState(saved, triggerReconfigure = false)
+    }
+
+    fun setDesktopTouchPinchMode(modeId: String) {
+        val safe = DesktopTouchPinchMode.fromId(modeId).id
+        val saved = vault.updateVaultSettings { it.copy(desktopTouchPinchMode = safe) }
         applyToState(saved, triggerReconfigure = false)
     }
 
@@ -194,6 +201,7 @@ internal class WorkstationPrefsController(
         val scale = DesktopDisplayScale.fromId(s.desktopDisplayScale).id
         val input = DesktopInputMode.fromId(s.desktopInputMode).id
         val threeFinger = ThreeFingerTapAction.fromId(s.desktopThreeFingerTap).id
+        val touchPinch = DesktopTouchPinchMode.fromId(s.desktopTouchPinchMode).id
         val canvas = DesktopCanvasOrientation.fromId(s.desktopCanvasOrientation).id
         val fullscreenOri = DesktopOrientationMode.fromId(
             s.desktopFullscreenOrientation,
@@ -216,6 +224,7 @@ internal class WorkstationPrefsController(
                 desktopNaturalScroll = s.desktopNaturalScroll,
                 desktopZeroLatencyTap = s.desktopZeroLatencyTap,
                 desktopThreeFingerTap = threeFinger,
+                desktopTouchPinchMode = touchPinch,
                 desktopCutoutSafeArea = s.desktopCutoutSafeArea,
                 desktopAutoFullscreen = s.desktopAutoFullscreen,
                 desktopCanvasOrientation = canvas,

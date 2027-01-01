@@ -115,15 +115,10 @@ class DesktopSessionController(
             h, cropL, cropT, cropR, cropB, scaleX, scaleY, posX, posY ->
         NativeDisplayBridge.nativeUpdateViewport(h, cropL, cropT, cropR, cropB, scaleX, scaleY, posX, posY)
     },
-    private val updateSurfaceSizeFn: (Long, Int, Int) -> Unit = { h, vw, vh ->
-        NativeDisplayBridge.nativeUpdateSurfaceSize(h, vw, vh)
-    },
-    private val sendPointerMoveFn: (Long, Int, Int) -> Unit = { h, x, y ->
-        NativeDisplayBridge.nativeSendPointerMove(h, x, y)
-    },
-    private val setClipboardSyncFn: (Long, Boolean) -> Boolean = { h, en ->
-        NativeDisplayBridge.setClipboardSyncEnabled(h, en)
-    },
+    private val updateSurfaceSizeFn: (Long, Int, Int) -> Unit = { h, vw, vh -> NativeDisplayBridge.nativeUpdateSurfaceSize(h, vw, vh) },
+    private val sendPointerMoveFn: (Long, Int, Int) -> Unit = { h, x, y -> NativeDisplayBridge.nativeSendPointerMove(h, x, y) },
+    private val setClipboardSyncFn: (Long, Boolean) -> Boolean = { h, en -> NativeDisplayBridge.setClipboardSyncEnabled(h, en) },
+    private val sendTouchEventFn: (Long, Int, Int, Int, Int) -> Unit = { h, id, p, x, y -> NativeDisplayBridge.nativeSendTouchEvent(h, id, p, x, y) },
 ) {
     private val _desktopState = MutableStateFlow(buildInitialDesktopState())
     val desktopState: StateFlow<DesktopUiState> = _desktopState.asStateFlow()
@@ -179,6 +174,7 @@ class DesktopSessionController(
         sendPointerMoveFn = sendPointerMoveFn,
         onManualPasteRecorded = { clipboardSyncEngine.onManualPasteToLinux(it) },
         setClipboardSyncFn = setClipboardSyncFn,
+        sendTouchEventFn = sendTouchEventFn,
     )
 
     private val installController = DesktopInstallController(
@@ -665,12 +661,8 @@ class DesktopSessionController(
             detachDesktopSurfaceLocked(resetFullscreen = true, clearSessionOverride = true)
             updateDesktop {
                 it.copy(
-                    desktopInstanceId = null,
-                    sessionOrientationOverride = null,
-                    x11Booting = false,
-                    desktopBootPhase = DesktopBootPhase.IDLE,
-                    desktopBootError = null,
-                    viewportState = DesktopViewportState(),
+                    desktopInstanceId = null, sessionOrientationOverride = null, x11Booting = false,
+                    desktopBootPhase = DesktopBootPhase.IDLE, desktopBootError = null, viewportState = DesktopViewportState(),
                 )
             }
         }
@@ -684,6 +676,7 @@ class DesktopSessionController(
         val id = displayInstId
         displayHandle = 0L
         displayInstId = null
+        if (h != 0L) runCatching { sendTouchEventFn(h, 0, NativeDisplayBridge.TOUCH_PHASE_CANCEL_ALL, 0, 0) }
         if (id != null) runCatching { daemon.stopPresenter(id) }
         if (h != 0L) destroyDisplaySessionFn(h)
         updateDesktop {
@@ -705,6 +698,10 @@ class DesktopSessionController(
     fun sendAtomicChord(modifierKeySyms: List<Int>, mainKeySym: Int) = inputController.sendAtomicChord(modifierKeySyms, mainKeySym)
     fun sendAtomicPointerClick(modifierKeySyms: List<Int>, button: Int) = inputController.sendAtomicPointerClick(modifierKeySyms, button)
     fun sendAtomicScroll(modifierKeySyms: List<Int>, button: Int) = inputController.sendAtomicScroll(modifierKeySyms, button)
+    fun sendSmoothScroll(dx1000: Int, dy1000: Int) = inputController.sendSmoothScroll(dx1000, dy1000)
+    fun sendTouchEvent(touchId: Int, phase: Int, xFp16: Int, yFp16: Int) = inputController.sendTouchEvent(touchId, phase, xFp16, yFp16)
+    fun sendTouchCancelAll() = inputController.sendTouchCancelAll()
+    fun sendStylusEvent(flags: Int, pressure: Int, tiltX: Int, tiltY: Int, rotation: Int, xFp16: Int, yFp16: Int) = inputController.sendStylusEvent(flags, pressure, tiltX, tiltY, rotation, xFp16, yFp16)
     fun sendX11KeySym(keysym: Int, pressed: Boolean) = inputController.sendX11KeySym(keysym, pressed)
     fun tapX11KeySym(keysym: Int) = inputController.tapX11KeySym(keysym)
     fun tapX11Chord(modifierKeySym: Int, keySym: Int) = inputController.tapX11Chord(modifierKeySym, keySym)
@@ -744,11 +741,8 @@ class DesktopSessionController(
     fun probeDesktopEnvironments(instId: Int) = bootController.probeDesktopEnvironments(instId)
     fun setDefaultDesktopProfileOnly(cfg: InstanceConfig, profileId: String) = bootController.setDefaultDesktopProfileOnly(cfg, profileId)
     fun installOrSwitchDesktopProfile(
-        cfg: InstanceConfig,
-        profileId: String,
-        openDesktopAfter: Boolean,
-        startInstanceSync: suspend (InstanceConfig) -> Boolean,
-        onDesktopOpened: () -> Unit = {},
+        cfg: InstanceConfig, profileId: String, openDesktopAfter: Boolean,
+        startInstanceSync: suspend (InstanceConfig) -> Boolean, onDesktopOpened: () -> Unit = {},
     ) = bootController.installOrSwitchDesktopProfile(cfg, profileId, openDesktopAfter, startInstanceSync, onDesktopOpened)
     fun cancelDesktopInstall(instId: Int) = bootController.cancelDesktopInstall(instId)
     fun fallbackDesktopToOpenbox(instId: Int) = bootController.fallbackDesktopToOpenbox(instId)
@@ -773,10 +767,8 @@ class DesktopSessionController(
         clearUiSessionState()
         val prev = _desktopState.value
         _desktopState.value = buildInitialDesktopState().copy(
-            surfaceViewWidth = prev.surfaceViewWidth,
-            surfaceViewHeight = prev.surfaceViewHeight,
-            refDisplayLongPx = prev.refDisplayLongPx,
-            refDisplayShortPx = prev.refDisplayShortPx,
+            surfaceViewWidth = prev.surfaceViewWidth, surfaceViewHeight = prev.surfaceViewHeight,
+            refDisplayLongPx = prev.refDisplayLongPx, refDisplayShortPx = prev.refDisplayShortPx,
         )
     }
     fun stopAllAudioBridges() {

@@ -70,12 +70,12 @@ CPP_DIR="$ROOT/android/app/src/main/cpp"
 
 "$NDK_BIN/aarch64-linux-android33-clang++" -O2 -std=c++20 -fPIE -pie \
   -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -static-libstdc++ \
-  "-I$CPP_DIR" "$CPP_DIR/aegis_presenter_main.cpp" "$CPP_DIR/presenter_x11.cpp" "$CPP_DIR/presenter_vulkan.cpp" "$CPP_DIR/presenter_clipboard.cpp" "$CPP_DIR/presenter_clipboard_recv.cpp" \
+  "-I$CPP_DIR" "$CPP_DIR/aegis_presenter_main.cpp" "$CPP_DIR/presenter_x11.cpp" "$CPP_DIR/presenter_xlorie_input.cpp" "$CPP_DIR/presenter_vulkan.cpp" "$CPP_DIR/presenter_clipboard.cpp" "$CPP_DIR/presenter_clipboard_recv.cpp" \
   -landroid -lvulkan -llog -o "$ARM_DIR/libaegis_presenter.so"
 
 "$NDK_BIN/x86_64-linux-android33-clang++" -O2 -std=c++20 -fPIE -pie \
   -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -static-libstdc++ \
-  "-I$CPP_DIR" "$CPP_DIR/aegis_presenter_main.cpp" "$CPP_DIR/presenter_x11.cpp" "$CPP_DIR/presenter_vulkan.cpp" "$CPP_DIR/presenter_clipboard.cpp" "$CPP_DIR/presenter_clipboard_recv.cpp" \
+  "-I$CPP_DIR" "$CPP_DIR/aegis_presenter_main.cpp" "$CPP_DIR/presenter_x11.cpp" "$CPP_DIR/presenter_xlorie_input.cpp" "$CPP_DIR/presenter_vulkan.cpp" "$CPP_DIR/presenter_clipboard.cpp" "$CPP_DIR/presenter_clipboard_recv.cpp" \
   -landroid -lvulkan -llog -o "$X64_DIR/libaegis_presenter.so"
 
 echo ">>> 4/5 Ensuring upstream virglrenderer (libaegis_virgl.so)..."
@@ -88,10 +88,14 @@ fi
 echo ">>> 5/5 Ensuring standalone headless Xlorie (libaegis_xlorie.so)..."
 XLORIE_MAIN="$CPP_DIR/aegis_xlorie_main.c"
 XLORIE_CTRL="$CPP_DIR/aegis_xlorie_ctrl.h"
+XLORIE_INPUT="$CPP_DIR/aegis_xlorie_input.c"
+DISPLAY_PROTO="$CPP_DIR/aegis_display_proto.h"
 XLORIE_SCRIPT="$ROOT/scripts/ci/build_xlorie.sh"
 if [[ ! -f "$ARM_DIR/libaegis_xlorie.so" || ! -f "$X64_DIR/libaegis_xlorie.so" || \
       "$XLORIE_MAIN" -nt "$ARM_DIR/libaegis_xlorie.so" || "$XLORIE_MAIN" -nt "$X64_DIR/libaegis_xlorie.so" || \
       "$XLORIE_CTRL" -nt "$ARM_DIR/libaegis_xlorie.so" || "$XLORIE_CTRL" -nt "$X64_DIR/libaegis_xlorie.so" || \
+      "$XLORIE_INPUT" -nt "$ARM_DIR/libaegis_xlorie.so" || "$XLORIE_INPUT" -nt "$X64_DIR/libaegis_xlorie.so" || \
+      "$DISPLAY_PROTO" -nt "$ARM_DIR/libaegis_xlorie.so" || "$DISPLAY_PROTO" -nt "$X64_DIR/libaegis_xlorie.so" || \
       "$XLORIE_SCRIPT" -nt "$ARM_DIR/libaegis_xlorie.so" || "$XLORIE_SCRIPT" -nt "$X64_DIR/libaegis_xlorie.so" ]]; then
   bash "$XLORIE_SCRIPT"
 else

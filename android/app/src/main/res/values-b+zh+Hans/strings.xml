@@ -796,7 +796,7 @@
     <string name="desktop_scale_label">显示缩放</string>
     <string name="desktop_zoom_reset">复位</string>
     <string name="desktop_mode_hint_trackpad">触控板：单指移动光标，轻点左键，双击按住拖动窗口，双指轻点右键。</string>
-    <string name="desktop_mode_hint_direct">直接触屏：点击即落点左键，滑动拖拽选字，长按或双指轻点右键。</string>
+    <string name="desktop_mode_hint_direct">直接触屏：轻点或双击打开，单指拖拽窗口与文件，长按或双指轻点右键。</string>
 
     <string name="desktop_gesture_guide_title">桌面触控手势速查</string>
     <string name="desktop_guide_trackpad_title">触控板模式</string>
@@ -811,17 +811,19 @@
     <string name="desktop_guide_2f_slide">双指滑动</string>
     <string name="desktop_guide_pinch">双指捏合</string>
     <string name="desktop_guide_3f_tap">三指静止轻点</string>
+    <string name="desktop_guide_4f_tap">四指轻点</string>
     <string name="desktop_guide_peripheral">鼠标 / 手写笔</string>
     <string name="desktop_guide_trackpad_slide">速度加速度曲线相对移动光标</string>
     <string name="desktop_guide_trackpad_tap">光标处左键单击</string>
     <string name="desktop_guide_trackpad_drag">按住左键拖动窗口或选中文本</string>
-    <string name="desktop_guide_direct_tap">落点零延迟左键单击</string>
-    <string name="desktop_guide_direct_drag">从初始落点按住左键拖动</string>
-    <string name="desktop_guide_right_click">右键单击（Button 3）</string>
-    <string name="desktop_guide_scroll_pan">1× 态 2D 滚轮，缩放态平移视口</string>
-    <string name="desktop_guide_pinch_desc">硬件 HWC 视口无损缩放（1.0×–4.0×）</string>
-    <string name="desktop_guide_middle_click">轻点触发中键粘贴</string>
-    <string name="desktop_guide_peripheral_desc">真悬停移动、5 键与滚轮直通</string>
+    <string name="desktop_guide_direct_tap">落点左键单击或双击打开</string>
+    <string name="desktop_guide_direct_drag">拖拽窗口、文件或选中文本（可在输入设置切换原生多点触控）</string>
+    <string name="desktop_guide_right_click">右键单击</string>
+    <string name="desktop_guide_scroll_pan">1× 态平滑双轴滚动，放大后平移画面</string>
+    <string name="desktop_guide_pinch_desc">放大桌面画面（在输入设置中切换原生多点触控后透传给 Linux 应用）</string>
+    <string name="desktop_guide_middle_click">中键单击或唤出控制面板（可在输入设置中调整）</string>
+    <string name="desktop_guide_4f_tap_desc">唤出悬浮控制面板（隐藏状态下也可随时唤出）</string>
+    <string name="desktop_guide_peripheral_desc">悬停、鼠标多键、滚轮，以及手写笔压感与倾角</string>
 
     <string name="settings_input_title">输入与扩展键</string>
     <string name="settings_extra_keys_title">扩展键布局</string>
@@ -834,6 +836,10 @@
     <string name="settings_zero_latency_tap_desc">立即触发左键，不等待 130ms 双击拖窗缓冲</string>
     <string name="settings_three_finger_label">三指静止轻点</string>
     <string name="settings_three_finger_middle">鼠标中键</string>
+    <string name="settings_touch_pinch_label">触屏操控方式</string>
+    <string name="settings_touch_pinch_desc">桌面兼容模式完整支持双击打开、长按右键与文件拖拽；原生多点模式将原始多指手势直接透传给支持的 Linux 应用。</string>
+    <string name="settings_touch_pinch_desktop">桌面兼容触屏</string>
+    <string name="settings_touch_pinch_multitouch">原生多点触控</string>
     <string name="settings_desktop_display_title">桌面显示</string>
     <string name="settings_desktop_canvas_label">桌面画布方向</string>
     <string name="settings_desktop_canvas_landscape">横屏</string>

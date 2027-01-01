@@ -31,6 +31,7 @@
 #include "presenter_common.h"
 #include "presenter_vulkan.h"
 #include "presenter_x11.h"
+#include "presenter_xlorie_input.h"
 
 std::atomic<bool> g_stop{false};
 
@@ -207,12 +208,14 @@ int main(int argc, char **argv) {
     std::mutex sock_write_mtx;
     send_packet(sock, sock_write_mtx, AEGIS_DMSG_GPU_STATUS, &gpu_status, sizeof(gpu_status));
 
-    /* 5. Wire up X11 XTEST input client & separate X11 clipboard bridge (headless Xlorie :0) */
+    /* 5. Wire up X11 XTEST input client, Xlorie XI2 input client, & X11 clipboard bridge */
     X11TestClient x11;
+    XlorieInputClient xlorie_input;
     X11ClipboardClient x11_clip;
     if (!host_dir.empty()) {
         std::string x0_sock = host_dir + "/X11-unix/X0";
         x11.set_socket_path(x0_sock);
+        xlorie_input.set_socket_path(host_dir + "/.xaux/input.sock");
         x11_clip.start(x0_sock, [&](const uint8_t *data, size_t len) {
             if (!data || len == 0 || len > AEGIS_CLIPBOARD_MAX_BYTES) return;
             if (g_stop.load(std::memory_order_relaxed)) return;
@@ -227,8 +230,23 @@ int main(int argc, char **argv) {
     std::atomic<uint32_t> dmabuf_src_w{0};
     std::atomic<uint32_t> dmabuf_src_h{0};
 
-    /* Input reader thread (App -> Presenter -> X11 XTEST) */
+    /* Input reader thread (App -> Presenter -> X11 XTEST + Xlorie XI2 input.sock) */
     std::thread input_thread([&]() {
+        auto scale_fp16 = [&](int32_t &x_fp16, int32_t &y_fp16) {
+            if (!dmabuf_client_active.load(std::memory_order_acquire)) return;
+            uint32_t src_w = dmabuf_src_w.load(std::memory_order_acquire);
+            uint32_t src_h = dmabuf_src_h.load(std::memory_order_acquire);
+            if (src_w > 0 && src_h > 0 && sw_w > 0 && sw_h > 0) {
+                int64_t sx = (static_cast<int64_t>(x_fp16) * static_cast<int64_t>(src_w)) / static_cast<int64_t>(sw_w);
+                int64_t sy = (static_cast<int64_t>(y_fp16) * static_cast<int64_t>(src_h)) / static_cast<int64_t>(sw_h);
+                if (sx < INT32_MIN) sx = INT32_MIN;
+                if (sx > INT32_MAX) sx = INT32_MAX;
+                if (sy < INT32_MIN) sy = INT32_MIN;
+                if (sy > INT32_MAX) sy = INT32_MAX;
+                x_fp16 = static_cast<int32_t>(sx);
+                y_fp16 = static_cast<int32_t>(sy);
+            }
+        };
         while (!g_stop.load(std::memory_order_relaxed)) {
             AegisDisplayHdr hdr{};
             if (!read_exact(sock, &hdr, sizeof(hdr))) {
@@ -260,6 +278,7 @@ int main(int argc, char **argv) {
                     tx = static_cast<int32_t>((static_cast<int64_t>(mv.x) * src_w) / sw_w);
                     ty = static_cast<int32_t>((static_cast<int64_t>(mv.y) * src_h) / sw_h);
                 }
+                xlorie_input.notify_pointer_move();
                 x11.inject_motion(tx, ty);
             } else if (hdr.type == AEGIS_DMSG_POINTER_BUTTON && hdr.payload_len == sizeof(AegisPointerButton)) {
                 AegisPointerButton btn{};
@@ -269,6 +288,22 @@ int main(int argc, char **argv) {
                 AegisKeyEvent kev{};
                 if (!read_exact(sock, &kev, sizeof(kev))) break;
                 x11.inject_key(kev.code, kev.pressed != 0, kev.is_keysym != 0);
+            } else if (hdr.type == AEGIS_DMSG_SMOOTH_SCROLL && hdr.payload_len == sizeof(AegisSmoothScroll)) {
+                AegisSmoothScroll sc{};
+                if (!read_exact(sock, &sc, sizeof(sc))) break;
+                xlorie_input.send_smooth_scroll(sc.dx_1000, sc.dy_1000, x11);
+            } else if (hdr.type == AEGIS_DMSG_TOUCH_EVENT && hdr.payload_len == sizeof(AegisTouchEvent)) {
+                AegisTouchEvent tev{};
+                if (!read_exact(sock, &tev, sizeof(tev))) break;
+                if (tev.phase != AEGIS_TOUCH_CANCEL_ALL) {
+                    scale_fp16(tev.x_fp16, tev.y_fp16);
+                }
+                xlorie_input.send_touch_event(tev);
+            } else if (hdr.type == AEGIS_DMSG_STYLUS_EVENT && hdr.payload_len == sizeof(AegisStylusEvent)) {
+                AegisStylusEvent sev{};
+                if (!read_exact(sock, &sev, sizeof(sev))) break;
+                scale_fp16(sev.x_fp16, sev.y_fp16);
+                xlorie_input.send_stylus_event(sev);
             } else if (hdr.type == AEGIS_DMSG_SET_CLIPBOARD && hdr.payload_len <= AEGIS_CLIPBOARD_MAX_BYTES) {
                 std::string clip_utf8(hdr.payload_len, '\0');
                 if (hdr.payload_len > 0 && !read_exact(sock, clip_utf8.data(), hdr.payload_len)) break;
@@ -292,6 +327,7 @@ int main(int argc, char **argv) {
                 if (!ok) break;
             }
         }
+        xlorie_input.send_touch_cancel_all();
     });
 
     /* 6. Main dynamic-Hz render loop + hardened multiplexed zero-copy DMA-BUF/memfd receiver thread */
@@ -580,6 +616,8 @@ int main(int argc, char **argv) {
 
     shutdown(sock, SHUT_RDWR);
     if (input_thread.joinable()) input_thread.join();
+    xlorie_input.send_touch_cancel_all();
+    xlorie_input.disconnect();
     x11_clip.stop();
     if (dmabuf_thread.joinable()) dmabuf_thread.join();
     close(sock);

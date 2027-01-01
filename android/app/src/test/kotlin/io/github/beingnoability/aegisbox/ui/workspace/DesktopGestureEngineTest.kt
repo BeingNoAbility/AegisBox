@@ -14,12 +14,7 @@ class DesktopGestureEngineTest {
         t: Long,
         vararg pts: Triple<Int, Float, Float>,
         actionIndex: Int = 0,
-    ): GestureEvent = GestureEvent(
-        type = type,
-        eventTimeMs = t,
-        pointers = pts.map { GesturePointer(it.first, it.second, it.third) },
-        actionIndex = actionIndex,
-    )
+    ): GestureEvent = GestureEvent(type, t, pts.map { GesturePointer(it.first, it.second, it.third) }, actionIndex)
 
     private fun newEngine(
         mode: DesktopInputMode = DesktopInputMode.TRACKPAD,
@@ -31,42 +26,99 @@ class DesktopGestureEngineTest {
         zoom: Float = 1.0f,
     ): DesktopGestureEngine = DesktopGestureEngine(
         density = density,
-        config = DesktopGestureConfig(
-            mode = mode,
-            sensitivity = sensitivity,
-            naturalScroll = naturalScroll,
-            trackpadZeroLatencyTap = zeroLatencyTap,
-            threeFingerTapAction = threeFinger,
-        ),
-    ).apply {
-        updateViewport(2000, 1000, 2000, 1000, DesktopViewportState(zoom = zoom))
-    }
+        config = DesktopGestureConfig(mode, sensitivity, naturalScroll, zeroLatencyTap, threeFinger),
+    ).apply { updateViewport(2000, 1000, 2000, 1000, DesktopViewportState(zoom = zoom)) }
 
     /* ==================== Trackpad Mode Tests ==================== */
 
     @Test
     fun trackpadVelocityAccelerationScalesSlowPrecisionAndFastSweep() {
+        assertEquals(0.75f, DesktopGestureEngine.ACCEL_MIN_GAIN, 0.001f)
+        assertEquals(1.90f, DesktopGestureEngine.ACCEL_MAX_GAIN, 0.001f)
         val engine = newEngine(mode = DesktopInputMode.TRACKPAD, density = 1.0f, sensitivity = 1.0f)
 
-        // Break slop first
-        engine.onEvent(ev(GestureEventType.DOWN, 0, Triple(0, 100f, 100f)))
-        engine.onEvent(ev(GestureEventType.MOVE, 50, Triple(0, 120f, 100f)))
+        // Break slop first -> zero-emission slop-exit re-anchor
+        assertTrue(engine.onEvent(ev(GestureEventType.DOWN, 0, Triple(0, 100f, 100f))).isEmpty())
+        assertTrue(engine.onEvent(ev(GestureEventType.MOVE, 50, Triple(0, 120f, 100f))).isEmpty())
 
-        // Slow micro move: 2px over 100ms = 20 dp/s -> 0.6x gain
+        // Slow micro move: 2px over 100ms = 20 dp/s (<120 dp/s) -> 0.75x min gain
         val slow = engine.onEvent(ev(GestureEventType.MOVE, 150, Triple(0, 122f, 100f)))
         val slowMove = slow.single() as DesktopGestureAction.MoveRelative
-        assertEquals(2f * 0.6f, slowMove.dx, 0.05f)
+        assertEquals(2f * DesktopGestureEngine.ACCEL_MIN_GAIN, slowMove.dx, 0.05f)
 
-        // Fast sweep: 40px over 16ms = 2500 dp/s -> 2.5x gain
-        val fast = engine.onEvent(ev(GestureEventType.MOVE, 166, Triple(0, 162f, 100f)))
+        // Fast sweep: 40px over 16ms = 2500 dp/s -> EMA ramps smoothly on frame 1, saturates at 1.90x
+        val ramp = engine.onEvent(ev(GestureEventType.MOVE, 166, Triple(0, 162f, 100f)))
+        val rampMove = ramp.single() as DesktopGestureAction.MoveRelative
+        assertTrue(
+            "First fast frame should EMA-ramp between min and max gain (got dx=${rampMove.dx})",
+            rampMove.dx > 40f * DesktopGestureEngine.ACCEL_MIN_GAIN &&
+                rampMove.dx < 40f * DesktopGestureEngine.ACCEL_MAX_GAIN,
+        )
+        engine.onEvent(ev(GestureEventType.MOVE, 182, Triple(0, 202f, 100f)))
+        val fast = engine.onEvent(ev(GestureEventType.MOVE, 198, Triple(0, 242f, 100f)))
         val fastMove = fast.single() as DesktopGestureAction.MoveRelative
-        assertEquals(40f * 2.5f, fastMove.dx, 0.1f)
+        assertEquals(40f * DesktopGestureEngine.ACCEL_MAX_GAIN, fastMove.dx, 0.1f)
 
         // Sensitivity multiplier applies linearly
         engine.config = engine.config.copy(sensitivity = 1.5f)
-        val scaled = engine.onEvent(ev(GestureEventType.MOVE, 182, Triple(0, 202f, 100f)))
+        val scaled = engine.onEvent(ev(GestureEventType.MOVE, 214, Triple(0, 282f, 100f)))
         val scaledMove = scaled.single() as DesktopGestureAction.MoveRelative
-        assertEquals(40f * 2.5f * 1.5f, scaledMove.dx, 0.1f)
+        assertEquals(40f * DesktopGestureEngine.ACCEL_MAX_GAIN * 1.5f, scaledMove.dx, 0.1f)
+    }
+
+    @Test
+    fun trackpadNormalizesScaleAt200PercentAndPreventsLandingSwipeJump() {
+        val scale1x = ViewportTransform.desktopPixelsPerScreenPixel(1240, 558, 2480, 1116, DesktopViewportState())
+        assertEquals(0.5f, scale1x.first, 0.001f)
+        assertEquals(0.5f, scale1x.second, 0.001f)
+        val scale2x = ViewportTransform.desktopPixelsPerScreenPixel(1240, 558, 2480, 1116, DesktopViewportState(zoom = 2.0f))
+        assertEquals(0.25f, scale2x.first, 0.001f)
+        assertEquals(0.25f, scale2x.second, 0.001f)
+        assertEquals(0.125f, ViewportTransform.desktopPixelsPerScreenPixel(100, 100, 2000, 2000, DesktopViewportState()).first, 0.001f)
+        assertEquals(2.5f, ViewportTransform.desktopPixelsPerScreenPixel(4000, 4000, 1000, 1000, DesktopViewportState()).first, 0.001f)
+
+        val engine = DesktopGestureEngine(
+            density = 2.55f,
+            config = DesktopGestureConfig(mode = DesktopInputMode.TRACKPAD, sensitivity = 1.0f),
+        ).apply {
+            updateViewport(1240, 558, 2480, 1116, DesktopViewportState(zoom = 1.0f))
+        }
+
+        // Fast 100px / 30ms landing-while-sliding swipe: ZERO movement on slop-exit frame (25px >= 20.4px)
+        assertTrue(engine.onEvent(ev(GestureEventType.DOWN, 0, Triple(0, 200f, 400f))).isEmpty())
+        assertTrue(
+            "Slop-exit frame must emit ZERO MoveRelative",
+            engine.onEvent(ev(GestureEventType.MOVE, 8, Triple(0, 225f, 400f))).isEmpty(),
+        )
+        var fastDesktopDx = 0f
+        for ((t, x) in listOf(15L to 250f, 23L to 275f, 30L to 300f)) {
+            val move = engine.onEvent(ev(GestureEventType.MOVE, t, Triple(0, x, 400f)))
+                .single() as DesktopGestureAction.MoveRelative
+            fastDesktopDx += move.dx
+            assertEquals(0f, move.dy, 0.001f)
+        }
+        assertTrue(engine.onEvent(ev(GestureEventType.UP, 38, Triple(0, 300f, 400f))).isEmpty())
+        assertTrue(
+            "Fast 100px/30ms swipe at 200% display scale must stay calm (<160px desktop / <320px screen), got $fastDesktopDx",
+            fastDesktopDx > 15f && fastDesktopDx < 160f,
+        )
+
+        // Slow 100px / 400ms swipe (20 x 5px every 20ms) gives crisp 0.75x * 0.5x = 0.375 desktop-px/screen-px precision
+        assertTrue(engine.onEvent(ev(GestureEventType.DOWN, 500, Triple(0, 200f, 400f))).isEmpty())
+        var slowDesktopDx = 0f
+        for (step in 1..20) {
+            val actions = engine.onEvent(ev(GestureEventType.MOVE, 500L + step * 20L, Triple(0, 200f + step * 5f, 400f)))
+            if (step <= 5) {
+                assertTrue("Step $step (<=25px slop-exit) must emit zero movement, got $actions", actions.isEmpty())
+            } else {
+                val move = actions.single() as DesktopGestureAction.MoveRelative
+                assertEquals(5f * 0.5f * DesktopGestureEngine.ACCEL_MIN_GAIN, move.dx, 0.1f)
+                slowDesktopDx += move.dx
+            }
+        }
+        assertTrue(engine.onEvent(ev(GestureEventType.UP, 920, Triple(0, 300f, 400f))).isEmpty())
+        assertEquals(75f * 0.5f * DesktopGestureEngine.ACCEL_MIN_GAIN, slowDesktopDx, 0.5f)
+        assertTrue("Slow precision sweep ($slowDesktopDx) must travel less than fast sweep ($fastDesktopDx)", slowDesktopDx < fastDesktopDx)
     }
 
     @Test
@@ -86,10 +138,12 @@ class DesktopGestureEngineTest {
         // Even if the 130ms timer fires right before drag starts, it must NOT corrupt drag/double-click
         assertTrue(engine.onDeferredTapTimeout(195).isEmpty())
 
+        // Crossing slop emits ONLY ButtonDown(1) (zero Click(1), zero MoveRelative jump on slop-exit)
         val dragStart = engine.onEvent(ev(GestureEventType.MOVE, 170, Triple(0, 225f, 202f)))
-        assertFalse("Must NOT emit Click(1) during double-tap drag!", dragStart.any { it is DesktopGestureAction.Click })
-        assertEquals(DesktopGestureAction.ButtonDown(1), dragStart.first())
-        assertTrue(dragStart.any { it is DesktopGestureAction.MoveRelative })
+        assertEquals(listOf(DesktopGestureAction.ButtonDown(1)), dragStart)
+
+        val dragMove = engine.onEvent(ev(GestureEventType.MOVE, 190, Triple(0, 250f, 202f)))
+        assertTrue(dragMove.single() is DesktopGestureAction.MoveRelative)
 
         val dragUp = engine.onEvent(ev(GestureEventType.UP, 300, Triple(0, 280f, 202f)))
         assertEquals(listOf(DesktopGestureAction.ButtonUp(1)), dragUp)
@@ -117,7 +171,8 @@ class DesktopGestureEngineTest {
         engine.onEvent(ev(GestureEventType.UP, 1050, Triple(0, 100f, 100f)))
         val farDown = engine.onEvent(ev(GestureEventType.DOWN, 1100, Triple(0, 200f, 100f)))
         assertEquals(listOf(DesktopGestureAction.Click(1)), farDown)
-        val moveAfterFar = engine.onEvent(ev(GestureEventType.MOVE, 1130, Triple(0, 230f, 100f)))
+        assertTrue("Slop-exit re-anchor must emit nothing", engine.onEvent(ev(GestureEventType.MOVE, 1130, Triple(0, 230f, 100f))).isEmpty())
+        val moveAfterFar = engine.onEvent(ev(GestureEventType.MOVE, 1146, Triple(0, 250f, 100f)))
         assertTrue(moveAfterFar.single() is DesktopGestureAction.MoveRelative)
     }
 
@@ -148,15 +203,15 @@ class DesktopGestureEngineTest {
         for (step in 1..15) {
             val actions = engine.onEvent(ev(GestureEventType.MOVE, step * 8L, Triple(0, 100f + step * 2f, 100f)))
             if (actions.isNotEmpty()) {
-                assertEquals("Should cross 8dp (24px) trackpad slop at step 12", 12, step)
+                assertEquals("Step 12 re-anchors with 0 movement; first MoveRelative is step 13", 13, step)
                 firstMove = actions.single() as DesktopGestureAction.MoveRelative
                 break
             }
         }
-        val move = requireNotNull(firstMove) { "Expected MoveRelative upon crossing 8dp trackpad slop" }
+        val move = requireNotNull(firstMove) { "Expected MoveRelative immediately after slop-exit re-anchor" }
         assertTrue("Expected positive dx, got ${move.dx}", move.dx > 0f)
         assertTrue(
-            "Slow slop crossing must not emit ballistic spike (got dx=${move.dx})",
+            "Slow post-slop move must stay at min gain without ballistic spike (got dx=${move.dx})",
             abs(move.dx) <= 2f * DesktopGestureEngine.ACCEL_MIN_GAIN + 0.1f,
         )
         assertEquals(0f, move.dy, 0.001f)
@@ -174,21 +229,28 @@ class DesktopGestureEngineTest {
         assertTrue(engine.onEvent(ev(GestureEventType.DOWN, 120, Triple(0, 200f, 200f))).isEmpty())
 
         var dragStart: List<DesktopGestureAction>? = null
+        var dragStartStep = -1
         for (step in 1..15) {
             val actions = engine.onEvent(ev(GestureEventType.MOVE, 120L + step * 8L, Triple(0, 200f + step * 2f, 200f)))
             if (actions.isNotEmpty()) {
                 assertEquals("Should cross 8dp (24px) slop at step 12", 12, step)
                 dragStart = actions
+                dragStartStep = step
                 break
             }
         }
         val actions = requireNotNull(dragStart) { "Expected drag start actions upon crossing slop" }
-        assertFalse("Must not emit Click during double-tap drag", actions.any { it is DesktopGestureAction.Click })
-        assertEquals(2, actions.size)
-        assertEquals(DesktopGestureAction.ButtonDown(1), actions[0])
-        val move = actions[1] as DesktopGestureAction.MoveRelative
-        assertTrue("Expected smooth positive dx, got ${move.dx}", move.dx > 0f && abs(move.dx) <= 2f)
-        assertEquals(0f, move.dy, 0.001f)
+        assertEquals(listOf(DesktopGestureAction.ButtonDown(1)), actions)
+
+        val nextStep = dragStartStep + 1
+        val nextMove = engine.onEvent(
+            ev(GestureEventType.MOVE, 120L + nextStep * 8L, Triple(0, 200f + nextStep * 2f, 200f)),
+        ).single() as DesktopGestureAction.MoveRelative
+        assertTrue(
+            "Expected smooth positive dx after slop-exit, got ${nextMove.dx}",
+            nextMove.dx > 0f && abs(nextMove.dx) <= 2f * DesktopGestureEngine.ACCEL_MIN_GAIN + 0.1f,
+        )
+        assertEquals(0f, nextMove.dy, 0.001f)
     }
 
     @Test
@@ -196,21 +258,20 @@ class DesktopGestureEngineTest {
         val engine = newEngine(mode = DesktopInputMode.TRACKPAD, density = 3.0f, sensitivity = 1.0f)
 
         engine.onEvent(ev(GestureEventType.DOWN, 0, Triple(0, 100f, 100f)))
-        engine.onEvent(ev(GestureEventType.MOVE, 50, Triple(0, 130f, 100f)))
+        assertTrue(engine.onEvent(ev(GestureEventType.MOVE, 50, Triple(0, 130f, 100f))).isEmpty())
 
         val zeroDt = engine.onEvent(ev(GestureEventType.MOVE, 50, Triple(0, 133f, 100f)))
         val zeroMove = zeroDt.single() as DesktopGestureAction.MoveRelative
         assertTrue(
             "0ms jitter must stay well below MAX_GAIN (got dx=${zeroMove.dx})",
-            zeroMove.dx > 0f && zeroMove.dx < 3f * 1.5f,
+            zeroMove.dx > 0f && zeroMove.dx < 3f * 1.2f,
         )
 
         val oneMs = engine.onEvent(ev(GestureEventType.MOVE, 51, Triple(0, 136f, 100f)))
         val oneMove = oneMs.single() as DesktopGestureAction.MoveRelative
-        assertEquals(zeroMove.dx, oneMove.dx, 0.001f)
         assertTrue(
             "1ms jitter must stay well below MAX_GAIN (got dx=${oneMove.dx})",
-            oneMove.dx < 3f * 1.5f,
+            oneMove.dx > 0f && oneMove.dx < 3f * 1.2f,
         )
     }
 
@@ -219,7 +280,8 @@ class DesktopGestureEngineTest {
         val engine = newEngine(mode = DesktopInputMode.TRACKPAD, density = 3.0f, sensitivity = 1.0f)
 
         engine.onEvent(ev(GestureEventType.DOWN, 0, Triple(0, 100f, 100f)))
-        val initial = engine.onEvent(ev(GestureEventType.MOVE, 16, Triple(0, 130f, 100f)))
+        assertTrue(engine.onEvent(ev(GestureEventType.MOVE, 16, Triple(0, 130f, 100f))).isEmpty())
+        val initial = engine.onEvent(ev(GestureEventType.MOVE, 24, Triple(0, 136f, 100f)))
         assertTrue(initial.single() is DesktopGestureAction.MoveRelative)
 
         val reanchor = engine.onEvent(ev(GestureEventType.MOVE, 32, Triple(2, 900f, 900f)))
@@ -232,69 +294,77 @@ class DesktopGestureEngineTest {
     }
 
     @Test
-    fun trackpadFastSingleFrameFlickPreservesFullAcceleration() {
+    fun trackpadSustainedFastFlickRampsAndReachesMaxGain() {
         val engine = newEngine(mode = DesktopInputMode.TRACKPAD, density = 3.0f, sensitivity = 1.0f)
 
         assertTrue(engine.onEvent(ev(GestureEventType.DOWN, 0, Triple(0, 100f, 100f))).isEmpty())
-        val flick = engine.onEvent(ev(GestureEventType.MOVE, 16, Triple(0, 190f, 100f)))
-        val move = flick.single() as DesktopGestureAction.MoveRelative
-        assertTrue(
-            "Fast 30dp/16ms flick must preserve acceleration (>1.5x gain, got dx=${move.dx})",
-            move.dx > 90f * 1.5f,
-        )
-        assertEquals(90f * DesktopGestureEngine.ACCEL_MAX_GAIN, move.dx, 0.1f)
-        assertEquals(0f, move.dy, 0.001f)
+        assertTrue(engine.onEvent(ev(GestureEventType.MOVE, 8, Triple(0, 130f, 100f))).isEmpty())
+        val frame1 = engine.onEvent(ev(GestureEventType.MOVE, 24, Triple(0, 220f, 100f)))
+            .single() as DesktopGestureAction.MoveRelative
+        assertTrue("Frame 1 should ramp smoothly above min gain, got ${frame1.dx}", frame1.dx > 90f * DesktopGestureEngine.ACCEL_MIN_GAIN)
+        engine.onEvent(ev(GestureEventType.MOVE, 40, Triple(0, 310f, 100f)))
+        val peak = engine.onEvent(ev(GestureEventType.MOVE, 56, Triple(0, 400f, 100f)))
+            .single() as DesktopGestureAction.MoveRelative
+        assertEquals(90f * DesktopGestureEngine.ACCEL_MAX_GAIN, peak.dx, 0.1f)
+        assertEquals(0f, peak.dy, 0.001f)
     }
 
-    /* ==================== Direct Touch Mode Tests ==================== */
+    /* ==================== Direct Touch Mode Tests (Default DESKTOP) ==================== */
 
     @Test
-    fun directTouchNeverClicksOnDownProvidesZeroLatencyTapDoubleTapSnapDragAndLongPress() {
+    fun directTouchDesktopProvidesZeroLatencyTapDoubleTripleTapSnapDragAndLongPress() {
         val engine = newEngine(mode = DesktopInputMode.DIRECT_TOUCH)
+        assertEquals(DesktopTouchPinchMode.DESKTOP, engine.config.touchPinchMode)
 
-        // 1. DOWN emits ZERO ButtonDown(1)
-        val down1 = engine.onEvent(ev(GestureEventType.DOWN, 0, Triple(0, 600f, 400f)))
-        assertTrue("Direct Touch MUST NOT emit ButtonDown(1) on ACTION_DOWN!", down1.isEmpty())
-
-        // 2. Short tap -> 0ms immediate MoveAbsolute + Click(1)
-        val up1 = engine.onEvent(ev(GestureEventType.UP, 70, Triple(0, 602f, 401f)))
+        // 1. Tap-1: DOWN emits nothing (so 2f/long-press never leaks left-click); UP emits immediate MoveAbsolute + Click(1)
+        assertTrue(engine.onEvent(ev(GestureEventType.DOWN, 0, Triple(0, 600f, 400f))).isEmpty())
+        assertTrue(engine.hasPendingLongPress)
+        assertFalse(engine.hasPendingTouchCoalesce)
+        val up1 = engine.onEvent(ev(GestureEventType.UP, 40, Triple(0, 600f, 400f)))
         assertEquals(listOf(DesktopGestureAction.MoveAbsolute(600, 400), DesktopGestureAction.Click(1)), up1)
 
-        // 3. Double-tap within 250ms & <=24dp snaps to Tap-1 coordinates (600, 400)
-        engine.onEvent(ev(GestureEventType.DOWN, 180, Triple(0, 610f, 408f)))
-        val up2 = engine.onEvent(ev(GestureEventType.UP, 230, Triple(0, 610f, 408f)))
+        // 2. Double-tap within 250ms & <=24dp with 15px finger jitter snaps to Tap-1 desktop pixel (600, 400)
+        assertTrue(engine.onEvent(ev(GestureEventType.DOWN, 140, Triple(0, 615f, 400f))).isEmpty())
+        val up2 = engine.onEvent(ev(GestureEventType.UP, 180, Triple(0, 615f, 400f)))
         assertEquals(listOf(DesktopGestureAction.MoveAbsolute(600, 400), DesktopGestureAction.Click(1)), up2)
 
-        // 4. Drag >12dp starts ButtonDown(1) at ORIGINAL down point (800, 300) then moves to current
-        assertTrue(engine.onEvent(ev(GestureEventType.DOWN, 1000, Triple(0, 800f, 300f))).isEmpty())
-        val drag = engine.onEvent(ev(GestureEventType.MOVE, 1040, Triple(0, 830f, 310f)))
+        // 3. Triple-tap within 250ms & <=24dp with jitter still snaps to Tap-1 desktop pixel (600, 400)
+        assertTrue(engine.onEvent(ev(GestureEventType.DOWN, 280, Triple(0, 608f, 410f))).isEmpty())
+        val up3 = engine.onEvent(ev(GestureEventType.UP, 320, Triple(0, 608f, 410f)))
+        assertEquals(listOf(DesktopGestureAction.MoveAbsolute(600, 400), DesktopGestureAction.Click(1)), up3)
+
+        // After >250ms window expires, fresh tap lands at its own coordinates
+        engine.onEvent(ev(GestureEventType.DOWN, 700, Triple(0, 615f, 400f)))
         assertEquals(
-            listOf(
-                DesktopGestureAction.MoveAbsolute(800, 300),
-                DesktopGestureAction.ButtonDown(1),
-                DesktopGestureAction.MoveAbsolute(830, 310),
-            ),
-            drag,
-        )
-        assertEquals(
-            listOf(DesktopGestureAction.MoveAbsolute(900, 350)),
-            engine.onEvent(ev(GestureEventType.MOVE, 1060, Triple(0, 900f, 350f))),
-        )
-        assertEquals(
-            listOf(DesktopGestureAction.ButtonUp(1)),
-            engine.onEvent(ev(GestureEventType.UP, 1100, Triple(0, 900f, 350f))),
+            listOf(DesktopGestureAction.MoveAbsolute(615, 400), DesktopGestureAction.Click(1)),
+            engine.onEvent(ev(GestureEventType.UP, 740, Triple(0, 615f, 400f))),
         )
 
-        // 5. Stationary 450ms long-press -> LongPressFeedback + MoveAbsolute + Click(3)
-        engine.onEvent(ev(GestureEventType.DOWN, 2000, Triple(0, 500f, 200f)))
+        // 4. 1-finger drag (>=12dp) -> MoveAbsolute(down) + ButtonDown(1) + MoveAbsolute(cur) -> MoveAbsolute -> ButtonUp(1)
+        assertTrue(engine.onEvent(ev(GestureEventType.DOWN, 1000, Triple(0, 800f, 300f))).isEmpty())
+        val dragStart = engine.onEvent(ev(GestureEventType.MOVE, 1020, Triple(0, 830f, 310f)))
         assertEquals(
-            listOf(
-                DesktopGestureAction.LongPressFeedback(500f, 200f),
-                DesktopGestureAction.MoveAbsolute(500, 200),
-                DesktopGestureAction.Click(3),
-            ),
+            listOf(DesktopGestureAction.MoveAbsolute(800, 300), DesktopGestureAction.ButtonDown(1), DesktopGestureAction.MoveAbsolute(830, 310)),
+            dragStart,
+        )
+        assertFalse(dragStart.any { it is DesktopGestureAction.TouchEvent })
+        assertEquals(listOf(DesktopGestureAction.MoveAbsolute(900, 350)), engine.onEvent(ev(GestureEventType.MOVE, 1040, Triple(0, 900f, 350f))))
+        assertEquals(listOf(DesktopGestureAction.ButtonUp(1)), engine.onEvent(ev(GestureEventType.UP, 1080, Triple(0, 900f, 350f))))
+
+        // Interrupted drag releases ButtonUp(1) cleanly with zero leaked ButtonDown
+        engine.onEvent(ev(GestureEventType.DOWN, 1200, Triple(0, 800f, 300f)))
+        assertTrue(engine.onEvent(ev(GestureEventType.MOVE, 1220, Triple(0, 840f, 300f))).contains(DesktopGestureAction.ButtonDown(1)))
+        assertEquals(listOf(DesktopGestureAction.ButtonUp(1)), engine.onEvent(ev(GestureEventType.CANCEL, 1240, Triple(0, 840f, 300f))))
+
+        // 5. 450ms stationary long-press -> LongPressFeedback + MoveAbsolute(down) + Click(3)
+        engine.onEvent(ev(GestureEventType.DOWN, 2000, Triple(0, 500f, 200f)))
+        assertTrue(engine.hasPendingLongPress)
+        assertTrue(engine.onLongPressTimeout(2400).isEmpty())
+        assertEquals(
+            listOf(DesktopGestureAction.LongPressFeedback(500f, 200f), DesktopGestureAction.MoveAbsolute(500, 200), DesktopGestureAction.Click(3)),
             engine.onLongPressTimeout(2450),
         )
+        assertTrue("Release after long-press must emit nothing", engine.onEvent(ev(GestureEventType.UP, 2550, Triple(0, 500f, 200f))).isEmpty())
     }
 
     /* ==================== Shared Multi-Finger & Peripheral Tests ==================== */
@@ -312,21 +382,24 @@ class DesktopGestureEngineTest {
         assertFalse(allTap.any { it is DesktopGestureAction.ButtonDown || it == DesktopGestureAction.Click(1) })
         assertEquals(listOf(DesktopGestureAction.MoveAbsolute(450, 400), DesktopGestureAction.Click(3)), allTap)
 
-        // 2-finger scroll at zoom 1.0x (naturalScroll=true: drag up -> wheel down 5; drag right -> wheel left 6)
+        // 2-finger smooth scroll at zoom 1.0x (naturalScroll=true: drag up -> dy1000 > 0; drag right -> dx1000 < 0)
         engine.onEvent(ev(GestureEventType.DOWN, 500, Triple(0, 400f, 400f)))
         engine.onEvent(ev(GestureEventType.POINTER_DOWN, 510, Triple(0, 400f, 400f), Triple(1, 500f, 400f), actionIndex = 1))
         val scrollUp = engine.onEvent(ev(GestureEventType.MOVE, 540, Triple(0, 400f, 360f), Triple(1, 500f, 360f)))
-        assertTrue("Expected Scroll(5) on natural drag up, got $scrollUp", scrollUp.contains(DesktopGestureAction.Scroll(5)))
+            .filterIsInstance<DesktopGestureAction.SmoothScroll>()
+        assertTrue("Expected positive SmoothScroll dy1000 on natural drag up, got $scrollUp", scrollUp.isNotEmpty() && scrollUp.last().dy1000 > 0)
         val scrollRight = engine.onEvent(ev(GestureEventType.MOVE, 570, Triple(0, 440f, 360f), Triple(1, 540f, 360f)))
-        assertTrue("Expected Scroll(6) on natural drag right, got $scrollRight", scrollRight.contains(DesktopGestureAction.Scroll(6)))
+            .filterIsInstance<DesktopGestureAction.SmoothScroll>()
+        assertTrue("Expected negative SmoothScroll dx1000 on natural drag right, got $scrollRight", scrollRight.isNotEmpty() && scrollRight.last().dx1000 < 0)
         engine.onEvent(ev(GestureEventType.UP, 600, Triple(0, 440f, 360f)))
 
-        // Classic scroll reverses direction (drag up -> wheel up 4)
+        // Classic scroll reverses direction (drag up -> dy1000 < 0)
         engine.config = engine.config.copy(naturalScroll = false)
         engine.onEvent(ev(GestureEventType.DOWN, 700, Triple(0, 400f, 400f)))
         engine.onEvent(ev(GestureEventType.POINTER_DOWN, 710, Triple(0, 400f, 400f), Triple(1, 500f, 400f), actionIndex = 1))
         val classicUp = engine.onEvent(ev(GestureEventType.MOVE, 740, Triple(0, 400f, 360f), Triple(1, 500f, 360f)))
-        assertTrue(classicUp.contains(DesktopGestureAction.Scroll(4)))
+            .filterIsInstance<DesktopGestureAction.SmoothScroll>()
+        assertTrue("Expected negative SmoothScroll dy1000 on classic drag up, got $classicUp", classicUp.isNotEmpty() && classicUp.last().dy1000 < 0)
         engine.onEvent(ev(GestureEventType.UP, 760, Triple(0, 400f, 360f)))
 
         // 2-finger pinch (|Δspan| > 18dp -> PinchZoom)
@@ -422,18 +495,20 @@ class DesktopGestureEngineTest {
             scroll,
         )
 
-        // Stylus contact with barrel button -> right-click down/up
+        // Stylus contact with barrel button -> native XI2 StylusEvent with IN_RANGE | TIP | BTN1
         val stylusDown = DesktopGestureEngine.mapPeripheralPointerEvent(
-            PeripheralPointerEvent(
-                PeripheralEventType.DOWN,
-                320f,
-                180f,
-                buttonState = MotionEvent.BUTTON_STYLUS_PRIMARY,
-                isStylus = true,
-            ),
+            PeripheralPointerEvent(PeripheralEventType.DOWN, 320f, 180f, buttonState = MotionEvent.BUTTON_STYLUS_PRIMARY, isStylus = true),
             1280, 720, 1280, 720, vp,
         )
-        assertEquals(listOf(DesktopGestureAction.MoveAbsolute(320, 180), DesktopGestureAction.ButtonDown(3)), stylusDown)
+        assertEquals(
+            listOf(
+                DesktopGestureAction.StylusEvent(
+                    flags = DesktopStylusFlags.IN_RANGE or DesktopStylusFlags.TIP or DesktopStylusFlags.BTN1,
+                    pressure = 32768, tiltX = 0, tiltY = 0, rotation = 0, xFp16 = 320 * 65536, yFp16 = 180 * 65536,
+                ),
+            ),
+            stylusDown,
+        )
     }
 
     /* ==================== Letterboxed Dark Margin Tests (Shape A) ==================== */
@@ -490,28 +565,20 @@ class DesktopGestureEngineTest {
         // Tap 16.96px above top desktop edge (within 12dp = 24px halo) -> accepted & clamped to y=0
         assertTrue(engine.onEvent(ev(GestureEventType.DOWN, 0, Triple(0, 525f, 672f))).isEmpty())
         assertTrue(engine.hasPendingLongPress)
-        assertEquals(
-            listOf(DesktopGestureAction.MoveAbsolute(992, 0), DesktopGestureAction.Click(1)),
-            engine.onEvent(ev(GestureEventType.UP, 60, Triple(0, 525f, 672f))),
-        )
+        assertEquals(listOf(DesktopGestureAction.MoveAbsolute(992, 0), DesktopGestureAction.Click(1)), engine.onEvent(ev(GestureEventType.UP, 30, Triple(0, 525f, 672f))))
 
         // Tap 16.96px below bottom desktop edge (within 24px halo) -> accepted & clamped to y=891
         engine.onEvent(ev(GestureEventType.DOWN, 400, Triple(0, 525f, 1178f)))
-        assertEquals(
-            listOf(DesktopGestureAction.MoveAbsolute(992, 891), DesktopGestureAction.Click(1)),
-            engine.onEvent(ev(GestureEventType.UP, 460, Triple(0, 525f, 1178f))),
-        )
+        assertEquals(listOf(DesktopGestureAction.MoveAbsolute(992, 891), DesktopGestureAction.Click(1)), engine.onEvent(ev(GestureEventType.UP, 430, Triple(0, 525f, 1178f))))
 
         // Drag started inside desktop continues freely when finger moves past bottom edge into margin
         assertTrue(engine.onEvent(ev(GestureEventType.DOWN, 1000, Triple(0, 525f, 925f))).isEmpty())
-        val dragStart = engine.onEvent(ev(GestureEventType.MOVE, 1030, Triple(0, 525f, 980f)))
+        val dragStart = engine.onEvent(ev(GestureEventType.MOVE, 1020, Triple(0, 525f, 980f)))
+        assertEquals(3, dragStart.size)
+        assertTrue(dragStart[0] is DesktopGestureAction.MoveAbsolute && dragStart[2] is DesktopGestureAction.MoveAbsolute)
         assertEquals(DesktopGestureAction.ButtonDown(1), dragStart[1])
-        val dragPastEdge = engine.onEvent(ev(GestureEventType.MOVE, 1060, Triple(0, 525f, 1400f)))
-        assertEquals(listOf(DesktopGestureAction.MoveAbsolute(992, 891)), dragPastEdge)
-        assertEquals(
-            listOf(DesktopGestureAction.ButtonUp(1)),
-            engine.onEvent(ev(GestureEventType.UP, 1100, Triple(0, 525f, 1400f))),
-        )
+        assertEquals(listOf(DesktopGestureAction.MoveAbsolute(992, 891)), engine.onEvent(ev(GestureEventType.MOVE, 1060, Triple(0, 525f, 1400f))))
+        assertEquals(listOf(DesktopGestureAction.ButtonUp(1)), engine.onEvent(ev(GestureEventType.UP, 1100, Triple(0, 525f, 1400f))))
     }
 
     @Test
@@ -526,11 +593,12 @@ class DesktopGestureEngineTest {
         assertEquals(2.0f, pinchAction.scaleFactor, 0.01f)
         engine.onEvent(ev(GestureEventType.UP, 70, Triple(0, 300f, 1500f)))
 
-        // 2-finger scroll starting in bottom dark margin -> emits Scroll(5)
+        // 2-finger smooth scroll starting in bottom dark margin -> emits SmoothScroll(dy1000 > 0)
         engine.onEvent(ev(GestureEventType.DOWN, 300, Triple(0, 400f, 1500f)))
         engine.onEvent(ev(GestureEventType.POINTER_DOWN, 310, Triple(0, 400f, 1500f), Triple(1, 600f, 1500f), actionIndex = 1))
         val scroll = engine.onEvent(ev(GestureEventType.MOVE, 350, Triple(0, 400f, 1420f), Triple(1, 600f, 1420f)))
-        assertTrue("Expected Scroll(5) from dark margin, got $scroll", scroll.contains(DesktopGestureAction.Scroll(5)))
+            .filterIsInstance<DesktopGestureAction.SmoothScroll>()
+        assertTrue("Expected positive SmoothScroll dy1000 from dark margin, got $scroll", scroll.isNotEmpty() && scroll.last().dy1000 > 0)
         engine.onEvent(ev(GestureEventType.UP, 380, Triple(0, 400f, 1420f)))
 
         // 2-finger pan when zoomed (2.0x) from bottom dark margin -> emits ViewportPan
@@ -547,10 +615,11 @@ class DesktopGestureEngineTest {
 
         // Relative pointer movement in dark bottom margin (y=1550)
         assertTrue(engine.onEvent(ev(GestureEventType.DOWN, 0, Triple(0, 400f, 1550f))).isEmpty())
-        val move = engine.onEvent(ev(GestureEventType.MOVE, 20, Triple(0, 460f, 1550f)))
+        assertTrue(engine.onEvent(ev(GestureEventType.MOVE, 20, Triple(0, 460f, 1550f))).isEmpty())
+        val move = engine.onEvent(ev(GestureEventType.MOVE, 36, Triple(0, 500f, 1550f)))
         val rel = move.single() as DesktopGestureAction.MoveRelative
         assertTrue("Expected positive relative dx from dark margin, got ${rel.dx}", rel.dx > 0f)
-        engine.onEvent(ev(GestureEventType.UP, 40, Triple(0, 460f, 1550f)))
+        engine.onEvent(ev(GestureEventType.UP, 50, Triple(0, 500f, 1550f)))
 
         // Tap + deferred click in dark bottom margin
         engine.onEvent(ev(GestureEventType.DOWN, 200, Triple(0, 500f, 1600f)))

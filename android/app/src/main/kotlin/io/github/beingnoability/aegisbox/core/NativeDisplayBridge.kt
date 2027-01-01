@@ -19,6 +19,15 @@ interface DisplaySessionCallback {
 object NativeDisplayBridge {
     const val MAX_CLIPBOARD_BYTES: Int = 256 * 1024
     const val CLIPBOARD_ORIGIN_EXTRA: String = "io.github.beingnoability.aegisbox.CLIP_ORIGIN"
+    const val TOUCH_PHASE_BEGIN: Int = 0
+    const val TOUCH_PHASE_UPDATE: Int = 1
+    const val TOUCH_PHASE_END: Int = 2
+    const val TOUCH_PHASE_CANCEL_ALL: Int = 3
+    const val STYLUS_FLAG_IN_RANGE: Int = 0x01
+    const val STYLUS_FLAG_ERASER: Int = 0x02
+    const val STYLUS_FLAG_TIP: Int = 0x04
+    const val STYLUS_FLAG_BTN1: Int = 0x08
+    const val STYLUS_FLAG_BTN2: Int = 0x10
 
     init {
         System.loadLibrary("aegis_ipc")
@@ -61,6 +70,24 @@ object NativeDisplayBridge {
 
     @JvmStatic
     external fun nativeSendKeyEvent(handle: Long, code: Int, pressed: Boolean, isKeysym: Boolean)
+
+    @JvmStatic
+    external fun nativeSendSmoothScroll(handle: Long, dx1000: Int, dy1000: Int)
+
+    @JvmStatic
+    external fun nativeSendTouchEvent(handle: Long, touchId: Int, phase: Int, xFp16: Int, yFp16: Int)
+
+    @JvmStatic
+    external fun nativeSendStylusEvent(
+        handle: Long,
+        flags: Int,
+        pressure: Int,
+        tiltX: Int,
+        tiltY: Int,
+        rotation: Int,
+        xFp16: Int,
+        yFp16: Int,
+    )
 
     @JvmStatic
     private external fun nativeSetClipboard(handle: Long, utf8Bytes: ByteArray): Boolean

@@ -31,6 +31,11 @@ internal class DesktopInputController(
     private val setClipboardFn: (Long, String) -> Boolean = { h, t -> NativeDisplayBridge.setClipboardText(h, t) },
     private val onManualPasteRecorded: (String) -> Unit = {},
     private val setClipboardSyncFn: (Long, Boolean) -> Boolean = { h, en -> NativeDisplayBridge.setClipboardSyncEnabled(h, en) },
+    private val sendSmoothScrollFn: (Long, Int, Int) -> Unit = { h, dx, dy -> NativeDisplayBridge.nativeSendSmoothScroll(h, dx, dy) },
+    private val sendTouchEventFn: (Long, Int, Int, Int, Int) -> Unit = { h, id, p, x, y -> NativeDisplayBridge.nativeSendTouchEvent(h, id, p, x, y) },
+    private val sendStylusEventFn: (Long, Int, Int, Int, Int, Int, Int, Int) -> Unit = { h, f, pr, tx, ty, r, x, y ->
+        NativeDisplayBridge.nativeSendStylusEvent(h, f, pr, tx, ty, r, x, y)
+    },
 ) {
     companion object {
         private const val XK_SHIFT_L = 0xFFE1
@@ -45,6 +50,8 @@ internal class DesktopInputController(
     private val fracLock = Any()
     private var fracX: Float = 0f
     private var fracY: Float = 0f
+    @Volatile
+    private var lastStylusTipDown: Boolean = false
 
     init {
         scope.launch(desktopInputDispatcher) {
@@ -127,6 +134,85 @@ internal class DesktopInputController(
             sendPointerButtonFn(h, button, true)
             delay(CLICK_HOLD_DELAY_MS)
             sendPointerButtonFn(h, button, false)
+        }
+    }
+
+    private fun clampFp16Coord(coordFp16: Int, dimensionPx: Int): Int {
+        val maxFp16 = (dimensionPx - 1).coerceIn(0, 32767) shl 16
+        return coordFp16.coerceIn(0, maxFp16)
+    }
+
+    private fun syncUiPointerFromFp16(cxFp16: Int, cyFp16: Int) {
+        val px = cxFp16 ushr 16
+        val py = cyFp16 ushr 16
+        resetFractionalRemainder()
+        updateDesktop { st ->
+            if (st.pointerX == px && st.pointerY == py) st else st.copy(pointerX = px, pointerY = py)
+        }
+    }
+
+    /** Enqueues high-resolution smooth scroll deltas (scaled by 1000 per wheel notch) into [inputQueue]. */
+    fun sendSmoothScroll(dx1000: Int, dy1000: Int) {
+        if (dx1000 == 0 && dy1000 == 0) return
+        if (displayHandleProvider() == 0L) return
+        inputQueue.trySend {
+            val h = displayHandleProvider()
+            if (h != 0L) sendSmoothScrollFn(h, dx1000, dy1000)
+        }
+    }
+
+    /** Enqueues a native XI2 multi-touch event with clamped 16.16 fixed-point desktop coordinates. */
+    fun sendTouchEvent(touchId: Int, phase: Int, xFp16: Int, yFp16: Int) {
+        if (displayHandleProvider() == 0L) return
+        val st = desktopStateProvider()
+        val cx = clampFp16Coord(xFp16, st.desktopWidth)
+        val cy = clampFp16Coord(yFp16, st.desktopHeight)
+        if (phase == NativeDisplayBridge.TOUCH_PHASE_BEGIN || phase == NativeDisplayBridge.TOUCH_PHASE_END) {
+            syncUiPointerFromFp16(cx, cy)
+        }
+        inputQueue.trySend {
+            val h = displayHandleProvider()
+            if (h != 0L) sendTouchEventFn(h, touchId, phase, cx, cy)
+        }
+    }
+
+    /** Enqueues an atomic cancel-all XI2 touch event to clear all active touch grabs. */
+    fun sendTouchCancelAll() {
+        if (displayHandleProvider() == 0L) return
+        inputQueue.trySend {
+            val h = displayHandleProvider()
+            if (h != 0L) sendTouchEventFn(h, 0, NativeDisplayBridge.TOUCH_PHASE_CANCEL_ALL, 0, 0)
+        }
+    }
+
+    /** Enqueues a native XI2 stylus event with clamped desktop coordinates, pressure, tilt, and rotation. */
+    fun sendStylusEvent(
+        flags: Int,
+        pressure: Int,
+        tiltX: Int,
+        tiltY: Int,
+        rotation: Int,
+        xFp16: Int,
+        yFp16: Int,
+    ) {
+        if (displayHandleProvider() == 0L) return
+        val st = desktopStateProvider()
+        val cx = clampFp16Coord(xFp16, st.desktopWidth)
+        val cy = clampFp16Coord(yFp16, st.desktopHeight)
+        val inRange = (flags and NativeDisplayBridge.STYLUS_FLAG_IN_RANGE) != 0
+        val tipDown = inRange && (flags and NativeDisplayBridge.STYLUS_FLAG_TIP) != 0
+        val prevTipDown = lastStylusTipDown
+        lastStylusTipDown = tipDown
+        if (inRange && tipDown != prevTipDown) {
+            syncUiPointerFromFp16(cx, cy)
+        }
+        val safePressure = pressure.coerceIn(0, 65535)
+        val safeTiltX = tiltX.coerceIn(-64, 63)
+        val safeTiltY = tiltY.coerceIn(-64, 63)
+        val safeRotation = rotation.coerceIn(-900, 899)
+        inputQueue.trySend {
+            val h = displayHandleProvider()
+            if (h != 0L) sendStylusEventFn(h, flags, safePressure, safeTiltX, safeTiltY, safeRotation, cx, cy)
         }
     }
 

@@ -738,6 +738,69 @@ Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeSendKeyEve
 }
 
 JNIEXPORT void JNICALL
+Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeSendSmoothScroll(
+        JNIEnv *env, jclass clazz, jlong handle, jint dx1000, jint dy1000) {
+    (void)env;
+    (void)clazz;
+    int slot = -1;
+    AegisDisplaySession *s = aegis_acquire_display_session((uint64_t)handle, &slot);
+    if (!s) return;
+    AegisSmoothScroll sc = {(int32_t)dx1000, (int32_t)dy1000};
+    aegis_send_display_msg(s, AEGIS_DMSG_SMOOTH_SCROLL, &sc, sizeof(sc));
+    aegis_release_display_session(slot);
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeSendTouchEvent(
+        JNIEnv *env, jclass clazz, jlong handle,
+        jint touchId, jint phase, jint xFp16, jint yFp16) {
+    (void)env;
+    (void)clazz;
+    int slot = -1;
+    AegisDisplaySession *s = aegis_acquire_display_session((uint64_t)handle, &slot);
+    if (!s) return;
+    AegisTouchEvent tev;
+    memset(&tev, 0, sizeof(tev));
+    tev.touch_id = (uint32_t)touchId;
+    tev.phase = (uint8_t)(phase & 0xFF);
+    tev.x_fp16 = (int32_t)xFp16;
+    tev.y_fp16 = (int32_t)yFp16;
+    aegis_send_display_msg(s, AEGIS_DMSG_TOUCH_EVENT, &tev, sizeof(tev));
+    aegis_release_display_session(slot);
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeSendStylusEvent(
+        JNIEnv *env, jclass clazz, jlong handle,
+        jint flags, jint pressure, jint tiltX, jint tiltY, jint rotation,
+        jint xFp16, jint yFp16) {
+    (void)env;
+    (void)clazz;
+    int slot = -1;
+    AegisDisplaySession *s = aegis_acquire_display_session((uint64_t)handle, &slot);
+    if (!s) return;
+    AegisStylusEvent sev;
+    memset(&sev, 0, sizeof(sev));
+    sev.flags = (uint8_t)(flags & 0xFF);
+    if (pressure < 0) pressure = 0;
+    if (pressure > 65535) pressure = 65535;
+    if (tiltX < -64) tiltX = -64;
+    if (tiltX > 63) tiltX = 63;
+    if (tiltY < -64) tiltY = -64;
+    if (tiltY > 63) tiltY = 63;
+    if (rotation < -900) rotation = -900;
+    if (rotation > 899) rotation = 899;
+    sev.pressure = (uint16_t)pressure;
+    sev.tilt_x = (int16_t)tiltX;
+    sev.tilt_y = (int16_t)tiltY;
+    sev.rotation = (int16_t)rotation;
+    sev.x_fp16 = (int32_t)xFp16;
+    sev.y_fp16 = (int32_t)yFp16;
+    aegis_send_display_msg(s, AEGIS_DMSG_STYLUS_EVENT, &sev, sizeof(sev));
+    aegis_release_display_session(slot);
+}
+
+JNIEXPORT void JNICALL
 Java_io_github_beingnoability_aegisbox_core_NativeDisplayBridge_nativeDestroySession(
         JNIEnv *env, jclass clazz, jlong handle) {
     (void)clazz;

@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.Configuration
-import android.view.Surface
 import android.view.WindowManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -161,10 +160,19 @@ internal fun DesktopWorkspaceView(
     )
 
     val shape = if (desktop.desktopFullscreen) RoundedCornerShape(0.dp) else RoundedCornerShape(12.dp)
-    val gestureConfig = remember(
-        state.desktopInputMode, state.desktopTouchSensitivity, state.desktopNaturalScroll,
-        state.desktopZeroLatencyTap, state.desktopThreeFingerTap,
-    ) { state.toDesktopGestureConfig() }
+    val gestureConfig = remember(state) { state.toDesktopGestureConfig() }
+    LaunchedEffect(gestureConfig.mode, gestureConfig.touchPinchMode) {
+        val vp = vm.desktopState.value.viewportState
+        if (gestureConfig.mode == DesktopInputMode.DIRECT_TOUCH &&
+            gestureConfig.touchPinchMode == DesktopTouchPinchMode.MULTITOUCH &&
+            (vp.isZoomed || vp.panX != 0f || vp.panY != 0f)
+        ) {
+            vm.updateDesktopViewport(vp.copy(zoom = 1f, panX = 0f, panY = 0f))
+        }
+    }
+    LaunchedEffect(hudMenuExpanded) {
+        if (hudMenuExpanded) vm.sendTouchCancelAll()
+    }
     val desktopExtraKeys = remember(
         state.desktopExtraKeysJson, state.terminalExtraKeysJson, state.shareExtraKeysLayout,
     ) { state.resolvedDesktopExtraKeys() }
@@ -213,68 +221,23 @@ internal fun DesktopWorkspaceView(
                                 val surfaceView = this
                                 keepScreenOn = desktop.keepScreenOn
                                 surfaceViewRef = surfaceView
-                                var pendingAttach: Runnable? = null
-                                var pendingTarget: Triple<Surface, Int, Int>? = null
-                                fun cancelPendingAttach() {
-                                    pendingAttach?.let(surfaceView::removeCallbacks)
-                                    pendingAttach = null; pendingTarget = null
-                                }
-                                callbacks = object : AegisDesktopSurfaceView.Callbacks {
-                                    override fun onSurfaceReady(surface: Surface, width: Int, height: Int) {
-                                        cancelPendingAttach()
-                                        val (refL, refS) = resolveReferenceDisplayBounds(ctx, latestCutoutSafeArea)
-                                        vm.updateReferenceDisplayBounds(refL, refS)
-                                        if (shouldDeferSurfaceAttach(width, height, latestFullscreen, latestCanvas, latestFullscreenOrientation)) {
-                                            pendingTarget = Triple(surface, width, height)
-                                            val task = Runnable {
-                                                val target = pendingTarget; pendingAttach = null; pendingTarget = null
-                                                if (target != null && target.first.isValid) {
-                                                    val (tRefL, tRefS) = resolveReferenceDisplayBounds(ctx, latestCutoutSafeArea)
-                                                    vm.updateReferenceDisplayBounds(tRefL, tRefS)
-                                                    vm.attachDesktopSurfaceAdaptive(instId, target.first, target.second, target.third)
-                                                }
-                                            }
-                                            pendingAttach = task
-                                            surfaceView.postDelayed(task, 250L)
-                                        } else {
-                                            vm.attachDesktopSurfaceAdaptive(instId, surface, width, height)
-                                        }
-                                    }
-                                    override fun onSurfaceResized(width: Int, height: Int, imeVisible: Boolean) {
-                                        val (refL, refS) = resolveReferenceDisplayBounds(ctx, latestCutoutSafeArea)
-                                        vm.updateReferenceDisplayBounds(refL, refS)
-                                        if (pendingAttach != null) {
-                                            val s = surfaceView.holder.surface
-                                            if (shouldDeferSurfaceAttach(width, height, latestFullscreen, latestCanvas, latestFullscreenOrientation)) {
-                                                pendingTarget = Triple(s, width, height)
-                                            } else {
-                                                cancelPendingAttach()
-                                                if (s.isValid) vm.attachDesktopSurfaceAdaptive(instId, s, width, height)
-                                            }
-                                        } else {
-                                            vm.updateDesktopSurfaceSize(width, height, imeVisible)
-                                        }
-                                    }
-                                    override fun onSurfaceDestroyed(surface: Surface) {
-                                        cancelPendingAttach()
-                                        vm.detachDesktopSurface(expectedSurface = surface)
-                                    }
-                                    override fun onGestureStrokeStart() = vm.resetPointerSubpixelRemainder()
-                                    override fun onSummonHud() = latestOnHudExpandedChange(!latestHudExpanded)
-                                    override fun onPointerAbsolute(x: Int, y: Int) = vm.sendPointerAbsolute(x, y)
-                                    override fun onPointerMoveExact(dx: Float, dy: Float) = vm.sendPointerMoveExact(dx, dy)
-                                    override fun onPointerButton(button: Int, pressed: Boolean) = vm.sendPointerButton(button, pressed)
-                                    override fun onAtomicPointerClick(modifierKeySyms: List<Int>, button: Int) = vm.sendAtomicPointerClick(modifierKeySyms, button)
-                                    override fun onAtomicScroll(modifierKeySyms: List<Int>, button: Int) = vm.sendAtomicScroll(modifierKeySyms, button)
-                                    override fun onAtomicChord(modifierKeySyms: List<Int>, mainKeySym: Int) = vm.sendAtomicChord(modifierKeySyms, mainKeySym)
-                                    override fun onRawKeySym(keySym: Int, pressed: Boolean) = vm.sendX11KeySym(keySym, pressed)
-                                    override fun onSendText(text: String) = vm.sendDesktopText(text)
-                                    override fun onViewportChange(next: DesktopViewportState) = vm.updateDesktopViewport(next)
-                                    override fun onLongPressFeedback(screenX: Float, screenY: Float) { longPressOriginPx = screenX to screenY }
-                                    override fun getModifiers(): ExtraKeyModifiers = desktopModifiers
-                                    override fun onConsumeLatchedModifiers() { desktopModifiers = desktopModifiers.consumeLatched() }
-                                    override fun getPointerPos(): Pair<Int, Int> = vm.desktopState.value.let { it.pointerX to it.pointerY }
-                                }
+                                callbacks = createDesktopSurfaceCallbacks(
+                                    ctx = ctx,
+                                    surfaceView = surfaceView,
+                                    instId = instId,
+                                    vm = vm,
+                                    latestCutoutSafeArea = { latestCutoutSafeArea },
+                                    latestFullscreen = { latestFullscreen },
+                                    latestCanvas = { latestCanvas },
+                                    latestFullscreenOrientation = { latestFullscreenOrientation },
+                                    onSummonHudAction = {
+                                        vm.sendTouchCancelAll()
+                                        latestOnHudExpandedChange(!latestHudExpanded)
+                                    },
+                                    onLongPressFeedbackAction = { sx, sy -> longPressOriginPx = sx to sy },
+                                    modifiersProvider = { desktopModifiers },
+                                    consumeLatchedModifiersAction = { desktopModifiers = desktopModifiers.consumeLatched() },
+                                )
                             }
                         },
                         update = { view ->

@@ -26,7 +26,24 @@ extern "C" {
 #define AEGIS_DMSG_KEY_EVENT       0x12u
 #define AEGIS_DMSG_SET_CLIPBOARD      0x13u
 #define AEGIS_DMSG_SET_CLIPBOARD_SYNC 0x14u /* 1B payload: 0=off (default on connect), 1=on */
+#define AEGIS_DMSG_SMOOTH_SCROLL      0x15u /* 8B AegisSmoothScroll */
+#define AEGIS_DMSG_TOUCH_EVENT        0x16u /* 16B AegisTouchEvent */
+#define AEGIS_DMSG_STYLUS_EVENT       0x17u /* 20B AegisStylusEvent */
+#define AEGIS_DMSG_SHOW_CURSOR        0x18u /* 0B payload: presenter->xlorie only to restore cursor after touch */
 #define AEGIS_DMSG_SHUTDOWN           0xFFu
+
+/* Touch event phases (AegisTouchEvent.phase) */
+#define AEGIS_TOUCH_BEGIN             0u
+#define AEGIS_TOUCH_UPDATE            1u
+#define AEGIS_TOUCH_END               2u
+#define AEGIS_TOUCH_CANCEL_ALL        3u
+
+/* Stylus event flag bits (AegisStylusEvent.flags) */
+#define AEGIS_STYLUS_FLAG_IN_RANGE    0x01u
+#define AEGIS_STYLUS_FLAG_ERASER      0x02u
+#define AEGIS_STYLUS_FLAG_TIP         0x04u
+#define AEGIS_STYLUS_FLAG_BTN1        0x08u
+#define AEGIS_STYLUS_FLAG_BTN2        0x10u
 
 #define AEGIS_CLIPBOARD_MAX_BYTES  (256u * 1024u)
 
@@ -78,6 +95,31 @@ typedef struct __attribute__((packed)) {
     uint32_t pressed;   /* 1=down, 0=up */
     uint32_t is_keysym; /* 1=KeySym lookup, 0=direct X11 keycode */
 } AegisKeyEvent;
+
+typedef struct __attribute__((packed)) {
+    int32_t dx_1000; /* 1000 == 1.0 XI2 horizontal scroll valuator unit */
+    int32_t dy_1000; /* 1000 == 1.0 XI2 vertical scroll valuator unit */
+} AegisSmoothScroll;
+
+typedef struct __attribute__((packed)) {
+    uint32_t touch_id;
+    uint8_t phase;   /* AEGIS_TOUCH_* */
+    uint8_t pad[3];
+    int32_t x_fp16;  /* desktop pixel coordinate << 16 */
+    int32_t y_fp16;  /* desktop pixel coordinate << 16 */
+} AegisTouchEvent;
+
+typedef struct __attribute__((packed)) {
+    uint8_t flags;     /* AEGIS_STYLUS_FLAG_* bitmask */
+    uint8_t pad;
+    uint16_t pressure; /* 0..65535 */
+    int16_t tilt_x;    /* -64..63 */
+    int16_t tilt_y;    /* -64..63 */
+    int16_t rotation;  /* -900..899 */
+    int16_t pad2;
+    int32_t x_fp16;    /* desktop pixel coordinate << 16 */
+    int32_t y_fp16;    /* desktop pixel coordinate << 16 */
+} AegisStylusEvent;
 
 /*
  * Container -> aegis-presenter zero-copy frame submission over /run/aegis/host/dmabuf.sock (SCM_RIGHTS).

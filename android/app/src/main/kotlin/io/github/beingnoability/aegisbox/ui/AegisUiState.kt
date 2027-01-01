@@ -29,6 +29,7 @@ import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudPolicy
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopHudStyle
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopInputMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopOrientationMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopTouchPinchMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopViewportState
 import io.github.beingnoability.aegisbox.ui.workspace.ExtraKeyDefaults
 import io.github.beingnoability.aegisbox.ui.workspace.ExtraKeyLayoutConfig
@@ -140,6 +141,7 @@ data class AegisUiState(
     val desktopNaturalScroll: Boolean = true,
     val desktopZeroLatencyTap: Boolean = false,
     val desktopThreeFingerTap: String = ThreeFingerTapAction.MIDDLE_CLICK.id,
+    val desktopTouchPinchMode: String = DesktopTouchPinchMode.DESKTOP.id,
     val desktopCutoutSafeArea: Boolean = false,
     val desktopAutoFullscreen: Boolean = false,
     val desktopCanvasOrientation: String = DesktopCanvasOrientation.LANDSCAPE.id,
@@ -232,11 +234,13 @@ data class AegisUiState(
     fun resolvedDesktopHudQuickActions(): List<DesktopHudActionId> =
         DesktopHudPolicy.resolveQuickActions(desktopHudQuickActions)
 
-    fun toDesktopGestureConfig(): DesktopGestureConfig = DesktopGestureConfig(
+    @Suppress("UNUSED_PARAMETER")
+    fun toDesktopGestureConfig(smallestWidthDp: Int = 400): DesktopGestureConfig = DesktopGestureConfig(
         mode = DesktopInputMode.fromId(desktopInputMode),
         sensitivity = desktopTouchSensitivity.coerceIn(0.4f, 2.5f),
         naturalScroll = desktopNaturalScroll,
         trackpadZeroLatencyTap = desktopZeroLatencyTap,
         threeFingerTapAction = ThreeFingerTapAction.fromId(desktopThreeFingerTap),
+        touchPinchMode = DesktopTouchPinchMode.fromId(desktopTouchPinchMode),
     )
 }

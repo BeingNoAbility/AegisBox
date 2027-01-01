@@ -188,6 +188,7 @@ internal fun DesktopGestureGuideDialog(
                         stringResource(R.string.desktop_guide_1f_tap) to stringResource(R.string.desktop_guide_direct_tap),
                         stringResource(R.string.desktop_guide_1f_drag) to stringResource(R.string.desktop_guide_direct_drag),
                         stringResource(R.string.desktop_guide_long_press) to stringResource(R.string.desktop_guide_right_click),
+                        stringResource(R.string.desktop_guide_2f_tap) to stringResource(R.string.desktop_guide_right_click),
                     ),
                 )
                 HorizontalDivider(thickness = 0.75.dp, color = cs.outlineVariant)
@@ -198,6 +199,7 @@ internal fun DesktopGestureGuideDialog(
                         stringResource(R.string.desktop_guide_2f_slide) to stringResource(R.string.desktop_guide_scroll_pan),
                         stringResource(R.string.desktop_guide_pinch) to stringResource(R.string.desktop_guide_pinch_desc),
                         stringResource(R.string.desktop_guide_3f_tap) to stringResource(R.string.desktop_guide_middle_click),
+                        stringResource(R.string.desktop_guide_4f_tap) to stringResource(R.string.desktop_guide_4f_tap_desc),
                         stringResource(R.string.desktop_guide_peripheral) to stringResource(R.string.desktop_guide_peripheral_desc),
                     ),
                 )

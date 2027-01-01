@@ -44,7 +44,9 @@ git -C $x11Src submodule update --init --depth 1 --jobs 8
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $cppRoot = Join-Path $x11Src 'lorie\src\main\cpp'
-$aegisMainSrc = (Join-Path $root 'android\app\src\main\cpp\aegis_xlorie_main.c') -replace '\\', '/'
+$aegisCppDir = (Join-Path $root 'android\app\src\main\cpp') -replace '\\', '/'
+$aegisMainSrc = "$aegisCppDir/aegis_xlorie_main.c"
+$aegisInputSrc = "$aegisCppDir/aegis_xlorie_input.c"
 
 # 1. Idempotent minimal patches to upstream termux-x11 (outside repo):
 #    (a) Expose LorieBuffer_getFd() in buffer.c for zero-copy DRI3 DMA-BUF pass-through
@@ -64,13 +66,23 @@ int LorieBuffer_getFd(LorieBuffer* buffer, off_t* outOffset, bool* outImported) 
     Write-Host ">>> Patched lorie/buffer.c (LorieBuffer_getFd)" -ForegroundColor Cyan
 }
 
-#    (b) Expose initial mode + DPI + vsync/resize eventfd hooks + ddxReady hook + fix upstream mmHeight bug in InitOutput.c
+#    (b0) Fix upstream 0-indexed button map bug in lorieTouchProc (Xorg button maps are 1-indexed)
+$initInC = Join-Path $cppRoot 'lorie\xserver\InitInput.c'
+$ii = Get-Content -Raw $initInC
+if ($ii -match 'map\[0\]\s*=\s*1;') {
+    $ii = $ii -replace 'map\[0\]\s*=\s*1;', 'map[1] = 1;'
+    Set-Content -Path $initInC -Value $ii -NoNewline
+    Write-Host ">>> Patched lorie/xserver/InitInput.c (lorieTouchProc map[1] = 1)" -ForegroundColor Cyan
+}
+
+#    (b) Expose initial mode + DPI + vsync/resize/input hooks + ddxReady hook + fix upstream mmHeight bug in InitOutput.c
 $initOutC = Join-Path $cppRoot 'lorie\xserver\InitOutput.c'
 $io = Get-Content -Raw $initOutC
 if ($io -notmatch 'aegis_xlorie_set_initial_mode') {
     $io = $io -replace '(void ddxReady\(void\) \{)', @"
 extern void aegis_xlorie_on_ready(void) __attribute__((weak));
 extern bool aegis_xlorie_take_pending_resize(uint32_t *w, uint32_t *h, uint32_t *hz, uint32_t *dpi) __attribute__((weak));
+extern void aegis_xlorie_register_input_fds(void) __attribute__((weak));
 static int g_aegis_vsync_fd = -1;
 static int g_aegis_resize_fd = -1;
 static Bool lorieRedraw(ClientPtr pClient, void *closure);
@@ -133,7 +145,7 @@ static void aegisResizeNotifyCallback(int fd, int __unused ready, void __unused 
 `$1
     if (aegis_xlorie_on_ready) aegis_xlorie_on_ready();
 "@
-    $io = $io -replace '(SetNotifyFd\(eventFd, lorieWorkingQueueCallback, X_NOTIFY_READ, NULL\);)', "`$1`n    if (g_aegis_vsync_fd >= 0) SetNotifyFd(g_aegis_vsync_fd, aegisVsyncNotifyCallback, X_NOTIFY_READ, NULL);`n    if (g_aegis_resize_fd >= 0) SetNotifyFd(g_aegis_resize_fd, aegisResizeNotifyCallback, X_NOTIFY_READ, NULL);"
+    $io = $io -replace '(SetNotifyFd\(eventFd, lorieWorkingQueueCallback, X_NOTIFY_READ, NULL\);)', "`$1`n    if (g_aegis_vsync_fd >= 0) SetNotifyFd(g_aegis_vsync_fd, aegisVsyncNotifyCallback, X_NOTIFY_READ, NULL);`n    if (g_aegis_resize_fd >= 0) SetNotifyFd(g_aegis_resize_fd, aegisResizeNotifyCallback, X_NOTIFY_READ, NULL);`n    if (aegis_xlorie_register_input_fds) aegis_xlorie_register_input_fds();"
     # Fix upstream termux-x11 bug where mmHeight mistakenly used mode->mode.width instead of mode->mode.height!
     $io = $io -replace 'mmHeight = \(\(double\) \(mode->mode\.width\)\) \* 25\.4 / monitorResolution;', 'mmHeight = ((double) (mode->mode.height)) * 25.4 / monitorResolution;'
     # Preserve exact even display width in lorieCvt() instead of libxcvt's 8-pixel CRT floor / 1360->1366 adjustment (keeps 1:1 NEON blit!)
@@ -151,6 +163,7 @@ if ($xc -notmatch 'add_executable\(aegis_xlorie') {
 # === AegisBox Standalone Headless 16KB PIE Target (GPLv3 process-isolated, zero JNI) ===
 add_executable(aegis_xlorie
         "$aegisMainSrc"
+        "$aegisInputSrc"
         "xserver/mi/miinitext.c"
         "xserver/hw/xquartz/keysym2ucs.c"
         "libxcvt/lib/libxcvt.c"
@@ -160,7 +173,7 @@ add_executable(aegis_xlorie
         "lorie/xserver/InputXKB.c"
         "lorie/buffer.c"
         "lorie/workqueue.cpp")
-target_include_directories(aegis_xlorie PRIVATE `${inc} "libxcvt/include" "lorie")
+target_include_directories(aegis_xlorie PRIVATE `${inc} "libxcvt/include" "lorie" "$aegisCppDir")
 target_compile_options(aegis_xlorie PRIVATE `${compile_options} `$<`$<COMPILE_LANGUAGE:C>:`${c_only_compile_options}> `$<`$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>)
 target_link_options(aegis_xlorie PRIVATE "-pie" "-nostdlib++" "-Wl,--as-needed" "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384")
 target_link_libraries(aegis_xlorie "-Wl,--whole-archive" `${XSERVER_LIBS} "-Wl,--no-whole-archive" android log m z EGL GLESv2)

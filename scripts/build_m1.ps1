@@ -78,16 +78,16 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     "$cppDir\aegis_sysvshm.c" -o "$x64Dir\libaegis_sysvshm.so"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# Independent privileged Vulkan AHB + X11 XTEST/Clipboard presenter executable (packaged as jniLibs/<abi>/libaegis_presenter.so)
+# Independent privileged Vulkan AHB + X11 XTEST/Clipboard/XI2 presenter executable (packaged as jniLibs/<abi>/libaegis_presenter.so)
 & "$ndkBin\aarch64-linux-android33-clang++.cmd" -O2 -std=c++20 -fPIE -pie `
     "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384" -static-libstdc++ `
-    "-I$cppDir" "$cppDir\aegis_presenter_main.cpp" "$cppDir\presenter_x11.cpp" "$cppDir\presenter_clipboard.cpp" "$cppDir\presenter_clipboard_recv.cpp" "$cppDir\presenter_vulkan.cpp" `
+    "-I$cppDir" "$cppDir\aegis_presenter_main.cpp" "$cppDir\presenter_x11.cpp" "$cppDir\presenter_xlorie_input.cpp" "$cppDir\presenter_clipboard.cpp" "$cppDir\presenter_clipboard_recv.cpp" "$cppDir\presenter_vulkan.cpp" `
     -landroid -lvulkan -llog -o "$armDir\libaegis_presenter.so"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 & "$ndkBin\x86_64-linux-android33-clang++.cmd" -O2 -std=c++20 -fPIE -pie `
     "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384" -static-libstdc++ `
-    "-I$cppDir" "$cppDir\aegis_presenter_main.cpp" "$cppDir\presenter_x11.cpp" "$cppDir\presenter_clipboard.cpp" "$cppDir\presenter_clipboard_recv.cpp" "$cppDir\presenter_vulkan.cpp" `
+    "-I$cppDir" "$cppDir\aegis_presenter_main.cpp" "$cppDir\presenter_x11.cpp" "$cppDir\presenter_xlorie_input.cpp" "$cppDir\presenter_clipboard.cpp" "$cppDir\presenter_clipboard_recv.cpp" "$cppDir\presenter_vulkan.cpp" `
     -landroid -lvulkan -llog -o "$x64Dir\libaegis_presenter.so"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -99,17 +99,20 @@ if (-not (Test-Path "$armDir\libaegis_virgl.so") -or -not (Test-Path "$x64Dir\li
 }
 
 # 5. Ensure standalone headless GPLv3 Xlorie (libaegis_xlorie.so) 16KB binaries exist and are up to date
-$xlorieSrc = Join-Path $cppDir 'aegis_xlorie_main.c'
-$xlorieCtrl = Join-Path $cppDir 'aegis_xlorie_ctrl.h'
-$xlorieBuildScript = Join-Path $PSScriptRoot 'build_xlorie.ps1'
+$xlorieInputs = @(
+    (Join-Path $cppDir 'aegis_xlorie_main.c'),
+    (Join-Path $cppDir 'aegis_xlorie_ctrl.h'),
+    (Join-Path $cppDir 'aegis_xlorie_input.c'),
+    (Join-Path $cppDir 'aegis_display_proto.h'),
+    (Join-Path $PSScriptRoot 'build_xlorie.ps1')
+)
 $needXlorie = (-not (Test-Path "$armDir\libaegis_xlorie.so")) -or (-not (Test-Path "$x64Dir\libaegis_xlorie.so"))
-if (-not $needXlorie -and (Test-Path $xlorieSrc)) {
-    $srcTime = (Get-Item $xlorieSrc).LastWriteTimeUtc
-    if ((Test-Path $xlorieCtrl) -and (Get-Item $xlorieCtrl).LastWriteTimeUtc -gt $srcTime) {
-        $srcTime = (Get-Item $xlorieCtrl).LastWriteTimeUtc
-    }
-    if ((Test-Path $xlorieBuildScript) -and (Get-Item $xlorieBuildScript).LastWriteTimeUtc -gt $srcTime) {
-        $srcTime = (Get-Item $xlorieBuildScript).LastWriteTimeUtc
+if (-not $needXlorie) {
+    $srcTime = [DateTime]::MinValue
+    foreach ($inp in $xlorieInputs) {
+        if ((Test-Path $inp) -and (Get-Item $inp).LastWriteTimeUtc -gt $srcTime) {
+            $srcTime = (Get-Item $inp).LastWriteTimeUtc
+        }
     }
     if ((Get-Item "$armDir\libaegis_xlorie.so").LastWriteTimeUtc -lt $srcTime -or
         (Get-Item "$x64Dir\libaegis_xlorie.so").LastWriteTimeUtc -lt $srcTime) {

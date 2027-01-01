@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.os.PersistableBundle
+import android.view.Surface
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
@@ -14,6 +15,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
 import io.github.beingnoability.aegisbox.core.ExchangeFileEntry
 import io.github.beingnoability.aegisbox.core.NativeDisplayBridge
+import io.github.beingnoability.aegisbox.ui.AegisViewModel
 import io.github.beingnoability.aegisbox.ui.UiText
 import io.github.beingnoability.aegisbox.ui.linux.ExchangeExportPickerDialog
 import kotlinx.coroutines.flow.Flow
@@ -218,4 +220,94 @@ internal fun DesktopExchangeBridgeHost(
     }
 
     content(actions)
+}
+
+/**
+ * Builds the [AegisDesktopSurfaceView.Callbacks] bridge connecting surface lifecycle, pointer,
+ * keyboard, native XI2 multi-touch, smooth scroll, and stylus callbacks to [AegisViewModel].
+ */
+internal fun createDesktopSurfaceCallbacks(
+    ctx: Context,
+    surfaceView: AegisDesktopSurfaceView,
+    instId: Int,
+    vm: AegisViewModel,
+    latestCutoutSafeArea: () -> Boolean,
+    latestFullscreen: () -> Boolean,
+    latestCanvas: () -> DesktopCanvasOrientation,
+    latestFullscreenOrientation: () -> DesktopOrientationMode,
+    onSummonHudAction: () -> Unit,
+    onLongPressFeedbackAction: (Float, Float) -> Unit,
+    modifiersProvider: () -> ExtraKeyModifiers,
+    consumeLatchedModifiersAction: () -> Unit,
+): AegisDesktopSurfaceView.Callbacks {
+    var pendingAttach: Runnable? = null
+    var pendingTarget: Triple<Surface, Int, Int>? = null
+    fun cancelPendingAttach() {
+        pendingAttach?.let(surfaceView::removeCallbacks)
+        pendingAttach = null; pendingTarget = null
+    }
+    return object : AegisDesktopSurfaceView.Callbacks {
+        override fun onSurfaceReady(surface: Surface, width: Int, height: Int) {
+            cancelPendingAttach()
+            val (refL, refS) = resolveReferenceDisplayBounds(ctx, latestCutoutSafeArea())
+            vm.updateReferenceDisplayBounds(refL, refS)
+            if (shouldDeferSurfaceAttach(width, height, latestFullscreen(), latestCanvas(), latestFullscreenOrientation())) {
+                pendingTarget = Triple(surface, width, height)
+                val task = Runnable {
+                    val target = pendingTarget; pendingAttach = null; pendingTarget = null
+                    if (target != null && target.first.isValid) {
+                        val (tRefL, tRefS) = resolveReferenceDisplayBounds(ctx, latestCutoutSafeArea())
+                        vm.updateReferenceDisplayBounds(tRefL, tRefS)
+                        vm.attachDesktopSurfaceAdaptive(instId, target.first, target.second, target.third)
+                    }
+                }
+                pendingAttach = task
+                surfaceView.postDelayed(task, 250L)
+            } else {
+                vm.attachDesktopSurfaceAdaptive(instId, surface, width, height)
+            }
+        }
+
+        override fun onSurfaceResized(width: Int, height: Int, imeVisible: Boolean) {
+            val (refL, refS) = resolveReferenceDisplayBounds(ctx, latestCutoutSafeArea())
+            vm.updateReferenceDisplayBounds(refL, refS)
+            if (pendingAttach != null) {
+                val s = surfaceView.holder.surface
+                if (shouldDeferSurfaceAttach(width, height, latestFullscreen(), latestCanvas(), latestFullscreenOrientation())) {
+                    pendingTarget = Triple(s, width, height)
+                } else {
+                    cancelPendingAttach()
+                    if (s.isValid) vm.attachDesktopSurfaceAdaptive(instId, s, width, height)
+                }
+            } else {
+                vm.updateDesktopSurfaceSize(width, height, imeVisible)
+            }
+        }
+
+        override fun onSurfaceDestroyed(surface: Surface) {
+            cancelPendingAttach()
+            vm.detachDesktopSurface(expectedSurface = surface)
+        }
+
+        override fun onGestureStrokeStart() = vm.resetPointerSubpixelRemainder()
+        override fun onSummonHud() = onSummonHudAction()
+        override fun onPointerAbsolute(x: Int, y: Int) = vm.sendPointerAbsolute(x, y)
+        override fun onPointerMoveExact(dx: Float, dy: Float) = vm.sendPointerMoveExact(dx, dy)
+        override fun onPointerButton(button: Int, pressed: Boolean) = vm.sendPointerButton(button, pressed)
+        override fun onAtomicPointerClick(modifierKeySyms: List<Int>, button: Int) = vm.sendAtomicPointerClick(modifierKeySyms, button)
+        override fun onAtomicScroll(modifierKeySyms: List<Int>, button: Int) = vm.sendAtomicScroll(modifierKeySyms, button)
+        override fun onSmoothScroll(dx1000: Int, dy1000: Int) = vm.sendSmoothScroll(dx1000, dy1000)
+        override fun onTouchEvent(touchId: Int, phase: Int, xFp16: Int, yFp16: Int) = vm.sendTouchEvent(touchId, phase, xFp16, yFp16)
+        override fun onTouchCancelAll() = vm.sendTouchCancelAll()
+        override fun onStylusEvent(flags: Int, pressure: Int, tiltX: Int, tiltY: Int, rotation: Int, xFp16: Int, yFp16: Int) =
+            vm.sendStylusEvent(flags, pressure, tiltX, tiltY, rotation, xFp16, yFp16)
+        override fun onAtomicChord(modifierKeySyms: List<Int>, mainKeySym: Int) = vm.sendAtomicChord(modifierKeySyms, mainKeySym)
+        override fun onRawKeySym(keySym: Int, pressed: Boolean) = vm.sendX11KeySym(keySym, pressed)
+        override fun onSendText(text: String) = vm.sendDesktopText(text)
+        override fun onViewportChange(next: DesktopViewportState) = vm.updateDesktopViewport(next)
+        override fun onLongPressFeedback(screenX: Float, screenY: Float) = onLongPressFeedbackAction(screenX, screenY)
+        override fun getModifiers(): ExtraKeyModifiers = modifiersProvider()
+        override fun onConsumeLatchedModifiers() = consumeLatchedModifiersAction()
+        override fun getPointerPos(): Pair<Int, Int> = vm.desktopState.value.let { it.pointerX to it.pointerY }
+    }
 }

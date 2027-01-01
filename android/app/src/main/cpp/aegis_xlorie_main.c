@@ -73,6 +73,7 @@ extern void aegis_xlorie_set_initial_mode(uint32_t width, uint32_t height, uint3
 extern void aegis_xlorie_set_dpi(uint32_t dpi);
 extern void aegis_xlorie_set_vsync_fd(int fd);
 extern void aegis_xlorie_set_resize_fd(int fd);
+extern void aegis_xlorie_set_input_fd(int listen_fd);
 
 char *xtrans_unix_path_x11 = NULL;
 char *xtrans_unix_dir_x11 = NULL;
@@ -93,6 +94,7 @@ static _Atomic uint32_t g_height = 720;
 static _Atomic uint32_t g_refresh_hz = 60;
 static _Atomic uint32_t g_dpi = 96;
 static int g_vsync_efd = -1;
+static int g_input_sock_fd = -1;
 
 #include "aegis_xlorie_ctrl.h"
 
@@ -724,6 +726,28 @@ static bool create_builtin_xkb_dir(const char *base_dir) {
     return ok;
 }
 
+static int aegis_bind_input_socket(const char *aux_dir) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    int pn = snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/input.sock", aux_dir);
+    if (pn < 0 || (size_t)pn >= sizeof(addr.sun_path)) {
+        ALOGW("input.sock path exceeds sun_path limit (%zu): %s", sizeof(addr.sun_path), aux_dir);
+        return -1;
+    }
+    unlink(addr.sun_path);
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        chmod(addr.sun_path, 0600) != 0 ||
+        listen(s, 4) != 0) {
+        ALOGW("input.sock setup failed on %s: %s", addr.sun_path, strerror(errno));
+        close(s);
+        return -1;
+    }
+    return s;
+}
+
 /* Called from InitOutput.c ddxReady() strictly AFTER InitAndStartDevices() finishes XKB fork()! */
 void aegis_xlorie_on_ready(void) {
     char sock_path[640];
@@ -848,8 +872,10 @@ int main(int argc, char **argv) {
     g_vsync_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     g_resize_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     g_ctrl_sock_fd = aegis_ctrl_bind_socket(aux_dir);
+    g_input_sock_fd = aegis_bind_input_socket(aux_dir);
     aegis_xlorie_set_vsync_fd(g_vsync_efd);
     aegis_xlorie_set_resize_fd(g_resize_efd);
+    aegis_xlorie_set_input_fd(g_input_sock_fd);
     aegis_xlorie_set_dpi(atomic_load(&g_dpi));
     aegis_xlorie_set_initial_mode(atomic_load(&g_width), atomic_load(&g_height), atomic_load(&g_refresh_hz));
 
@@ -879,6 +905,7 @@ int main(int argc, char **argv) {
         pthread_join(g_vsync_thread, NULL);
         pthread_join(g_bridge_thread, NULL);
     }
+    if (g_input_sock_fd >= 0) close(g_input_sock_fd);
     if (g_ctrl_sock_fd >= 0) close(g_ctrl_sock_fd);
     if (g_resize_efd >= 0) close(g_resize_efd);
     if (g_vsync_efd >= 0) close(g_vsync_efd);

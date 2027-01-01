@@ -37,13 +37,15 @@ git -C "$X11_SRC" checkout --force "$PINNED_COMMIT"
 git -C "$X11_SRC" submodule update --init --depth 1 --jobs 8
 
 CPP_ROOT="$X11_SRC/lorie/src/main/cpp"
-AEGIS_MAIN_SRC="$ROOT/android/app/src/main/cpp/aegis_xlorie_main.c"
+AEGIS_CPP_DIR="$ROOT/android/app/src/main/cpp"
+AEGIS_MAIN_SRC="$AEGIS_CPP_DIR/aegis_xlorie_main.c"
+AEGIS_INPUT_SRC="$AEGIS_CPP_DIR/aegis_xlorie_input.c"
 
 # Apply minimal idempotent patches matching scripts/build_xlorie.ps1
-python3 - "$CPP_ROOT" "$AEGIS_MAIN_SRC" <<'PYEOF'
+python3 - "$CPP_ROOT" "$AEGIS_CPP_DIR" "$AEGIS_MAIN_SRC" "$AEGIS_INPUT_SRC" <<'PYEOF'
 import os, re, sys
 
-cpp_root, aegis_main = sys.argv[1], sys.argv[2]
+cpp_root, aegis_cpp_dir, aegis_main, aegis_input = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
 # (a) lorie/buffer.c: expose LorieBuffer_getFd()
 buf_c = os.path.join(cpp_root, "lorie", "buffer.c")
@@ -59,7 +61,14 @@ int LorieBuffer_getFd(LorieBuffer* buffer, off_t* outOffset, bool* outImported) 
 """
     open(buf_c, "w", encoding="utf-8").write(txt)
 
-# (b) lorie/xserver/InitOutput.c: initial mode + dpi + vsync/resize eventfd + ddxReady + upstream mmHeight bugfix
+# (b0) lorie/xserver/InitInput.c: fix upstream 0-indexed button map bug in lorieTouchProc
+init_in = os.path.join(cpp_root, "lorie", "xserver", "InitInput.c")
+txt = open(init_in, "r", encoding="utf-8").read()
+if re.search(r"map\[0\]\s*=\s*1;", txt):
+    txt = re.sub(r"map\[0\]\s*=\s*1;", "map[1] = 1;", txt, count=1)
+    open(init_in, "w", encoding="utf-8").write(txt)
+
+# (b) lorie/xserver/InitOutput.c: initial mode + dpi + vsync/resize/input hooks + ddxReady + upstream mmHeight bugfix
 init_out = os.path.join(cpp_root, "lorie", "xserver", "InitOutput.c")
 txt = open(init_out, "r", encoding="utf-8").read()
 if "aegis_xlorie_set_initial_mode" not in txt:
@@ -67,6 +76,7 @@ if "aegis_xlorie_set_initial_mode" not in txt:
         "void ddxReady(void) {",
         """extern void aegis_xlorie_on_ready(void) __attribute__((weak));
 extern bool aegis_xlorie_take_pending_resize(uint32_t *w, uint32_t *h, uint32_t *hz, uint32_t *dpi) __attribute__((weak));
+extern void aegis_xlorie_register_input_fds(void) __attribute__((weak));
 static int g_aegis_vsync_fd = -1;
 static int g_aegis_resize_fd = -1;
 static Bool lorieRedraw(ClientPtr pClient, void *closure);
@@ -132,7 +142,7 @@ void ddxReady(void) {
     )
     txt = txt.replace(
         "SetNotifyFd(eventFd, lorieWorkingQueueCallback, X_NOTIFY_READ, NULL);",
-        "SetNotifyFd(eventFd, lorieWorkingQueueCallback, X_NOTIFY_READ, NULL);\n    if (g_aegis_vsync_fd >= 0) SetNotifyFd(g_aegis_vsync_fd, aegisVsyncNotifyCallback, X_NOTIFY_READ, NULL);\n    if (g_aegis_resize_fd >= 0) SetNotifyFd(g_aegis_resize_fd, aegisResizeNotifyCallback, X_NOTIFY_READ, NULL);",
+        "SetNotifyFd(eventFd, lorieWorkingQueueCallback, X_NOTIFY_READ, NULL);\n    if (g_aegis_vsync_fd >= 0) SetNotifyFd(g_aegis_vsync_fd, aegisVsyncNotifyCallback, X_NOTIFY_READ, NULL);\n    if (g_aegis_resize_fd >= 0) SetNotifyFd(g_aegis_resize_fd, aegisResizeNotifyCallback, X_NOTIFY_READ, NULL);\n    if (aegis_xlorie_register_input_fds) aegis_xlorie_register_input_fds();",
         1,
     )
     txt = txt.replace(
@@ -164,6 +174,7 @@ if "add_executable(aegis_xlorie" not in txt:
 # === AegisBox Standalone Headless 16KB PIE Target (GPLv3 process-isolated, zero JNI) ===
 add_executable(aegis_xlorie
         "{aegis_main}"
+        "{aegis_input}"
         "xserver/mi/miinitext.c"
         "xserver/hw/xquartz/keysym2ucs.c"
         "libxcvt/lib/libxcvt.c"
@@ -173,7 +184,7 @@ add_executable(aegis_xlorie
         "lorie/xserver/InputXKB.c"
         "lorie/buffer.c"
         "lorie/workqueue.cpp")
-target_include_directories(aegis_xlorie PRIVATE ${{inc}} "libxcvt/include" "lorie")
+target_include_directories(aegis_xlorie PRIVATE ${{inc}} "libxcvt/include" "lorie" "{aegis_cpp_dir}")
 target_compile_options(aegis_xlorie PRIVATE ${{compile_options}} $<$<COMPILE_LANGUAGE:C>:${{c_only_compile_options}}> $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>)
 target_link_options(aegis_xlorie PRIVATE "-pie" "-nostdlib++" "-Wl,--as-needed" "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384")
 target_link_libraries(aegis_xlorie "-Wl,--whole-archive" ${{XSERVER_LIBS}} "-Wl,--no-whole-archive" android log m z EGL GLESv2)
