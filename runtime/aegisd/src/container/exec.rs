@@ -21,6 +21,7 @@ use crate::sys::{
 };
 use crate::unix_util::{recv_single_fd, volatile_zeroize_bytes, zeroize_string};
 
+use super::exchange::sanitize_exchange_import_filename;
 use super::exec_child::{exec_child_in_container, spawn_via_l3_anchor};
 use super::mounts::{collect_host_uid0_pids, enter_ns};
 use super::{ContainerRuntime, SpawnHandle};
@@ -699,14 +700,7 @@ impl ContainerRuntime {
             }
             (inst.leader_pid, inst.lane_a_uid)
         };
-        let safe_name: String = guest_filename
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-            .take(120)
-            .collect();
-        if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
-            return Err("invalid guest filename".into());
-        }
+        let safe_name = sanitize_exchange_import_filename(guest_filename)?;
 
         let app_root_canon = fs::canonicalize(&self.app_data_dir)
             .map_err(|e| format!("canonicalize app_data_dir failed: {e}"))?;

@@ -920,11 +920,8 @@
 
     <!-- Terminal Selection Action Bar & Instant Paste -->
     <string name="terminal_paste">Paste</string>
-    <string name="terminal_copy">Copy</string>
-    <string name="terminal_select_screen">Screen</string>
     <string name="terminal_clear_selection">Clear selection</string>
     <string name="terminal_clipboard_empty">Clipboard is empty</string>
-    <string name="terminal_copied">Copied selection</string>
 
     <!-- Out-of-the-Box Dropbear SSH Access -->
     <string name="ssh_row_title">SSH Access</string>
@@ -1142,7 +1139,21 @@
     <string name="usb_detail_summary_available_fmt">%1$d available</string>
     <string name="usb_force_detach_title">Device still in use</string>
     <string name="usb_force_detach_body_fmt">%1$s is still using this USB device. Force disconnect will stop it.</string>
+    <string name="usb_force_detach_body_host_fmt">On %1$s, %2$s is still using this USB device. Force disconnect will stop it.</string>
+    <string name="usb_force_detach_holder_pid_fmt">%1$s (PID %2$d)</string>
     <string name="usb_force_detach_confirm">Force disconnect</string>
+    <string name="usb_cross_host_detach_title">Disconnect from %1$s?</string>
+    <string name="usb_cross_host_detach_body_fmt">%1$s is currently attached to %2$s. Disconnect it from %2$s now?</string>
     <string name="usb_msg_attached_fmt">Attached to %1$s: %2$s</string>
     <string name="usb_msg_detached_fmt">Detached %1$s</string>
+
+    <!-- Delta QA Wave D1 Polish -->
+    <string name="desktop_ext_input_paused_fmt">Paused (%1$s)</string>
+    <string name="terminal_selecting_hint">Selecting text</string>
+    <string name="extra_keys_customize_cd">Customize extra keys</string>
+    <string name="extra_keys_collapse_cd">Collapse extra keys</string>
+    <string name="extra_keys_swipe_up_cd_fmt">%1$s, swipe up %2$s</string>
+    <string name="guest_locale_short_en">English</string>
+    <string name="guest_locale_short_zh">简体中文</string>
+    <string name="msg_exchange_read_denied">Unable to read the shared file. Please share it again from the source app.</string>
 </resources>

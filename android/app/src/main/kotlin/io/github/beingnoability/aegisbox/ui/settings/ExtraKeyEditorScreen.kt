@@ -65,6 +65,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -102,6 +103,8 @@ fun ExtraKeyEditorScreen(
 ) {
     val cs = MaterialTheme.colorScheme
     val context = LocalContext.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    LaunchedEffect(Unit) { keyboardController?.hide() }
     var target by remember(initialTarget) { mutableStateOf(if (initialTarget == "desktop") "desktop" else "terminal") }
     val effectiveTarget = if (shareLayout) "terminal" else target
     val activeLayout = if (effectiveTarget == "desktop") desktopLayout else terminalLayout

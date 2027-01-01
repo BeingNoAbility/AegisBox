@@ -20,7 +20,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InterruptedIOException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -151,7 +153,12 @@ internal class InstanceExchangeController(
                 stateFlow.update { it.copy(busy = false, busyProgress = null, busyLabel = null) }
                 throw ce
             } catch (e: Exception) {
-                stateFlow.update { it.withBanner(UiText.Res(R.string.msg_exchange_failed, e.message.orEmpty()), busy = false) }
+                stateFlow.update {
+                    it.withBanner(
+                        UiText.Res(R.string.msg_exchange_failed, formatExchangeTransferError(e)),
+                        busy = false,
+                    )
+                }
             } finally {
                 runCatching { staged.delete() }
                 exchangeTransferActive.set(false)
@@ -206,7 +213,7 @@ internal class InstanceExchangeController(
                         throw ce
                     } catch (e: Exception) {
                         failed++
-                        if (firstError == null) firstError = e.message.orEmpty()
+                        if (firstError == null) firstError = formatExchangeTransferError(e)
                     } finally {
                         runCatching { staged.delete() }
                     }
@@ -433,12 +440,47 @@ internal class InstanceExchangeController(
         return (avail - reserve).coerceAtLeast(0L)
     }
 
+    private class ExchangeUriReadException(cause: Throwable? = null) : IOException(cause)
+
+    private fun isUriReadDeniedError(e: Throwable): Boolean {
+        var cur: Throwable? = e
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is SecurityException || cur is ExchangeUriReadException) return true
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    private fun formatExchangeTransferError(e: Throwable): String {
+        if (isUriReadDeniedError(e)) {
+            return app.getString(R.string.msg_exchange_read_denied)
+        }
+        val raw = e.message.orEmpty()
+        if (
+            raw.contains("Permission Denial", ignoreCase = true) ||
+            raw.contains("grantUriPermission", ignoreCase = true) ||
+            raw.contains("content://", ignoreCase = true)
+        ) {
+            return app.getString(R.string.msg_exchange_read_denied)
+        }
+        return raw
+    }
+
     private fun copyUriToStagedFileBounded(uri: Uri, staged: File, maxBytes: Long): Long {
         if (maxBytes <= 0L) {
             throw IllegalStateException("Insufficient host storage space (safety reserve active)")
         }
-        val inp = app.contentResolver.openInputStream(uri)
-            ?: throw IllegalStateException("Cannot open SAF URI")
+        val inp = try {
+            app.contentResolver.openInputStream(uri)
+        } catch (se: SecurityException) {
+            throw ExchangeUriReadException(se)
+        } catch (fnf: FileNotFoundException) {
+            throw ExchangeUriReadException(fnf)
+        } catch (iae: IllegalArgumentException) {
+            throw ExchangeUriReadException(iae)
+        } ?: throw ExchangeUriReadException()
         var total = 0L
         val buf = ByteArray(STAGING_BUFFER_BYTES)
         inp.use { stream ->
@@ -466,11 +508,13 @@ internal class InstanceExchangeController(
 
     private fun resolveSafDisplayName(uri: Uri, fallback: String): String {
         var displayName = fallback
-        app.contentResolver.query(uri, null, null, null, null)?.use { c ->
-            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && c.moveToFirst()) {
-                val n = c.getString(idx)
-                if (!n.isNullOrBlank()) displayName = n
+        runCatching {
+            app.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && c.moveToFirst()) {
+                    val n = c.getString(idx)
+                    if (!n.isNullOrBlank()) displayName = n
+                }
             }
         }
         return displayName

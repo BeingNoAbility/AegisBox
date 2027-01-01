@@ -1,5 +1,6 @@
 package io.github.beingnoability.aegisbox.ui.settings
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -75,6 +76,7 @@ fun SettingsTab(
     updateState: AppUpdateUiState = AppUpdateUiState.Idle,
     onCheckForUpdates: () -> Unit = {},
     onOpenReleasePage: (String) -> Unit = {},
+    scrollState: ScrollState = rememberScrollState(),
 ) {
     val cs = MaterialTheme.colorScheme
     var showUninstallConfirm by remember { mutableStateOf(false) }
@@ -141,7 +143,7 @@ fun SettingsTab(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(horizontal = AegisSpacing.lg, vertical = AegisSpacing.md),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {

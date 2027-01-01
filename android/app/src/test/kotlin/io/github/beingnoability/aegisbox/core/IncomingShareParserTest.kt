@@ -213,7 +213,10 @@ class IncomingShareParserTest {
         assertEquals("shared_file_3", IncomingShareParser.sanitizeExchangeFilename(" . . . ", index = 3))
         assertEquals("shared_file_4", IncomingShareParser.sanitizeExchangeFilename(null, index = 4))
         assertEquals("hidden", IncomingShareParser.sanitizeExchangeFilename("...hidden"))
-        assertEquals("clean_name.log", IncomingShareParser.sanitizeExchangeFilename("clean\u0000_\u0007name\r\n\u007f.log"))
+        assertEquals("clean_name.log", IncomingShareParser.sanitizeExchangeFilename("clean\u0000_\u0007name\r\n\u007f\u0085\u009b.log"))
+        assertEquals("txt.exe", IncomingShareParser.sanitizeExchangeFilename("\u202etxt.exe"))
+        assertEquals("safename.pdf", IncomingShareParser.sanitizeExchangeFilename("\u200esafe\u2066name\u2069\u200f.pdf"))
+        assertEquals("note_中文.txt", IncomingShareParser.sanitizeExchangeFilename("note_中文.txt"))
         assertEquals("中文笔记_2026.pdf", IncomingShareParser.sanitizeExchangeFilename("目录/中文笔记_2026.pdf"))
 
         val longTar = "${"a".repeat(240)}.tar.gz"
@@ -225,6 +228,11 @@ class IncomingShareParserTest {
         val sanitizedPdf = IncomingShareParser.sanitizeExchangeFilename(longPdf)
         assertEquals(180, sanitizedPdf.length)
         assertTrue(sanitizedPdf.endsWith(".pdf"))
+
+        val longCjk = "${"中文".repeat(50)}.txt"
+        val sanitizedCjk = IncomingShareParser.sanitizeExchangeFilename(longCjk)
+        assertTrue(sanitizedCjk.toByteArray(Charsets.UTF_8).size <= IncomingShareParser.MAX_DAEMON_FILENAME_UTF8_BYTES)
+        assertTrue(sanitizedCjk.endsWith(".txt"))
     }
 
     @Test
@@ -259,65 +267,116 @@ class IncomingShareParserTest {
     }
 
     @Test
-    fun toDaemonExchangeFilename_alignsWithRustAsciiFilterAndNeutralizesLeadingDots() {
-        val daemonRegex = Regex("^[A-Za-z0-9._-]+$")
+    fun toDaemonExchangeFilename_preservesUtf8StripsBidiAndEnforces240ByteCap() {
+        // Safe UTF-8 / CJK names preserved verbatim end-to-end
+        assertEquals("note_中文.txt", IncomingShareParser.toDaemonExchangeFilename("note_中文.txt"))
+        assertEquals("中文 笔记.pdf", IncomingShareParser.toDaemonExchangeFilename("中文 笔记.pdf"))
+        assertEquals("测试文档", IncomingShareParser.toDaemonExchangeFilename("测试文档"))
+        assertEquals("备份.tar.gz", IncomingShareParser.toDaemonExchangeFilename("目录/备份.tar.gz", index = 3))
+        assertEquals("中文.txt", IncomingShareParser.toDaemonExchangeFilename("../evil/中文.txt"))
+        assertEquals("中文 笔记.pdf", IncomingShareParser.toDaemonExchangeFilename("C:\\Users\\demo\\中文 笔记.pdf"))
 
-        assertEquals("shared_1", IncomingShareParser.toDaemonExchangeFilename("测试文档"))
-        assertEquals("shared_1.pdf", IncomingShareParser.toDaemonExchangeFilename("中文笔记.pdf", index = 1))
-        assertEquals("shared_3.tar.gz", IncomingShareParser.toDaemonExchangeFilename("目录/备份.tar.gz", index = 3))
-        assertEquals("shared_2", IncomingShareParser.toDaemonExchangeFilename("测试.文档", index = 2))
+        // BiDi override/isolate spoofing and C0/DEL/C1 controls stripped
+        assertEquals("txt.exe", IncomingShareParser.toDaemonExchangeFilename("\u202etxt.exe"))
+        assertEquals(
+            "abcdef.txt",
+            IncomingShareParser.toDaemonExchangeFilename(
+                "\u200ea\u200fb\u202ac\u202dd\u2066e\u2069f\u0000\r\n\u007f\u0085\u009b.txt",
+            ),
+        )
 
         // Leading-dot neutralization so files are never hidden by exchange.rs or rejected as . / ..
+        assertEquals("bashrc", IncomingShareParser.toDaemonExchangeFilename(".bashrc"))
         assertEquals("env", IncomingShareParser.toDaemonExchangeFilename(".env"))
         assertEquals("env", IncomingShareParser.toDaemonExchangeFilename("..env"))
         assertEquals("shared_1", IncomingShareParser.toDaemonExchangeFilename(".."))
         assertEquals("shared_1", IncomingShareParser.toDaemonExchangeFilename("."))
-        assertEquals("shared_4.pdf", IncomingShareParser.toDaemonExchangeFilename("中文..pdf", index = 4))
-        assertEquals("hidden.txt", IncomingShareParser.toDaemonExchangeFilename("中文.hidden.txt"))
+        assertEquals("shared_4", IncomingShareParser.toDaemonExchangeFilename("\u202e\u2066\u200f", index = 4))
+        assertEquals("中文.hidden.txt", IncomingShareParser.toDaemonExchangeFilename("中文.hidden.txt"))
 
-        val longTar = IncomingShareParser.toDaemonExchangeFilename("${"a".repeat(150)}.tar.gz")
-        assertEquals(IncomingShareParser.MAX_DAEMON_FILENAME_LENGTH, longTar.length)
+        // 300-byte CJK stem truncated cleanly on UTF-8 char boundary <= 240 bytes while preserving .txt
+        val longCjk = IncomingShareParser.toDaemonExchangeFilename("${"中文".repeat(50)}.txt")
+        val longCjkBytes = longCjk.toByteArray(Charsets.UTF_8).size
+        assertTrue("Expected <= 240 UTF-8 bytes, got $longCjkBytes", longCjkBytes <= IncomingShareParser.MAX_DAEMON_FILENAME_UTF8_BYTES)
+        assertEquals(238, longCjkBytes)
+        assertTrue(longCjk.endsWith(".txt"))
+        assertFalse(longCjk.startsWith("."))
+
+        // 4-byte emoji surrogate pairs truncated at non-4-byte boundary without splitting surrogates
+        val longEmoji = IncomingShareParser.toDaemonExchangeFilename("a${"\uD83D\uDE80".repeat(70)}.txt")
+        assertEquals(237, longEmoji.toByteArray(Charsets.UTF_8).size)
+        assertTrue(longEmoji.endsWith(".txt"))
+        var eIdx = 0
+        while (eIdx < longEmoji.length) {
+            val ch = longEmoji[eIdx]
+            if (Character.isHighSurrogate(ch)) {
+                assertTrue(
+                    "Unpaired high surrogate at $eIdx",
+                    eIdx + 1 < longEmoji.length && Character.isLowSurrogate(longEmoji[eIdx + 1]),
+                )
+                eIdx += 2
+            } else {
+                assertFalse("Unpaired low surrogate at $eIdx", Character.isLowSurrogate(ch))
+                eIdx++
+            }
+        }
+
+        val longTar = IncomingShareParser.toDaemonExchangeFilename("${"a".repeat(260)}.tar.gz")
+        assertEquals(IncomingShareParser.MAX_DAEMON_FILENAME_UTF8_BYTES, longTar.toByteArray(Charsets.UTF_8).size)
         assertTrue(longTar.endsWith(".tar.gz"))
-        assertTrue(daemonRegex.matches(longTar))
         assertFalse(longTar.startsWith("."))
 
-        val longPdf = IncomingShareParser.toDaemonExchangeFilename("${"b".repeat(150)}.pdf")
-        assertEquals(IncomingShareParser.MAX_DAEMON_FILENAME_LENGTH, longPdf.length)
+        val longPdf = IncomingShareParser.toDaemonExchangeFilename("${"b".repeat(260)}.pdf")
+        assertEquals(IncomingShareParser.MAX_DAEMON_FILENAME_UTF8_BYTES, longPdf.toByteArray(Charsets.UTF_8).size)
         assertTrue(longPdf.endsWith(".pdf"))
-        assertTrue(daemonRegex.matches(longPdf))
         assertFalse(longPdf.startsWith("."))
     }
 
     @Test
-    fun disambiguateDaemonFilenames_deduplicatesPostAsciiCollisionsWithUnderscoreSuffix() {
-        val daemonRegex = Regex("^[A-Za-z0-9._-]+$")
-
+    fun disambiguateDaemonFilenames_deduplicatesUtf8CaseInsensitivelyWithin240Bytes() {
         assertEquals(
-            listOf("shared_1"),
-            IncomingShareParser.disambiguateDaemonFilenames(listOf("测试文档")),
+            listOf("note_中文.txt"),
+            IncomingShareParser.disambiguateDaemonFilenames(listOf("note_中文.txt")),
         )
         assertEquals(
-            listOf("shared_1.pdf", "shared_2.pdf"),
+            listOf("中文笔记.pdf", "实验报告.pdf"),
             IncomingShareParser.disambiguateDaemonFilenames(listOf("中文笔记.pdf", "实验报告.pdf")),
         )
         assertEquals(
-            listOf("report.pdf", "report2.pdf", "report2_2.pdf"),
-            IncomingShareParser.disambiguateDaemonFilenames(listOf("report.pdf", "report (2).pdf", "report2.pdf")),
+            listOf("中文 笔记.pdf", "中文 笔记_2.pdf", "中文 笔记_3.pdf"),
+            IncomingShareParser.disambiguateDaemonFilenames(listOf("中文 笔记.pdf", "中文 笔记.pdf", "中文 笔记.pdf")),
+        )
+        assertEquals(
+            listOf("Note_中文.TXT", "note_中文_2.txt"),
+            IncomingShareParser.disambiguateDaemonFilenames(listOf("Note_中文.TXT", "note_中文.txt")),
         )
         assertEquals(
             listOf("Photo.JPG", "photo_2.jpg"),
             IncomingShareParser.disambiguateDaemonFilenames(listOf("Photo.JPG", "photo.jpg")),
         )
 
-        val longBatch = IncomingShareParser.disambiguateDaemonFilenames(
-            listOf("${"a".repeat(150)}.tar.gz", "${"a".repeat(150)}.tar.gz"),
+        val longCjkBatch = IncomingShareParser.disambiguateDaemonFilenames(
+            listOf("${"中文".repeat(50)}.txt", "${"中文".repeat(50)}.txt", "${"中文".repeat(50)}.txt"),
         )
-        assertEquals(2, longBatch.size)
-        assertEquals(2, longBatch.map { it.lowercase() }.toSet().size)
-        for (name in longBatch) {
-            assertEquals(IncomingShareParser.MAX_DAEMON_FILENAME_LENGTH, name.length)
+        assertEquals(3, longCjkBatch.size)
+        assertEquals(3, longCjkBatch.map { it.lowercase() }.toSet().size)
+        for (name in longCjkBatch) {
+            val bytes = name.toByteArray(Charsets.UTF_8).size
+            assertTrue("Expected <= 240 UTF-8 bytes, got $bytes", bytes <= IncomingShareParser.MAX_DAEMON_FILENAME_UTF8_BYTES)
+            assertTrue(name.endsWith(".txt"))
+            assertFalse(name.startsWith("."))
+        }
+        assertTrue(longCjkBatch[1].endsWith("_2.txt"))
+        assertTrue(longCjkBatch[2].endsWith("_3.txt"))
+
+        val longTarBatch = IncomingShareParser.disambiguateDaemonFilenames(
+            listOf("${"a".repeat(260)}.tar.gz", "${"a".repeat(260)}.tar.gz"),
+        )
+        assertEquals(2, longTarBatch.size)
+        assertEquals(2, longTarBatch.map { it.lowercase() }.toSet().size)
+        for (name in longTarBatch) {
+            assertEquals(IncomingShareParser.MAX_DAEMON_FILENAME_UTF8_BYTES, name.toByteArray(Charsets.UTF_8).size)
             assertTrue(name.endsWith(".tar.gz"))
-            assertTrue(daemonRegex.matches(name))
             assertFalse(name.startsWith("."))
         }
     }

@@ -36,6 +36,9 @@ import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -51,6 +54,7 @@ import io.github.beingnoability.aegisbox.ui.AegisViewModel
 import io.github.beingnoability.aegisbox.ui.theme.AegisTheme
 import kotlinx.coroutines.flow.onSubscription
 import org.connectbot.terminal.SelectionController
+import org.connectbot.terminal.SelectionMode
 import org.connectbot.terminal.Terminal
 import org.connectbot.terminal.TerminalEmulator
 import org.connectbot.terminal.TerminalEmulatorFactory
@@ -130,6 +134,49 @@ internal fun interceptTerminalKey(selectionController: SelectionController?, eve
     return false
 }
 
+/**
+ * Upgrades initial single-char long-press selection to full-word mode, re-applies after
+ * `termlib`'s finger-up `SelectionReleaseFilter` rollback, and switches back to `CHARACTER`
+ * mode so subsequent teardrop handle drags retain full character-level precision.
+ */
+@Composable
+internal fun AutoWordSelectionEffect(
+    isSelecting: Boolean,
+    isPointerDown: Boolean,
+    releaseSeq: Int,
+    selectionController: SelectionController?,
+    activeId: Int?,
+    fontSizeSp: Int,
+) {
+    var wasSelecting by remember(activeId, fontSizeSp) { mutableStateOf(false) }
+    var pendingReleaseReapply by remember(activeId, fontSizeSp) { mutableStateOf(false) }
+    LaunchedEffect(isSelecting, selectionController) {
+        if (isSelecting && !wasSelecting) {
+            runCatching { selectionController?.setSelectionMode(SelectionMode.WORD) }
+            if (isPointerDown) {
+                pendingReleaseReapply = true
+            } else {
+                // Pointer already lifted (or non-touch selection): switch back to CHARACTER
+                // immediately while preserving the expanded full-word range.
+                runCatching { selectionController?.setSelectionMode(SelectionMode.CHARACTER) }
+                pendingReleaseReapply = false
+            }
+        } else if (!isSelecting) {
+            pendingReleaseReapply = false
+        }
+        wasSelecting = isSelecting
+    }
+    LaunchedEffect(releaseSeq) {
+        if (releaseSeq > 0 && pendingReleaseReapply && isSelecting) {
+            pendingReleaseReapply = false
+            runCatching {
+                selectionController?.setSelectionMode(SelectionMode.WORD)
+                selectionController?.setSelectionMode(SelectionMode.CHARACTER)
+            }
+        }
+    }
+}
+
 @Composable
 internal fun TermlibTerminalPane(
     vm: AegisViewModel,
@@ -152,6 +199,17 @@ internal fun TermlibTerminalPane(
     var imeVisible by remember { mutableStateOf(false) }
     var imeAllowed by remember { mutableStateOf(false) }
     var selectionController by remember(activeId, fontSizeSp) { mutableStateOf<SelectionController?>(null) }
+    var isTerminalPointerDown by remember(activeId, fontSizeSp) { mutableStateOf(false) }
+    var terminalPointerReleaseSeq by remember(activeId, fontSizeSp) { mutableIntStateOf(0) }
+    val isSelecting = selectionController?.isSelectionActive == true
+    AutoWordSelectionEffect(
+        isSelecting = isSelecting,
+        isPointerDown = isTerminalPointerDown,
+        releaseSeq = terminalPointerReleaseSeq,
+        selectionController = selectionController,
+        activeId = activeId,
+        fontSizeSp = fontSizeSp,
+    )
     var modifiers by remember { mutableStateOf(ExtraKeyModifiers()) }
     var lastCols by remember(activeId) { mutableIntStateOf(80) }
     var lastRows by remember(activeId) { mutableIntStateOf(24) }
@@ -258,14 +316,7 @@ internal fun TermlibTerminalPane(
             return
         }
         if (emulator != null) emulator.pasteText(clip) else vm.sendTerminalBytes(clip)
-    }
-
-    fun copyActiveSelection() {
-        val sc = selectionController ?: return
-        val copied = runCatching { sc.copySelection() }.getOrElse { sc.clearSelection(); "" }
-        if (copied.isNotEmpty()) {
-            runCatching { Toast.makeText(context, R.string.terminal_copied, Toast.LENGTH_SHORT).show() }
-        }
+        runCatching { focusRequester.requestFocus() }
     }
 
     fun handleExtraKey(keyId: ExtraKeyId) {
@@ -288,7 +339,7 @@ internal fun TermlibTerminalPane(
             activeId = activeId,
             fontSizeSp = fontSizeSp,
             imeVisible = imeVisible,
-            selectionActive = selectionController?.isSelectionActive == true,
+            selectionActive = isSelecting,
             onSelectSession = { id ->
                 imeAllowed = TerminalImePolicy.syncForRebuild(imeVisible)
                 vm.attachTerminal(id, lastCols, lastRows)
@@ -313,8 +364,6 @@ internal fun TermlibTerminalPane(
                 activeId?.let { vm.closePty(it) }
             },
             onSelectionPaste = { pasteFromClipboard() },
-            onSelectionCopy = { copyActiveSelection() },
-            onSelectionSelectScreen = { selectionController?.selectAllVisible() },
             onSelectionClear = { selectionController?.clearSelection() },
             onOpenExtraKeyEditor = { onOpenExtraKeyEditor("terminal") },
             showUsbAction = isDesktopHostRunning && usbState.hasEligibleDevices,
@@ -354,15 +403,29 @@ internal fun TermlibTerminalPane(
                 emulator != null -> key(activeId, fontSizeSp) {
                     Terminal(
                         terminalEmulator = emulator,
-                        modifier = Modifier.fillMaxSize().testTag("termlib_canvas"),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(activeId, fontSizeSp) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Final)
+                                        val anyPressed = event.changes.any { it.pressed }
+                                        isTerminalPointerDown = anyPressed
+                                        if (!anyPressed && event.changes.any { it.changedToUpIgnoreConsumed() }) {
+                                            terminalPointerReleaseSeq++
+                                        }
+                                    }
+                                }
+                            }
+                            .testTag("termlib_canvas"),
                         typeface = Typeface.MONOSPACE,
                         initialFontSize = fontSizeSp.sp,
                         minFontSize = MIN_TERM_FONT_SP.sp,
                         maxFontSize = MAX_TERM_FONT_SP.sp,
                         backgroundColor = semantic.terminalCanvas,
                         foregroundColor = semantic.terminalInk,
-                        selectionBackgroundColor = cs.primary.copy(alpha = 0.30f),
-                        selectionForegroundColor = semantic.terminalInk,
+                        selectionBackgroundColor = cs.primaryFixedDim,
+                        selectionForegroundColor = cs.onPrimaryFixed,
                         keyboardEnabled = true,
                         showSoftKeyboard = imeAllowed,
                         focusRequester = focusRequester,

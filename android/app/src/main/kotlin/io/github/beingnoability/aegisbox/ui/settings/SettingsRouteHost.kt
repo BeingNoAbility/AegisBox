@@ -8,6 +8,8 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,6 +33,7 @@ internal fun SettingsTabHost(
     updateState: AppUpdateUiState,
     onPushRoute: (AegisRoute) -> Unit,
     onShowMessage: (String) -> Unit,
+    scrollState: ScrollState = rememberScrollState(),
 ) {
     val context = LocalContext.current
     val browserErrText = stringResource(R.string.settings_update_browser_error)
@@ -57,6 +60,7 @@ internal fun SettingsTabHost(
     }
     SettingsTab(
         state = state,
+        scrollState = scrollState,
         onSetThemeMode = { vm.setThemeMode(it) },
         onSetAppLanguage = { vm.setAppLanguage(it) },
         onOpenDesktopDisplay = { onPushRoute(AegisRoute.DesktopDisplaySettings) },

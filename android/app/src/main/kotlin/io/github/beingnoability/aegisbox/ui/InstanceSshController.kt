@@ -35,6 +35,7 @@ data class InstanceSshLiveState(
     val activePort: Int = 0,
     val activeBind: String = "127.0.0.1",
     val lastError: String? = null,
+    val savedSeq: Long = 0L,
 )
 
 /**
@@ -145,10 +146,21 @@ class InstanceSshController(
                 val saved = vault.updateInstanceSsh(inst.id, sanitized) ?: inst.copy(ssh = sanitized)
                 onConfigsMutated()
                 if (!isRunning || isFrozen || !daemon.isConnected) {
+                    val missingKeys = saved.ssh.enabled && saved.ssh.authorizedKeys.isEmpty()
                     updateState(inst.id) {
-                        it.copy(running = if (!isRunning) false else it.running, busy = false, stage = SshBusyStage.IDLE, activePort = if (!isRunning) 0 else it.activePort, lastError = null)
+                        it.copy(
+                            running = if (!isRunning) false else it.running,
+                            busy = false,
+                            stage = SshBusyStage.IDLE,
+                            activePort = if (!isRunning) 0 else it.activePort,
+                            lastError = if (missingKeys) ERR_CODE_NO_KEYS else null,
+                            savedSeq = if (missingKeys) it.savedSeq else it.savedSeq + 1L,
+                        )
                     }
-                    onStatusBanner(UiText.Res(R.string.ssh_msg_saved, saved.name))
+                    onStatusBanner(
+                        if (missingKeys) UiText.Res(R.string.ssh_err_no_keys)
+                        else UiText.Res(R.string.ssh_msg_saved, saved.name),
+                    )
                     return@launch
                 }
                 if (!saved.ssh.enabled) {
@@ -160,7 +172,7 @@ class InstanceSshController(
                     if (isRunningInTransparentNet(saved)) {
                         runCatching { daemon.updatePublishedPorts(saved.id, emptyList()) }
                     }
-                    updateState(inst.id) { it.copy(running = false, busy = false, stage = SshBusyStage.IDLE, activePort = 0, lastError = null) }
+                    updateState(inst.id) { it.copy(running = false, busy = false, stage = SshBusyStage.IDLE, activePort = 0, lastError = null, savedSeq = it.savedSeq + 1L) }
                     onStatusBanner(UiText.Res(R.string.ssh_msg_stopped, saved.name))
                     return@launch
                 }
@@ -357,7 +369,7 @@ class InstanceSshController(
             if (notifyBanner) onStatusBanner(UiText.Res(R.string.ssh_msg_failed, detail))
             return false
         }
-        updateState(cfg.id) { it.copy(installed = true, running = true, busy = false, stage = SshBusyStage.IDLE, activePort = effectivePort, activeBind = bind, lastError = null) }
+        updateState(cfg.id) { it.copy(installed = true, running = true, busy = false, stage = SshBusyStage.IDLE, activePort = effectivePort, activeBind = bind, lastError = null, savedSeq = if (notifyBanner) it.savedSeq + 1L else it.savedSeq) }
         if (notifyBanner) onStatusBanner(UiText.Res(R.string.ssh_msg_started, bind, effectivePort))
         return true
     }

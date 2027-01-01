@@ -50,8 +50,7 @@ class TerminalInteractionRegressionTest {
     ) : SelectionController {
         var activeState by mutableStateOf(initialActive)
         var clearCalls = 0
-        var copyCalls = 0
-        var selectAllVisibleCalls = 0
+        val modeChanges = mutableListOf<SelectionMode>()
 
         override val isSelectionActive: Boolean get() = activeState
         override fun startSelection(mode: SelectionMode) {
@@ -65,17 +64,17 @@ class TerminalInteractionRegressionTest {
         override fun moveSelectionLeft() = Unit
         override fun moveSelectionRight() = Unit
         override fun toggleSelectionMode() = Unit
-        override fun setSelectionMode(mode: SelectionMode) = Unit
+        override fun setSelectionMode(mode: SelectionMode) {
+            modeChanges.add(mode)
+        }
         override fun selectAll() {
             activeState = true
         }
         override fun selectAllVisible() {
-            selectAllVisibleCalls++
             activeState = true
         }
         override fun finishSelection() = Unit
         override fun copySelection(): String {
-            copyCalls++
             activeState = false
             return copiedPayload
         }
@@ -219,8 +218,6 @@ class TerminalInteractionRegressionTest {
                                 fakeSelection.clearSelection()
                                 selectionPasteClicks++
                             },
-                            onSelectionCopy = { fakeSelection.copySelection() },
-                            onSelectionSelectScreen = { fakeSelection.selectAllVisible() },
                             onSelectionClear = { fakeSelection.clearSelection() },
                             onOpenExtraKeyEditor = { customizeClicks++ },
                         )
@@ -296,20 +293,17 @@ class TerminalInteractionRegressionTest {
         assertTrue("Selection bar height delta must be 0dp (normal=$normalHeight, sel=$selHeight)", abs(selHeight.value - normalHeight.value) <= 0.5f)
         rule.onNodeWithTag("terminal_selection_bar").assertIsDisplayed()
 
-        // Verify all 4 buttons are displayed in exact left-to-right order: Paste -> Copy -> Screen -> Clear
-        val selPaste = rule.onNodeWithTag("terminal_selection_paste_btn").assertIsDisplayed().getUnclippedBoundsInRoot()
-        val selCopy = rule.onNodeWithTag("terminal_selection_copy_btn").assertIsDisplayed().getUnclippedBoundsInRoot()
-        val selAll = rule.onNodeWithTag("terminal_selection_all_btn").assertIsDisplayed().getUnclippedBoundsInRoot()
-        val selClear = rule.onNodeWithTag("terminal_selection_clear_btn").assertIsDisplayed().getUnclippedBoundsInRoot()
-        assertTrue("Paste must precede Copy", selPaste.left < selCopy.left)
-        assertTrue("Copy must precede Screen", selCopy.left < selAll.left)
-        assertTrue("Screen must precede Clear", selAll.left < selClear.left)
+        // Non-duplicate contextual selection bar omits Copy & Select Screen (provided by termlib floating menu)
+        rule.onNodeWithTag("terminal_selection_copy_btn").assertDoesNotExist()
+        rule.onNodeWithTag("terminal_selection_all_btn").assertDoesNotExist()
 
-        // Screen button selects visible screen
-        rule.onNodeWithTag("terminal_selection_all_btn").performClick()
-        rule.waitForIdle()
-        assertEquals(1, fakeSelection.selectAllVisibleCalls)
-        assertTrue(fakeSelection.isSelectionActive)
+        // Verify left hint + right Paste & Clear fit inside 360dp in exact left-to-right order
+        val selHint = rule.onNodeWithTag("terminal_selection_hint").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val selPaste = rule.onNodeWithTag("terminal_selection_paste_btn").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val selClear = rule.onNodeWithTag("terminal_selection_clear_btn").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("Hint must precede Paste", selHint.left < selPaste.left)
+        assertTrue("Paste must precede Clear", selPaste.left < selClear.left)
+        assertTrue("Clear right ${selClear.right} exceeds ${rootBounds.right}", selClear.right <= rootBounds.right + 1.dp)
 
         // Paste button clears selection, triggers paste, and restores normal bar
         rule.onNodeWithTag("terminal_selection_paste_btn").performClick()
@@ -319,20 +313,105 @@ class TerminalInteractionRegressionTest {
         assertFalse(fakeSelection.isSelectionActive)
         rule.onNodeWithTag("terminal_paste_btn").assertIsDisplayed()
 
-        // Copy & Clear actions
-        rule.runOnIdle { fakeSelection.activeState = true }
-        rule.waitForIdle()
-        rule.onNodeWithTag("terminal_selection_copy_btn").performClick()
-        rule.waitForIdle()
-        assertEquals(1, fakeSelection.copyCalls)
-        assertFalse(fakeSelection.isSelectionActive)
-
+        // Clear button dismisses selection cleanly
         rule.runOnIdle { fakeSelection.activeState = true }
         rule.waitForIdle()
         rule.onNodeWithTag("terminal_selection_clear_btn").performClick()
         rule.waitForIdle()
         assertEquals(2, fakeSelection.clearCalls)
         assertFalse(fakeSelection.isSelectionActive)
+        rule.onNodeWithTag("terminal_paste_btn").assertIsDisplayed()
+    }
+
+    @Test
+    fun autoWordSelectionEffectReappliesAfterPointerReleaseAndUnlocksCharacterHandles() {
+        val sc = FakeSelectionController(initialActive = false)
+        var pointerDown by mutableStateOf(false)
+        var releaseSeq by mutableIntStateOf(0)
+        var tick by mutableIntStateOf(0)
+
+        rule.setContent {
+            if (tick >= 0) {
+                AutoWordSelectionEffect(
+                    isSelecting = sc.isSelectionActive,
+                    isPointerDown = pointerDown,
+                    releaseSeq = releaseSeq,
+                    selectionController = sc,
+                    activeId = 1,
+                    fontSizeSp = 13,
+                )
+            }
+        }
+
+        rule.waitForIdle()
+        assertTrue("No mode change before selection starts", sc.modeChanges.isEmpty())
+
+        // Touch long-press while finger is down: expands to WORD and arms release reapply
+        rule.runOnIdle {
+            pointerDown = true
+            sc.activeState = true
+        }
+        rule.waitForIdle()
+        assertEquals(listOf(SelectionMode.WORD), sc.modeChanges)
+
+        // Recompositions while holding must NOT re-trigger mode changes
+        rule.runOnIdle { tick++ }
+        rule.waitForIdle()
+        assertEquals(listOf(SelectionMode.WORD), sc.modeChanges)
+
+        // Finger lifts: Final-pass increments releaseSeq -> re-expands WORD then switches to CHARACTER
+        rule.runOnIdle {
+            pointerDown = false
+            releaseSeq++
+        }
+        rule.waitForIdle()
+        assertEquals(
+            listOf(SelectionMode.WORD, SelectionMode.WORD, SelectionMode.CHARACTER),
+            sc.modeChanges,
+        )
+
+        // Subsequent teardrop handle drag/release while selecting must be a complete no-op
+        rule.runOnIdle { pointerDown = true }
+        rule.waitForIdle()
+        rule.runOnIdle {
+            pointerDown = false
+            releaseSeq++
+        }
+        rule.waitForIdle()
+        assertEquals(
+            listOf(SelectionMode.WORD, SelectionMode.WORD, SelectionMode.CHARACTER),
+            sc.modeChanges,
+        )
+
+        // Falling edge (clear) -> non-touch / fast-release rising edge expands WORD -> CHARACTER immediately
+        rule.runOnIdle { sc.activeState = false }
+        rule.waitForIdle()
+        rule.runOnIdle { sc.activeState = true }
+        rule.waitForIdle()
+        assertEquals(
+            listOf(
+                SelectionMode.WORD,
+                SelectionMode.WORD,
+                SelectionMode.CHARACTER,
+                SelectionMode.WORD,
+                SelectionMode.CHARACTER,
+            ),
+            sc.modeChanges,
+        )
+
+        // Subsequent pointer release after non-touch activation must remain a no-op
+        rule.runOnIdle { releaseSeq++ }
+        rule.waitForIdle()
+        assertEquals(
+            listOf(
+                SelectionMode.WORD,
+                SelectionMode.WORD,
+                SelectionMode.CHARACTER,
+                SelectionMode.WORD,
+                SelectionMode.CHARACTER,
+            ),
+            sc.modeChanges,
+        )
     }
 
     @Test

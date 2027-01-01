@@ -39,9 +39,9 @@ sealed interface IncomingShareParseResult {
  */
 object IncomingShareParser {
     const val MAX_SHARED_FILES = 16
-    const val MAX_DAEMON_FILENAME_LENGTH = 120
+    const val MAX_DAEMON_FILENAME_UTF8_BYTES = 240
     private const val MAX_FILENAME_LENGTH = 180
-    private const val MAX_EXTENSION_LENGTH = 16
+    private const val MAX_DAEMON_EXTENSION_UTF8_BYTES = 32
     private const val AEGIS_PKG_PREFIX = "io.github.beingnoability.aegisbox"
 
     private val COMPOUND_EXTENSIONS = listOf(".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz4")
@@ -95,18 +95,22 @@ object IncomingShareParser {
         if (rawName.isNullOrBlank()) return safeFallback
 
         val lastSegment = rawName.split('/', '\\').lastOrNull { it.isNotEmpty() } ?: return safeFallback
-        var cleaned = lastSegment.filter { ch -> ch.code > 0x1F && ch.code != 0x7F }.trim()
-        while (cleaned.startsWith('.')) {
-            cleaned = cleaned.trimStart('.').trimStart()
-        }
-        cleaned = cleaned.trim()
-        if (cleaned.isEmpty()) return safeFallback
+        val cleaned = stripUnsafeFilenameChars(lastSegment)
+            .trimStart { it == '.' || it.isWhitespace() }
+            .trimEnd()
+        if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") return safeFallback
 
-        if (cleaned.length <= MAX_FILENAME_LENGTH) return cleaned
+        if (cleaned.length <= MAX_FILENAME_LENGTH && utf8ByteLength(cleaned) <= MAX_DAEMON_FILENAME_UTF8_BYTES) {
+            return cleaned
+        }
         val (stem, ext) = splitStemAndExtension(cleaned)
         val maxStemLen = (MAX_FILENAME_LENGTH - ext.length).coerceAtLeast(1)
-        val truncatedStem = safeTakeChars(stem, maxStemLen).trimEnd().ifEmpty { safeTakeChars(stem, maxStemLen) }
-        return safeTakeChars(truncatedStem + ext, MAX_FILENAME_LENGTH).ifEmpty { safeFallback }
+        val maxStemBytes = (MAX_DAEMON_FILENAME_UTF8_BYTES - utf8ByteLength(ext)).coerceAtLeast(1)
+        val cappedStem = safeTakeUtf8Bytes(safeTakeChars(stem, maxStemLen), maxStemBytes)
+        val truncatedStem = cappedStem.trimEnd().ifEmpty { cappedStem }
+        val combined = truncatedStem + ext
+        return safeTakeUtf8Bytes(safeTakeChars(combined, MAX_FILENAME_LENGTH), MAX_DAEMON_FILENAME_UTF8_BYTES)
+            .ifEmpty { safeFallback }
     }
 
     fun disambiguateFilenames(names: List<String>): List<String> {
@@ -119,11 +123,14 @@ object IncomingShareParser {
                 continue
             }
             val (stem, ext) = splitStemAndExtension(name)
+            val extBytes = utf8ByteLength(ext)
             var suffix = 2
             while (true) {
                 val tag = " ($suffix)"
                 val maxStemLen = (MAX_FILENAME_LENGTH - tag.length - ext.length).coerceAtLeast(1)
-                val candidate = "${safeTakeChars(stem, maxStemLen)}$tag$ext"
+                val maxStemBytes = (MAX_DAEMON_FILENAME_UTF8_BYTES - utf8ByteLength(tag) - extBytes).coerceAtLeast(1)
+                val cappedStem = safeTakeUtf8Bytes(safeTakeChars(stem, maxStemLen), maxStemBytes)
+                val candidate = "$cappedStem$tag$ext"
                 if (usedLower.add(candidate.lowercase(Locale.ROOT))) {
                     result.add(candidate)
                     break
@@ -135,50 +142,52 @@ object IncomingShareParser {
     }
 
     /**
-     * Converts any filename into a strictly ASCII `[A-Za-z0-9._-]` guest filename matching
-     * `runtime/aegisd/src/container/exec.rs` (non-empty, no leading `.`, `<= 120` chars,
-     * extension preserved). Human-readable UTF-8 names remain intact for UI display.
+     * Normalizes any filename into a safe UTF-8 guest filename matching
+     * `runtime/aegisd/src/container/exec.rs` (`sanitize_exchange_import_filename`):
+     * single segment without `/` or `\`, stripped of control/BiDi chars and leading `.`,
+     * `<= 240` UTF-8 bytes with valid extensions (`<= 32` UTF-8 bytes) preserved.
      */
     fun toDaemonExchangeFilename(
         rawName: String?,
         fallbackPrefix: String = "shared",
         index: Int = 1,
     ): String {
-        val safePrefix = fallbackPrefix
-            .filter { isAsciiAlnum(it) || it == '_' || it == '-' }
+        val safePrefix = stripUnsafeFilenameChars(fallbackPrefix)
+            .replace('/', '_')
+            .replace('\\', '_')
+            .trimStart { it == '.' || it.isWhitespace() }
+            .trimEnd()
             .ifEmpty { "shared" }
-        val fallbackStem = "${safePrefix}_${index.coerceAtLeast(1)}"
-        if (rawName.isNullOrBlank()) return fallbackStem.take(MAX_DAEMON_FILENAME_LENGTH)
+        val fallbackStem = safeTakeUtf8Bytes(
+            "${safePrefix}_${index.coerceAtLeast(1)}",
+            MAX_DAEMON_FILENAME_UTF8_BYTES,
+        ).ifEmpty { "shared_${index.coerceAtLeast(1)}" }
+        if (rawName.isNullOrBlank()) return fallbackStem
 
         val lastSegment = rawName.split('/', '\\').lastOrNull { it.isNotEmpty() }
-            ?: return fallbackStem.take(MAX_DAEMON_FILENAME_LENGTH)
-        var cleaned = lastSegment.filter { ch -> ch.code > 0x1F && ch.code != 0x7F }.trim()
-        while (cleaned.startsWith('.')) {
-            cleaned = cleaned.trimStart('.').trimStart()
-        }
-        cleaned = cleaned.trim()
-        if (cleaned.isEmpty()) return fallbackStem.take(MAX_DAEMON_FILENAME_LENGTH)
+            ?: return fallbackStem
+        val cleaned = stripUnsafeFilenameChars(lastSegment)
+            .trimStart { it == '.' || it.isWhitespace() }
+            .trimEnd()
+        if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") return fallbackStem
 
-        val (rawStem, rawExt) = splitStemAndExtension(cleaned)
-        val filteredExt = rawExt.filter(::isDaemonAsciiChar)
-        val validExt = if (
-            filteredExt.startsWith('.') &&
-            filteredExt.length <= MAX_EXTENSION_LENGTH &&
-            filteredExt.drop(1).any(::isAsciiAlnum)
-        ) {
-            filteredExt
-        } else {
-            ""
-        }
-        val filteredStem = rawStem.filter(::isDaemonAsciiChar).trimStart('.')
-        val stem = filteredStem.ifEmpty { fallbackStem }
-        val maxStemLen = (MAX_DAEMON_FILENAME_LENGTH - validExt.length).coerceAtLeast(1)
-        return stem.take(maxStemLen) + validExt
+        if (utf8ByteLength(cleaned) <= MAX_DAEMON_FILENAME_UTF8_BYTES) return cleaned
+
+        val (stem, ext) = splitStemAndExtension(cleaned)
+        val validExt = if (ext.isNotEmpty() && utf8ByteLength(ext) <= MAX_DAEMON_EXTENSION_UTF8_BYTES) ext else ""
+        val maxStemBytes = (MAX_DAEMON_FILENAME_UTF8_BYTES - utf8ByteLength(validExt)).coerceAtLeast(1)
+        val rawTruncStem = safeTakeUtf8Bytes(stem, maxStemBytes)
+        val truncStem = rawTruncStem.trimEnd().ifEmpty { rawTruncStem }
+        val candidate = (truncStem + validExt)
+            .trimStart { it == '.' || it.isWhitespace() }
+            .trimEnd()
+        if (candidate.isEmpty() || candidate == "." || candidate == "..") return fallbackStem
+        return safeTakeUtf8Bytes(candidate, MAX_DAEMON_FILENAME_UTF8_BYTES).ifEmpty { fallbackStem }
     }
 
     /**
-     * Converts and deduplicates a batch of filenames case-insensitively in the post-ASCII-filter
-     * daemon namespace using `_2`, `_3`, ... suffixes while preserving extensions and `<= 120` chars.
+     * Normalizes and deduplicates a batch of UTF-8 guest filenames case-insensitively
+     * using `_2`, `_3`, ... suffixes while preserving extensions and `<= 240` UTF-8 bytes.
      */
     fun disambiguateDaemonFilenames(
         rawNames: List<String>,
@@ -193,11 +202,14 @@ object IncomingShareParser {
                 continue
             }
             val (stem, ext) = splitStemAndExtension(base)
+            val extBytes = utf8ByteLength(ext)
             var suffix = 2
             while (true) {
                 val tag = "_$suffix"
-                val maxStemLen = (MAX_DAEMON_FILENAME_LENGTH - tag.length - ext.length).coerceAtLeast(1)
-                val candidate = "${stem.take(maxStemLen)}$tag$ext"
+                val maxStemBytes = (MAX_DAEMON_FILENAME_UTF8_BYTES - utf8ByteLength(tag) - extBytes).coerceAtLeast(1)
+                val rawTruncStem = safeTakeUtf8Bytes(stem, maxStemBytes)
+                val truncStem = rawTruncStem.trimEnd().ifEmpty { rawTruncStem }
+                val candidate = "$truncStem$tag$ext"
                 if (usedLower.add(candidate.lowercase(Locale.ROOT))) {
                     result.add(candidate)
                     break
@@ -208,11 +220,75 @@ object IncomingShareParser {
         return result
     }
 
-    private fun isDaemonAsciiChar(c: Char): Boolean =
-        isAsciiAlnum(c) || c == '.' || c == '_' || c == '-'
+    private fun isDisallowedFilenameChar(ch: Char): Boolean {
+        val code = ch.code
+        return code <= 0x1F ||
+            code == 0x7F ||
+            code in 0x80..0x9F ||
+            code in 0x200E..0x200F ||
+            code in 0x202A..0x202E ||
+            code in 0x2066..0x2069
+    }
 
-    private fun isAsciiAlnum(c: Char): Boolean =
-        (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9')
+    private fun stripUnsafeFilenameChars(segment: String): String {
+        val out = StringBuilder(segment.length)
+        var i = 0
+        while (i < segment.length) {
+            val ch = segment[i]
+            if (Character.isHighSurrogate(ch)) {
+                if (i + 1 < segment.length && Character.isLowSurrogate(segment[i + 1])) {
+                    out.append(ch).append(segment[i + 1])
+                    i += 2
+                    continue
+                }
+                i++
+                continue
+            }
+            if (Character.isLowSurrogate(ch) || isDisallowedFilenameChar(ch)) {
+                i++
+                continue
+            }
+            out.append(ch)
+            i++
+        }
+        return out.toString()
+    }
+
+    private fun utf8ByteLength(value: String): Int =
+        value.toByteArray(Charsets.UTF_8).size
+
+    private fun safeTakeUtf8Bytes(value: String, maxBytes: Int): String {
+        if (maxBytes <= 0 || value.isEmpty()) return ""
+        if (utf8ByteLength(value) <= maxBytes) return value
+        val out = StringBuilder(minOf(value.length, maxBytes))
+        var bytesUsed = 0
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            val charCount: Int
+            val charBytes: Int
+            if (Character.isHighSurrogate(ch) && i + 1 < value.length && Character.isLowSurrogate(value[i + 1])) {
+                charCount = 2
+                charBytes = 4
+            } else if (Character.isSurrogate(ch)) {
+                i++
+                continue
+            } else {
+                charCount = 1
+                val code = ch.code
+                charBytes = when {
+                    code <= 0x7F -> 1
+                    code <= 0x7FF -> 2
+                    else -> 3
+                }
+            }
+            if (bytesUsed + charBytes > maxBytes) break
+            out.append(value, i, i + charCount)
+            bytesUsed += charBytes
+            i += charCount
+        }
+        return out.toString()
+    }
 
     fun resolveContentMetadata(contentResolver: ContentResolver, uri: Uri): Pair<String?, Long?> =
         safeExtract {
@@ -351,7 +427,11 @@ object IncomingShareParser {
         val dot = name.lastIndexOf('.')
         if (dot > 0) {
             val ext = name.substring(dot)
-            if (ext.length in 2..MAX_EXTENSION_LENGTH && ext.none(Char::isWhitespace)) {
+            if (
+                ext.length >= 2 &&
+                utf8ByteLength(ext) <= MAX_DAEMON_EXTENSION_UTF8_BYTES &&
+                ext.none(Char::isWhitespace)
+            ) {
                 return name.substring(0, dot) to ext
             }
         }

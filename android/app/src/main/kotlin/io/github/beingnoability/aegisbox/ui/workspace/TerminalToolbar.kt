@@ -21,13 +21,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
-import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Usb
@@ -89,8 +87,6 @@ internal fun TerminalToolbar(
     onReconnect: () -> Unit,
     onCloseSession: () -> Unit,
     onSelectionPaste: () -> Unit,
-    onSelectionCopy: () -> Unit,
-    onSelectionSelectScreen: () -> Unit,
     onSelectionClear: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenExtraKeyEditor: () -> Unit = {},
@@ -106,8 +102,6 @@ internal fun TerminalToolbar(
         if (selectionActive) {
             TerminalSelectionActionBar(
                 onPaste = onSelectionPaste,
-                onCopy = onSelectionCopy,
-                onSelectScreen = onSelectionSelectScreen,
                 onClear = onSelectionClear,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -130,8 +124,6 @@ internal fun TerminalToolbar(
 @Composable
 internal fun TerminalSelectionActionBar(
     onPaste: () -> Unit,
-    onCopy: () -> Unit,
-    onSelectScreen: () -> Unit,
     onClear: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -144,25 +136,41 @@ internal fun TerminalSelectionActionBar(
                 .clip(shape)
                 .background(cs.surfaceContainerLow, shape)
                 .border(0.75.dp, cs.outlineVariant, shape)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 6.dp)
+                .padding(start = 12.dp, end = 6.dp)
                 .testTag("terminal_selection_bar"),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            Text(
+                text = stringResource(R.string.terminal_selecting_hint),
+                modifier = Modifier.weight(1f).testTag("terminal_selection_hint"),
+                style = MaterialTheme.typography.labelMedium,
+                color = cs.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             FilledTonalButton(
                 onClick = onPaste,
                 modifier = noFocus.height(34.dp).testTag("terminal_selection_paste_btn"),
-                colors = ButtonDefaults.filledTonalButtonColors(containerColor = cs.primaryContainer, contentColor = cs.onPrimaryContainer),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = cs.primaryContainer,
+                    contentColor = cs.onPrimaryContainer,
+                ),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
             ) {
                 Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(4.dp))
                 Text(stringResource(R.string.terminal_paste), fontSize = 12.sp, maxLines = 1)
             }
-            SelectionOutlineBtn(Icons.Rounded.ContentCopy, stringResource(R.string.terminal_copy), "terminal_selection_copy_btn", onCopy)
-            SelectionOutlineBtn(Icons.Rounded.SelectAll, stringResource(R.string.terminal_select_screen), "terminal_selection_all_btn", onSelectScreen)
-            ToolbarIconBtn(Icons.Rounded.Close, stringResource(R.string.terminal_clear_selection), cs.onSurfaceVariant, true, 34.dp, "terminal_selection_clear_btn", onClear)
+            ToolbarIconBtn(
+                Icons.Rounded.Close,
+                stringResource(R.string.terminal_clear_selection),
+                cs.onSurfaceVariant,
+                true,
+                34.dp,
+                "terminal_selection_clear_btn",
+                onClear,
+            )
         }
     }
 }
@@ -180,8 +188,8 @@ internal fun TerminalSessionToolbar(
     onResetTty: () -> Unit,
     onReconnect: () -> Unit,
     onCloseSession: () -> Unit,
-    onPaste: () -> Unit = {},
     modifier: Modifier = Modifier,
+    onPaste: () -> Unit = {},
     onOpenExtraKeyEditor: () -> Unit = {},
     showUsbAction: Boolean = false,
     usbAttachedCount: Int = 0,
@@ -363,22 +371,6 @@ private fun TerminalMoreMenu(
                 onClick = onCloseSession,
             )
         }
-    }
-}
-
-@Composable
-private fun SelectionOutlineBtn(icon: ImageVector, label: String, tag: String, onClick: () -> Unit) {
-    val cs = MaterialTheme.colorScheme
-    OutlinedButton(
-        onClick = onClick,
-        modifier = Modifier.focusProperties { canFocus = false }.height(34.dp).testTag(tag),
-        border = BorderStroke(0.75.dp, cs.outlineVariant),
-        colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
-        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-    ) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
-        Spacer(Modifier.width(4.dp))
-        Text(label, fontSize = 12.sp, maxLines = 1)
     }
 }
 

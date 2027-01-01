@@ -80,8 +80,10 @@ fun UsbPassthroughSheetHost(
     }
 
     usb.pendingForceDetach?.let { prompt ->
+        val ownerHostName = instanceNames[prompt.instanceId]?.takeIf { it.isNotBlank() } ?: "Host #${prompt.instanceId}"
         UsbForceDetachDialog(
             prompt = prompt,
+            ownerHostName = ownerHostName,
             onDismiss = { vm.dismissUsbForceDetachPrompt() },
             onConfirm = { vm.detachUsbDevice(prompt.instanceId, prompt.device.sysfsId, forceKillHolders = true) },
         )
@@ -100,6 +102,43 @@ fun UsbDevicesSheet(
     onDismiss: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    var pendingCrossHostDetach by remember { mutableStateOf<Pair<UsbDeviceUiInfo, Int>?>(null) }
+
+    LaunchedEffect(usb.devices, pendingCrossHostDetach) {
+        val pending = pendingCrossHostDetach ?: return@LaunchedEffect
+        val stillAttached = usb.devices.any { it.sysfsId == pending.first.sysfsId && it.attachedInstanceId == pending.second }
+        if (!stillAttached) pendingCrossHostDetach = null
+    }
+
+    pendingCrossHostDetach?.let { (dev, ownerId) ->
+        val ownerName = instanceNames[ownerId]?.takeIf { it.isNotBlank() } ?: "Host #$ownerId"
+        val devLabel = dev.productName.ifBlank { stringResource(R.string.usb_device_fallback_name_fmt, dev.vidHex, dev.pidHex) }
+        AlertDialog(
+            modifier = Modifier.testTag("usb_cross_host_detach_dialog"),
+            onDismissRequest = { pendingCrossHostDetach = null },
+            shape = RoundedCornerShape(AegisRadius.dialog),
+            containerColor = cs.surfaceContainerLow,
+            title = { Text(stringResource(R.string.usb_cross_host_detach_title, ownerName), style = MaterialTheme.typography.titleMedium, color = cs.onSurface) },
+            text = { Text(stringResource(R.string.usb_cross_host_detach_body_fmt, devLabel, ownerName), style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant) },
+            confirmButton = {
+                Button(
+                    modifier = Modifier.testTag("usb_cross_host_detach_confirm_btn"),
+                    onClick = {
+                        pendingCrossHostDetach = null
+                        onDetach(ownerId, dev.sysfsId)
+                    },
+                    shape = RoundedCornerShape(AegisRadius.control),
+                    colors = ButtonDefaults.buttonColors(containerColor = cs.error, contentColor = cs.onError),
+                ) { Text(stringResource(R.string.usb_action_detach), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            },
+            dismissButton = {
+                TextButton(modifier = Modifier.testTag("usb_cross_host_detach_cancel_btn"), onClick = { pendingCrossHostDetach = null }) {
+                    Text(stringResource(R.string.action_cancel), color = cs.onSurfaceVariant)
+                }
+            },
+        )
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -125,7 +164,21 @@ fun UsbDevicesSheet(
                 }
             } else {
                 usb.devices.forEach { dev ->
-                    UsbDeviceCard(dev, targetInstanceId, usb.busySysfsId == dev.sysfsId, instanceNames, onAttach, onDetach, onCopyPath)
+                    UsbDeviceCard(
+                        dev = dev,
+                        targetInstanceId = targetInstanceId,
+                        busy = usb.busySysfsId == dev.sysfsId,
+                        instanceNames = instanceNames,
+                        onAttach = onAttach,
+                        onDetach = { ownerId, sysfsId ->
+                            if (ownerId != targetInstanceId) {
+                                pendingCrossHostDetach = dev to ownerId
+                            } else {
+                                onDetach(ownerId, sysfsId)
+                            }
+                        },
+                        onCopyPath = onCopyPath,
+                    )
                 }
             }
             Spacer(Modifier.height(AegisSpacing.lg))
@@ -237,16 +290,29 @@ private fun UsbCopyPathChip(path: String, tag: String, onClick: () -> Unit) {
 }
 
 @Composable
-fun UsbForceDetachDialog(prompt: UsbForceDetachPrompt, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+fun UsbForceDetachDialog(
+    prompt: UsbForceDetachPrompt,
+    ownerHostName: String = "Host #${prompt.instanceId}",
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
     val cs = MaterialTheme.colorScheme
-    val holderNames = prompt.holders.mapNotNull { it.comm.trim().takeIf(String::isNotEmpty) }.distinct().joinToString(", ").ifBlank { "Linux process" }
+    val resources = LocalResources.current
+    val holderSummary = prompt.holders
+        .distinctBy { it.pid to it.comm.trim() }
+        .take(3)
+        .joinToString(", ") { holder ->
+            val comm = holder.comm.trim().ifBlank { "Linux" }
+            if (holder.pid > 0) resources.getString(R.string.usb_force_detach_holder_pid_fmt, comm, holder.pid) else comm
+        }
+        .ifBlank { "Linux" }
     AlertDialog(
         modifier = Modifier.testTag("usb_force_detach_dialog"),
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(AegisRadius.dialog),
         containerColor = cs.surfaceContainerLow,
         title = { Text(stringResource(R.string.usb_force_detach_title), style = MaterialTheme.typography.titleMedium, color = cs.onSurface) },
-        text = { Text(stringResource(R.string.usb_force_detach_body_fmt, holderNames), style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant) },
+        text = { Text(stringResource(R.string.usb_force_detach_body_host_fmt, ownerHostName, holderSummary), style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant) },
         confirmButton = {
             Button(
                 modifier = Modifier.testTag("usb_force_detach_confirm_btn"),

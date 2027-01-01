@@ -459,6 +459,7 @@ internal fun ExternalMonitorTrackpadSurface(
             )
             if (externalInput.hasExternalDevices) {
                 val captured = externalInput.captureActive
+                val paused = externalInput.userGrabRequested && !captured
                 OutlinedButton(
                     onClick = onToggleExternalInputCapture,
                     modifier = Modifier
@@ -466,17 +467,24 @@ internal fun ExternalMonitorTrackpadSurface(
                         .heightIn(min = 44.dp)
                         .testTag("external_monitor_ext_input_btn"),
                     shape = RoundedCornerShape(AegisRadius.pill),
-                    border = BorderStroke(0.75.dp, if (captured) cs.primary else semantic.terminalBorder),
+                    border = BorderStroke(
+                        0.75.dp,
+                        when {
+                            captured -> cs.primary
+                            paused -> semantic.statusPaused.copy(alpha = 0.70f)
+                            else -> semantic.terminalBorder
+                        },
+                    ),
                     colors = ButtonDefaults.outlinedButtonColors(
                         containerColor = if (captured) cs.primary else semantic.terminalCanvas.copy(alpha = 0.90f),
                         contentColor = if (captured) cs.onPrimary else semantic.terminalInk,
                     ),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                 ) {
-                    if (captured) {
-                        StatusDot(color = cs.onPrimary, size = 6.dp)
-                    } else {
-                        Icon(
+                    when {
+                        captured -> StatusDot(color = cs.onPrimary, size = 6.dp)
+                        paused -> StatusDot(color = semantic.statusPaused, size = 6.dp)
+                        else -> Icon(
                             imageVector = if (externalInput.hasExternalKeyboard) Icons.Rounded.Keyboard else Icons.Rounded.Mouse,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp),
@@ -484,10 +492,11 @@ internal fun ExternalMonitorTrackpadSurface(
                     }
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = stringResource(
-                            if (captured) R.string.desktop_ext_input_release_action
-                            else externalInputCaptureLabelRes(externalInput),
-                        ),
+                        text = when {
+                            captured -> stringResource(R.string.desktop_ext_input_release_action)
+                            paused -> stringResource(R.string.desktop_ext_input_paused_fmt, stringResource(externalInputScopeLabelRes(externalInput)))
+                            else -> stringResource(externalInputCaptureLabelRes(externalInput))
+                        },
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

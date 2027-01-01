@@ -209,6 +209,60 @@ class ExternalInputUiTest {
     }
 
     @Test
+    fun badgeRendersPausedStateForAllThreeScopesWithoutEllipsizingAt360dp130Percent() {
+        val stateHolder = mutableStateOf(
+            ExternalInputUiState(
+                devices = listOf(usbKeyboard, btMouse),
+                userGrabRequested = true,
+                captureActive = false,
+            ),
+        )
+        var toggleCount = 0
+
+        setNarrowContent {
+            Box(modifier = Modifier.padding(10.dp)) {
+                DesktopExternalInputBadge(
+                    state = stateHolder.value,
+                    onToggleCapture = { toggleCount++ },
+                )
+            }
+        }
+
+        val rootBounds = rule.onNodeWithTag("narrow_viewport").getUnclippedBoundsInRoot()
+        val pausedCases = listOf(
+            ExternalInputUiState(
+                devices = listOf(usbKeyboard, btMouse),
+                userGrabRequested = true,
+                captureActive = false,
+            ) to "Paused (K+M)",
+            ExternalInputUiState(
+                devices = listOf(usbKeyboard),
+                userGrabRequested = true,
+                captureActive = false,
+            ) to "Paused (Keyboard)",
+            ExternalInputUiState(
+                devices = listOf(btMouse),
+                userGrabRequested = true,
+                captureActive = false,
+            ) to "Paused (Mouse)",
+        )
+
+        pausedCases.forEachIndexed { idx, (uiState, expectedLabel) ->
+            rule.runOnIdle { stateHolder.value = uiState }
+            rule.waitForIdle()
+            assertWithinViewportWidth("desktop_ext_input_badge", rootBounds)
+            rule.onNodeWithTag("desktop_ext_input_badge_label", useUnmergedTree = true)
+                .assertIsDisplayed()
+                .assertTextEquals(expectedLabel)
+            assertSingleLineNotEllipsized("desktop_ext_input_badge_label")
+            assertNoTechnicalJargon()
+            rule.onNodeWithTag("desktop_ext_input_badge").performClick()
+            rule.waitForIdle()
+            assertEquals(idx + 1, toggleCount)
+        }
+    }
+
+    @Test
     fun inputSettingsAutoCaptureSwitchDefaultsOffTogglesCleanlyWithZeroJargonAt360dp130Percent() {
         val stateHolder = mutableStateOf(AegisUiState())
         val events = mutableListOf<Boolean>()
@@ -296,6 +350,19 @@ class ExternalInputUiTest {
         rule.waitForIdle()
         assertEquals(2, toggleClicks)
         assertEquals(0, trackpadClicks)
+
+        // Paused-while-HUD-open (userGrabRequested=true, captureActive=false) -> shows Paused (K+M)
+        rule.runOnIdle {
+            extState.value = ExternalInputUiState(
+                devices = listOf(usbKeyboard, btMouse),
+                userGrabRequested = true,
+                captureActive = false,
+            )
+        }
+        rule.waitForIdle()
+        assertWithinViewportWidth("external_monitor_ext_input_btn", rootBounds)
+        rule.onNodeWithTag("external_monitor_ext_input_btn").assertTextContains("Paused (K+M)")
+        assertNoTechnicalJargon()
 
         // Release mouse -> restores previous pointer icon
         rule.runOnIdle { extState.value = ExternalInputUiState(devices = listOf(usbKeyboard, btMouse)) }

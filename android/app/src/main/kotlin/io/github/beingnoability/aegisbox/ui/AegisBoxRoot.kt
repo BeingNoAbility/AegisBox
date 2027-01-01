@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
@@ -85,6 +86,7 @@ fun AegisBoxRoot(
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val rootScope = rememberCoroutineScope()
+    val settingsScrollState = rememberScrollState()
     var routeStack by remember { mutableStateOf<List<AegisRoute>>(listOf(AegisRoute.Main)) }
     val route = routeStack.last()
     var showHostOverview by remember { mutableStateOf(false) }
@@ -477,6 +479,7 @@ fun AegisBoxRoot(
                                 vm = vm,
                                 state = state,
                                 updateState = updateState,
+                                scrollState = settingsScrollState,
                                 onPushRoute = ::pushRoute,
                                 onShowMessage = ::showMessage,
                             )

@@ -15,13 +15,14 @@
 #>
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("BakeSnapshot", "Prepare", "UpgradeApk", "Audit", "LaunchTester", "CheckTester", "ArchiveTester", "KillEmulators")]
+    [ValidateSet("BakeSnapshot", "SaveSnapshot", "Prepare", "UpgradeApk", "Audit", "LaunchTester", "CheckTester", "ArchiveTester", "KillEmulators")]
     [string]$Phase,
 
     [string]$Serial = "emulator-5554",
     [string]$Pkg = "io.github.beingnoability.aegisbox.github.debug",
     [string]$ApkPath = "",
     [string]$RunTag = "qa_run",
+    [string]$SnapshotName = "qa_clean_base",
     [ValidateSet("", "light", "dark")]
     [string]$NightMode = "",
     [ValidateSet("", "en-US", "zh-CN")]
@@ -29,6 +30,7 @@ param(
     [string]$FontScale = "",
     [switch]$SkipConnectDaemon,
     [switch]$UseSnapshot,
+    [switch]$SkipInstallApk,
     [switch]$ExpectUninstalled,
     [string]$ConversationId = "",
     [string]$Title = "AegisBox Black-Box QA",
@@ -99,6 +101,12 @@ function Ensure-QaFixtures {
     if (-not (Test-Path $helloPath)) {
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllText($helloPath, "Hello AegisBox SAF File Exchange Test - 中文互传测试 2026`nLine 2: roundtrip verification OK.`n", $utf8NoBom)
+    }
+
+    $cnNotePath = Join-Path $FixtureCacheDir "note_中文.txt"
+    if (-not (Test-Path $cnNotePath)) {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($cnNotePath, "AegisBox 分享直投中文测试`n第二行：Hello UTF-8 & 12345`n第三行：多行校验通过`n", $utf8NoBom)
     }
 
     # Valid minimal 16x16 blue PNG (base64 pre-encoded)
@@ -205,6 +213,7 @@ switch ($Phase) {
         foreach ($line in $lines) {
             if ($line -match '^(emulator-\d+)\s+') {
                 $emu = $Matches[1]
+                if ($emu -eq "emulator-5566") { continue }
                 Write-Host "[Referee] Stopping $emu..."
                 & adb -s $emu emu kill 2>&1 | Out-Null
             }
@@ -212,6 +221,21 @@ switch ($Phase) {
         Start-Sleep -Seconds 2
         Write-Host "[Referee] Remaining adb devices:"
         & adb devices
+    }
+
+    "SaveSnapshot" {
+        Assert-EmulatorSerial -TargetSerial $Serial
+        Wait-EmulatorReady -TargetSerial $Serial
+        $enforce = (Invoke-Adb -TargetSerial $Serial -ArgsList @("shell", "getenforce")).Trim()
+        if ($enforce -ne "Enforcing") {
+            throw "SELinux on $Serial is '$enforce', expected 'Enforcing'!"
+        }
+        Invoke-Adb -TargetSerial $Serial -ArgsList @("logcat", "-c") -AllowNonZero | Out-Null
+        Invoke-Adb -TargetSerial $Serial -ArgsList @("shell", "su 0 dmesg -c >/dev/null 2>&1 || true") -AllowNonZero | Out-Null
+        Write-Host "[Referee] Saving snapshot '$SnapshotName' on $Serial..."
+        $snapOut = Invoke-Adb -TargetSerial $Serial -ArgsList @("emu", "avd", "snapshot", "save", $SnapshotName)
+        Write-Host $snapOut.Trim()
+        Write-Host "[Referee] SaveSnapshot '$SnapshotName' OK on $Serial!"
     }
 
     "BakeSnapshot" {
@@ -280,8 +304,8 @@ switch ($Phase) {
         New-Item -ItemType Directory -Force -Path $TesterWorkDir | Out-Null
 
         if ($UseSnapshot) {
-            Write-Host "[Referee] Loading golden snapshot 'qa_clean_base' on $Serial..."
-            Invoke-Adb -TargetSerial $Serial -ArgsList @("emu", "avd", "snapshot", "load", "qa_clean_base") | Out-Null
+            Write-Host "[Referee] Loading snapshot '$SnapshotName' on $Serial..."
+            Invoke-Adb -TargetSerial $Serial -ArgsList @("emu", "avd", "snapshot", "load", $SnapshotName) | Out-Null
             Start-Sleep -Seconds 3
             Wait-EmulatorReady -TargetSerial $Serial
         } else {
@@ -327,13 +351,16 @@ switch ($Phase) {
             Invoke-Adb -TargetSerial $Serial -ArgsList @("shell", "settings put system font_scale 1.0") | Out-Null
         }
 
-        # Clear logcat & capture pre-test baseline
+        # Clear logcat & dmesg, capture pre-test baseline
         Invoke-Adb -TargetSerial $Serial -ArgsList @("logcat", "-c") | Out-Null
+        Invoke-Adb -TargetSerial $Serial -ArgsList @("shell", "su 0 dmesg -c >/dev/null 2>&1 || true") -AllowNonZero | Out-Null
         $baseline = Capture-DeviceState -TargetSerial $Serial -PkgName $Pkg
         $baseline | Set-Content -Path (Join-Path $RunAuditDir "baseline.txt") -Encoding UTF8
 
-        Write-Host "[Referee] Installing APK on $Serial..."
-        Invoke-Adb -TargetSerial $Serial -ArgsList @("install", "-r", "-g", $ApkPath) | Out-Null
+        if (-not $SkipInstallApk) {
+            Write-Host "[Referee] Installing APK on $Serial..."
+            Invoke-Adb -TargetSerial $Serial -ArgsList @("install", "-r", "-g", $ApkPath) | Out-Null
+        }
 
         if ($Locale) {
             Write-Host "[Referee] Setting per-app locale '$Locale' on $Serial..."
@@ -410,25 +437,23 @@ switch ($Phase) {
             $vetoes.Add("SELINUX_NOT_ENFORCING: $enforce")
         }
 
-        # 3. Zero AegisBox AVC denials
-        $avcLines = @($logcat -split "`n" | Where-Object { $_ -match 'avc:\s+denied' -and $_ -match 'aegisbox|libaegisd|aegis-|Xlorie|media_rw_data_file|untrusted_app.*sock|su:fd' })
+        # 3. Zero AegisBox AVC denials (logcat + dmesg)
+        $dmesg = Invoke-Adb -TargetSerial $Serial -ArgsList @("shell", "su 0 dmesg 2>/dev/null || true") -AllowNonZero
+        $dmesg | Set-Content -Path (Join-Path $RunAuditDir "dmesg.txt") -Encoding UTF8
+        $avcLines = @(($logcat + "`n" + $dmesg) -split "`n" | Where-Object { $_ -match 'avc:\s+denied' -and $_ -match 'aegisbox|libaegisd|aegis-|Xlorie|media_rw_data_file|untrusted_app.*sock|su:fd|usb_device|ttyACM' })
         if ($avcLines.Count -gt 0) {
             $avcLines | Set-Content -Path (Join-Path $RunAuditDir "avc_denials.txt") -Encoding UTF8
             $vetoes.Add("SELINUX_AVC_DENIALS: count=$($avcLines.Count) (see avc_denials.txt)")
         }
 
         # 4. Zero uncaught crashes / ANRs / native tombstones for AegisBox
-        $crashLines = @($logcat -split "`n" | Where-Object {
-            ($_ -match 'FATAL EXCEPTION' -or $_ -match 'ANR in io\.github\.beingnoability\.aegisbox' -or $_ -match 'Build fingerprint:.*aegis' -or $_ -match 'Abort message:.*aegis')
-        })
-        # Filter FATAL EXCEPTION strictly tied to our package by checking surrounding context
         $rawLines = $logcat -split "`n"
         $aegisCrashes = New-Object System.Collections.Generic.List[string]
         for ($i = 0; $i -lt $rawLines.Count; $i++) {
-            if ($rawLines[$i] -match 'FATAL EXCEPTION' -or $rawLines[$i] -match 'ANR in io\.github\.beingnoability\.aegisbox') {
+            if ($rawLines[$i] -match 'FATAL EXCEPTION' -or $rawLines[$i] -match 'ANR in io\.github\.beingnoability\.aegisbox' -or ($rawLines[$i] -match 'Fatal signal (11|6|7) \((SIGSEGV|SIGABRT|SIGBUS)\)' -and $rawLines[$i] -match 'aegis|Xlorie')) {
                 $endIdx = [Math]::Min($rawLines.Count - 1, $i + 5)
                 $snippet = ($rawLines[$i..$endIdx] -join "`n")
-                if ($snippet -match 'io\.github\.beingnoability\.aegisbox') {
+                if ($snippet -match 'io\.github\.beingnoability\.aegisbox|libaegisd|aegis-presenter|Xlorie') {
                     $aegisCrashes.Add($snippet)
                 }
             }

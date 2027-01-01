@@ -46,6 +46,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
@@ -56,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.beingnoability.aegisbox.R
 
 private const val MODIFIER_DOUBLE_TAP_WINDOW_MS = 300L
 private val KEY_ROW_HEIGHT = 36.dp
@@ -221,12 +223,22 @@ private fun ExtraKeysSideButtons(
     val noFocus = Modifier.focusProperties { canFocus = false }
     if (onOpenCustomize != null) {
         IconButton(onClick = onOpenCustomize, modifier = noFocus.size(30.dp).testTag("extra_keys_customize_btn")) {
-            Icon(Icons.Rounded.Tune, contentDescription = "Customize extra keys", tint = cs.onSurfaceVariant, modifier = Modifier.size(16.dp))
+            Icon(
+                Icons.Rounded.Tune,
+                contentDescription = stringResource(R.string.extra_keys_customize_cd),
+                tint = cs.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+            )
         }
     }
     if (onCollapse != null) {
         IconButton(onClick = onCollapse, modifier = noFocus.size(30.dp).testTag("extra_keys_collapse_btn")) {
-            Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Collapse extra keys", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
+            Icon(
+                Icons.Rounded.KeyboardArrowDown,
+                contentDescription = stringResource(R.string.extra_keys_collapse_cd),
+                tint = cs.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
         }
     }
 }
@@ -278,6 +290,10 @@ private fun ExtraKeyCell(
         else -> cs.onSurfaceVariant.copy(alpha = 0.72f)
     }
 
+    val keyContentDescription = slot.swipeUp?.let { alt ->
+        stringResource(R.string.extra_keys_swipe_up_cd_fmt, slot.primary.label, alt.label)
+    } ?: slot.primary.label
+
     Box(
         modifier = modifier
             .focusProperties { canFocus = false }
@@ -288,7 +304,7 @@ private fun ExtraKeyCell(
             .testTag("extra_key_${slot.primary.name}")
             .semantics {
                 role = Role.Button
-                contentDescription = slot.swipeUp?.let { "${slot.primary.label}, swipe up ${it.label}" } ?: slot.primary.label
+                contentDescription = keyContentDescription
                 onClick {
                     if (latestEnabled) {
                         latestOnActivate(latestSlot.primary)

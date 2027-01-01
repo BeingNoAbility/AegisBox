@@ -67,6 +67,16 @@ fun InstanceSshSheet(
     var copiedNotice by remember { mutableStateOf<String?>(null) }
     var pendingPrivateKey by remember { mutableStateOf<GeneratedSshKeyPair?>(null) }
     var privateKeyFeedback by remember { mutableStateOf<String?>(null) }
+    var hideNoKeysError by remember(cfg.id, liveState.lastError) { mutableStateOf(false) }
+    var acknowledgedSavedSeq by remember(cfg.id) { mutableStateOf(liveState.savedSeq) }
+    var showSavedFeedback by remember(cfg.id) { mutableStateOf(false) }
+
+    LaunchedEffect(liveState.savedSeq) {
+        if (liveState.savedSeq > acknowledgedSavedSeq) {
+            acknowledgedSavedSeq = liveState.savedSeq
+            showSavedFeedback = true
+        }
+    }
 
     val defaultPort = remember(cfg.id) { SshKeyTools.resolveEffectivePort(cfg.id, 0) }
     val trimmedPort = portInput.trim()
@@ -112,7 +122,7 @@ fun InstanceSshSheet(
         liveState.stage == SshBusyStage.STARTING -> stringResource(R.string.ssh_status_starting) to cs.primary
         liveState.running -> stringResource(R.string.ssh_status_running) to semantic.statusRunning
         draftEnabled && draftKeys.isEmpty() -> stringResource(R.string.ssh_status_needs_key) to semantic.statusPaused
-        liveState.installed == false -> stringResource(R.string.ssh_status_not_installed) to cs.onSurfaceVariant
+        draftEnabled && liveState.installed == false -> stringResource(R.string.ssh_status_not_installed) to cs.onSurfaceVariant
         draftEnabled -> stringResource(R.string.ssh_status_stopped) to semantic.statusPaused
         else -> stringResource(R.string.ssh_status_off) to cs.onSurfaceVariant
     }
@@ -124,100 +134,140 @@ fun InstanceSshSheet(
         shape = RoundedCornerShape(topStart = AegisRadius.sheet, topEnd = AegisRadius.sheet),
         containerColor = cs.surfaceContainerLow,
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-                SingleLineTitle(stringResource(R.string.ssh_sheet_title), fontSize = 18.sp, modifier = Modifier.weight(1f))
-                StatusPill(text = pillText, color = pillColor, modifier = Modifier.testTag("ssh_status_pill"))
-            }
-            Text(stringResource(R.string.ssh_sheet_subtitle, cfg.name), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+        Column(modifier = Modifier.fillMaxWidth().imePadding()) {
+            Column(
+                modifier = Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                    SingleLineTitle(stringResource(R.string.ssh_sheet_title), fontSize = 18.sp, modifier = Modifier.weight(1f))
+                    StatusPill(text = pillText, color = pillColor, modifier = Modifier.testTag("ssh_status_pill"))
+                }
+                Text(stringResource(R.string.ssh_sheet_subtitle, cfg.name), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
 
-            when {
-                maintenanceBusy -> Text(stringResource(R.string.ssh_busy_maintenance), style = MaterialTheme.typography.bodySmall, color = semantic.statusPaused)
-                isHostFrozen -> Text(stringResource(R.string.ssh_frozen_host_hint), style = MaterialTheme.typography.bodySmall, color = semantic.statusPaused)
-                !isHostRunning -> Text(stringResource(R.string.ssh_stopped_host_hint), style = MaterialTheme.typography.bodySmall, color = semantic.statusPaused)
-            }
-            if (DistroMirrorCatalog.resolveDistroId(cfg.distroId, cfg.distro) == null) {
-                Text(stringResource(R.string.ssh_custom_rootfs_hint), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-            }
+                when {
+                    maintenanceBusy -> Text(stringResource(R.string.ssh_busy_maintenance), style = MaterialTheme.typography.bodySmall, color = semantic.statusPaused)
+                    isHostFrozen -> Text(stringResource(R.string.ssh_frozen_host_hint), style = MaterialTheme.typography.bodySmall, color = semantic.statusPaused)
+                    !isHostRunning -> Text(stringResource(R.string.ssh_stopped_host_hint), style = MaterialTheme.typography.bodySmall, color = semantic.statusPaused)
+                }
+                if (DistroMirrorCatalog.resolveDistroId(cfg.distroId, cfg.distro) == null) {
+                    Text(stringResource(R.string.ssh_custom_rootfs_hint), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                }
 
-            AegisCard(containerColor = cs.surfaceContainer) {
-                SshToggleRow(stringResource(R.string.ssh_enable_switch_title), stringResource(R.string.ssh_enable_switch_desc), draftEnabled, !busyNow, "ssh_enable_switch") { draftEnabled = it }
-                OutlinedTextField(
-                    value = portInput,
-                    onValueChange = { if (it.length <= 5 && it.all(Char::isDigit)) portInput = it },
-                    modifier = Modifier.fillMaxWidth().testTag("ssh_port_input"),
-                    singleLine = true,
-                    enabled = !busyNow,
-                    isError = portErrorText != null,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    shape = btnShape,
-                    label = { Text(stringResource(R.string.ssh_port_label), fontSize = 12.sp) },
-                    placeholder = { Text(stringResource(R.string.ssh_port_default_hint, defaultPort), fontSize = 12.sp) },
-                    colors = aegisTextFieldColors(),
-                )
-                portErrorText?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = cs.error, modifier = Modifier.testTag("ssh_port_error")) }
-                SshToggleRow(stringResource(R.string.ssh_bind_lan_title), stringResource(R.string.ssh_bind_lan_desc), draftBindLan, !busyNow, "ssh_bind_lan_switch") { draftBindLan = it }
-                if (draftBindLan) {
-                    Text(
-                        text = stringResource(R.string.ssh_bind_lan_warning),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = semantic.statusPaused,
-                        modifier = Modifier.fillMaxWidth().testTag("ssh_bind_lan_warning").clip(btnShape)
-                            .background(semantic.statusPaused.copy(alpha = 0.12f))
-                            .border(0.75.dp, semantic.statusPaused.copy(alpha = 0.45f), btnShape)
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                AegisCard(containerColor = cs.surfaceContainer) {
+                    SshToggleRow(stringResource(R.string.ssh_enable_switch_title), stringResource(R.string.ssh_enable_switch_desc), draftEnabled, !busyNow, "ssh_enable_switch") {
+                        draftEnabled = it
+                        showSavedFeedback = false
+                    }
+                    OutlinedTextField(
+                        value = portInput,
+                        onValueChange = { if (it.length <= 5 && it.all(Char::isDigit)) { portInput = it; showSavedFeedback = false } },
+                        modifier = Modifier.fillMaxWidth().testTag("ssh_port_input"),
+                        singleLine = true,
+                        enabled = !busyNow,
+                        isError = portErrorText != null,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        shape = btnShape,
+                        label = { Text(stringResource(R.string.ssh_port_label), fontSize = 12.sp) },
+                        placeholder = { Text(stringResource(R.string.ssh_port_default_hint, defaultPort), fontSize = 12.sp) },
+                        colors = aegisTextFieldColors(),
                     )
-                }
-            }
-
-            SshKeysCard(draftKeys, busyNow, onKeysChanged = { draftKeys = it }) {
-                val kp = onGenerateKeyPair()
-                draftKeys = SshKeyTools.sanitizeAuthorizedKeys(draftKeys + kp.publicKeyLine)
-                privateKeyFeedback = null
-                pendingPrivateKey = kp
-            }
-
-            AegisCard(containerColor = cs.surfaceContainer) {
-                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                    Text(stringResource(R.string.ssh_connect_section_title), style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
-                    copiedNotice?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = semantic.statusRunning) }
-                }
-                val copyCmd: (String) -> Unit = { cmd -> copyToClipboard(context, "AegisBox SSH Command", cmd, false); copiedNotice = resources.getString(R.string.ssh_cmd_copied) }
-                SshCommandRow(stringResource(R.string.ssh_connect_usb_label), DistroSshProfiles.usbForwardCommand(effectivePort), "ssh_cmd_usb", copyCmd)
-                SshCommandRow(stringResource(R.string.ssh_connect_local_label), DistroSshProfiles.localCommand(effectivePort), "ssh_cmd_local", copyCmd)
-                if (draftBindLan) SshCommandRow(stringResource(R.string.ssh_connect_lan_label), DistroSshProfiles.lanCommand(effectivePort), "ssh_cmd_lan", copyCmd)
-            }
-
-            liveState.lastError?.takeIf { it.isNotBlank() }?.let { raw ->
-                val resolved = when (raw) {
-                    DistroSshProfiles.MARKER_UNSUPPORTED_PM -> stringResource(R.string.ssh_err_unsupported_pm)
-                    InstanceSshController.ERR_CODE_NO_KEYS -> stringResource(R.string.ssh_err_no_keys)
-                    else -> raw
-                }
-                Text(resolved, style = MaterialTheme.typography.bodySmall, color = cs.error, modifier = Modifier.testTag("ssh_live_error"))
-            }
-
-            val primaryLabel = stringResource(if (draftEnabled && isHostRunning && !isHostFrozen && liveState.installed == false) R.string.ssh_install_start_btn else R.string.ssh_save_apply_btn)
-            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
-                if (liveState.running && isHostRunning && !isHostFrozen) {
-                    OutlinedButton(modifier = Modifier.weight(0.85f).testTag("ssh_stop_btn"), enabled = !busyNow && !maintenanceBusy, shape = btnShape, border = BorderStroke(1.dp, cs.error.copy(alpha = 0.45f)), onClick = onStopSsh) {
-                        Text(stringResource(R.string.ssh_stop_now_btn), color = cs.error, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    portErrorText?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = cs.error, modifier = Modifier.testTag("ssh_port_error")) }
+                    SshToggleRow(stringResource(R.string.ssh_bind_lan_title), stringResource(R.string.ssh_bind_lan_desc), draftBindLan, !busyNow, "ssh_bind_lan_switch") {
+                        draftBindLan = it
+                        showSavedFeedback = false
+                    }
+                    if (draftBindLan) {
+                        Text(
+                            text = stringResource(R.string.ssh_bind_lan_warning),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantic.statusPaused,
+                            modifier = Modifier.fillMaxWidth().testTag("ssh_bind_lan_warning").clip(btnShape)
+                                .background(semantic.statusPaused.copy(alpha = 0.12f))
+                                .border(0.75.dp, semantic.statusPaused.copy(alpha = 0.45f), btnShape)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
                     }
                 }
-                Button(
-                    modifier = Modifier.weight(1.15f).testTag("ssh_primary_cta_btn"),
-                    enabled = !busyNow && !maintenanceBusy && portErrorText == null,
-                    shape = btnShape,
-                    onClick = { onSaveAndApply(InstanceSshConfig(draftEnabled, parsedPort ?: 0, draftBindLan, draftKeys)) },
+
+                SshKeysCard(
+                    keys = draftKeys,
+                    busy = busyNow,
+                    onKeysChanged = { updated ->
+                        if (updated.size > draftKeys.size) hideNoKeysError = true
+                        draftKeys = updated
+                        showSavedFeedback = false
+                    },
                 ) {
-                    if (busyNow) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = cs.onPrimary); Spacer(Modifier.size(8.dp)) }
-                    Text(primaryLabel, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val kp = onGenerateKeyPair()
+                    draftKeys = SshKeyTools.sanitizeAuthorizedKeys(draftKeys + kp.publicKeyLine)
+                    hideNoKeysError = true
+                    showSavedFeedback = false
+                    privateKeyFeedback = null
+                    pendingPrivateKey = kp
+                }
+
+                AegisCard(containerColor = cs.surfaceContainer) {
+                    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                        Text(stringResource(R.string.ssh_connect_section_title), style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
+                        copiedNotice?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = semantic.statusRunning) }
+                    }
+                    val copyCmd: (String) -> Unit = { cmd -> copyToClipboard(context, "AegisBox SSH Command", cmd, false); copiedNotice = resources.getString(R.string.ssh_cmd_copied) }
+                    SshCommandRow(stringResource(R.string.ssh_connect_usb_label), DistroSshProfiles.usbForwardCommand(effectivePort), "ssh_cmd_usb", copyCmd)
+                    SshCommandRow(stringResource(R.string.ssh_connect_local_label), DistroSshProfiles.localCommand(effectivePort), "ssh_cmd_local", copyCmd)
+                    if (draftBindLan) SshCommandRow(stringResource(R.string.ssh_connect_lan_label), DistroSshProfiles.lanCommand(effectivePort), "ssh_cmd_lan", copyCmd)
+                }
+                Spacer(Modifier.height(4.dp))
+            }
+
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val visibleLiveError = liveState.lastError?.takeIf { raw ->
+                    raw.isNotBlank() && !(raw == InstanceSshController.ERR_CODE_NO_KEYS && (draftKeys.isNotEmpty() || !draftEnabled || hideNoKeysError))
+                }
+                visibleLiveError?.let { raw ->
+                    val resolved = when (raw) {
+                        DistroSshProfiles.MARKER_UNSUPPORTED_PM -> stringResource(R.string.ssh_err_unsupported_pm)
+                        InstanceSshController.ERR_CODE_NO_KEYS -> stringResource(R.string.ssh_err_no_keys)
+                        else -> raw
+                    }
+                    Text(resolved, style = MaterialTheme.typography.bodySmall, color = cs.error, modifier = Modifier.testTag("ssh_live_error"))
+                }
+                if (visibleLiveError == null && showSavedFeedback && !busyNow) {
+                    Text(
+                        text = stringResource(R.string.ssh_msg_saved, cfg.name),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = semantic.statusRunning,
+                        modifier = Modifier.testTag("ssh_saved_feedback"),
+                    )
+                }
+
+                val primaryLabel = stringResource(if (draftEnabled && isHostRunning && !isHostFrozen && liveState.installed == false) R.string.ssh_install_start_btn else R.string.ssh_save_apply_btn)
+                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
+                    if (liveState.running && isHostRunning && !isHostFrozen) {
+                        OutlinedButton(modifier = Modifier.weight(0.85f).testTag("ssh_stop_btn"), enabled = !busyNow && !maintenanceBusy, shape = btnShape, border = BorderStroke(1.dp, cs.error.copy(alpha = 0.45f)), onClick = onStopSsh) {
+                            Text(stringResource(R.string.ssh_stop_now_btn), color = cs.error, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    Button(
+                        modifier = Modifier.weight(1.15f).testTag("ssh_primary_cta_btn"),
+                        enabled = !busyNow && !maintenanceBusy && portErrorText == null,
+                        shape = btnShape,
+                        onClick = {
+                            hideNoKeysError = false
+                            showSavedFeedback = false
+                            onSaveAndApply(InstanceSshConfig(draftEnabled, parsedPort ?: 0, draftBindLan, draftKeys))
+                        },
+                    ) {
+                        if (busyNow) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = cs.onPrimary); Spacer(Modifier.size(8.dp)) }
+                        Text(primaryLabel, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(8.dp))
         }
     }
 }

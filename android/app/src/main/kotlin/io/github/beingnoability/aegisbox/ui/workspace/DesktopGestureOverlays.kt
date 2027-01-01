@@ -265,7 +265,7 @@ internal fun externalInputCaptureLabelRes(state: ExternalInputUiState): Int = wh
     else -> R.string.desktop_ext_input_capture_mouse
 }
 
-private fun externalInputScopeLabelRes(state: ExternalInputUiState): Int = when {
+internal fun externalInputScopeLabelRes(state: ExternalInputUiState): Int = when {
     state.grabbedKeyboard && state.grabbedMouse -> R.string.desktop_ext_input_scope_both
     state.grabbedKeyboard -> R.string.desktop_ext_input_scope_kb
     state.grabbedMouse -> R.string.desktop_ext_input_scope_mouse
@@ -284,32 +284,47 @@ internal fun DesktopExternalInputBadge(
     val cs = MaterialTheme.colorScheme
     val semantic = AegisTheme.semantic
     val active = state.captureActive
-    val label = if (active) {
-        stringResource(R.string.desktop_ext_input_captured_fmt, stringResource(externalInputScopeLabelRes(state)))
-    } else {
-        stringResource(externalInputCaptureLabelRes(state))
+    val paused = state.userGrabRequested && !active
+    val label = when {
+        active -> stringResource(R.string.desktop_ext_input_captured_fmt, stringResource(externalInputScopeLabelRes(state)))
+        paused -> stringResource(R.string.desktop_ext_input_paused_fmt, stringResource(externalInputScopeLabelRes(state)))
+        else -> stringResource(externalInputCaptureLabelRes(state))
     }
     OutlinedButton(
         onClick = onToggleCapture,
         modifier = modifier.testTag("desktop_ext_input_badge"),
         shape = RoundedCornerShape(AegisRadius.pill),
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-        border = BorderStroke(0.75.dp, if (active) cs.primary else semantic.terminalBorder),
+        border = BorderStroke(
+            0.75.dp,
+            when {
+                active -> cs.primary
+                paused -> semantic.statusPaused.copy(alpha = 0.70f)
+                else -> semantic.terminalBorder
+            },
+        ),
         colors = ButtonDefaults.outlinedButtonColors(
             containerColor = if (active) cs.primary else semantic.terminalCanvas.copy(alpha = 0.86f),
             contentColor = if (active) cs.onPrimary else semantic.terminalInk,
         ),
     ) {
-        if (active) {
-            StatusDot(color = cs.onPrimary, size = 5.dp)
-            Spacer(Modifier.width(6.dp))
-        } else {
-            Icon(
-                imageVector = if (state.hasExternalKeyboard) Icons.Rounded.Keyboard else Icons.Rounded.Mouse,
-                contentDescription = null,
-                modifier = Modifier.size(14.dp),
-            )
-            Spacer(Modifier.width(5.dp))
+        when {
+            active -> {
+                StatusDot(color = cs.onPrimary, size = 5.dp)
+                Spacer(Modifier.width(6.dp))
+            }
+            paused -> {
+                StatusDot(color = semantic.statusPaused, size = 5.dp)
+                Spacer(Modifier.width(6.dp))
+            }
+            else -> {
+                Icon(
+                    imageVector = if (state.hasExternalKeyboard) Icons.Rounded.Keyboard else Icons.Rounded.Mouse,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(5.dp))
+            }
         }
         Text(
             text = label,

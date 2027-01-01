@@ -147,7 +147,7 @@ class UsbPassthroughUiTest {
                     imeVisible = false, selectionActive = false,
                     onSelectSession = {}, onDecreaseFont = {}, onIncreaseFont = {}, onPaste = {},
                     onToggleKeyboard = {}, onResetTty = {}, onReconnect = {}, onCloseSession = {},
-                    onSelectionPaste = {}, onSelectionCopy = {}, onSelectionSelectScreen = {}, onSelectionClear = {},
+                    onSelectionPaste = {}, onSelectionClear = {},
                     showUsbAction = false, usbAttachedCount = 0, usbEligibleCount = 0,
                 )
                 1 -> CompositionLocalProvider(LocalUsbHudBridge provides UsbHudBridge(eligibleCount = 0)) {
@@ -207,7 +207,7 @@ class UsbPassthroughUiTest {
                     imeVisible = false, selectionActive = false,
                     onSelectSession = {}, onDecreaseFont = {}, onIncreaseFont = {}, onPaste = {},
                     onToggleKeyboard = {}, onResetTty = {}, onReconnect = {}, onCloseSession = {},
-                    onSelectionPaste = {}, onSelectionCopy = {}, onSelectionSelectScreen = {}, onSelectionClear = {},
+                    onSelectionPaste = {}, onSelectionClear = {},
                     showUsbAction = true, usbAttachedCount = 1, usbEligibleCount = 2,
                     onOpenUsbDevices = { terminalOpens++ },
                 )
@@ -320,11 +320,29 @@ class UsbPassthroughUiTest {
         rule.onNodeWithTag("usb_detach_btn_3-2").performScrollTo().performClick()
         rule.waitForIdle()
 
-        // In-use-by-other ("In use by Debian") -> explicit Detach passes other instanceId (2)
+        // In-use-by-other ("In use by Debian") -> opens cross-host confirmation dialog instead of detaching silently
         assertWithinViewportWidth("usb_device_card_3-4", rootBounds, scroll = true)
         rule.onNodeWithText("In use by Debian").performScrollTo().assertIsDisplayed()
         rule.onNodeWithTag("usb_detach_btn_3-4").performScrollTo().performClick()
         rule.waitForIdle()
+        assertEquals("Cross-host detach must NOT disconnect before confirmation", listOf(1 to "3-2"), detachedCalls)
+        rule.onNodeWithTag("usb_cross_host_detach_dialog").assertIsDisplayed()
+        rule.onNodeWithText("Disconnect from Debian?").assertIsDisplayed()
+        rule.onNodeWithText("YubiKey 5C NFC is currently attached to Debian. Disconnect it from Debian now?").assertIsDisplayed()
+        assertNoTechnicalJargon()
+
+        // Cancel preserves Host 2 attachment
+        rule.onNodeWithTag("usb_cross_host_detach_cancel_btn").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("usb_cross_host_detach_dialog").assertDoesNotExist()
+        assertEquals(listOf(1 to "3-2"), detachedCalls)
+
+        // Confirm detaches from Host 2
+        rule.onNodeWithTag("usb_detach_btn_3-4").performScrollTo().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("usb_cross_host_detach_confirm_btn").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("usb_cross_host_detach_dialog").assertDoesNotExist()
         assertEquals(listOf(1 to "3-2", 2 to "3-4"), detachedCalls)
         assertNoTechnicalJargon()
 
@@ -335,21 +353,34 @@ class UsbPassthroughUiTest {
     }
 
     @Test
-    fun forceDetachDialogDisplaysHoldersAndHandlesConfirmCancelWithZeroJargon() {
+    fun forceDetachDialogDisplaysHostNameAndHolderPidsAndHandlesConfirmCancelWithZeroJargon() {
         var dismissed = 0
         var confirmed = 0
         val prompt = UsbForceDetachPrompt(
             instanceId = 1,
             device = devAttached,
-            holders = listOf(UsbActiveHolderUiInfo(pid = 4242, comm = "openocd")),
+            holders = listOf(
+                UsbActiveHolderUiInfo(pid = 12823, comm = "python3"),
+                UsbActiveHolderUiInfo(pid = 4242, comm = "openocd"),
+                UsbActiveHolderUiInfo(pid = 9001, comm = ""),
+                UsbActiveHolderUiInfo(pid = 9999, comm = "extra_fourth"),
+            ),
         )
 
         setNarrowContent(themeMode = AegisThemeMode.DARK) {
-            UsbForceDetachDialog(prompt = prompt, onDismiss = { dismissed++ }, onConfirm = { confirmed++ })
+            UsbForceDetachDialog(
+                prompt = prompt,
+                ownerHostName = "Ubuntu",
+                onDismiss = { dismissed++ },
+                onConfirm = { confirmed++ },
+            )
         }
 
         rule.onNodeWithTag("usb_force_detach_dialog").assertIsDisplayed()
-        rule.onNodeWithText("openocd", substring = true).assertIsDisplayed()
+        rule.onNodeWithText(
+            "On Ubuntu, python3 (PID 12823), openocd (PID 4242), Linux (PID 9001) is still using this USB device. Force disconnect will stop it.",
+        ).assertIsDisplayed()
+        rule.onNodeWithText("extra_fourth", substring = true).assertDoesNotExist()
         assertNoTechnicalJargon()
 
         rule.onNodeWithTag("usb_force_detach_cancel_btn").performClick()

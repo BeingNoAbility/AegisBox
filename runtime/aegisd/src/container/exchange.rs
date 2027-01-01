@@ -45,6 +45,105 @@ pub(crate) fn validate_exchange_guest_filename(name: &str) -> Result<(), String>
     Ok(())
 }
 
+const MAX_EXCHANGE_IMPORT_FILENAME_BYTES: usize = 240;
+const MAX_EXCHANGE_IMPORT_EXT_BYTES: usize = 32;
+const COMPOUND_EXTENSIONS: &[&str] = &[".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz4"];
+
+fn is_disallowed_exchange_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn split_exchange_stem_and_ext(name: &str) -> (&str, &str) {
+    for &ce in COMPOUND_EXTENSIONS {
+        if name.len() > ce.len() {
+            let split = name.len() - ce.len();
+            if name.is_char_boundary(split) && name[split..].eq_ignore_ascii_case(ce) {
+                return (&name[..split], &name[split..]);
+            }
+        }
+    }
+    if let Some(dot) = name.rfind('.') {
+        if dot > 0 {
+            let ext = &name[dot..];
+            if ext.len() >= 2
+                && ext.len() <= MAX_EXCHANGE_IMPORT_EXT_BYTES
+                && !ext.chars().any(char::is_whitespace)
+            {
+                return (&name[..dot], ext);
+            }
+        }
+    }
+    (name, "")
+}
+
+/// Sanitize a host-supplied filename before writing it into `/home/aegis/Exchange/`:
+/// - Preserves valid UTF-8 filenames (CJK, spaces, etc.) aligned with `validate_exchange_guest_filename`.
+/// - Extracts only the last non-empty segment after splitting on `/` and `\`.
+/// - Strips control characters (`char::is_control`) and Unicode BiDi override/isolate controls.
+/// - Trims whitespace and leading `.` (blocking `.bashrc`, `.`, `..`).
+/// - Enforces a `<= 240`-byte UTF-8 cap (`< Linux NAME_MAX 255`), truncating cleanly on UTF-8
+///   char boundaries while preserving valid extensions (`<= 32` UTF-8 bytes).
+pub(crate) fn sanitize_exchange_import_filename(raw: &str) -> Result<String, String> {
+    let last_segment = raw
+        .split(['/', '\\'])
+        .rfind(|s| !s.is_empty())
+        .ok_or_else(|| "invalid guest filename".to_string())?;
+
+    let filtered: String = last_segment
+        .chars()
+        .filter(|&c| !is_disallowed_exchange_char(c))
+        .collect();
+
+    let cleaned = filtered
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end();
+
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return Err("invalid guest filename".into());
+    }
+
+    let result = if cleaned.len() <= MAX_EXCHANGE_IMPORT_FILENAME_BYTES {
+        cleaned.to_string()
+    } else {
+        let (stem, ext) = split_exchange_stem_and_ext(cleaned);
+        let max_stem_bytes = MAX_EXCHANGE_IMPORT_FILENAME_BYTES.saturating_sub(ext.len());
+        let raw_trunc = truncate_utf8_bytes(stem, max_stem_bytes);
+        let trimmed = raw_trunc.trim_end();
+        let trunc_stem = if trimmed.is_empty() { raw_trunc } else { trimmed };
+        let combined = format!("{trunc_stem}{ext}");
+        let final_clean = combined
+            .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+            .trim_end();
+        truncate_utf8_bytes(final_clean, MAX_EXCHANGE_IMPORT_FILENAME_BYTES).to_string()
+    };
+
+    if result.is_empty()
+        || result == "."
+        || result == ".."
+        || result.len() > MAX_EXCHANGE_IMPORT_FILENAME_BYTES
+        || result.contains('/')
+        || result.contains('\0')
+    {
+        return Err("invalid guest filename".into());
+    }
+    Ok(result)
+}
+
 /// Strictly confine `export_sock_path` inside `{app_data_dir}/cache/run/` with zero `..` segments
 /// and canonical parent verification (blocks symlink escapes out of `cache/run/`).
 pub(crate) fn validate_confined_export_sock_path(

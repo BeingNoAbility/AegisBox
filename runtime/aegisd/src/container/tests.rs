@@ -9,8 +9,8 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 
 use super::exchange::{
-    list_exchange_dir_fd, stream_exchange_file_from_dir_fd, validate_confined_export_sock_path,
-    validate_exchange_guest_filename,
+    list_exchange_dir_fd, sanitize_exchange_import_filename, stream_exchange_file_from_dir_fd,
+    validate_confined_export_sock_path, validate_exchange_guest_filename,
 };
 use super::exec::prepare_exec;
 use super::pod::sanitize_system_http_proxy;
@@ -382,6 +382,96 @@ fn sanitize_system_http_proxy_validates_scheme_and_rejects_control_chars() {
         assert!(
             sanitize_system_http_proxy(Some(bad.into())).is_err(),
             "system_http_proxy '{bad}' must be rejected"
+        );
+    }
+}
+
+#[test]
+fn sanitize_exchange_import_filename_preserves_utf8_strips_bidi_and_caps_bytes() {
+    // Valid UTF-8 (CJK, spaces, underscores) preserved verbatim and aligned with exchange.rs
+    assert_eq!(
+        sanitize_exchange_import_filename("note_中文.txt").unwrap(),
+        "note_中文.txt"
+    );
+    assert_eq!(
+        sanitize_exchange_import_filename("中文 笔记_2026.txt").unwrap(),
+        "中文 笔记_2026.txt"
+    );
+    assert!(validate_exchange_guest_filename(
+        &sanitize_exchange_import_filename("中文 笔记_2026.txt").unwrap()
+    )
+    .is_ok());
+
+    // Path traversal segments (both '/' and '\') stripped to last non-empty segment
+    assert_eq!(
+        sanitize_exchange_import_filename("../evil/中文.txt").unwrap(),
+        "中文.txt"
+    );
+    assert_eq!(
+        sanitize_exchange_import_filename("C:\\Users\\demo\\中文 笔记.pdf").unwrap(),
+        "中文 笔记.pdf"
+    );
+
+    // Unicode BiDi override/isolate spoofing and C0/DEL/C1 controls stripped
+    assert_eq!(
+        sanitize_exchange_import_filename("\u{202e}txt.exe").unwrap(),
+        "txt.exe"
+    );
+    assert_eq!(
+        sanitize_exchange_import_filename(
+            "\u{200e}a\u{200f}b\u{202a}c\u{202d}d\u{2066}e\u{2069}f\u{0000}\r\n\u{007f}\u{0085}\u{009b}.txt"
+        )
+        .unwrap(),
+        "abcdef.txt"
+    );
+
+    // Leading dots neutralized (blocks hidden dotfiles like .bashrc)
+    assert_eq!(
+        sanitize_exchange_import_filename(".bashrc").unwrap(),
+        "bashrc"
+    );
+    assert_eq!(
+        sanitize_exchange_import_filename(".. .env ").unwrap(),
+        "env"
+    );
+
+    // 300-byte CJK stem + ".txt" truncated cleanly on UTF-8 char boundary <= 240 bytes, keeping ".txt"
+    let long_cjk = format!("{}.txt", "中文".repeat(50));
+    assert_eq!(long_cjk.len(), 304);
+    let truncated = sanitize_exchange_import_filename(&long_cjk).unwrap();
+    assert!(
+        truncated.len() <= 240,
+        "truncated UTF-8 byte len {} must be <= 240",
+        truncated.len()
+    );
+    assert!(truncated.ends_with(".txt"));
+    assert_eq!(truncated.len(), 238); // 78 CJK chars (234 B) + ".txt" (4 B)
+    assert!(validate_exchange_guest_filename(&truncated).is_ok());
+
+    // Compound extension preservation under 240-byte cap
+    let long_tar = format!("{}.tar.gz", "中文".repeat(50));
+    let truncated_tar = sanitize_exchange_import_filename(&long_tar).unwrap();
+    assert!(truncated_tar.len() <= 240);
+    assert!(truncated_tar.ends_with(".tar.gz"));
+
+    // Empty, '.', '..', whitespace-only, control-only, and BiDi-only inputs rejected
+    for bad in [
+        "",
+        "   ",
+        ".",
+        "..",
+        "...",
+        " . . . ",
+        "/",
+        "\\\\",
+        "a/b/..",
+        "\u{0000}\r\n\u{007f}\u{0085}",
+        "\u{202e}\u{2066}\u{200f}",
+        ".\u{202e}.",
+    ] {
+        assert!(
+            sanitize_exchange_import_filename(bad).is_err(),
+            "guest_filename '{bad:?}' must be rejected"
         );
     }
 }

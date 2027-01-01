@@ -131,7 +131,7 @@ internal fun InstanceLanguageSection(
     ) {
         Text(stringResource(R.string.guest_locale_title), style = MaterialTheme.typography.bodyLarge, color = cs.onSurface, fontWeight = FontWeight.Medium)
         GuestLocaleSegmentedPicker(normalizedLocale, controlsEnabled, onSelectLocale, testTagPrefix = "detail_locale")
-        Text(stringResource(R.string.guest_locale_apply_note), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+        Text("$normalizedLocale · ${stringResource(R.string.guest_locale_apply_note)}", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
         if (normalizedLocale == DistroLocaleScripts.LOCALE_ZH_CN) {
             if (supportsOfficial) {
                 FilledTonalButton(
@@ -190,6 +190,7 @@ internal fun InstanceSshSummaryRow(
             if (sshState.activePort > 0) sshState.activePort else effectivePort,
         )
         cfg.ssh.enabled && cfg.ssh.authorizedKeys.isEmpty() -> stringResource(R.string.ssh_status_needs_key)
+        cfg.ssh.enabled && sshState.installed == false -> stringResource(R.string.ssh_status_not_installed)
         cfg.ssh.enabled -> stringResource(R.string.ssh_status_stopped)
         else -> stringResource(R.string.ssh_status_off)
     }

@@ -920,11 +920,8 @@
 
     <!-- Terminal Selection Action Bar & Instant Paste -->
     <string name="terminal_paste">粘贴</string>
-    <string name="terminal_copy">复制</string>
-    <string name="terminal_select_screen">选当前屏</string>
     <string name="terminal_clear_selection">清除选区</string>
     <string name="terminal_clipboard_empty">剪贴板为空</string>
-    <string name="terminal_copied">已复制选中内容</string>
 
     <!-- Out-of-the-Box Dropbear SSH Access -->
     <string name="ssh_row_title">SSH 访问</string>
@@ -1142,7 +1139,21 @@
     <string name="usb_detail_summary_available_fmt">%1$d 台可直通</string>
     <string name="usb_force_detach_title">设备仍在使用中</string>
     <string name="usb_force_detach_body_fmt">%1$s 正在使用此 USB 设备。强制断开将会停止该进程。</string>
+    <string name="usb_force_detach_body_host_fmt">%1$s 中的 %2$s 正在使用此 USB 设备。强制断开将会停止该进程。</string>
+    <string name="usb_force_detach_holder_pid_fmt">%1$s (PID %2$d)</string>
     <string name="usb_force_detach_confirm">强制断开</string>
+    <string name="usb_cross_host_detach_title">从 %1$s 断开此设备？</string>
+    <string name="usb_cross_host_detach_body_fmt">%1$s 当前正直通给 %2$s，确定要从 %2$s 断开吗？</string>
     <string name="usb_msg_attached_fmt">已直通至 %1$s：%2$s</string>
     <string name="usb_msg_detached_fmt">已断开 %1$s</string>
+
+    <!-- 增量黑盒 Wave D1 体验打磨 -->
+    <string name="desktop_ext_input_paused_fmt">已暂停（%1$s）</string>
+    <string name="terminal_selecting_hint">正在选择文本</string>
+    <string name="extra_keys_customize_cd">自定义扩展键栏</string>
+    <string name="extra_keys_collapse_cd">收起扩展键栏</string>
+    <string name="extra_keys_swipe_up_cd_fmt">%1$s，上滑输入 %2$s</string>
+    <string name="guest_locale_short_en">English</string>
+    <string name="guest_locale_short_zh">简体中文</string>
+    <string name="msg_exchange_read_denied">无法读取该文件，请重新从来源应用分享。</string>
 </resources>

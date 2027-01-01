@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -88,9 +89,14 @@ class AegisExtraKeysBarUiTest {
         assertEquals(listOf(ExtraKeyId.TILDE, ExtraKeyId.F5), fired)
         rule.onNodeWithTag("extra_key_ESC").assertIsDisplayed()
 
-        // Side buttons fire callbacks cleanly
-        rule.onNodeWithTag("extra_keys_customize_btn").performClick()
-        rule.onNodeWithTag("extra_keys_collapse_btn").performClick()
+        // Side buttons fire callbacks cleanly and expose localized accessibility labels
+        rule.onNodeWithTag("extra_key_ESC").assertContentDescriptionEquals("ESC, swipe up ~")
+        rule.onNodeWithTag("extra_keys_customize_btn")
+            .assertContentDescriptionEquals("Customize extra keys")
+            .performClick()
+        rule.onNodeWithTag("extra_keys_collapse_btn")
+            .assertContentDescriptionEquals("Collapse extra keys")
+            .performClick()
         rule.waitForIdle()
         assertTrue(customized)
         assertTrue(collapsed)

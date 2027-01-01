@@ -499,6 +499,50 @@ class DistroSshSystemTest {
         assertFalse("Uppercase UDP OCI hostPort must NOT cause TCP SSH collision", 51820 in used)
     }
 
+    @Test
+    fun stoppedHost_emitsNoKeysErrorWhenEnabledWithoutKeysAndPersistsDisableWithZeroKeys() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val vault = VaultManager(tmpDir.newFolder("f4"), tmpDir.newFolder("c4"))
+        val key = SshKeyTools.generateEcdsaP256KeyPair("stopped").publicKeyLine
+        val inst = vault.allocateSparseInstance("h-stop", "Ubuntu 24.04", 8, distroId = DistroMirrorCatalog.DISTRO_UBUNTU)
+        val banners = mutableListOf<UiText>()
+        val controller = InstanceSshController(
+            scope = this,
+            daemon = FakeSshDaemonGateway { _, _ -> DaemonExecResult(0, "", "") },
+            vault = vault,
+            activeMaintenanceIds = mutableSetOf(),
+            onStatusBanner = { banners.add(it) },
+            ioDispatcher = dispatcher,
+        )
+
+        // Enabling SSH on a stopped host with 0 keys surfaces ERR_CODE_NO_KEYS and does not increment savedSeq
+        controller.saveAndApplySsh(inst, InstanceSshConfig(enabled = true, port = 2201, authorizedKeys = emptyList()), isRunning = false, isFrozen = false)
+        advanceUntilIdle()
+        val s1 = controller.sshStates.value[inst.id]!!
+        assertEquals(InstanceSshController.ERR_CODE_NO_KEYS, s1.lastError)
+        assertEquals(0L, s1.savedSeq)
+        assertEquals(R.string.ssh_err_no_keys, (banners.last() as UiText.Res).resId)
+
+        // Adding a key & saving clears ERR_CODE_NO_KEYS and increments savedSeq
+        controller.saveAndApplySsh(inst, InstanceSshConfig(enabled = true, port = 2201, authorizedKeys = listOf(key)), isRunning = false, isFrozen = false)
+        advanceUntilIdle()
+        val s2 = controller.sshStates.value[inst.id]!!
+        assertNull(s2.lastError)
+        assertEquals(1L, s2.savedSeq)
+        assertEquals(listOf(key), vault.listConfigs().first { it.id == inst.id }.ssh.authorizedKeys)
+
+        // Removing last key + disabling SSH clears lastError, increments savedSeq, and persists empty authorizedKeys
+        controller.saveAndApplySsh(inst, InstanceSshConfig(enabled = false, port = 2202, authorizedKeys = emptyList()), isRunning = false, isFrozen = false)
+        advanceUntilIdle()
+        val s3 = controller.sshStates.value[inst.id]!!
+        assertNull(s3.lastError)
+        assertEquals(2L, s3.savedSeq)
+        val persisted = vault.listConfigs().first { it.id == inst.id }.ssh
+        assertFalse(persisted.enabled)
+        assertEquals(2202, persisted.port)
+        assertTrue(persisted.authorizedKeys.isEmpty())
+    }
+
     private class FakeSshDaemonGateway(
         private val onExec: (laneB: Boolean, script: String) -> DaemonExecResult,
     ) : DaemonGateway {

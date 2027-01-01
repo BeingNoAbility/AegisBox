@@ -380,8 +380,8 @@ internal fun GuestLocaleSegmentedPicker(
     val cs = MaterialTheme.colorScheme
     val normalized = DistroLocaleScripts.normalizeLocale(selectedLocale)
     val options = listOf(
-        Triple(DistroLocaleScripts.LOCALE_EN, stringResource(R.string.guest_locale_en), "${testTagPrefix}_en"),
-        Triple(DistroLocaleScripts.LOCALE_ZH_CN, stringResource(R.string.guest_locale_zh_cn), "${testTagPrefix}_zh_cn"),
+        Triple(DistroLocaleScripts.LOCALE_EN, stringResource(R.string.guest_locale_short_en), "${testTagPrefix}_en"),
+        Triple(DistroLocaleScripts.LOCALE_ZH_CN, stringResource(R.string.guest_locale_short_zh), "${testTagPrefix}_zh_cn"),
     )
     val segColors = SegmentedButtonDefaults.colors(
         activeContainerColor = cs.secondaryContainer,
@@ -413,12 +413,18 @@ private fun GuestLocaleCreateField(
     onSelect: (String) -> Unit,
     testTagPrefix: String,
 ) {
+    val normalized = DistroLocaleScripts.normalizeLocale(selectedLocale)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
             text = stringResource(R.string.guest_locale_title),
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurface,
         )
-        GuestLocaleSegmentedPicker(selectedLocale, enabled, onSelect, testTagPrefix)
+        GuestLocaleSegmentedPicker(normalized, enabled, onSelect, testTagPrefix)
+        Text(
+            text = normalized,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
