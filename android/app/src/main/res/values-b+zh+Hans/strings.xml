@@ -719,7 +719,8 @@
     <string name="desktop_clipboard_empty">剪贴板为空</string>
     <string name="desktop_clipboard_pasted">已同步到桌面剪贴板并粘贴</string>
     <string name="desktop_clipboard_failed">剪贴板同步失败（桌面未连接或文本超过 256 KB）</string>
-    <string name="desktop_ctrl_rotate">旋转屏幕</string>
+    <string name="desktop_ctrl_rotate_canvas">旋转画布</string>
+    <string name="desktop_ctrl_rotate_screen">旋转屏幕</string>
     <string name="status_paused">已暂停</string>
     <string name="action_resume">恢复</string>
     <string name="linux_card_paused_badge">已暂停</string>
@@ -829,6 +830,20 @@
     <string name="settings_zero_latency_tap_desc">立即触发左键，不等待 130ms 双击拖窗缓冲</string>
     <string name="settings_three_finger_label">三指静止轻点</string>
     <string name="settings_three_finger_middle">鼠标中键</string>
+    <string name="settings_desktop_display_title">桌面显示</string>
+    <string name="settings_desktop_canvas_label">桌面画布方向</string>
+    <string name="settings_desktop_canvas_landscape">横屏</string>
+    <string name="settings_desktop_canvas_portrait">竖屏</string>
+    <string name="settings_desktop_canvas_window">跟随窗口</string>
+    <string name="settings_desktop_canvas_desc">独立控制 Linux 桌面自身横竖方向，不影响应用界面。</string>
+    <string name="settings_desktop_fullscreen_orientation_label">全屏屏幕方向</string>
+    <string name="settings_desktop_fullscreen_orientation_auto">跟随系统</string>
+    <string name="settings_desktop_fullscreen_orientation_landscape">锁定横屏</string>
+    <string name="settings_desktop_fullscreen_orientation_portrait">锁定竖屏</string>
+    <string name="settings_desktop_fullscreen_orientation_sensor">随感应旋转</string>
+    <string name="settings_desktop_fullscreen_orientation_desc">仅在桌面全屏时生效，退出全屏立即恢复应用原有方向。</string>
+    <string name="settings_auto_fullscreen_title">进入桌面时自动全屏</string>
+    <string name="settings_auto_fullscreen_desc">进入图形桌面时自动隐藏系统栏与导航栏。</string>
     <string name="settings_cutout_safe_title">画布避让挖孔安全区</string>
     <string name="settings_cutout_safe_desc">将桌面画布缩进至屏幕挖孔内侧显示</string>
 

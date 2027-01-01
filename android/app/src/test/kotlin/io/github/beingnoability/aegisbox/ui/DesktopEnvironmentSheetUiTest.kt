@@ -2,6 +2,7 @@ package io.github.beingnoability.aegisbox.ui
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -9,7 +10,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -37,9 +37,11 @@ import io.github.beingnoability.aegisbox.ui.linux.DesktopProfileSegmentedPicker
 import io.github.beingnoability.aegisbox.ui.theme.AegisBoxTheme
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopFloatingControlBall
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopOrientationMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopPreWarmOverlay
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -303,17 +305,17 @@ class DesktopEnvironmentSheetUiTest {
         rule.waitForIdle()
         rule.onNodeWithTag("desktop_hud_menu").assertIsDisplayed()
         rule.onNodeWithTag("desktop_floating_ball").assertDoesNotExist()
-        rule.onNodeWithText("Rotate Screen", substring = true).assertIsDisplayed()
+        rule.onNodeWithText("Rotate canvas", substring = true).assertIsDisplayed()
 
         // Closing panel restores floating ball cleanly (only one Close icon exists!)
         rule.onNodeWithContentDescription("Close").assertIsDisplayed().performClick()
         rule.waitForIdle()
         rule.onNodeWithTag("desktop_floating_ball").assertIsDisplayed()
 
-        // Re-open and tap Rotate Screen
+        // Re-open and tap Rotate canvas
         rule.onNodeWithTag("desktop_floating_ball").performClick()
         rule.waitForIdle()
-        rule.onNodeWithText("Rotate Screen", substring = true).performClick()
+        rule.onNodeWithText("Rotate canvas", substring = true).performClick()
         assertEquals(1, rotateClicks)
     }
 
@@ -342,136 +344,227 @@ class DesktopEnvironmentSheetUiTest {
     }
 
     @Test
-    fun desktopOrientationRestoreEffectResetsPortraitThenReleasesOnOemExit() {
+    fun desktopOrientationEffectResolvesAppliesRestoresAndCancelsCleanly() {
+        // Pure orientation request mapping
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            resolveDesktopRequestedOrientation(DesktopOrientationMode.AUTO),
+        )
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            resolveDesktopRequestedOrientation(DesktopOrientationMode.LANDSCAPE),
+        )
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT,
+            resolveDesktopRequestedOrientation(DesktopOrientationMode.PORTRAIT),
+        )
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR,
+            resolveDesktopRequestedOrientation(DesktopOrientationMode.SENSOR),
+        )
+
+        // Pure restore-step computation
+        assertEquals(
+            emptyList<Int>(),
+            resolveOrientationRestoreSteps(
+                DesktopOrientationMode.AUTO,
+                Configuration.ORIENTATION_PORTRAIT,
+                Configuration.ORIENTATION_LANDSCAPE,
+            ),
+        )
         assertEquals(
             listOf(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED),
-            resolveOrientationRestoreSteps(needsPortraitReset = true),
+            resolveOrientationRestoreSteps(
+                DesktopOrientationMode.LANDSCAPE,
+                Configuration.ORIENTATION_PORTRAIT,
+                Configuration.ORIENTATION_LANDSCAPE,
+            ),
+        )
+        assertEquals(
+            listOf(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED),
+            resolveOrientationRestoreSteps(
+                DesktopOrientationMode.SENSOR,
+                Configuration.ORIENTATION_PORTRAIT,
+                Configuration.ORIENTATION_LANDSCAPE,
+            ),
         )
         assertEquals(
             listOf(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED),
-            resolveOrientationRestoreSteps(needsPortraitReset = false),
+            resolveOrientationRestoreSteps(
+                DesktopOrientationMode.LANDSCAPE,
+                Configuration.ORIENTATION_LANDSCAPE,
+                Configuration.ORIENTATION_LANDSCAPE,
+            ),
+        )
+        assertEquals(
+            listOf(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED),
+            resolveOrientationRestoreSteps(
+                DesktopOrientationMode.PORTRAIT,
+                Configuration.ORIENTATION_LANDSCAPE,
+                Configuration.ORIENTATION_PORTRAIT,
+            ),
         )
 
         var hostActivity: Activity? = null
-        val restoreToken = mutableLongStateOf(0L)
-        val restorePending = mutableStateOf(false)
-        val needsPortrait = mutableStateOf(false)
-        val manualLandscape = mutableStateOf(false)
-        val consumedTokens = mutableListOf<Long>()
+        val isDesktopActive = mutableStateOf(false)
+        val effectiveMode = mutableStateOf(DesktopOrientationMode.AUTO)
 
         rule.setContent {
             hostActivity = LocalActivity.current
-            DesktopOrientationRestoreEffect(
-                restoreToken = restoreToken.longValue,
-                restorePending = restorePending.value,
-                needsPortraitReset = needsPortrait.value,
-                manualLandscapeLocked = manualLandscape.value,
+            DesktopOrientationEffect(
+                isDesktopActive = isDesktopActive.value,
+                effectiveMode = effectiveMode.value,
                 releaseDelayMs = 500L,
-                onRestoreConsumed = { token ->
-                    consumedTokens.add(token)
-                    if (restoreToken.longValue == token) {
-                        restorePending.value = false
-                        needsPortrait.value = false
-                    }
-                },
             )
         }
         rule.waitForIdle()
         val act = requireNotNull(hostActivity)
 
-        // 1. User locks landscape manually, then exits fullscreen -> immediate SENSOR_PORTRAIT, then UNSPECIFIED + consumed after 500ms
+        // 1. AUTO mode -> 0 writes to requestedOrientation on both enter and exit
         rule.runOnUiThread {
-            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            manualLandscape.value = false
-            needsPortrait.value = true
-            restorePending.value = true
-            restoreToken.longValue = 1L
+            act.resources.configuration.orientation = Configuration.ORIENTATION_PORTRAIT
+            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_BEHIND
+            effectiveMode.value = DesktopOrientationMode.AUTO
+            isDesktopActive.value = true
+        }
+        rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_BEHIND, act.requestedOrientation)
+        rule.runOnUiThread { isDesktopActive.value = false }
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(600L)
+        rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_BEHIND, act.requestedOrientation)
+
+        // 2. Portrait phone entering LANDSCAPE -> 2-step restore to portrait then UNSPECIFIED
+        rule.runOnUiThread {
+            act.resources.configuration.orientation = Configuration.ORIENTATION_PORTRAIT
+            effectiveMode.value = DesktopOrientationMode.LANDSCAPE
+            isDesktopActive.value = true
+        }
+        rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, act.requestedOrientation)
+
+        rule.runOnUiThread {
+            act.resources.configuration.orientation = Configuration.ORIENTATION_LANDSCAPE
+            isDesktopActive.value = false
         }
         rule.waitForIdle()
         assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, act.requestedOrientation)
-        assertTrue(consumedTokens.isEmpty())
-
         rule.mainClock.advanceTimeBy(600L)
         rule.waitForIdle()
         assertEquals(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, act.requestedOrientation)
-        assertEquals(listOf(1L), consumedTokens)
-        assertFalse(restorePending.value)
 
-        // 2. Re-locking landscape mid-delay cancels pending UNSPECIFIED release without consuming token
+        // 3. Portrait phone entering SENSOR & tilted to landscape -> 2-step restore to portrait then UNSPECIFIED
         rule.runOnUiThread {
-            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            manualLandscape.value = false
-            needsPortrait.value = true
-            restorePending.value = true
-            restoreToken.longValue = 2L
+            act.resources.configuration.orientation = Configuration.ORIENTATION_PORTRAIT
+            effectiveMode.value = DesktopOrientationMode.SENSOR
+            isDesktopActive.value = true
+        }
+        rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR, act.requestedOrientation)
+
+        rule.runOnUiThread {
+            act.resources.configuration.orientation = Configuration.ORIENTATION_LANDSCAPE
+            isDesktopActive.value = false
+        }
+        rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, act.requestedOrientation)
+        rule.mainClock.advanceTimeBy(600L)
+        rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, act.requestedOrientation)
+
+        // 4. Landscape tablet entering LANDSCAPE -> immediate 1-step UNSPECIFIED without portrait yank
+        rule.runOnUiThread {
+            act.resources.configuration.orientation = Configuration.ORIENTATION_LANDSCAPE
+            effectiveMode.value = DesktopOrientationMode.LANDSCAPE
+            isDesktopActive.value = true
+        }
+        rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, act.requestedOrientation)
+
+        rule.runOnUiThread { isDesktopActive.value = false }
+        rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, act.requestedOrientation)
+
+        // 5. Landscape tablet entering PORTRAIT -> 2-step restore to landscape then UNSPECIFIED
+        rule.runOnUiThread {
+            act.resources.configuration.orientation = Configuration.ORIENTATION_LANDSCAPE
+            effectiveMode.value = DesktopOrientationMode.PORTRAIT
+            isDesktopActive.value = true
         }
         rule.waitForIdle()
         assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, act.requestedOrientation)
 
         rule.runOnUiThread {
-            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            manualLandscape.value = true
-            restorePending.value = false
-            needsPortrait.value = false
+            act.resources.configuration.orientation = Configuration.ORIENTATION_PORTRAIT
+            isDesktopActive.value = false
         }
         rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, act.requestedOrientation)
+        rule.mainClock.advanceTimeBy(600L)
+        rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, act.requestedOrientation)
+
+        // 6. Re-entering Desktop during 500ms restore delay cancels pending UNSPECIFIED release cleanly
+        rule.runOnUiThread {
+            act.resources.configuration.orientation = Configuration.ORIENTATION_PORTRAIT
+            effectiveMode.value = DesktopOrientationMode.LANDSCAPE
+            isDesktopActive.value = true
+        }
+        rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, act.requestedOrientation)
+
+        rule.runOnUiThread {
+            act.resources.configuration.orientation = Configuration.ORIENTATION_LANDSCAPE
+            isDesktopActive.value = false
+        }
+        rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, act.requestedOrientation)
+
+        rule.mainClock.advanceTimeBy(150L)
+        rule.runOnUiThread {
+            effectiveMode.value = DesktopOrientationMode.LANDSCAPE
+            isDesktopActive.value = true
+        }
+        rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, act.requestedOrientation)
         rule.mainClock.advanceTimeBy(600L)
         rule.waitForIdle()
         assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, act.requestedOrientation)
-        assertEquals(listOf(1L), consumedTokens)
 
-        // 3. Tablet / non-manual exit skips portrait, goes directly to UNSPECIFIED, and consumes token
+        // 6b. Clearing session override (effectiveMode LANDSCAPE -> AUTO) mid-restore MUST NOT cancel UNSPECIFIED release
         rule.runOnUiThread {
-            manualLandscape.value = false
-            needsPortrait.value = false
-            restorePending.value = true
-            restoreToken.longValue = 3L
+            act.resources.configuration.orientation = Configuration.ORIENTATION_LANDSCAPE
+            isDesktopActive.value = false
         }
-        rule.waitForIdle()
-        assertEquals(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, act.requestedOrientation)
-        assertEquals(listOf(1L, 3L), consumedTokens)
-        assertFalse(restorePending.value)
-
-        // 4. Regression for P1-1: after prior consumed restore (token=3L, pending=false),
-        // rotating landscape -> manually back to portrait MUST keep SENSOR_PORTRAIT (never clobbered by stale token!)
-        rule.runOnUiThread {
-            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            manualLandscape.value = true
-        }
-        rule.waitForIdle()
-        rule.runOnUiThread {
-            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-            manualLandscape.value = false
-        }
-        rule.waitForIdle()
-        rule.mainClock.advanceTimeBy(600L)
         rule.waitForIdle()
         assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, act.requestedOrientation)
-        assertEquals(listOf(1L, 3L), consumedTokens)
+        rule.mainClock.advanceTimeBy(50L)
+        rule.runOnUiThread { effectiveMode.value = DesktopOrientationMode.AUTO }
+        rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, act.requestedOrientation)
+        rule.mainClock.advanceTimeBy(600L)
+        rule.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, act.requestedOrientation)
 
-        // 5. DesktopUiState state-machine invariants:
-        // - onDispose requestOrientationRestore() must NOT clobber an active portrait reset window
-        // - consumeOrientationRestore ignores stale tokens and clears pending on exact match
-        // - setManualLandscapeLocked clears pending state cleanly
+        // 7. DesktopUiState.withSessionOrientationOverride & withDesktopFullscreen invariants
         var st = DesktopUiState()
-            .withDesktopFullscreen(true)
-            .withManualLandscapeLocked(true)
-            .withDesktopFullscreen(false)
-        assertTrue(st.orientationRestorePending)
-        assertTrue(st.orientationRestoreNeedsPortrait)
-        assertEquals(1L, st.orientationRestoreToken)
+        assertNull(st.sessionOrientationOverride)
+        assertFalse(st.desktopFullscreen)
 
-        val duringWindow = st.withOrientationRestoreRequested()
-        assertEquals(st, duringWindow)
+        st = st.withSessionOrientationOverride(DesktopOrientationMode.LANDSCAPE)
+        assertEquals(DesktopOrientationMode.LANDSCAPE, st.sessionOrientationOverride)
+        assertFalse(st.desktopFullscreen)
 
-        assertEquals(st, st.withOrientationRestoreConsumed(999L))
-        st = st.withOrientationRestoreConsumed(1L)
-        assertFalse(st.orientationRestorePending)
-        assertFalse(st.orientationRestoreNeedsPortrait)
-        assertEquals(1L, st.orientationRestoreToken)
+        st = st.withDesktopFullscreen(true)
+        assertTrue(st.desktopFullscreen)
+        assertEquals(DesktopOrientationMode.LANDSCAPE, st.sessionOrientationOverride)
 
-        val afterRotateBack = st.withManualLandscapeLocked(true).withManualLandscapeLocked(false)
-        assertFalse(afterRotateBack.orientationRestorePending)
-        assertFalse(afterRotateBack.manualLandscapeLocked)
+        st = st.withDesktopFullscreen(false)
+        assertFalse(st.desktopFullscreen)
+        assertEquals(DesktopOrientationMode.LANDSCAPE, st.sessionOrientationOverride)
+
+        st = st.withSessionOrientationOverride(null)
+        assertNull(st.sessionOrientationOverride)
     }
 }

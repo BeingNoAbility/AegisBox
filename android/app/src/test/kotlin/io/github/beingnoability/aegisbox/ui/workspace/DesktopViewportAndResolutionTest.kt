@@ -386,4 +386,321 @@ class DesktopViewportAndResolutionTest {
         val (edgeDx, _) = ViewportTransform.computeEdgePanDelta(1995, 500, dw, dh, vw, vh, atRightEdge)
         assertEquals(0f, edgeDx, 0.001f)
     }
+
+    /* ==================== Decoupled Canvas Orientation (Shape A) Tests ==================== */
+
+    @Test
+    fun canvasOrientationLandscapePortraitAndMatchWindowWithPhysicalRef() {
+        // Physical phone display 1116x2480 @ 125% scale: LANDSCAPE canvas produces identical 1984x892
+        // in BOTH windowed portrait (1116x1860) and fullscreen landscape (2480x1116) -> 0 RandR resizes!
+        val windowedLand = DesktopResolutionPolicy.computeScaledResolution(
+            viewWidthPx = 1116,
+            viewHeightPx = 1860,
+            aspectMode = DesktopAspectMode.AUTO_FIT,
+            scale = DesktopDisplayScale.COMFORT_125,
+            canvasOrientation = DesktopCanvasOrientation.LANDSCAPE,
+            refDisplayLongPx = 2480,
+            refDisplayShortPx = 1116,
+        )
+        val fullscreenLand = DesktopResolutionPolicy.computeScaledResolution(
+            viewWidthPx = 2480,
+            viewHeightPx = 1116,
+            aspectMode = DesktopAspectMode.AUTO_FIT,
+            scale = DesktopDisplayScale.COMFORT_125,
+            canvasOrientation = DesktopCanvasOrientation.LANDSCAPE,
+            refDisplayLongPx = 2480,
+            refDisplayShortPx = 1116,
+        )
+        assertEquals(DesktopRenderTarget(1984, 892, dpi = 96, cursorSize = 24), windowedLand)
+        assertEquals(windowedLand, fullscreenLand)
+        assertFalse(
+            "Toggling windowed portrait <-> fullscreen landscape with LANDSCAPE canvas must trigger 0 RandR resizes",
+            DesktopResolutionPolicy.shouldReconfigureForViewportChange(
+                prevViewW = 1116,
+                prevViewH = 1860,
+                newViewW = 2480,
+                newViewH = 1116,
+                aspectMode = DesktopAspectMode.AUTO_FIT,
+                scale = DesktopDisplayScale.COMFORT_125,
+                canvasOrientation = DesktopCanvasOrientation.LANDSCAPE,
+                refDisplayLongPx = 2480,
+                refDisplayShortPx = 1116,
+            ),
+        )
+
+        // PORTRAIT canvas swaps ref axes -> identical 892x1984 in both windowed & fullscreen
+        val windowedPort = DesktopResolutionPolicy.computeScaledResolution(
+            viewWidthPx = 1116,
+            viewHeightPx = 1860,
+            aspectMode = DesktopAspectMode.AUTO_FIT,
+            scale = DesktopDisplayScale.COMFORT_125,
+            canvasOrientation = DesktopCanvasOrientation.PORTRAIT,
+            refDisplayLongPx = 2480,
+            refDisplayShortPx = 1116,
+        )
+        val fullscreenPort = DesktopResolutionPolicy.computeScaledResolution(
+            viewWidthPx = 2480,
+            viewHeightPx = 1116,
+            aspectMode = DesktopAspectMode.AUTO_FIT,
+            scale = DesktopDisplayScale.COMFORT_125,
+            canvasOrientation = DesktopCanvasOrientation.PORTRAIT,
+            refDisplayLongPx = 2480,
+            refDisplayShortPx = 1116,
+        )
+        assertEquals(DesktopRenderTarget(892, 1984, dpi = 96, cursorSize = 24), windowedPort)
+        assertEquals(windowedPort, fullscreenPort)
+        assertFalse(
+            DesktopResolutionPolicy.shouldReconfigureForViewportChange(
+                prevViewW = 1116,
+                prevViewH = 1860,
+                newViewW = 2480,
+                newViewH = 1116,
+                aspectMode = DesktopAspectMode.AUTO_FIT,
+                scale = DesktopDisplayScale.COMFORT_125,
+                canvasOrientation = DesktopCanvasOrientation.PORTRAIT,
+                refDisplayLongPx = 2480,
+                refDisplayShortPx = 1116,
+            ),
+        )
+
+        // MATCH_WINDOW ignores physical ref and follows live SurfaceView geometry
+        val matchWin = DesktopResolutionPolicy.computeScaledResolution(
+            viewWidthPx = 1116,
+            viewHeightPx = 1860,
+            aspectMode = DesktopAspectMode.AUTO_FIT,
+            scale = DesktopDisplayScale.COMFORT_125,
+            canvasOrientation = DesktopCanvasOrientation.MATCH_WINDOW,
+            refDisplayLongPx = 2480,
+            refDisplayShortPx = 1116,
+        )
+        assertEquals(DesktopRenderTarget(892, 1488, dpi = 96, cursorSize = 24), matchWin)
+        assertTrue(
+            DesktopResolutionPolicy.shouldReconfigureForViewportChange(
+                prevViewW = 1116,
+                prevViewH = 1860,
+                newViewW = 2480,
+                newViewH = 1116,
+                aspectMode = DesktopAspectMode.AUTO_FIT,
+                scale = DesktopDisplayScale.COMFORT_125,
+                canvasOrientation = DesktopCanvasOrientation.MATCH_WINDOW,
+                refDisplayLongPx = 2480,
+                refDisplayShortPx = 1116,
+            ),
+        )
+    }
+
+    @Test
+    fun windowedPortraitWithAppChromeUsesRefDisplayWhileSplitScreenFallsBack() {
+        // Real portrait windowed phone SurfaceView loses ~29-36% of long edge to TopBar +
+        // Terminal/Desktop toggle + BottomNav + system bars (e.g., 1028x1708 on 1080x2400 AVD,
+        // 1068x1760 on 1116x2480 RedMagic 8S Pro) -> MUST still use ref display for 0-RandR fullscreen!
+        val avdWindowed = DesktopResolutionPolicy.computeScaledResolution(
+            viewWidthPx = 1028,
+            viewHeightPx = 1708,
+            aspectMode = DesktopAspectMode.AUTO_FIT,
+            scale = DesktopDisplayScale.COMFORT_125,
+            canvasOrientation = DesktopCanvasOrientation.LANDSCAPE,
+            refDisplayLongPx = 2400,
+            refDisplayShortPx = 1080,
+        )
+        assertEquals(DesktopRenderTarget(1920, 864, dpi = 96, cursorSize = 24), avdWindowed)
+        assertFalse(
+            DesktopResolutionPolicy.shouldReconfigureForViewportChange(
+                prevViewW = 1028,
+                prevViewH = 1708,
+                newViewW = 2400,
+                newViewH = 1080,
+                aspectMode = DesktopAspectMode.AUTO_FIT,
+                scale = DesktopDisplayScale.COMFORT_125,
+                canvasOrientation = DesktopCanvasOrientation.LANDSCAPE,
+                refDisplayLongPx = 2400,
+                refDisplayShortPx = 1080,
+            ),
+        )
+
+        val phoneWindowed = DesktopResolutionPolicy.computeScaledResolution(
+            viewWidthPx = 1068,
+            viewHeightPx = 1760,
+            aspectMode = DesktopAspectMode.AUTO_FIT,
+            scale = DesktopDisplayScale.COMFORT_125,
+            canvasOrientation = DesktopCanvasOrientation.LANDSCAPE,
+            refDisplayLongPx = 2480,
+            refDisplayShortPx = 1116,
+        )
+        assertEquals(DesktopRenderTarget(1984, 892, dpi = 96, cursorSize = 24), phoneWindowed)
+
+        // Split-screen 1116x1200 has max side 1200 < 0.55 * 2480 (1364) -> uses view dims (1200, 1116)
+        val splitLand = DesktopResolutionPolicy.computeScaledResolution(
+            viewWidthPx = 1116,
+            viewHeightPx = 1200,
+            aspectMode = DesktopAspectMode.AUTO_FIT,
+            scale = DesktopDisplayScale.COMFORT_125,
+            canvasOrientation = DesktopCanvasOrientation.LANDSCAPE,
+            refDisplayLongPx = 2480,
+            refDisplayShortPx = 1116,
+        )
+        assertEquals(DesktopRenderTarget(960, 892, dpi = 96, cursorSize = 24), splitLand)
+
+        val splitPort = DesktopResolutionPolicy.computeScaledResolution(
+            viewWidthPx = 1116,
+            viewHeightPx = 1200,
+            aspectMode = DesktopAspectMode.AUTO_FIT,
+            scale = DesktopDisplayScale.COMFORT_125,
+            canvasOrientation = DesktopCanvasOrientation.PORTRAIT,
+            refDisplayLongPx = 2480,
+            refDisplayShortPx = 1116,
+        )
+        assertEquals(DesktopRenderTarget(892, 960, dpi = 96, cursorSize = 24), splitPort)
+
+        assertTrue(
+            DesktopResolutionPolicy.shouldReconfigureForViewportChange(
+                prevViewW = 1068,
+                prevViewH = 1760,
+                newViewW = 1116,
+                newViewH = 1200,
+                aspectMode = DesktopAspectMode.AUTO_FIT,
+                scale = DesktopDisplayScale.COMFORT_125,
+                canvasOrientation = DesktopCanvasOrientation.LANDSCAPE,
+                refDisplayLongPx = 2480,
+                refDisplayShortPx = 1116,
+            ),
+        )
+    }
+
+    @Test
+    fun portraitFixedPresetsSwapAndExternalDisplayIgnoresCanvasOrientation() {
+        assertEquals(
+            DesktopRenderTarget(720, 1280, dpi = 96, cursorSize = 24),
+            DesktopResolutionPolicy.computeScaledResolution(
+                viewWidthPx = 1116,
+                viewHeightPx = 1860,
+                aspectMode = DesktopAspectMode.FIXED_720P,
+                canvasOrientation = DesktopCanvasOrientation.PORTRAIT,
+            ),
+        )
+        assertEquals(
+            DesktopRenderTarget(1080, 1920, dpi = 96, cursorSize = 24),
+            DesktopResolutionPolicy.computeScaledResolution(
+                viewWidthPx = 1116,
+                viewHeightPx = 1860,
+                aspectMode = DesktopAspectMode.FIXED_1080P,
+                canvasOrientation = DesktopCanvasOrientation.PORTRAIT,
+            ),
+        )
+        assertEquals(
+            DesktopRenderTarget(1280, 720, dpi = 96, cursorSize = 24),
+            DesktopResolutionPolicy.computeScaledResolution(
+                viewWidthPx = 1116,
+                viewHeightPx = 1860,
+                aspectMode = DesktopAspectMode.FIXED_720P,
+                canvasOrientation = DesktopCanvasOrientation.LANDSCAPE,
+            ),
+        )
+        // Zero-view fallback respects PORTRAIT canvas orientation
+        assertEquals(
+            DesktopRenderTarget(720, 1280, dpi = 96, cursorSize = 24),
+            DesktopResolutionPolicy.computeScaledResolution(
+                viewWidthPx = 0,
+                viewHeightPx = 0,
+                aspectMode = DesktopAspectMode.AUTO_FIT,
+                canvasOrientation = DesktopCanvasOrientation.PORTRAIT,
+            ),
+        )
+
+        // External USB-C DP ignores canvasOrientation, fixed preset, scale, and phone ref dims
+        assertEquals(
+            DesktopRenderTarget(3840, 2160, dpi = 96, cursorSize = 24),
+            DesktopResolutionPolicy.computeScaledResolution(
+                viewWidthPx = 3840,
+                viewHeightPx = 2160,
+                aspectMode = DesktopAspectMode.FIXED_720P,
+                scale = DesktopDisplayScale.XLARGE_200,
+                isExternalDisplay = true,
+                canvasOrientation = DesktopCanvasOrientation.PORTRAIT,
+                refDisplayLongPx = 2480,
+                refDisplayShortPx = 1116,
+            ),
+        )
+        assertEquals(
+            DesktopRenderTarget(1080, 1920, dpi = 96, cursorSize = 24),
+            DesktopResolutionPolicy.computeScaledResolution(
+                viewWidthPx = 1080,
+                viewHeightPx = 1920,
+                aspectMode = DesktopAspectMode.AUTO_FIT,
+                scale = DesktopDisplayScale.COMFORT_125,
+                isExternalDisplay = true,
+                canvasOrientation = DesktopCanvasOrientation.LANDSCAPE,
+                refDisplayLongPx = 2480,
+                refDisplayShortPx = 1116,
+            ),
+        )
+    }
+
+    @Test
+    fun isInsideDesktopAndLandscapeInPortraitWindowHwcImeZoomMath() {
+        val dw = 1984
+        val dh = 892
+        val vw = 1050
+        val vh = 1850
+
+        // 1984x892 centered in 1050x1850 portrait container: scale = 1050/1984, Y in [688.96 .. 1161.04]
+        val hwc = ViewportTransform.computeHwcViewport(dw, dh, vw, vh)
+        assertEquals(0, hwc.cropL)
+        assertEquals(0, hwc.cropT)
+        assertEquals(dw, hwc.cropR)
+        assertEquals(dh, hwc.cropB)
+        assertEquals(0, hwc.posX)
+        assertEquals(689, hwc.posY)
+        assertEquals(1050f / 1984f, hwc.scaleX, 0.0001f)
+        assertEquals(hwc.scaleX, hwc.scaleY, 0.0001f)
+
+        // isInsideDesktop boundary, dark margin, edgeSlopPx halo, and non-finite guards
+        assertTrue(ViewportTransform.isInsideDesktop(525f, 925f, dw, dh, vw, vh))
+        assertFalse(ViewportTransform.isInsideDesktop(525f, 200f, dw, dh, vw, vh))
+        assertFalse(ViewportTransform.isInsideDesktop(525f, 1600f, dw, dh, vw, vh))
+        assertFalse(ViewportTransform.isInsideDesktop(525f, 675f, dw, dh, vw, vh, edgeSlopPx = 0f))
+        assertTrue(ViewportTransform.isInsideDesktop(525f, 675f, dw, dh, vw, vh, edgeSlopPx = 24f))
+        assertTrue(ViewportTransform.isInsideDesktop(525f, 1175f, dw, dh, vw, vh, edgeSlopPx = 24f))
+        assertFalse(ViewportTransform.isInsideDesktop(Float.NaN, 925f, dw, dh, vw, vh))
+        assertFalse(ViewportTransform.isInsideDesktop(525f, Float.POSITIVE_INFINITY, dw, dh, vw, vh))
+
+        // IME covering bottom 760px pushes covered bottom cursor (dy=850) up to visibleBottom (1042px)
+        val imeOffset = ViewportTransform.computeImePushUpOffset(
+            cursorDesktopY = 850,
+            desktopW = dw,
+            desktopH = dh,
+            viewW = vw,
+            viewH = vh,
+            obscuredBottomPx = 760f,
+            marginPx = 48f,
+        )
+        assertTrue("Expected negative IME push-up offset, got $imeOffset", imeOffset < -80f)
+        val shifted = DesktopViewportState(imeOffsetY = imeOffset)
+        val (_, shiftedY) = ViewportTransform.desktopToScreen(0, 850, dw, dh, vw, vh, shifted)
+        assertEquals(1850f - 760f - 48f, shiftedY, 1.5f)
+        assertTrue(ViewportTransform.isInsideDesktop(525f, 600f, dw, dh, vw, vh, shifted))
+        assertFalse(ViewportTransform.isInsideDesktop(525f, 1150f, dw, dh, vw, vh, shifted))
+
+        // Pinch zoom 2.5x expands horizontally past 1050 (pannable X) while keeping vertical centered (panY == 0)
+        val zoomed = ViewportTransform.applyPinchZoom(
+            state = DesktopViewportState(),
+            scaleFactor = 2.5f,
+            focusScreenX = 525f,
+            focusScreenY = 925f,
+            desktopW = dw,
+            desktopH = dh,
+            viewW = vw,
+            viewH = vh,
+        )
+        assertEquals(2.5f, zoomed.zoom, 0.001f)
+        val panned = ViewportTransform.applyPanDelta(zoomed, 500f, 500f, dw, dh, vw, vh)
+        assertEquals(500f, panned.panX, 0.5f)
+        assertEquals(0f, panned.panY, 0.001f)
+        val zoomedHwc = ViewportTransform.computeHwcViewport(dw, dh, vw, vh, panned)
+        assertTrue("Zoomed cropL must be > 0 (got ${zoomedHwc.cropL})", zoomedHwc.cropL > 0)
+        assertTrue("Zoomed cropR must be < $dw (got ${zoomedHwc.cropR})", zoomedHwc.cropR < dw)
+        assertEquals(0, zoomedHwc.cropT)
+        assertEquals(dh, zoomedHwc.cropB)
+        assertEquals(335, zoomedHwc.posY)
+    }
 }

@@ -719,7 +719,8 @@
     <string name="desktop_clipboard_empty">Clipboard is empty</string>
     <string name="desktop_clipboard_pasted">Synced to desktop clipboard and pasted</string>
     <string name="desktop_clipboard_failed">Could not sync clipboard (desktop disconnected or text exceeds 256 KB)</string>
-    <string name="desktop_ctrl_rotate">Rotate Screen</string>
+    <string name="desktop_ctrl_rotate_canvas">Rotate canvas</string>
+    <string name="desktop_ctrl_rotate_screen">Rotate screen</string>
     <string name="status_paused">Paused</string>
     <string name="action_resume">Resume</string>
     <string name="linux_card_paused_badge">Paused</string>
@@ -829,6 +830,20 @@
     <string name="settings_zero_latency_tap_desc">Emit click immediately without 130ms double-tap-drag buffer</string>
     <string name="settings_three_finger_label">3-Finger Stationary Tap</string>
     <string name="settings_three_finger_middle">Middle Click</string>
+    <string name="settings_desktop_display_title">Desktop Display</string>
+    <string name="settings_desktop_canvas_label">Desktop canvas</string>
+    <string name="settings_desktop_canvas_landscape">Landscape</string>
+    <string name="settings_desktop_canvas_portrait">Portrait</string>
+    <string name="settings_desktop_canvas_window">Match window</string>
+    <string name="settings_desktop_canvas_desc">Controls the Linux desktop layout independently of the Android app.</string>
+    <string name="settings_desktop_fullscreen_orientation_label">Fullscreen orientation</string>
+    <string name="settings_desktop_fullscreen_orientation_auto">Follow system</string>
+    <string name="settings_desktop_fullscreen_orientation_landscape">Lock landscape</string>
+    <string name="settings_desktop_fullscreen_orientation_portrait">Lock portrait</string>
+    <string name="settings_desktop_fullscreen_orientation_sensor">Sensor rotate</string>
+    <string name="settings_desktop_fullscreen_orientation_desc">Applies only in fullscreen desktop; exiting restores the app\'s orientation.</string>
+    <string name="settings_auto_fullscreen_title">Auto-enter fullscreen</string>
+    <string name="settings_auto_fullscreen_desc">Hide system and navigation bars automatically when opening the desktop.</string>
     <string name="settings_cutout_safe_title">Avoid Display Cutout</string>
     <string name="settings_cutout_safe_desc">Inset desktop canvas inside camera cutout safe area</string>
 

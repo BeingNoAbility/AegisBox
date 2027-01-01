@@ -173,6 +173,32 @@ object ViewportTransform {
     }
 
     /**
+     * Returns true iff SurfaceView coordinate `(sx, sy)` falls inside the rendered desktop image
+     * rectangle expanded by [edgeSlopPx] (in screen pixels). Returns false for non-finite inputs.
+     */
+    fun isInsideDesktop(
+        sx: Float,
+        sy: Float,
+        desktopW: Int,
+        desktopH: Int,
+        viewW: Int,
+        viewH: Int,
+        state: DesktopViewportState = DesktopViewportState(),
+        edgeSlopPx: Float = 0f,
+    ): Boolean {
+        if (!sx.isFinite() || !sy.isFinite()) return false
+        val dw = desktopW.coerceAtLeast(1).toFloat()
+        val dh = desktopH.coerceAtLeast(1).toFloat()
+        val t = resolve(desktopW, desktopH, viewW, viewH, state)
+        val slop = if (edgeSlopPx.isFinite()) edgeSlopPx.coerceAtLeast(0f) else 0f
+        val minX = t.originX - slop
+        val maxX = t.originX + dw * t.scaleX + slop
+        val minY = t.originY - slop
+        val maxY = t.originY + dh * t.scaleY + slop
+        return sx in minX..maxX && sy in minY..maxY
+    }
+
+    /**
      * Maps a SurfaceView touch/pointer coordinate `(sx, sy)` into clamped desktop framebuffer pixels.
      */
     fun screenToDesktop(

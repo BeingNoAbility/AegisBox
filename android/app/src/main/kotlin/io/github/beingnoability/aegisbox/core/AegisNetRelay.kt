@@ -170,7 +170,7 @@ class AegisNetRelay(
         running.set(false)
         try { serverSocket?.close() } catch (_: Throwable) {}
         serverSocket = null
-        for (c in activeClients.toList()) {
+        for (c in activeClients) {
             activeClients.remove(c)
             try { c.close() } catch (_: Throwable) {}
         }

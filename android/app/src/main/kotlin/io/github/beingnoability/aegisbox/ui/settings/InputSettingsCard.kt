@@ -54,7 +54,6 @@ internal fun InputAndTouchSettingsCard(
     onSetDesktopNaturalScroll: (Boolean) -> Unit,
     onSetDesktopZeroLatencyTap: (Boolean) -> Unit,
     onSetDesktopThreeFingerTap: (String) -> Unit,
-    onSetDesktopCutoutSafeArea: (Boolean) -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
@@ -181,13 +180,6 @@ internal fun InputAndTouchSettingsCard(
                 }
             }
         }
-        SettingsHairlineDivider()
-        InputSwitchRow(
-            title = stringResource(R.string.settings_cutout_safe_title),
-            subtitle = stringResource(R.string.settings_cutout_safe_desc),
-            checked = state.desktopCutoutSafeArea,
-            onCheckedChange = onSetDesktopCutoutSafeArea,
-        )
     }
 }
 

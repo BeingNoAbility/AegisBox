@@ -59,13 +59,23 @@ internal class DesktopInputController(
         }
     }
 
-    fun sendPointerAbsolute(x: Int, y: Int) {
+    fun resetFractionalRemainder() {
         synchronized(fracLock) {
             fracX = 0f
             fracY = 0f
         }
+    }
+
+    fun sendPointerAbsolute(x: Int, y: Int) {
+        resetFractionalRemainder()
         dispatchPointerAbsolute(x, y)
     }
+
+    /**
+     * Synchronizes X11 cursor position and Kotlin [DesktopUiState] pointer state to `(x, y)`
+     * immediately after presenter attach/reconnect/resize before the user's first touch.
+     */
+    fun syncPointerAbsolute(x: Int, y: Int) = sendPointerAbsolute(x, y)
 
     private fun dispatchPointerAbsolute(x: Int, y: Int) {
         val st = desktopStateProvider()

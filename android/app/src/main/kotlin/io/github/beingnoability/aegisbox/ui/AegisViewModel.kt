@@ -35,7 +35,9 @@ import io.github.beingnoability.aegisbox.core.OciVolumeConfig
 import io.github.beingnoability.aegisbox.core.OciVolumeMountConfig
 import io.github.beingnoability.aegisbox.core.PendingShareBatch
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopCanvasOrientation
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopInputMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopOrientationMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopViewportState
 import io.github.beingnoability.aegisbox.ui.workspace.ExtraKeyLayoutConfig
 import kotlinx.coroutines.Dispatchers
@@ -590,15 +592,19 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun setDesktopZeroLatencyTap(enabled: Boolean) = workstationPrefs.setDesktopZeroLatencyTap(enabled)
     fun setDesktopThreeFingerTap(actionId: String) = workstationPrefs.setDesktopThreeFingerTap(actionId)
     fun setDesktopCutoutSafeArea(enabled: Boolean) = workstationPrefs.setDesktopCutoutSafeArea(enabled)
+    fun setDesktopAutoFullscreen(enabled: Boolean) = workstationPrefs.setDesktopAutoFullscreen(enabled)
+    fun setDesktopCanvasOrientation(orientationId: String) = workstationPrefs.setDesktopCanvasOrientation(orientationId)
+    fun toggleDesktopCanvasOrientation(): DesktopCanvasOrientation = workstationPrefs.toggleDesktopCanvasOrientation()
+    fun setDesktopFullscreenOrientation(modeId: String) = workstationPrefs.setDesktopFullscreenOrientation(modeId)
+    fun updateReferenceDisplayBounds(longPx: Int, shortPx: Int) = desktopController.updateReferenceDisplayBounds(longPx, shortPx)
     fun saveExtraKeysLayout(target: String, layout: ExtraKeyLayoutConfig) = workstationPrefs.saveExtraKeysLayout(target, layout)
     fun saveExtraKeysRawJson(target: String, rawJson: String): Result<ExtraKeyLayoutConfig> = workstationPrefs.saveExtraKeysRawJson(target, rawJson)
     fun setShareExtraKeysLayout(shared: Boolean) = workstationPrefs.setShareExtraKeysLayout(shared)
     fun resetExtraKeysLayout(target: String) = workstationPrefs.resetExtraKeysLayout(target)
     fun openDesktopTab(instId: Int) = desktopController.openDesktopTab(instId)
     fun setDesktopFullscreen(enabled: Boolean) = desktopController.setDesktopFullscreen(enabled)
-    fun setManualLandscapeLocked(locked: Boolean) = desktopController.setManualLandscapeLocked(locked)
-    fun consumeOrientationRestore(token: Long) = desktopController.consumeOrientationRestore(token)
-    fun requestOrientationRestore() = desktopController.requestOrientationRestore()
+    fun setSessionOrientationOverride(mode: DesktopOrientationMode?) = desktopController.setSessionOrientationOverride(mode)
+    fun resetPointerSubpixelRemainder() = desktopController.resetPointerSubpixelRemainder()
     fun toggleFpsOverlay() = desktopController.toggleFpsOverlay()
     fun setDesktopResolutionPreset(presetId: String) = workstationPrefs.setDesktopAspectMode(presetId)
     fun updateDesktopViewport(viewport: DesktopViewportState) = desktopController.updateDesktopViewport(viewport)

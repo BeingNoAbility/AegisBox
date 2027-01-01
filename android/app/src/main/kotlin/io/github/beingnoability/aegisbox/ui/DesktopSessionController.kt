@@ -23,13 +23,17 @@ import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.NativeDisplayBridge
 import io.github.beingnoability.aegisbox.core.VaultStore
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopAspectMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopCanvasOrientation
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopDisplayScale
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopInputMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopOrientationMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopResolutionPolicy
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopViewportState
 import io.github.beingnoability.aegisbox.ui.workspace.ViewportTransform
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -45,11 +49,43 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
+ * Computes the deterministic pointer position to sync into X11 & [DesktopUiState] on surface
+ * attach/reconnect/resize:
+ * - Fresh session (`prevInstId != nextInstId`): centered at `(nextW / 2, nextH / 2)`.
+ * - Same session with geometry change: proportional remap from `(prevW, prevH)` to `(nextW, nextH)`.
+ * - Same session with unchanged geometry: preserve `(curX, curY)`.
+ * All results are clamped to `0..(nextW - 1).coerceAtLeast(0)` / `0..(nextH - 1).coerceAtLeast(0)`.
+ */
+internal fun computeSyncedPointerPos(
+    prevInstId: Int?,
+    nextInstId: Int,
+    prevW: Int,
+    prevH: Int,
+    nextW: Int,
+    nextH: Int,
+    curX: Int,
+    curY: Int,
+): Pair<Int, Int> {
+    val maxX = (nextW - 1).coerceAtLeast(0)
+    val maxY = (nextH - 1).coerceAtLeast(0)
+    if (prevInstId != nextInstId) {
+        return (nextW / 2).coerceIn(0, maxX) to (nextH / 2).coerceIn(0, maxY)
+    }
+    if (prevW > 0 && prevH > 0 && (prevW != nextW || prevH != nextH)) {
+        val remappedX = ((curX.toLong() * nextW) / prevW).coerceIn(0L, maxX.toLong()).toInt()
+        val remappedY = ((curY.toLong() * nextH) / prevH).coerceIn(0L, maxY.toLong()).toInt()
+        return remappedX to remappedY
+    }
+    return curX.coerceIn(0, maxX) to curY.coerceIn(0, maxY)
+}
+
+/**
  * Owns zero-copy AHardwareBuffer desktop surface lifecycle, API 31+ HWC viewport transforms,
  * adaptive 20:9 / 4K RandR hot-resize, and swapchain presentation.
  * Delegates X11 boot/profile switching to [DesktopBootController], serialized FIFO input &
  * clipboard sync to [DesktopInputController], and external DP/AAudio to [DesktopAudioExternalBridge].
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class DesktopSessionController(
     private val app: Application,
     private val scope: CoroutineScope,
@@ -67,6 +103,27 @@ class DesktopSessionController(
         runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(4096L)
     },
     private val audioBridges: AudioBridgeRegistry = AudioBridgeRegistry(vault, tokenManager),
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val desktopInputDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
+    private val isSurfaceValidFn: (Surface) -> Boolean = { it.isValid },
+    private val createDisplaySessionFn: (Surface, String, String, Int, Int, Int, Int, Boolean, DisplaySessionCallback) -> Long = {
+            surface, sockPath, token, width, height, viewW, viewH, allowCpuFallback, cb ->
+        NativeDisplayBridge.nativeCreateSession(surface, sockPath, token, width, height, viewW, viewH, allowCpuFallback, cb)
+    },
+    private val destroyDisplaySessionFn: (Long) -> Unit = { h -> NativeDisplayBridge.nativeDestroySession(h) },
+    private val updateViewportFn: (Long, Int, Int, Int, Int, Float, Float, Int, Int) -> Unit = {
+            h, cropL, cropT, cropR, cropB, scaleX, scaleY, posX, posY ->
+        NativeDisplayBridge.nativeUpdateViewport(h, cropL, cropT, cropR, cropB, scaleX, scaleY, posX, posY)
+    },
+    private val updateSurfaceSizeFn: (Long, Int, Int) -> Unit = { h, vw, vh ->
+        NativeDisplayBridge.nativeUpdateSurfaceSize(h, vw, vh)
+    },
+    private val sendPointerMoveFn: (Long, Int, Int) -> Unit = { h, x, y ->
+        NativeDisplayBridge.nativeSendPointerMove(h, x, y)
+    },
+    private val setClipboardSyncFn: (Long, Boolean) -> Boolean = { h, en ->
+        NativeDisplayBridge.setClipboardSyncEnabled(h, en)
+    },
 ) {
     private val _desktopState = MutableStateFlow(buildInitialDesktopState())
     val desktopState: StateFlow<DesktopUiState> = _desktopState.asStateFlow()
@@ -85,8 +142,13 @@ class DesktopSessionController(
     @Volatile private var lastSurfaceViewH: Int = 720
     @Volatile private var attachedViewW: Int = 0
     @Volatile private var attachedViewH: Int = 0
+    @Volatile private var refDisplayLongPx: Int = 0
+    @Volatile private var refDisplayShortPx: Int = 0
     @Volatile private var lastImeVisible: Boolean = false
-    @Volatile private var autoFullscreenAppliedForSession: Boolean = false
+    @Volatile private var pointerSyncedInstId: Int? = null
+    @Volatile private var autoFullscreenEnabled: Boolean =
+        runCatching { vault.getVaultSettings().desktopAutoFullscreen }.getOrDefault(false)
+    @Volatile private var autoFullscreenAppliedForVisit: Boolean = false
     @Volatile private var reconfigureJob: Job? = null
     @Volatile private var desktopTestPattern: Boolean = false
     @Volatile private var presenterReconnectAttempts: Int = 0
@@ -96,11 +158,13 @@ class DesktopSessionController(
         val aspect = DesktopAspectMode.fromId(prefs?.desktopAspectMode)
         val scale = DesktopDisplayScale.fromId(prefs?.desktopDisplayScale)
         val input = DesktopInputMode.fromId(prefs?.desktopInputMode)
+        val canvas = DesktopCanvasOrientation.fromId(prefs?.desktopCanvasOrientation)
         return DesktopUiState(
             displayRefreshHz = detectDeviceRefreshHz(),
             resolutionPreset = aspect.id,
             aspectMode = aspect.id,
             displayScale = scale.id,
+            canvasOrientation = canvas.id,
             inputMode = input.id,
             touchpadMode = input == DesktopInputMode.TRACKPAD,
             cutoutSafeArea = prefs?.desktopCutoutSafeArea ?: false,
@@ -110,12 +174,10 @@ class DesktopSessionController(
     }
 
     private val inputController = DesktopInputController(
-        scope = scope,
-        displayHandleProvider = { displayHandle },
-        desktopStateProvider = { _desktopState.value },
-        updateDesktop = ::updateDesktop,
-        onStatusBanner = onStatusBanner,
+        scope, { displayHandle }, { _desktopState.value }, ::updateDesktop, onStatusBanner, desktopInputDispatcher,
+        sendPointerMoveFn = sendPointerMoveFn,
         onManualPasteRecorded = { clipboardSyncEngine.onManualPasteToLinux(it) },
+        setClipboardSyncFn = setClipboardSyncFn,
     )
 
     private val installController = DesktopInstallController(
@@ -125,13 +187,16 @@ class DesktopSessionController(
     private val bootController = DesktopBootController(
         scope, daemon, vault, installController, { _desktopState.value }, liveStatusesProvider,
         ::updateDesktop, onConfigsMutated, onRefreshTelemetry, onStatusBanner, onOpenWorkspaceDesktop,
-        ::reconnectDesktopPresenter, ::maybeAutoEnterFullscreen, { autoFullscreenAppliedForSession = false }, pageSizeProvider,
+        ::reconnectDesktopPresenter, ::maybeAutoEnterFullscreen, { autoFullscreenAppliedForVisit = false }, pageSizeProvider, ioDispatcher,
     )
 
     private val audioExternalBridge = DesktopAudioExternalBridge(
         app, scope, daemon, audioBridges, { _desktopState.value }, liveStatusesProvider, ::updateDesktop,
         onAttachExternalSurface = { instId, surface, w, h, displayId ->
-            val t = DesktopResolutionPolicy.computeScaledResolution(w, h, DesktopAspectMode.AUTO_FIT, DesktopDisplayScale.NATIVE_100, true)
+            val t = DesktopResolutionPolicy.computeScaledResolution(
+                w, h, DesktopAspectMode.AUTO_FIT, DesktopDisplayScale.NATIVE_100, true,
+                DesktopCanvasOrientation.MATCH_WINDOW, 0, 0,
+            )
             attachDesktopSurface(instId, surface, t.width, t.height, w, h, displayId = displayId, dpi = t.dpi, cursorSize = t.cursorSize)
         },
         onUpdateSurfaceSize = ::updateDesktopSurfaceSize,
@@ -140,16 +205,14 @@ class DesktopSessionController(
 
     private fun updateDesktop(transform: (DesktopUiState) -> DesktopUiState) = _desktopState.update(transform)
 
-    /** Enters fullscreen once per session ONLY when connected, non-external, and pre-warm is READY. */
-    private fun maybeAutoEnterFullscreen() {
+    /** Enters fullscreen once per visit ONLY when opt-in enabled, connected, non-external, and READY. */
+    internal fun maybeAutoEnterFullscreen() {
         val st = _desktopState.value
-        if (!autoFullscreenAppliedForSession &&
-            st.desktopConnected &&
-            st.activeExternalDisplayId == null &&
-            st.desktopBootPhase == DesktopBootPhase.READY
+        if (autoFullscreenEnabled && !autoFullscreenAppliedForVisit && st.desktopConnected &&
+            st.activeExternalDisplayId == null && st.desktopBootPhase == DesktopBootPhase.READY
         ) {
-            autoFullscreenAppliedForSession = true
-            updateDesktop { it.copy(desktopFullscreen = true) }
+            autoFullscreenAppliedForVisit = true
+            updateDesktop { it.withDesktopFullscreen(true) }
         }
     }
 
@@ -160,15 +223,42 @@ class DesktopSessionController(
     }
 
     fun refreshDeviceHz(): Int = detectDeviceRefreshHz().also { hz -> updateDesktop { it.copy(displayRefreshHz = hz) } }
-    fun setManualLandscapeLocked(locked: Boolean) = updateDesktop { it.withManualLandscapeLocked(locked) }
-    fun consumeOrientationRestore(token: Long) = updateDesktop { it.withOrientationRestoreConsumed(token) }
-    fun requestOrientationRestore() = updateDesktop { it.withOrientationRestoreRequested() }
-    fun setDesktopFullscreen(enabled: Boolean) = updateDesktop { it.withDesktopFullscreen(enabled) }
+    fun setDesktopFullscreen(enabled: Boolean) {
+        if (!enabled) autoFullscreenAppliedForVisit = true
+        updateDesktop { if (enabled) it.withDesktopFullscreen(true) else it.withDesktopFullscreen(false).withSessionOrientationOverride(null) }
+    }
+    fun setSessionOrientationOverride(mode: DesktopOrientationMode?) =
+        updateDesktop { it.withSessionOrientationOverride(mode) }
+
+    fun updateReferenceDisplayBounds(longPx: Int, shortPx: Int) {
+        val l = if (longPx > 0 && shortPx > 0) maxOf(longPx, shortPx) else 0
+        val s = if (longPx > 0 && shortPx > 0) minOf(longPx, shortPx) else 0
+        if (l == refDisplayLongPx && s == refDisplayShortPx) return
+        refDisplayLongPx = l
+        refDisplayShortPx = s
+        updateDesktop { it.copy(refDisplayLongPx = l, refDisplayShortPx = s) }
+
+        val st = _desktopState.value
+        val surf = activeSurface ?: return
+        if (st.desktopInstanceId == null || !isSurfaceValidFn(surf) || st.activeExternalDisplayId != null) return
+        val mode = DesktopAspectMode.fromId(st.aspectMode)
+        val canvas = DesktopCanvasOrientation.fromId(st.canvasOrientation)
+        if (mode != DesktopAspectMode.AUTO_FIT || canvas == DesktopCanvasOrientation.MATCH_WINDOW) return
+        val scale = DesktopDisplayScale.fromId(st.displayScale)
+        val target = DesktopResolutionPolicy.computeScaledResolution(
+            lastSurfaceViewW, lastSurfaceViewH, mode, scale, false, canvas, l, s,
+        )
+        if (target.width != st.desktopWidth || target.height != st.desktopHeight) {
+            reconfigureRunningDesktopForCurrentPolicy(mode, scale, canvas)
+        }
+    }
+    fun resetPointerSubpixelRemainder() = inputController.resetFractionalRemainder()
     fun toggleFpsOverlay() = updateDesktop { it.copy(showFpsOverlay = !it.showFpsOverlay) }
 
     fun toggleTouchpadMode() {
         val cur = DesktopInputMode.fromId(_desktopState.value.inputMode)
         val next = if (cur == DesktopInputMode.TRACKPAD) DesktopInputMode.DIRECT_TOUCH else DesktopInputMode.TRACKPAD
+        inputController.resetFractionalRemainder()
         updateDesktop { it.copy(inputMode = next.id, touchpadMode = next == DesktopInputMode.TRACKPAD) }
     }
 
@@ -181,18 +271,27 @@ class DesktopSessionController(
         displayScale: String,
         inputMode: String,
         cutoutSafeArea: Boolean,
+        autoFullscreen: Boolean = autoFullscreenEnabled,
+        canvasOrientation: String = _desktopState.value.canvasOrientation,
         reconfigureIfChanged: Boolean = true,
     ) {
         val mode = DesktopAspectMode.fromId(aspectMode)
         val scale = DesktopDisplayScale.fromId(displayScale)
         val inMode = DesktopInputMode.fromId(inputMode)
+        val canvas = DesktopCanvasOrientation.fromId(canvasOrientation)
         val prev = _desktopState.value
-        val geomChanged = prev.aspectMode != mode.id || prev.displayScale != scale.id
+        val geomChanged = prev.aspectMode != mode.id || prev.displayScale != scale.id || prev.canvasOrientation != canvas.id
+        val inputModeChanged = prev.inputMode != inMode.id
+        autoFullscreenEnabled = autoFullscreen
+        if (inputModeChanged) {
+            inputController.resetFractionalRemainder()
+        }
 
         updateDesktop {
             it.copy(
                 aspectMode = mode.id,
                 displayScale = scale.id,
+                canvasOrientation = canvas.id,
                 resolutionPreset = mode.id,
                 inputMode = inMode.id,
                 touchpadMode = inMode == DesktopInputMode.TRACKPAD,
@@ -201,26 +300,31 @@ class DesktopSessionController(
         }
 
         if (reconfigureIfChanged && geomChanged) {
-            reconfigureRunningDesktopForCurrentPolicy(mode, scale)
+            reconfigureRunningDesktopForCurrentPolicy(mode, scale, canvas)
         }
     }
 
     fun setDesktopResolutionPreset(presetId: String) {
         val mode = DesktopAspectMode.fromLegacyPresetId(presetId)
-        val scale = DesktopDisplayScale.fromId(_desktopState.value.displayScale)
+        val st = _desktopState.value
+        val scale = DesktopDisplayScale.fromId(st.displayScale)
+        val canvas = DesktopCanvasOrientation.fromId(st.canvasOrientation)
         updateDesktop { it.copy(aspectMode = mode.id, resolutionPreset = mode.id) }
-        reconfigureRunningDesktopForCurrentPolicy(mode, scale)
+        reconfigureRunningDesktopForCurrentPolicy(mode, scale, canvas)
     }
 
     private fun reconfigureRunningDesktopForCurrentPolicy(
         mode: DesktopAspectMode,
         scale: DesktopDisplayScale,
+        canvas: DesktopCanvasOrientation = DesktopCanvasOrientation.fromId(_desktopState.value.canvasOrientation),
     ) {
         val st = _desktopState.value
         val instId = st.desktopInstanceId ?: return
         val surf = activeSurface ?: return
-        if (!surf.isValid || st.activeExternalDisplayId != null) return
-        val target = DesktopResolutionPolicy.computeScaledResolution(lastSurfaceViewW, lastSurfaceViewH, mode, scale, false)
+        if (!isSurfaceValidFn(surf) || st.activeExternalDisplayId != null) return
+        val target = DesktopResolutionPolicy.computeScaledResolution(
+            lastSurfaceViewW, lastSurfaceViewH, mode, scale, false, canvas, refDisplayLongPx, refDisplayShortPx,
+        )
         if (target.width != st.desktopWidth || target.height != st.desktopHeight || target.dpi != st.desktopDpi) {
             reconfigureJob?.cancel()
             updateDesktop { it.copy(viewportState = DesktopViewportState()) }
@@ -236,7 +340,7 @@ class DesktopSessionController(
 
     private fun applyRuntimeDpiCursorAsync(instId: Int, dpi: Int, cursorSize: Int) {
         if (!daemon.isConnected) return
-        scope.launch(Dispatchers.IO) {
+        scope.launch(ioDispatcher) {
             if (liveStatusesProvider()[instId]?.xloriePid == null) return@launch
             runCatching {
                 daemon.execCommand(instId, false, listOf("/bin/sh", "-c", DesktopProfiles.applyRuntimeDpiCursorScript(dpi, cursorSize)))
@@ -256,7 +360,7 @@ class DesktopSessionController(
     private fun applyViewportToNative(handle: Long, desktopW: Int, desktopH: Int, viewW: Int, viewH: Int, viewport: DesktopViewportState) {
         if (handle == 0L || desktopW <= 0 || desktopH <= 0 || viewW <= 0 || viewH <= 0) return
         val r = ViewportTransform.computeHwcViewport(desktopW, desktopH, viewW, viewH, viewport)
-        NativeDisplayBridge.nativeUpdateViewport(handle, r.cropL, r.cropT, r.cropR, r.cropB, r.scaleX, r.scaleY, r.posX, r.posY)
+        updateViewportFn(handle, r.cropL, r.cropT, r.cropR, r.cropB, r.scaleX, r.scaleY, r.posX, r.posY)
     }
 
     fun attachDesktopSurfaceAdaptive(instId: Int, surface: Surface, viewWidth: Int, viewHeight: Int, displayId: Int = Display.DEFAULT_DISPLAY) {
@@ -264,8 +368,11 @@ class DesktopSessionController(
         val isExternal = displayId != Display.DEFAULT_DISPLAY
         val mode = if (isExternal) DesktopAspectMode.AUTO_FIT else DesktopAspectMode.fromId(st.aspectMode)
         val scale = if (isExternal) DesktopDisplayScale.NATIVE_100 else DesktopDisplayScale.fromId(st.displayScale)
+        val canvas = if (isExternal) DesktopCanvasOrientation.MATCH_WINDOW else DesktopCanvasOrientation.fromId(st.canvasOrientation)
+        val refLong = if (isExternal) 0 else refDisplayLongPx
+        val refShort = if (isExternal) 0 else refDisplayShortPx
         val target = DesktopResolutionPolicy.computeScaledResolution(
-            viewWidth, viewHeight, mode, scale, isExternal,
+            viewWidth, viewHeight, mode, scale, isExternal, canvas, refLong, refShort,
         )
         attachedViewW = viewWidth.coerceAtLeast(1)
         attachedViewH = viewHeight.coerceAtLeast(1)
@@ -287,7 +394,7 @@ class DesktopSessionController(
         lastSurfaceViewH = viewHeight.coerceAtLeast(1)
         desktopTestPattern = testPattern
         if (!allowCpuFallback) presenterReconnectAttempts = 0
-        scope.launch(Dispatchers.IO) {
+        scope.launch(ioDispatcher) {
             synchronized(displayOpLock) {
                 if (activeSurface !== surface) return@synchronized
                 attachDesktopSurfaceLocked(
@@ -313,10 +420,19 @@ class DesktopSessionController(
         testPattern: Boolean, allowCpuFallback: Boolean,
         displayId: Int = Display.DEFAULT_DISPLAY, dpi: Int = 96, cursorSize: Int = 24,
     ) {
-        if (!surface.isValid || activeSurface !== surface) return
-        val prevInst = _desktopState.value.desktopInstanceId
-        if (prevInst != null && prevInst != instId) autoFullscreenAppliedForSession = false
-        detachDesktopSurfaceLocked(resetFullscreen = false)
+        if (!isSurfaceValidFn(surface) || activeSurface !== surface) return
+        val prevState = _desktopState.value
+        val prevInst = prevState.desktopInstanceId
+        val prevW = prevState.desktopWidth
+        val prevH = prevState.desktopHeight
+        val curX = prevState.pointerX
+        val curY = prevState.pointerY
+        val switchingInstance = (prevInst != null && prevInst != instId) ||
+            (pointerSyncedInstId != null && pointerSyncedInstId != instId)
+        if (switchingInstance) {
+            autoFullscreenAppliedForVisit = false
+        }
+        detachDesktopSurfaceLocked(resetFullscreen = false, clearSessionOverride = switchingInstance)
         if (prevInst != null && prevInst != instId) {
             clipboardSyncEngine.resetSession(keepEnabled = false)
         }
@@ -325,6 +441,10 @@ class DesktopSessionController(
         }.getOrDefault(false)
         clipboardSyncEngine.setSyncEnabled(savedClipSync)
         val (targetW, targetH) = clampDisplayGeometry(width, height)
+        val (initX, initY) = computeSyncedPointerPos(
+            pointerSyncedInstId, instId, prevW, prevH, targetW, targetH, curX, curY,
+        )
+        inputController.resetFractionalRemainder()
         val safeDpi = dpi.coerceIn(72, 240)
         val safeCursor = cursorSize.coerceIn(16, 64)
         val sockPath = vault.displaySocketPath(instId)
@@ -336,10 +456,13 @@ class DesktopSessionController(
                 desktopInstanceId = instId,
                 desktopWidth = targetW,
                 desktopHeight = targetH,
+                pointerX = initX,
+                pointerY = initY,
                 desktopDpi = safeDpi,
                 desktopCursorSize = safeCursor,
                 surfaceViewWidth = lastSurfaceViewW,
                 surfaceViewHeight = lastSurfaceViewH,
+                sessionOrientationOverride = if (switchingInstance) null else it.sessionOrientationOverride,
                 desktopStatus = UiText.Res(R.string.desktop_status_allocating, targetW, targetH),
             )
         }
@@ -350,7 +473,7 @@ class DesktopSessionController(
                 val label = UiMessageMapper.gpuTrackLabel(trackId)
                 if (trackId == 3 && !allowCpuFallback) {
                     val surf = activeSurface
-                    if (surf != null && surf.isValid) {
+                    if (surf != null && isSurfaceValidFn(surf)) {
                         attachDesktopSurface(
                             instId, surf, targetW, targetH, lastSurfaceViewW, lastSurfaceViewH,
                             testPattern = testPattern, allowCpuFallback = true, displayId = displayId,
@@ -369,40 +492,33 @@ class DesktopSessionController(
                         clipboardResyncEpoch = if (shouldResyncAndroidClip) it.clipboardResyncEpoch + 1L else it.clipboardResyncEpoch,
                     )
                 }
+                pointerSyncedInstId = instId
+                inputController.syncPointerAbsolute(initX, initY)
                 inputController.enqueueClipboardSyncState { clipboardSyncEngine.isActive() }
                 if (displayId == Display.DEFAULT_DISPLAY) maybeAutoEnterFullscreen()
             }
 
             override fun onRemoteClipboardChanged(utf8Bytes: ByteArray) {
-                when (val act = clipboardSyncEngine.onRemoteLinuxClipboard(utf8Bytes)) {
-                    is LinuxToAndroidAction.WriteToAndroid -> {
-                        _remoteClipboardEvents.tryEmit(act.text)
-                    }
-                    LinuxToAndroidAction.Skip -> Unit
-                }
+                val act = clipboardSyncEngine.onRemoteLinuxClipboard(utf8Bytes)
+                if (act is LinuxToAndroidAction.WriteToAndroid) _remoteClipboardEvents.tryEmit(act.text)
             }
 
             override fun onFrameStats(fps: Int, totalFrames: Int) {
-                updateDesktop {
-                    it.copy(desktopConnected = fps > 0 || totalFrames > 0, desktopFps = fps, desktopTotalFrames = totalFrames)
-                }
+                updateDesktop { it.copy(desktopConnected = fps > 0 || totalFrames > 0, desktopFps = fps, desktopTotalFrames = totalFrames) }
             }
 
             override fun onError(message: String) {
-                val status = if (message == "PRESENTER_DISCONNECTED") {
-                    UiText.Res(R.string.desktop_status_reconnecting)
-                } else {
-                    UiText.Res(R.string.desktop_status_error, message)
-                }
+                val status = if (message == "PRESENTER_DISCONNECTED") UiText.Res(R.string.desktop_status_reconnecting)
+                else UiText.Res(R.string.desktop_status_error, message)
                 updateDesktop { it.copy(desktopConnected = false, desktopFps = 0, desktopStatus = status) }
                 if (message == "PRESENTER_DISCONNECTED" && displayInstId == instId && presenterReconnectAttempts < 3) {
                     val attempt = ++presenterReconnectAttempts
                     val surf = activeSurface
-                    if (surf != null && surf.isValid) {
-                        scope.launch(Dispatchers.IO) {
+                    if (surf != null && isSurfaceValidFn(surf)) {
+                        scope.launch(ioDispatcher) {
                             delay(350L * attempt)
                             if (attachGeneration.get() == genAtAttach &&
-                                displayInstId == instId && surf.isValid && daemon.isConnected
+                                displayInstId == instId && isSurfaceValidFn(surf) && daemon.isConnected
                             ) {
                                 synchronized(displayOpLock) {
                                     if (attachGeneration.get() != genAtAttach) return@synchronized
@@ -418,7 +534,7 @@ class DesktopSessionController(
             }
         }
 
-        val handle = NativeDisplayBridge.nativeCreateSession(
+        val handle = createDisplaySessionFn(
             surface, sockPath, token, targetW, targetH,
             lastSurfaceViewW.coerceAtLeast(1), lastSurfaceViewH.coerceAtLeast(1), allowCpuFallback, cb,
         )
@@ -451,24 +567,31 @@ class DesktopSessionController(
         updateDesktop { it.copy(surfaceViewWidth = viewWidth, surfaceViewHeight = viewHeight, viewportState = clampedVp) }
         val h = displayHandle
         if (h != 0L) {
-            NativeDisplayBridge.nativeUpdateSurfaceSize(h, viewWidth, viewHeight)
+            updateSurfaceSizeFn(h, viewWidth, viewHeight)
             applyViewportToNative(h, cur.desktopWidth, cur.desktopHeight, viewWidth, viewHeight, clampedVp)
         }
 
         if (cur.activeExternalDisplayId != null) return
         val mode = DesktopAspectMode.fromId(cur.aspectMode)
         val scale = DesktopDisplayScale.fromId(cur.displayScale)
-        if (!DesktopResolutionPolicy.shouldReconfigureForViewportChange(attachedViewW, attachedViewH, viewWidth, viewHeight, mode, scale, false, imeVisible)) return
+        val canvas = DesktopCanvasOrientation.fromId(cur.canvasOrientation)
+        if (!DesktopResolutionPolicy.shouldReconfigureForViewportChange(
+                attachedViewW, attachedViewH, viewWidth, viewHeight, mode, scale, false, imeVisible,
+                canvas, refDisplayLongPx, refDisplayShortPx,
+            )
+        ) return
         val instId = cur.desktopInstanceId ?: return
         reconfigureJob?.cancel()
-        reconfigureJob = scope.launch(Dispatchers.IO) {
+        reconfigureJob = scope.launch(ioDispatcher) {
             delay(DesktopResolutionPolicy.RECONFIGURE_DEBOUNCE_MS)
             if (lastImeVisible) return@launch
             val surf = activeSurface ?: return@launch
             val stNow = _desktopState.value
-            if (!surf.isValid || stNow.activeExternalDisplayId != null) return@launch
+            if (!isSurfaceValidFn(surf) || stNow.activeExternalDisplayId != null) return@launch
             val newTarget = DesktopResolutionPolicy.computeScaledResolution(
-                lastSurfaceViewW, lastSurfaceViewH, DesktopAspectMode.fromId(stNow.aspectMode), DesktopDisplayScale.fromId(stNow.displayScale), false,
+                lastSurfaceViewW, lastSurfaceViewH,
+                DesktopAspectMode.fromId(stNow.aspectMode), DesktopDisplayScale.fromId(stNow.displayScale),
+                false, DesktopCanvasOrientation.fromId(stNow.canvasOrientation), refDisplayLongPx, refDisplayShortPx,
             )
             if (newTarget.width == stNow.desktopWidth && newTarget.height == stNow.desktopHeight && newTarget.dpi == stNow.desktopDpi) return@launch
             attachedViewW = lastSurfaceViewW
@@ -487,7 +610,7 @@ class DesktopSessionController(
             ?: liveStatusesProvider().values.firstOrNull { !it.isOci && it.state == "Running" }?.id
             ?: return
         val surf = activeSurface ?: return
-        if (!surf.isValid) return
+        if (!isSurfaceValidFn(surf)) return
         presenterReconnectAttempts = 0
         attachDesktopSurface(
             instId, surf, st.desktopWidth, st.desktopHeight, lastSurfaceViewW, lastSurfaceViewH,
@@ -499,11 +622,12 @@ class DesktopSessionController(
     fun detachDesktopSurface(expectedSurface: Surface? = null) {
         if (expectedSurface != null && activeSurface !== expectedSurface) return
         val genAtDetach = attachGeneration.get()
-        if (expectedSurface == null) {
+        val leavingDesktop = expectedSurface == null
+        if (leavingDesktop) {
             reconfigureJob?.cancel(); reconfigureJob = null
             activeSurface = null; attachedViewW = 0; attachedViewH = 0
         }
-        scope.launch(Dispatchers.IO) {
+        scope.launch(ioDispatcher) {
             synchronized(displayOpLock) {
                 if (expectedSurface != null) {
                     if (activeSurface !== expectedSurface) return@synchronized
@@ -512,8 +636,13 @@ class DesktopSessionController(
                 } else if (attachGeneration.get() != genAtDetach) {
                     return@synchronized
                 }
-                autoFullscreenAppliedForSession = false
-                detachDesktopSurfaceLocked(resetFullscreen = true)
+                if (leavingDesktop) {
+                    autoFullscreenAppliedForVisit = false
+                }
+                detachDesktopSurfaceLocked(
+                    resetFullscreen = leavingDesktop,
+                    clearSessionOverride = leavingDesktop,
+                )
             }
         }
     }
@@ -525,13 +654,16 @@ class DesktopSessionController(
         activeSurface = null
         audioExternalBridge.clearExternalSurfaceRef()
         attachedViewW = 0; attachedViewH = 0
-        autoFullscreenAppliedForSession = false
+        pointerSyncedInstId = null
+        autoFullscreenAppliedForVisit = false
+        inputController.resetFractionalRemainder()
         clipboardSyncEngine.resetSession(keepEnabled = false)
         synchronized(displayOpLock) {
-            detachDesktopSurfaceLocked(resetFullscreen = true)
+            detachDesktopSurfaceLocked(resetFullscreen = true, clearSessionOverride = true)
             updateDesktop {
                 it.copy(
                     desktopInstanceId = null,
+                    sessionOrientationOverride = null,
                     x11Booting = false,
                     desktopBootPhase = DesktopBootPhase.IDLE,
                     desktopBootError = null,
@@ -541,18 +673,22 @@ class DesktopSessionController(
         }
     }
 
-    private fun detachDesktopSurfaceLocked(resetFullscreen: Boolean = true) {
+    private fun detachDesktopSurfaceLocked(
+        resetFullscreen: Boolean = true,
+        clearSessionOverride: Boolean = false,
+    ) {
         val h = displayHandle
         val id = displayInstId
         displayHandle = 0L
         displayInstId = null
         if (id != null) runCatching { daemon.stopPresenter(id) }
-        if (h != 0L) NativeDisplayBridge.nativeDestroySession(h)
+        if (h != 0L) destroyDisplaySessionFn(h)
         updateDesktop {
             it.copy(
                 desktopConnected = false,
                 desktopFps = 0,
                 desktopFullscreen = if (resetFullscreen) false else it.desktopFullscreen,
+                sessionOrientationOverride = if (clearSessionOverride) null else it.sessionOrientationOverride,
             )
         }
     }
@@ -591,11 +727,9 @@ class DesktopSessionController(
         readText: () -> String?,
     ) {
         val meta = AndroidClipMeta(timestampMs, isSensitive, isText, isAegisOrigin)
-        when (val act = clipboardSyncEngine.onAndroidClipboardEvent(meta, readText)) {
-            is AndroidToLinuxAction.PushToLinux -> {
-                scope.launch(Dispatchers.IO) { inputController.syncDesktopClipboard(act.text) }
-            }
-            AndroidToLinuxAction.Skip -> Unit
+        val act = clipboardSyncEngine.onAndroidClipboardEvent(meta, readText)
+        if (act is AndroidToLinuxAction.PushToLinux) {
+            scope.launch(Dispatchers.IO) { inputController.syncDesktopClipboard(act.text) }
         }
     }
 

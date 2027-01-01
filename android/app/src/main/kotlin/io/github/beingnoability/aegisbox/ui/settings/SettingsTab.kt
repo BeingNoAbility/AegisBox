@@ -84,6 +84,9 @@ fun SettingsTab(
     onSetDesktopZeroLatencyTap: (Boolean) -> Unit = {},
     onSetDesktopThreeFingerTap: (String) -> Unit = {},
     onSetDesktopCutoutSafeArea: (Boolean) -> Unit = {},
+    onSetDesktopAutoFullscreen: (Boolean) -> Unit = {},
+    onSetDesktopCanvasOrientation: (String) -> Unit = {},
+    onSetDesktopFullscreenOrientation: (String) -> Unit = {},
     updateState: AppUpdateUiState = AppUpdateUiState.Idle,
     onCheckForUpdates: () -> Unit = {},
     onOpenReleasePage: (String) -> Unit = {},
@@ -232,7 +235,16 @@ fun SettingsTab(
             }
         }
 
-        // 4. Input & Extra Keys
+        // 4. Desktop Display
+        DesktopDisplaySettingsCard(
+            state = state,
+            onSetDesktopCanvasOrientation = onSetDesktopCanvasOrientation,
+            onSetDesktopFullscreenOrientation = onSetDesktopFullscreenOrientation,
+            onSetDesktopAutoFullscreen = onSetDesktopAutoFullscreen,
+            onSetDesktopCutoutSafeArea = onSetDesktopCutoutSafeArea,
+        )
+
+        // 5. Input & Extra Keys
         InputAndTouchSettingsCard(
             state = state,
             segColors = segColors,
@@ -242,7 +254,6 @@ fun SettingsTab(
             onSetDesktopNaturalScroll = onSetDesktopNaturalScroll,
             onSetDesktopZeroLatencyTap = onSetDesktopZeroLatencyTap,
             onSetDesktopThreeFingerTap = onSetDesktopThreeFingerTap,
-            onSetDesktopCutoutSafeArea = onSetDesktopCutoutSafeArea,
         )
 
         // 5. Graphics & External Drivers

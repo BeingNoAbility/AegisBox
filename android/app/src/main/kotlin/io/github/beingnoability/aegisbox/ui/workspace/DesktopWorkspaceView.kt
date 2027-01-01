@@ -4,30 +4,13 @@ import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
-import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.view.Surface
+import android.view.WindowManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DesktopWindows
@@ -45,6 +28,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,7 +73,19 @@ internal fun DesktopWorkspaceView(
     val canToggleClipboardSync = activeCfg != null && !state.busy
     val canExchangeFiles = activeCfg != null && state.daemonConnected && !state.busy &&
         state.liveStatuses[activeCfg.id]?.state.equals("Running", ignoreCase = true)
-    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val effectiveFullscreenOrientation = desktop.sessionOrientationOverride
+        ?: DesktopOrientationMode.fromId(state.desktopFullscreenOrientation, DesktopOrientationMode.LANDSCAPE)
+    val latestFullscreenOrientation by rememberUpdatedState(effectiveFullscreenOrientation)
+    val latestFullscreen by rememberUpdatedState(desktop.desktopFullscreen)
+    val latestCanvas by rememberUpdatedState(DesktopCanvasOrientation.fromId(desktop.canvasOrientation))
+    val latestCutoutSafeArea by rememberUpdatedState(desktop.cutoutSafeArea)
+
+    LaunchedEffect(desktop.cutoutSafeArea, configuration) {
+        val (refLong, refShort) = resolveReferenceDisplayBounds(context, desktop.cutoutSafeArea)
+        vm.updateReferenceDisplayBounds(refLong, refShort)
+    }
 
     var showIme by remember { mutableStateOf(false) }
     var showExtraKeysBar by remember { mutableStateOf(false) }
@@ -161,7 +157,6 @@ internal fun DesktopWorkspaceView(
     DisposableEffect(Unit) {
         onDispose {
             surfaceViewRef?.hideSoftKeyboard()
-            vm.requestOrientationRestore()
             if (vm.desktopState.value.activeExternalDisplayId == null) {
                 vm.detachDesktopSurface()
             }
@@ -249,17 +244,58 @@ internal fun DesktopWorkspaceView(
                         modifier = surfaceMod,
                         factory = { ctx ->
                             AegisDesktopSurfaceView(ctx).apply {
-                                surfaceViewRef = this
+                                val surfaceView = this
+                                surfaceViewRef = surfaceView
+                                var pendingAttach: Runnable? = null
+                                var pendingTarget: Triple<Surface, Int, Int>? = null
+                                fun cancelPendingAttach() {
+                                    pendingAttach?.let(surfaceView::removeCallbacks)
+                                    pendingAttach = null
+                                    pendingTarget = null
+                                }
                                 callbacks = object : AegisDesktopSurfaceView.Callbacks {
                                     override fun onSurfaceReady(surface: Surface, width: Int, height: Int) {
-                                        vm.attachDesktopSurfaceAdaptive(instId, surface, width, height)
+                                        cancelPendingAttach()
+                                        val (refL, refS) = resolveReferenceDisplayBounds(ctx, latestCutoutSafeArea)
+                                        vm.updateReferenceDisplayBounds(refL, refS)
+                                        if (shouldDeferSurfaceAttach(width, height, latestFullscreen, latestCanvas, latestFullscreenOrientation)) {
+                                            pendingTarget = Triple(surface, width, height)
+                                            val task = Runnable {
+                                                val target = pendingTarget
+                                                pendingAttach = null
+                                                pendingTarget = null
+                                                if (target != null && target.first.isValid) {
+                                                    val (tRefL, tRefS) = resolveReferenceDisplayBounds(ctx, latestCutoutSafeArea)
+                                                    vm.updateReferenceDisplayBounds(tRefL, tRefS)
+                                                    vm.attachDesktopSurfaceAdaptive(instId, target.first, target.second, target.third)
+                                                }
+                                            }
+                                            pendingAttach = task
+                                            surfaceView.postDelayed(task, 250L)
+                                        } else {
+                                            vm.attachDesktopSurfaceAdaptive(instId, surface, width, height)
+                                        }
                                     }
                                     override fun onSurfaceResized(width: Int, height: Int, imeVisible: Boolean) {
-                                        vm.updateDesktopSurfaceSize(width, height, imeVisible)
+                                        val (refL, refS) = resolveReferenceDisplayBounds(ctx, latestCutoutSafeArea)
+                                        vm.updateReferenceDisplayBounds(refL, refS)
+                                        if (pendingAttach != null) {
+                                            val s = surfaceView.holder.surface
+                                            if (shouldDeferSurfaceAttach(width, height, latestFullscreen, latestCanvas, latestFullscreenOrientation)) {
+                                                pendingTarget = Triple(s, width, height)
+                                            } else {
+                                                cancelPendingAttach()
+                                                if (s.isValid) vm.attachDesktopSurfaceAdaptive(instId, s, width, height)
+                                            }
+                                        } else {
+                                            vm.updateDesktopSurfaceSize(width, height, imeVisible)
+                                        }
                                     }
                                     override fun onSurfaceDestroyed(surface: Surface) {
+                                        cancelPendingAttach()
                                         vm.detachDesktopSurface(expectedSurface = surface)
                                     }
+                                    override fun onGestureStrokeStart() = vm.resetPointerSubpixelRemainder()
                                     override fun onPointerAbsolute(x: Int, y: Int) = vm.sendPointerAbsolute(x, y)
                                     override fun onPointerMoveExact(dx: Float, dy: Float) = vm.sendPointerMoveExact(dx, dy)
                                     override fun onPointerButton(button: Int, pressed: Boolean) = vm.sendPointerButton(button, pressed)
@@ -396,12 +432,12 @@ internal fun DesktopWorkspaceView(
                 landscapeLocked = isLandscape,
                 onToggleFullscreen = { vm.setDesktopFullscreen(!desktop.desktopFullscreen) },
                 onToggleRotate = {
-                    val targetLandscape = !isLandscape
-                    vm.setManualLandscapeLocked(targetLandscape)
-                    context.findHostActivity()?.requestedOrientation = if (targetLandscape) {
-                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    if (!desktop.desktopFullscreen) {
+                        vm.toggleDesktopCanvasOrientation()
                     } else {
-                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                        vm.setSessionOrientationOverride(
+                            if (isLandscape) DesktopOrientationMode.PORTRAIT else DesktopOrientationMode.LANDSCAPE,
+                        )
                     }
                 },
                 onToggleTouchpad = { modeHintMode = vm.toggleDesktopInputMode() },
@@ -500,11 +536,54 @@ internal fun DesktopWorkspaceView(
     }
 }
 
-private fun Context.findHostActivity(): Activity? {
-    var cur: Context? = this
-    while (cur is ContextWrapper) {
-        if (cur is Activity) return cur
-        cur = cur.baseContext
+internal fun needsAxisFlip(w: Int, h: Int, mode: DesktopOrientationMode): Boolean =
+    (mode == DesktopOrientationMode.LANDSCAPE && w < h) ||
+        (mode == DesktopOrientationMode.PORTRAIT && w > h)
+
+internal fun shouldDeferSurfaceAttach(
+    width: Int,
+    height: Int,
+    fullscreen: Boolean,
+    canvas: DesktopCanvasOrientation,
+    fullscreenOrientation: DesktopOrientationMode,
+): Boolean =
+    fullscreen && canvas == DesktopCanvasOrientation.MATCH_WINDOW && needsAxisFlip(width, height, fullscreenOrientation)
+
+internal fun resolveReferenceDisplayBounds(context: Context, cutoutSafeArea: Boolean): Pair<Int, Int> {
+    try {
+        var cur: Context? = context
+        while (cur is ContextWrapper && cur !is Activity) cur = cur.baseContext
+        val activity = cur as? Activity
+        if (activity?.isInMultiWindowMode == true) return 0 to 0
+        val wm = activity?.windowManager ?: context.getSystemService(WindowManager::class.java)
+        val maxMetrics = wm?.maximumWindowMetrics
+        if (maxMetrics != null) {
+            val maxW = maxMetrics.bounds.width()
+            val maxH = maxMetrics.bounds.height()
+            val maxLong = maxOf(maxW, maxH)
+            val maxShort = minOf(maxW, maxH)
+            // Also detect freeform / split-screen via currentWindowMetrics when activity is narrowed.
+            val curBounds = wm.currentWindowMetrics.bounds
+            val curLong = maxOf(curBounds.width(), curBounds.height())
+            val curShort = minOf(curBounds.width(), curBounds.height())
+            if (maxLong > 0 && maxShort > 0 &&
+                (curLong < (maxLong * 0.75).toInt() || curShort < (maxShort * 0.75).toInt())
+            ) {
+                return 0 to 0
+            }
+            var w = maxW
+            var h = maxH
+            if (cutoutSafeArea) {
+                val cutout = maxMetrics.windowInsets.getInsets(android.view.WindowInsets.Type.displayCutout())
+                w = (w - cutout.left - cutout.right).coerceAtLeast(0)
+                h = (h - cutout.top - cutout.bottom).coerceAtLeast(0)
+            }
+            if (w > 0 && h > 0) return maxOf(w, h) to minOf(w, h)
+        }
+    } catch (_: Throwable) {
     }
-    return cur as? Activity
+    val dm = context.resources.displayMetrics
+    val w = dm.widthPixels.coerceAtLeast(0)
+    val h = dm.heightPixels.coerceAtLeast(0)
+    return maxOf(w, h) to minOf(w, h)
 }

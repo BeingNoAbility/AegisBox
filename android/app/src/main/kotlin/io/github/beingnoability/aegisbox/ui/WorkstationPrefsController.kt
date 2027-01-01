@@ -3,8 +3,10 @@ package io.github.beingnoability.aegisbox.ui
 import io.github.beingnoability.aegisbox.core.VaultSettings
 import io.github.beingnoability.aegisbox.core.VaultStore
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopAspectMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopCanvasOrientation
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopDisplayScale
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopInputMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopOrientationMode
 import io.github.beingnoability.aegisbox.ui.workspace.ExtraKeyLayoutConfig
 import io.github.beingnoability.aegisbox.ui.workspace.ThreeFingerTapAction
 import io.github.beingnoability.aegisbox.ui.workspace.exportExtraKeyLayoutJson
@@ -77,6 +79,34 @@ internal class WorkstationPrefsController(
         applyToState(saved, triggerReconfigure = false)
     }
 
+    fun setDesktopAutoFullscreen(enabled: Boolean) {
+        val saved = vault.updateVaultSettings { it.copy(desktopAutoFullscreen = enabled) }
+        applyToState(saved, triggerReconfigure = false)
+    }
+
+    fun setDesktopCanvasOrientation(orientationId: String) {
+        val safe = DesktopCanvasOrientation.fromId(orientationId).id
+        val saved = vault.updateVaultSettings { it.copy(desktopCanvasOrientation = safe) }
+        applyToState(saved, triggerReconfigure = true)
+    }
+
+    fun toggleDesktopCanvasOrientation(): DesktopCanvasOrientation {
+        val cur = DesktopCanvasOrientation.fromId(stateFlow.value.desktopCanvasOrientation)
+        val next = if (cur == DesktopCanvasOrientation.PORTRAIT) {
+            DesktopCanvasOrientation.LANDSCAPE
+        } else {
+            DesktopCanvasOrientation.PORTRAIT
+        }
+        setDesktopCanvasOrientation(next.id)
+        return next
+    }
+
+    fun setDesktopFullscreenOrientation(modeId: String) {
+        val safe = DesktopOrientationMode.fromId(modeId, DesktopOrientationMode.LANDSCAPE).id
+        val saved = vault.updateVaultSettings { it.copy(desktopFullscreenOrientation = safe) }
+        applyToState(saved, triggerReconfigure = false)
+    }
+
     fun saveExtraKeysLayout(target: String, layout: ExtraKeyLayoutConfig) {
         val raw = exportExtraKeyLayoutJson(layout)
         val saved = vault.updateVaultSettings { cur ->
@@ -117,6 +147,11 @@ internal class WorkstationPrefsController(
         val scale = DesktopDisplayScale.fromId(s.desktopDisplayScale).id
         val input = DesktopInputMode.fromId(s.desktopInputMode).id
         val threeFinger = ThreeFingerTapAction.fromId(s.desktopThreeFingerTap).id
+        val canvas = DesktopCanvasOrientation.fromId(s.desktopCanvasOrientation).id
+        val fullscreenOri = DesktopOrientationMode.fromId(
+            s.desktopFullscreenOrientation,
+            DesktopOrientationMode.LANDSCAPE,
+        ).id
         val sens = s.desktopTouchSensitivity.takeIf { it.isFinite() }?.coerceIn(0.4f, 2.5f) ?: 1.0f
 
         stateFlow.update {
@@ -129,6 +164,9 @@ internal class WorkstationPrefsController(
                 desktopZeroLatencyTap = s.desktopZeroLatencyTap,
                 desktopThreeFingerTap = threeFinger,
                 desktopCutoutSafeArea = s.desktopCutoutSafeArea,
+                desktopAutoFullscreen = s.desktopAutoFullscreen,
+                desktopCanvasOrientation = canvas,
+                desktopFullscreenOrientation = fullscreenOri,
                 terminalExtraKeysJson = s.terminalExtraKeysJson,
                 desktopExtraKeysJson = s.desktopExtraKeysJson,
                 shareExtraKeysLayout = s.shareExtraKeysLayout,
@@ -139,6 +177,8 @@ internal class WorkstationPrefsController(
             displayScale = scale,
             inputMode = input,
             cutoutSafeArea = s.desktopCutoutSafeArea,
+            autoFullscreen = s.desktopAutoFullscreen,
+            canvasOrientation = canvas,
             reconfigureIfChanged = triggerReconfigure,
         )
     }

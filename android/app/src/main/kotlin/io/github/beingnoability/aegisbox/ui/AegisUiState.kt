@@ -21,9 +21,11 @@ import io.github.beingnoability.aegisbox.core.RegistryCredSummary
 import io.github.beingnoability.aegisbox.core.VaultPaths
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopAspectMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopCanvasOrientation
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopDisplayScale
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopGestureConfig
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopInputMode
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopOrientationMode
 import io.github.beingnoability.aegisbox.ui.workspace.DesktopViewportState
 import io.github.beingnoability.aegisbox.ui.workspace.ExtraKeyDefaults
 import io.github.beingnoability.aegisbox.ui.workspace.ExtraKeyLayoutConfig
@@ -54,16 +56,16 @@ data class DesktopUiState(
     val desktopCursorSize: Int = DesktopDisplayScale.DEFAULT.cursorSize,
     val surfaceViewWidth: Int = 0,
     val surfaceViewHeight: Int = 0,
+    val refDisplayLongPx: Int = 0,
+    val refDisplayShortPx: Int = 0,
     val desktopConnected: Boolean = false,
     val desktopFullscreen: Boolean = false,
-    val manualLandscapeLocked: Boolean = false,
-    val orientationRestorePending: Boolean = false,
-    val orientationRestoreNeedsPortrait: Boolean = false,
-    val orientationRestoreToken: Long = 0L,
+    val sessionOrientationOverride: DesktopOrientationMode? = null,
     val showFpsOverlay: Boolean = false,
     val resolutionPreset: String = "auto", // Legacy alias kept in sync with aspectMode
     val aspectMode: String = DesktopAspectMode.AUTO_FIT.id,
     val displayScale: String = DesktopDisplayScale.DEFAULT.id,
+    val canvasOrientation: String = DesktopCanvasOrientation.LANDSCAPE.id,
     val inputMode: String = DesktopInputMode.TRACKPAD.id,
     val cutoutSafeArea: Boolean = false,
     val viewportState: DesktopViewportState = DesktopViewportState(),
@@ -99,43 +101,11 @@ data class DesktopUiState(
     val activeExternalDisplayId: Int? = null,
     val clipboardResyncEpoch: Long = 0L,
 ) {
-    fun withManualLandscapeLocked(locked: Boolean): DesktopUiState = copy(
-        manualLandscapeLocked = locked,
-        orientationRestorePending = false,
-        orientationRestoreNeedsPortrait = false,
-    )
-
-    fun withOrientationRestoreConsumed(token: Long): DesktopUiState =
-        if (orientationRestoreToken == token) {
-            copy(orientationRestorePending = false, orientationRestoreNeedsPortrait = false)
-        } else {
-            this
-        }
-
-    fun withOrientationRestoreRequested(): DesktopUiState =
-        if (orientationRestorePending && orientationRestoreNeedsPortrait && !manualLandscapeLocked) {
-            this
-        } else {
-            copy(
-                manualLandscapeLocked = false,
-                orientationRestorePending = true,
-                orientationRestoreNeedsPortrait = manualLandscapeLocked,
-                orientationRestoreToken = orientationRestoreToken + 1L,
-            )
-        }
+    fun withSessionOrientationOverride(mode: DesktopOrientationMode?): DesktopUiState =
+        copy(sessionOrientationOverride = mode)
 
     fun withDesktopFullscreen(enabled: Boolean): DesktopUiState =
-        if (desktopFullscreen && !enabled) {
-            copy(
-                desktopFullscreen = false,
-                manualLandscapeLocked = false,
-                orientationRestorePending = true,
-                orientationRestoreNeedsPortrait = manualLandscapeLocked,
-                orientationRestoreToken = orientationRestoreToken + 1L,
-            )
-        } else {
-            copy(desktopFullscreen = enabled)
-        }
+        copy(desktopFullscreen = enabled)
 }
 
 data class AegisUiState(
@@ -167,6 +137,9 @@ data class AegisUiState(
     val desktopZeroLatencyTap: Boolean = false,
     val desktopThreeFingerTap: String = ThreeFingerTapAction.MIDDLE_CLICK.id,
     val desktopCutoutSafeArea: Boolean = false,
+    val desktopAutoFullscreen: Boolean = false,
+    val desktopCanvasOrientation: String = DesktopCanvasOrientation.LANDSCAPE.id,
+    val desktopFullscreenOrientation: String = DesktopOrientationMode.LANDSCAPE.id,
     val terminalExtraKeysJson: String = "",
     val desktopExtraKeysJson: String = "",
     val shareExtraKeysLayout: Boolean = false,

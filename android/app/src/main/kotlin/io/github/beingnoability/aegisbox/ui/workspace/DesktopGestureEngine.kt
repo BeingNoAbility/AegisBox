@@ -29,6 +29,7 @@ class DesktopGestureEngine(
 
     private val safeDensity = density.coerceAtLeast(0.5f)
     private val tapSlopPx = TAP_SLOP_DP * safeDensity
+    private val trackpadSlopPx = TRACKPAD_SLOP_DP * safeDensity
     private val doubleTapSlopPx = DOUBLE_TAP_SLOP_DP * safeDensity
     private val multiTapSlopPx = MULTI_TAP_SLOP_DP * safeDensity
     private val pinchDisambigPx = PINCH_DISAMBIG_DP * safeDensity
@@ -49,6 +50,7 @@ class DesktopGestureEngine(
     private var lastY = 0f
     private var lastMoveTimeMs = 0L
     private var maxDistFromDown = 0f
+    private var directDownInsideDesktop = true
 
     private var deferredTap: DeferredTap? = null
     private var lastDirectTap: LastDirectTap? = null
@@ -65,7 +67,9 @@ class DesktopGestureEngine(
     private var scrollAccumX = 0f
     private var scrollAccumY = 0f
 
-    val hasPendingLongPress: Boolean get() = phase == Phase.ONE_FINGER_MAYBE_TAP
+    val hasPendingLongPress: Boolean
+        get() = phase == Phase.ONE_FINGER_MAYBE_TAP &&
+            (config.mode != DesktopInputMode.DIRECT_TOUCH || directDownInsideDesktop)
     val hasPendingDeferredTap: Boolean get() = deferredTap != null
 
     fun updateViewport(
@@ -91,6 +95,7 @@ class DesktopGestureEngine(
         phase = Phase.IDLE
         primaryId = -1
         maxPointers = 0
+        directDownInsideDesktop = true
         deferredTap = null
         scrollAccumX = 0f
         scrollAccumY = 0f
@@ -107,7 +112,8 @@ class DesktopGestureEngine(
 
     fun onLongPressTimeout(nowMs: Long): List<DesktopGestureAction> {
         if (phase != Phase.ONE_FINGER_MAYBE_TAP) return emptyList()
-        if (nowMs - downTimeMs < LONG_PRESS_MS || maxDistFromDown >= tapSlopPx) return emptyList()
+        if (config.mode == DesktopInputMode.DIRECT_TOUCH && !directDownInsideDesktop) return emptyList()
+        if (nowMs - downTimeMs < LONG_PRESS_MS || maxDistFromDown >= activeTapSlopPx()) return emptyList()
         phase = Phase.LONG_PRESS_FIRED
         return if (config.mode == DesktopInputMode.DIRECT_TOUCH) {
             val (dx, dy) = mapToDesktop(downX, downY)
@@ -144,6 +150,11 @@ class DesktopGestureEngine(
         maxDistFromDown = 0f
         maxPointers = 1
         scrollAccumX = 0f; scrollAccumY = 0f
+        directDownInsideDesktop = if (config.mode == DesktopInputMode.DIRECT_TOUCH) {
+            isInsideDesktopWithSlop(p.x, p.y)
+        } else {
+            true
+        }
 
         val pending = deferredTap
         if (pending != null && config.mode == DesktopInputMode.TRACKPAD) {
@@ -207,7 +218,21 @@ class DesktopGestureEngine(
     }
 
     private fun handleSingleFingerMove(event: GestureEvent, out: MutableList<DesktopGestureAction>) {
-        val p = event.pointers.firstOrNull { it.id == primaryId } ?: event.pointers.firstOrNull() ?: return
+        val primary = event.pointers.firstOrNull { it.id == primaryId }
+        if (primary == null) {
+            val fallback = event.pointers.firstOrNull() ?: return
+            primaryId = fallback.id
+            downX = fallback.x; downY = fallback.y
+            lastX = fallback.x; lastY = fallback.y
+            lastMoveTimeMs = event.eventTimeMs
+            maxDistFromDown = 0f
+            if (phase == Phase.ONE_FINGER_MAYBE_TAP) {
+                directDownInsideDesktop = config.mode != DesktopInputMode.DIRECT_TOUCH ||
+                    isInsideDesktopWithSlop(fallback.x, fallback.y)
+            }
+            return
+        }
+        val p = primary
         maxDistFromDown = maxOf(maxDistFromDown, hypot(p.x - downX, p.y - downY))
         val rawDx = p.x - lastX
         val rawDy = p.y - lastY
@@ -216,17 +241,21 @@ class DesktopGestureEngine(
 
         if (config.mode == DesktopInputMode.TRACKPAD) {
             when (phase) {
-                Phase.ONE_FINGER_MAYBE_TAP -> if (maxDistFromDown >= tapSlopPx) {
+                Phase.ONE_FINGER_MAYBE_TAP -> if (maxDistFromDown >= activeTapSlopPx()) {
                     phase = Phase.TRACKPAD_MOVE
-                    val (adx, ady) = accelerateTrackpadDelta(p.x - downX, p.y - downY, dtMs)
-                    out.add(DesktopGestureAction.MoveRelative(adx, ady))
+                    if (rawDx != 0f || rawDy != 0f) {
+                        val (adx, ady) = accelerateTrackpadDelta(rawDx, rawDy, dtMs)
+                        out.add(DesktopGestureAction.MoveRelative(adx, ady))
+                    }
                 }
-                Phase.TRACKPAD_TAP2_PENDING -> if (maxDistFromDown >= tapSlopPx) {
+                Phase.TRACKPAD_TAP2_PENDING -> if (maxDistFromDown >= activeTapSlopPx()) {
                     deferredTap = null
                     phase = Phase.TRACKPAD_DRAGGING
-                    val (adx, ady) = accelerateTrackpadDelta(p.x - downX, p.y - downY, dtMs)
                     out.add(DesktopGestureAction.ButtonDown(1))
-                    out.add(DesktopGestureAction.MoveRelative(adx, ady))
+                    if (rawDx != 0f || rawDy != 0f) {
+                        val (adx, ady) = accelerateTrackpadDelta(rawDx, rawDy, dtMs)
+                        out.add(DesktopGestureAction.MoveRelative(adx, ady))
+                    }
                 }
                 Phase.TRACKPAD_MOVE, Phase.TRACKPAD_DRAGGING -> if (rawDx != 0f || rawDy != 0f) {
                     val (adx, ady) = accelerateTrackpadDelta(rawDx, rawDy, dtMs)
@@ -236,7 +265,7 @@ class DesktopGestureEngine(
             }
         } else {
             when (phase) {
-                Phase.ONE_FINGER_MAYBE_TAP -> if (maxDistFromDown >= tapSlopPx) {
+                Phase.ONE_FINGER_MAYBE_TAP -> if (directDownInsideDesktop && maxDistFromDown >= activeTapSlopPx()) {
                     phase = Phase.DIRECT_DRAGGING
                     val (startDx, startDy) = mapToDesktop(downX, downY)
                     val (curDx, curDy) = mapToDesktop(p.x, p.y)
@@ -320,7 +349,7 @@ class DesktopGestureEngine(
         val multiElapsed = event.eventTimeMs - multiStartTimeMs
         when (phase) {
             Phase.TRACKPAD_DRAGGING, Phase.DIRECT_DRAGGING -> out.add(DesktopGestureAction.ButtonUp(1))
-            Phase.ONE_FINGER_MAYBE_TAP -> if (maxPointers == 1 && elapsed < TAP_MAX_DURATION_MS && maxDistFromDown < tapSlopPx) {
+            Phase.ONE_FINGER_MAYBE_TAP -> if (maxPointers == 1 && elapsed < TAP_MAX_DURATION_MS && maxDistFromDown < activeTapSlopPx()) {
                 if (config.mode == DesktopInputMode.TRACKPAD) {
                     if (config.trackpadZeroLatencyTap) {
                         out.add(DesktopGestureAction.Click(1))
@@ -328,7 +357,7 @@ class DesktopGestureEngine(
                         deferredTap = DeferredTap(event.eventTimeMs, downX, downY)
                         out.add(DesktopGestureAction.FlushDeferredTap)
                     }
-                } else {
+                } else if (directDownInsideDesktop) {
                     val prev = lastDirectTap
                     val (dx, dy) = if (prev != null &&
                         (event.eventTimeMs - prev.upTimeMs) < DIRECT_DOUBLE_TAP_WINDOW_MS &&
@@ -346,7 +375,7 @@ class DesktopGestureEngine(
             Phase.TRACKPAD_TAP2_PENDING -> {
                 deferredTap = null
                 out.add(DesktopGestureAction.Click(1))
-                if (elapsed < TAP_MAX_DURATION_MS && maxDistFromDown < tapSlopPx) {
+                if (elapsed < TAP_MAX_DURATION_MS && maxDistFromDown < activeTapSlopPx()) {
                     out.add(DesktopGestureAction.Click(1))
                 }
             }
@@ -356,10 +385,14 @@ class DesktopGestureEngine(
                 abs(lastSpan - initialSpan) <= pinchDisambigPx
             ) {
                 if (config.mode == DesktopInputMode.DIRECT_TOUCH) {
-                    val (dx, dy) = mapToDesktop(multiStartMidX, multiStartMidY)
-                    out.add(DesktopGestureAction.MoveAbsolute(dx, dy))
+                    if (isInsideDesktopWithSlop(multiStartMidX, multiStartMidY)) {
+                        val (dx, dy) = mapToDesktop(multiStartMidX, multiStartMidY)
+                        out.add(DesktopGestureAction.MoveAbsolute(dx, dy))
+                        out.add(DesktopGestureAction.Click(3))
+                    }
+                } else {
+                    out.add(DesktopGestureAction.Click(3))
                 }
-                out.add(DesktopGestureAction.Click(3))
             }
             Phase.THREE_FINGER_MAYBE_TAP -> if (maxPointers == 3 &&
                 multiElapsed < MULTI_TAP_MAX_DURATION_MS &&
@@ -367,19 +400,29 @@ class DesktopGestureEngine(
                 config.threeFingerTapAction == ThreeFingerTapAction.MIDDLE_CLICK
             ) {
                 if (config.mode == DesktopInputMode.DIRECT_TOUCH) {
-                    val (dx, dy) = mapToDesktop(multiStartMidX, multiStartMidY)
-                    out.add(DesktopGestureAction.MoveAbsolute(dx, dy))
+                    if (isInsideDesktopWithSlop(multiStartMidX, multiStartMidY)) {
+                        val (dx, dy) = mapToDesktop(multiStartMidX, multiStartMidY)
+                        out.add(DesktopGestureAction.MoveAbsolute(dx, dy))
+                        out.add(DesktopGestureAction.Click(2))
+                    }
+                } else {
+                    out.add(DesktopGestureAction.Click(2))
                 }
-                out.add(DesktopGestureAction.Click(2))
             }
             else -> Unit
         }
-        phase = Phase.IDLE; primaryId = -1; maxPointers = 0; scrollAccumX = 0f; scrollAccumY = 0f
+        phase = Phase.IDLE; primaryId = -1; maxPointers = 0; directDownInsideDesktop = true; scrollAccumX = 0f; scrollAccumY = 0f
     }
+
+    private fun isInsideDesktopWithSlop(sx: Float, sy: Float): Boolean =
+        ViewportTransform.isInsideDesktop(sx, sy, desktopW, desktopH, viewW, viewH, viewport, activeTapSlopPx())
+
+    private fun activeTapSlopPx(): Float =
+        if (config.mode == DesktopInputMode.TRACKPAD) trackpadSlopPx else tapSlopPx
 
     private fun accelerateTrackpadDelta(dxPx: Float, dyPx: Float, dtMs: Long): Pair<Float, Float> {
         val distDp = hypot(dxPx, dyPx) / safeDensity
-        val speedDpPerSec = distDp / (dtMs.coerceIn(1L, 100L) / 1000f)
+        val speedDpPerSec = distDp / (dtMs.coerceIn(MIN_ACCEL_DT_MS, 100L) / 1000f)
         val t = ((speedDpPerSec - ACCEL_MIN_SPEED_DP_S) / (ACCEL_MAX_SPEED_DP_S - ACCEL_MIN_SPEED_DP_S)).coerceIn(0f, 1f)
         val gain = (ACCEL_MIN_GAIN + (ACCEL_MAX_GAIN - ACCEL_MIN_GAIN) * t * t * (3f - 2f * t)) *
             config.sensitivity.coerceIn(0.25f, 3.0f)
@@ -399,6 +442,7 @@ class DesktopGestureEngine(
 
     companion object {
         const val TAP_SLOP_DP = 12f
+        const val TRACKPAD_SLOP_DP = 8f
         const val DOUBLE_TAP_SLOP_DP = 24f
         const val MULTI_TAP_SLOP_DP = 20f
         const val PINCH_DISAMBIG_DP = 18f
@@ -412,6 +456,7 @@ class DesktopGestureEngine(
         const val ACCEL_MAX_GAIN = 2.50f
         private const val ACCEL_MIN_SPEED_DP_S = 60f
         private const val ACCEL_MAX_SPEED_DP_S = 700f
+        private const val MIN_ACCEL_DT_MS = 4L
 
         fun isPeripheralMotionEvent(event: MotionEvent): Boolean =
             io.github.beingnoability.aegisbox.ui.workspace.isPeripheralMotionEvent(event)

@@ -12,6 +12,7 @@ import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.core.LiveInstanceStatus
 import io.github.beingnoability.aegisbox.core.VaultStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,6 +42,7 @@ internal class DesktopBootController(
     private val onMaybeAutoFullscreen: () -> Unit,
     private val onResetAutoFullscreen: () -> Unit,
     private val pageSizeProvider: () -> Long,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val bootedDesktopInstances = ConcurrentHashMap<Int, String>()
 
@@ -113,7 +115,7 @@ internal class DesktopBootController(
             overrideProfileId ?: vault.listConfigs().firstOrNull { it.id == instId }?.desktopProfile,
         )
         x11BootJob?.cancel()
-        x11BootJob = scope.launch(Dispatchers.IO) {
+        x11BootJob = scope.launch(ioDispatcher) {
             updateDesktop {
                 it.copy(
                     desktopInstanceId = instId,
@@ -315,7 +317,7 @@ internal class DesktopBootController(
     /** Dismiss pre-warm failure and enter Raw X11 (`:0`) canvas directly while `Xlorie` is live. */
     fun openRawX11Display(instId: Int) {
         x11BootJob?.cancel()
-        x11BootJob = scope.launch(Dispatchers.IO) {
+        x11BootJob = scope.launch(ioDispatcher) {
             updateDesktop {
                 it.copy(
                     desktopInstanceId = instId,
@@ -336,7 +338,7 @@ internal class DesktopBootController(
     }
 
     fun probeDesktopEnvironments(instId: Int) {
-        scope.launch(Dispatchers.IO) { installController.probeGuestDesktopEnvSync(instId) }
+        scope.launch(ioDispatcher) { installController.probeGuestDesktopEnvSync(instId) }
     }
 
     fun setDefaultDesktopProfileOnly(cfg: InstanceConfig, profileId: String) {
@@ -362,7 +364,7 @@ internal class DesktopBootController(
             onStatusBanner(UiText.Res(R.string.de_install_busy))
             return
         }
-        sheetInstallJob = scope.launch(Dispatchers.IO) {
+        sheetInstallJob = scope.launch(ioDispatcher) {
             val liveState = liveStatusesProvider()[cfg.id]?.state
             if (liveState == "Frozen") {
                 try {
@@ -459,7 +461,7 @@ internal class DesktopBootController(
         launchRealX11Desktop(instId, DesktopProfiles.ID_OPENBOX, ignoreXinitrc = true)
     }
 
-    fun launch3dGpuDemo(instId: Int) = scope.launch(Dispatchers.IO) {
+    fun launch3dGpuDemo(instId: Int) = scope.launch(ioDispatcher) {
         updateDesktop { it.copy(x11Booting = true, desktopStatus = UiText.Res(R.string.desktop_status_gpu_demo_boot)) }
         try {
             val ins = daemon.execCommand(instId, true, listOf("/bin/sh", "-c", GuestScripts.install3dGpuDemoScript()))

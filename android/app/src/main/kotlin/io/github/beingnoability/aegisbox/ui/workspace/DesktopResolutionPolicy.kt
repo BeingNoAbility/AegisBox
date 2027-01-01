@@ -130,7 +130,12 @@ object DesktopResolutionPolicy {
 
     /**
      * Computes the exact scaled framebuffer target, Xft DPI, and Xcursor size for the given
-     * physical viewport and orthogonal [aspectMode] / [scale] policy.
+     * physical viewport, orthogonal [aspectMode] / [scale], and decoupled [canvasOrientation]
+     * policy.
+     *
+     * When [isExternalDisplay] is true, [canvasOrientation], fixed aspect presets, and display
+     * scale are ignored so external monitors always render native 1:1 (`MATCH_WINDOW` + `AUTO_FIT`
+     * + `NATIVE_100`).
      */
     fun computeScaledResolution(
         viewWidthPx: Int,
@@ -138,25 +143,68 @@ object DesktopResolutionPolicy {
         aspectMode: DesktopAspectMode,
         scale: DesktopDisplayScale = DesktopDisplayScale.DEFAULT,
         isExternalDisplay: Boolean = false,
+        canvasOrientation: DesktopCanvasOrientation = DesktopCanvasOrientation.MATCH_WINDOW,
+        refDisplayLongPx: Int = 0,
+        refDisplayShortPx: Int = 0,
     ): DesktopRenderTarget {
-        if (aspectMode.fixedWidth != null && aspectMode.fixedHeight != null) {
+        val effectiveOrientation = if (isExternalDisplay) {
+            DesktopCanvasOrientation.MATCH_WINDOW
+        } else {
+            canvasOrientation
+        }
+
+        if (!isExternalDisplay && aspectMode.fixedWidth != null && aspectMode.fixedHeight != null) {
+            val swap = effectiveOrientation == DesktopCanvasOrientation.PORTRAIT
+            val targetW = if (swap) aspectMode.fixedHeight else aspectMode.fixedWidth
+            val targetH = if (swap) aspectMode.fixedWidth else aspectMode.fixedHeight
             return DesktopRenderTarget(
-                width = evenFloorClamp(aspectMode.fixedWidth, MIN_WIDTH, MAX_WIDTH),
-                height = evenFloorClamp(aspectMode.fixedHeight, MIN_HEIGHT, MAX_HEIGHT),
+                width = evenFloorClamp(targetW, MIN_WIDTH, MAX_WIDTH),
+                height = evenFloorClamp(targetH, MIN_HEIGHT, MAX_HEIGHT),
                 dpi = STANDARD_DPI,
                 cursorSize = STANDARD_CURSOR_SIZE,
             )
         }
         if (viewWidthPx <= 0 || viewHeightPx <= 0) {
-            return DesktopRenderTarget(1280, 720, STANDARD_DPI, STANDARD_CURSOR_SIZE)
+            val swapFallback = effectiveOrientation == DesktopCanvasOrientation.PORTRAIT
+            return DesktopRenderTarget(
+                width = if (swapFallback) 720 else 1280,
+                height = if (swapFallback) 1280 else 720,
+                dpi = STANDARD_DPI,
+                cursorSize = STANDARD_CURSOR_SIZE,
+            )
+        }
+
+        val (effW, effH) = when (effectiveOrientation) {
+            DesktopCanvasOrientation.MATCH_WINDOW -> viewWidthPx to viewHeightPx
+            DesktopCanvasOrientation.LANDSCAPE, DesktopCanvasOrientation.PORTRAIT -> {
+                val refLong = maxOf(refDisplayLongPx, refDisplayShortPx)
+                val refShort = minOf(refDisplayLongPx, refDisplayShortPx)
+                // Full-app portrait windowed mode subtracts TopBar + Segmented Toggle + BottomNav +
+                // system bars (~30-35% of the long edge on 1080x1920..1116x2480 phones), leaving
+                // ~64-72% of refLong. Split-screen / freeform windows drop to <= 50% (and
+                // resolveReferenceDisplayBounds also zeros ref dims when Activity.isInMultiWindowMode).
+                val useRef = refDisplayLongPx > 0 &&
+                    refDisplayShortPx > 0 &&
+                    maxOf(viewWidthPx, viewHeightPx) >= (refLong * 0.55).toInt()
+                val (baseLong, baseShort) = if (useRef) {
+                    refLong to refShort
+                } else {
+                    maxOf(viewWidthPx, viewHeightPx) to minOf(viewWidthPx, viewHeightPx)
+                }
+                if (effectiveOrientation == DesktopCanvasOrientation.LANDSCAPE) {
+                    baseLong to baseShort
+                } else {
+                    baseShort to baseLong
+                }
+            }
         }
 
         val divisor = if (isExternalDisplay) 1.0 else scale.scaleFactor.toDouble().coerceAtLeast(1.0)
         val dpi = if (isExternalDisplay) STANDARD_DPI else scale.dpi
         val cursorSize = if (isExternalDisplay) STANDARD_CURSOR_SIZE else scale.cursorSize
 
-        var w = viewWidthPx.toDouble() / divisor
-        var h = viewHeightPx.toDouble() / divisor
+        var w = effW.toDouble() / divisor
+        var h = effH.toDouble() / divisor
 
         val dimDown = minOf(MAX_WIDTH / w, MAX_HEIGHT / h, 1.0)
         w *= dimDown
@@ -236,8 +284,11 @@ object DesktopResolutionPolicy {
         scale: DesktopDisplayScale = DesktopDisplayScale.DEFAULT,
         isExternalDisplay: Boolean = false,
         imeVisible: Boolean = false,
+        canvasOrientation: DesktopCanvasOrientation = DesktopCanvasOrientation.MATCH_WINDOW,
+        refDisplayLongPx: Int = 0,
+        refDisplayShortPx: Int = 0,
     ): Boolean {
-        if (aspectMode != DesktopAspectMode.AUTO_FIT) return false
+        if (!isExternalDisplay && aspectMode != DesktopAspectMode.AUTO_FIT) return false
         if (imeVisible) return false
         if (newViewW <= 0 || newViewH <= 0) return false
         if (prevViewW <= 0 || prevViewH <= 0) return true
@@ -248,8 +299,14 @@ object DesktopResolutionPolicy {
             return false
         }
 
-        val prevTarget = computeScaledResolution(prevViewW, prevViewH, aspectMode, scale, isExternalDisplay)
-        val newTarget = computeScaledResolution(newViewW, newViewH, aspectMode, scale, isExternalDisplay)
+        val prevTarget = computeScaledResolution(
+            prevViewW, prevViewH, aspectMode, scale, isExternalDisplay,
+            canvasOrientation, refDisplayLongPx, refDisplayShortPx,
+        )
+        val newTarget = computeScaledResolution(
+            newViewW, newViewH, aspectMode, scale, isExternalDisplay,
+            canvasOrientation, refDisplayLongPx, refDisplayShortPx,
+        )
         return prevTarget.width != newTarget.width || prevTarget.height != newTarget.height
     }
 

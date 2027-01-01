@@ -16,6 +16,31 @@ enum class DesktopInputMode(val id: String) {
     }
 }
 
+enum class DesktopCanvasOrientation(val id: String) {
+    LANDSCAPE("landscape"),
+    PORTRAIT("portrait"),
+    MATCH_WINDOW("window"),
+    ;
+
+    companion object {
+        fun fromId(id: String?): DesktopCanvasOrientation =
+            entries.firstOrNull { it.id == id } ?: LANDSCAPE
+    }
+}
+
+enum class DesktopOrientationMode(val id: String) {
+    AUTO("auto"),
+    LANDSCAPE("landscape"),
+    PORTRAIT("portrait"),
+    SENSOR("sensor"),
+    ;
+
+    companion object {
+        fun fromId(id: String?, default: DesktopOrientationMode = AUTO): DesktopOrientationMode =
+            entries.firstOrNull { it.id == id } ?: default
+    }
+}
+
 enum class ThreeFingerTapAction(val id: String) {
     MIDDLE_CLICK("middle_click"),
     DISABLED("disabled"),

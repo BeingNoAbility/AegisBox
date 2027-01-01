@@ -43,6 +43,7 @@ internal class AegisDesktopSurfaceView(
         fun onSendText(text: String)
         fun onViewportChange(next: DesktopViewportState)
         fun onLongPressFeedback(screenX: Float, screenY: Float)
+        fun onGestureStrokeStart() {}
         fun getModifiers(): ExtraKeyModifiers
         fun onConsumeLatchedModifiers()
         fun getPointerPos(): Pair<Int, Int>
@@ -197,6 +198,7 @@ internal class AegisDesktopSurfaceView(
         val resetActions = gestureEngine.reset()
         dispatchGestureActions(resetActions)
         releaseHeldInputs()
+        callbacks?.onGestureStrokeStart()
         BaseInputConnection.removeComposingSpans(composingEditable)
         composingEditable.clear()
     }
@@ -402,6 +404,7 @@ internal class AegisDesktopSurfaceView(
 
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             mainHandler.removeCallbacks(deferredTapRunnable)
+            callbacks?.onGestureStrokeStart()
             if (!hasFocus()) requestFocus()
         }
 

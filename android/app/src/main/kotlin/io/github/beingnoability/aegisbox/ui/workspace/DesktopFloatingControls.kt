@@ -282,8 +282,11 @@ internal fun DesktopControlPanel(
     val refViewH = desktop.surfaceViewHeight.takeIf { it > 0 } ?: containerHeightPx.roundToInt().coerceAtLeast(720)
     val curAspect = DesktopAspectMode.fromId(desktop.aspectMode)
     val curScale = DesktopDisplayScale.fromId(desktop.displayScale)
+    val curCanvas = DesktopCanvasOrientation.fromId(desktop.canvasOrientation)
+    val refLong = desktop.refDisplayLongPx
+    val refShort = desktop.refDisplayShortPx
     val previewTarget = DesktopResolutionPolicy.computeScaledResolution(
-        refViewW, refViewH, curAspect, curScale, desktop.activeExternalDisplayId != null,
+        refViewW, refViewH, curAspect, curScale, desktop.activeExternalDisplayId != null, curCanvas, refLong, refShort,
     )
 
     Card(
@@ -331,9 +334,14 @@ internal fun DesktopControlPanel(
                     stringResource(if (desktop.desktopFullscreen) R.string.workspace_fullscreen_exit else R.string.workspace_fullscreen_enter),
                     desktop.desktopFullscreen,
                 ) { onToggleFullscreen(); onCollapse() }
-                HudActionPill(Icons.Rounded.ScreenRotation, stringResource(R.string.desktop_ctrl_rotate), landscapeLocked) {
-                    onToggleRotate(); onCollapse()
-                }
+                HudActionPill(
+                    icon = Icons.Rounded.ScreenRotation,
+                    label = stringResource(
+                        if (desktop.desktopFullscreen) R.string.desktop_ctrl_rotate_screen else R.string.desktop_ctrl_rotate_canvas,
+                    ),
+                    active = if (desktop.desktopFullscreen) landscapeLocked else curCanvas == DesktopCanvasOrientation.LANDSCAPE,
+                    tag = "desktop_hud_rotate",
+                ) { onToggleRotate(); onCollapse() }
                 HudActionPill(
                     if (isTrackpad) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
                     stringResource(if (isTrackpad) R.string.workspace_trackpad_mode else R.string.workspace_touch_mode),
@@ -445,7 +453,7 @@ internal fun DesktopControlPanel(
                     DesktopDisplayScale.entries.forEach { scale ->
                         val selected = curScale == scale
                         val t = DesktopResolutionPolicy.computeScaledResolution(
-                            refViewW, refViewH, DesktopAspectMode.AUTO_FIT, scale, false,
+                            refViewW, refViewH, DesktopAspectMode.AUTO_FIT, scale, false, curCanvas, refLong, refShort,
                         )
                         HudChipButton(
                             label = "${scale.id}% · ${t.width}×${t.height}",

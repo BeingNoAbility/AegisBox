@@ -164,6 +164,9 @@ class VaultStateMachineTest {
         assertFalse(defaults.desktopZeroLatencyTap)
         assertEquals("middle_click", defaults.desktopThreeFingerTap)
         assertFalse(defaults.desktopCutoutSafeArea)
+        assertFalse(defaults.desktopAutoFullscreen)
+        assertEquals("landscape", defaults.desktopCanvasOrientation)
+        assertEquals("landscape", defaults.desktopFullscreenOrientation)
         assertEquals("", defaults.terminalExtraKeysJson)
         assertEquals("", defaults.desktopExtraKeysJson)
         assertFalse(defaults.shareExtraKeysLayout)
@@ -178,6 +181,9 @@ class VaultStateMachineTest {
                 desktopZeroLatencyTap = true,
                 desktopThreeFingerTap = "disabled",
                 desktopCutoutSafeArea = true,
+                desktopAutoFullscreen = true,
+                desktopCanvasOrientation = "portrait",
+                desktopFullscreenOrientation = "sensor",
                 terminalExtraKeysJson = """{"rows":[[{"primary":"ESC"}]]}""",
                 desktopExtraKeysJson = """{"rows":[[{"primary":"TAB"}]]}""",
                 shareExtraKeysLayout = true,
@@ -193,6 +199,9 @@ class VaultStateMachineTest {
         assertTrue(reloaded.desktopZeroLatencyTap)
         assertEquals("disabled", reloaded.desktopThreeFingerTap)
         assertTrue(reloaded.desktopCutoutSafeArea)
+        assertTrue(reloaded.desktopAutoFullscreen)
+        assertEquals("portrait", reloaded.desktopCanvasOrientation)
+        assertEquals("sensor", reloaded.desktopFullscreenOrientation)
         assertEquals("""{"rows":[[{"primary":"ESC"}]]}""", reloaded.terminalExtraKeysJson)
         assertEquals("""{"rows":[[{"primary":"TAB"}]]}""", reloaded.desktopExtraKeysJson)
         assertTrue(reloaded.shareExtraKeysLayout)
@@ -204,6 +213,9 @@ class VaultStateMachineTest {
         assertEquals("dark", migrated.themeMode)
         assertEquals("125", migrated.desktopDisplayScale)
         assertEquals("trackpad", migrated.desktopInputMode)
+        assertFalse(migrated.desktopAutoFullscreen)
+        assertEquals("landscape", migrated.desktopCanvasOrientation)
+        assertEquals("landscape", migrated.desktopFullscreenOrientation)
     }
 
     @Test

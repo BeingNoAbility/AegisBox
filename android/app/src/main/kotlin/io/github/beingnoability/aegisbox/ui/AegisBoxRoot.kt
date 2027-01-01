@@ -55,6 +55,7 @@ import io.github.beingnoability.aegisbox.ui.settings.SystemDiagnosticsScreen
 import io.github.beingnoability.aegisbox.ui.theme.AegisBoxTheme
 import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
 import io.github.beingnoability.aegisbox.ui.theme.isAegisDarkTheme
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopOrientationMode
 import io.github.beingnoability.aegisbox.ui.workspace.WorkspaceTab
 
 sealed interface AegisRoute {
@@ -87,10 +88,11 @@ fun AegisBoxRoot(
     var showHostOverview by remember { mutableStateOf(false) }
     var composeDraft by remember { mutableStateOf("") }
 
-    val isDesktopFullscreen = route is AegisRoute.Main &&
-        state.selectedTab == 2 &&
-        state.workspaceMode == 1 &&
-        desktopState.desktopFullscreen
+    val isDesktopActive = route is AegisRoute.Main && state.selectedTab == 2 && state.workspaceMode == 1
+    val isDesktopFullscreen = isDesktopActive && desktopState.desktopFullscreen
+    val isDesktopFullscreenActive = isDesktopFullscreen && desktopState.activeExternalDisplayId == null
+    val effectiveFullscreenOrientation = desktopState.sessionOrientationOverride
+        ?: DesktopOrientationMode.fromId(state.desktopFullscreenOrientation, DesktopOrientationMode.LANDSCAPE)
 
     fun connectWithPermission() {
         onRequestNotificationPermission()
@@ -160,12 +162,9 @@ fun AegisBoxRoot(
     AegisBoxTheme(themeMode = state.themeMode, immersive = isDesktopFullscreen) {
         val darkTheme = isAegisDarkTheme(state.themeMode)
         ImmersiveSystemBarsEffect(immersive = isDesktopFullscreen, darkTheme = darkTheme)
-        DesktopOrientationRestoreEffect(
-            restoreToken = desktopState.orientationRestoreToken,
-            restorePending = desktopState.orientationRestorePending,
-            needsPortraitReset = desktopState.orientationRestoreNeedsPortrait,
-            manualLandscapeLocked = desktopState.manualLandscapeLocked,
-            onRestoreConsumed = { vm.consumeOrientationRestore(it) },
+        DesktopOrientationEffect(
+            isDesktopActive = isDesktopFullscreenActive,
+            effectiveMode = effectiveFullscreenOrientation,
         )
         Box(modifier = Modifier.fillMaxSize()) {
         ShareToExchangeSheetHost(vm = vm, state = state, onConnect = { connectWithPermission() })
@@ -538,6 +537,9 @@ fun AegisBoxRoot(
                                 onSetDesktopZeroLatencyTap = { vm.setDesktopZeroLatencyTap(it) },
                                 onSetDesktopThreeFingerTap = { vm.setDesktopThreeFingerTap(it) },
                                 onSetDesktopCutoutSafeArea = { vm.setDesktopCutoutSafeArea(it) },
+                                onSetDesktopAutoFullscreen = { vm.setDesktopAutoFullscreen(it) },
+                                onSetDesktopCanvasOrientation = { vm.setDesktopCanvasOrientation(it) },
+                                onSetDesktopFullscreenOrientation = { vm.setDesktopFullscreenOrientation(it) },
                                 updateState = updateState,
                                 onCheckForUpdates = { vm.checkForUpdates() },
                                 onOpenReleasePage = { url ->

@@ -232,11 +232,11 @@ class AegisVpnProxy(
         serverSocket = null
         closeQuietly(unixServerSocket)
         unixServerSocket = null
-        for (sock in activeSockets.toList()) {
+        for (sock in activeSockets) {
             activeSockets.remove(sock)
             closeQuietly(sock)
         }
-        for (uc in activeUnixClients.toList()) {
+        for (uc in activeUnixClients) {
             activeUnixClients.remove(uc)
             closeQuietly(uc)
         }

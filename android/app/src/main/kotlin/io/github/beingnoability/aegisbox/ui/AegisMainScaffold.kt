@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,6 +51,11 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,6 +79,7 @@ import io.github.beingnoability.aegisbox.ui.theme.AegisRadius
 import io.github.beingnoability.aegisbox.ui.theme.AegisSpacing
 import io.github.beingnoability.aegisbox.ui.theme.AegisTheme
 import io.github.beingnoability.aegisbox.ui.theme.tabular
+import io.github.beingnoability.aegisbox.ui.workspace.DesktopOrientationMode
 
 @Composable
 internal fun ImmersiveSystemBarsEffect(immersive: Boolean, darkTheme: Boolean) {
@@ -102,42 +109,79 @@ internal fun ImmersiveSystemBarsEffect(immersive: Boolean, darkTheme: Boolean) {
     }
 }
 
-internal fun resolveOrientationRestoreSteps(needsPortraitReset: Boolean): List<Int> =
-    if (needsPortraitReset) {
-        listOf(
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT,
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
-        )
-    } else {
-        listOf(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+internal fun resolveDesktopRequestedOrientation(mode: DesktopOrientationMode): Int =
+    when (mode) {
+        DesktopOrientationMode.AUTO -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        DesktopOrientationMode.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        DesktopOrientationMode.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        DesktopOrientationMode.SENSOR -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
     }
 
+internal fun resolveOrientationRestoreSteps(
+    lastAppliedMode: DesktopOrientationMode,
+    preDesktopOrientation: Int,
+    currentOrientation: Int,
+): List<Int> {
+    if (lastAppliedMode == DesktopOrientationMode.AUTO) return emptyList()
+    if (preDesktopOrientation != Configuration.ORIENTATION_UNDEFINED &&
+        currentOrientation != preDesktopOrientation
+    ) {
+        val restoreAxis = if (preDesktopOrientation == Configuration.ORIENTATION_LANDSCAPE) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        }
+        return listOf(restoreAxis, ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+    }
+    return listOf(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+}
+
 /**
- * Restores portrait on OEM ROMs (e.g. RedMagic OS with auto-rotate disabled) that mutate
- * `user_rotation` when `SCREEN_ORIENTATION_SENSOR_LANDSCAPE` is applied, then hands control
- * back to `SCREEN_ORIENTATION_UNSPECIFIED` once rotation settles.
+ * Applies the active Desktop orientation mode (`AUTO`, `LANDSCAPE`, `PORTRAIT`, `SENSOR`) and
+ * cleanly restores the pre-Desktop axis on exit (2-step settle on OEM ROMs like RedMagic OS when
+ * the axis changed, immediate 1-step release when unchanged, and zero calls for `AUTO`).
  */
 @Composable
-internal fun DesktopOrientationRestoreEffect(
-    restoreToken: Long,
-    restorePending: Boolean,
-    needsPortraitReset: Boolean,
-    manualLandscapeLocked: Boolean,
+internal fun DesktopOrientationEffect(
+    isDesktopActive: Boolean,
+    effectiveMode: DesktopOrientationMode,
     releaseDelayMs: Long = 500L,
-    onRestoreConsumed: (Long) -> Unit = {},
 ) {
     val context = LocalContext.current
-    LaunchedEffect(restoreToken, restorePending, manualLandscapeLocked) {
-        if (!restorePending || restoreToken <= 0L || manualLandscapeLocked) return@LaunchedEffect
+    var wasActive by remember { mutableStateOf(false) }
+    var preDesktopOrientation by remember { mutableIntStateOf(Configuration.ORIENTATION_UNDEFINED) }
+    var lastAppliedMode by remember { mutableStateOf(DesktopOrientationMode.AUTO) }
+
+    val activeModeKey = if (isDesktopActive) effectiveMode else null
+    LaunchedEffect(isDesktopActive, activeModeKey) {
         val activity = context.findActivity() ?: return@LaunchedEffect
-        val steps = resolveOrientationRestoreSteps(needsPortraitReset)
-        steps.forEachIndexed { idx, orientation ->
-            activity.requestedOrientation = orientation
-            if (idx < steps.lastIndex) {
-                delay(releaseDelayMs)
+        val curOrientation = activity.resources.configuration.orientation
+        if (isDesktopActive) {
+            if (!wasActive) {
+                if (preDesktopOrientation == Configuration.ORIENTATION_UNDEFINED) {
+                    preDesktopOrientation = curOrientation
+                }
+                wasActive = true
             }
+            val desired = resolveDesktopRequestedOrientation(effectiveMode)
+            if (effectiveMode != DesktopOrientationMode.AUTO || lastAppliedMode != DesktopOrientationMode.AUTO) {
+                activity.requestedOrientation = desired
+            }
+            lastAppliedMode = effectiveMode
+        } else if (wasActive) {
+            val modeToRestore = lastAppliedMode
+            val pre = preDesktopOrientation
+            wasActive = false
+            lastAppliedMode = DesktopOrientationMode.AUTO
+            val steps = resolveOrientationRestoreSteps(modeToRestore, pre, curOrientation)
+            steps.forEachIndexed { idx, orientation ->
+                activity.requestedOrientation = orientation
+                if (idx < steps.lastIndex) {
+                    delay(releaseDelayMs)
+                }
+            }
+            preDesktopOrientation = Configuration.ORIENTATION_UNDEFINED
         }
-        onRestoreConsumed(restoreToken)
     }
 }
 

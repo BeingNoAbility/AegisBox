@@ -234,7 +234,7 @@ internal class AegisVpnProxyDialer internal constructor(
         }
 
         fun closeInFlightSockets(except: Socket? = null) {
-            for (s in inFlightSockets.toList()) {
+            for (s in inFlightSockets) {
                 if (s !== except && inFlightSockets.remove(s)) {
                     activeSockets.remove(s); closeQuietly(s)
                 }
@@ -259,7 +259,7 @@ internal class AegisVpnProxyDialer internal constructor(
 
     override fun close() {
         closed.set(true)
-        for (dial in activeDials.toList()) dial.cancel()
+        for (dial in activeDials) dial.cancel()
         dialExec.shutdownNow()
     }
 
