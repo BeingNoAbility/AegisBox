@@ -117,6 +117,7 @@ object DesktopResolutionPolicy {
     const val MAX_HEIGHT = 2560
     const val MAX_TOTAL_PIXELS = 8_300_000L
     const val RECONFIGURE_DEBOUNCE_MS = 350L
+    const val FULLSCREEN_SETTLE_DEBOUNCE_MS = 550L
 
     private const val LEGACY_MIN_HEIGHT = 480
     private const val LEGACY_MAX_WIDTH = 1920
@@ -124,7 +125,7 @@ object DesktopResolutionPolicy {
     private const val IME_WIDTH_STABILITY_TOLERANCE_PX = 64
     private const val ASPECT_CHANGE_THRESHOLD = 0.18
     private const val MIN_MEANINGFUL_WIDTH_DELTA_PX = 32
-    private const val MIN_FULLSCREEN_HEIGHT_DELTA_PX = 64
+    private const val MIN_FULLSCREEN_HEIGHT_DELTA_PX = 24
     private const val STANDARD_DPI = 96
     private const val STANDARD_CURSOR_SIZE = 24
 
@@ -309,6 +310,29 @@ object DesktopResolutionPolicy {
         )
         return prevTarget.width != newTarget.width || prevTarget.height != newTarget.height
     }
+
+    /**
+     * Selects the settle debounce window for a viewport reconfiguration. Fullscreen transitions
+     * and same-width height-only inset changes (status bar / gesture pill hide animations) use a
+     * longer settle window so multi-step bar animations coalesce into a single RandR resize.
+     */
+    fun reconfigureDebounceMs(
+        prevViewW: Int,
+        prevViewH: Int,
+        newViewW: Int,
+        newViewH: Int,
+        fullscreenTransitionActive: Boolean = false,
+    ): Long =
+        if (fullscreenTransitionActive || (
+                prevViewW > 0 && prevViewH > 0 &&
+                    abs(newViewW - prevViewW) < MIN_MEANINGFUL_WIDTH_DELTA_PX &&
+                    abs(newViewH - prevViewH) >= MIN_FULLSCREEN_HEIGHT_DELTA_PX
+                )
+        ) {
+            FULLSCREEN_SETTLE_DEBOUNCE_MS
+        } else {
+            RECONFIGURE_DEBOUNCE_MS
+        }
 
     /**
      * Backward-compatible legacy viewport change check. Ignores width-stable vertical deltas

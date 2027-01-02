@@ -145,6 +145,7 @@ class DesktopSessionController(
     @Volatile private var autoFullscreenEnabled: Boolean =
         runCatching { vault.getVaultSettings().desktopAutoFullscreen }.getOrDefault(false)
     @Volatile private var autoFullscreenAppliedForVisit: Boolean = false
+    @Volatile private var pendingFullscreenSettle: Boolean = false
     @Volatile private var reconfigureJob: Job? = null
     @Volatile private var desktopTestPattern: Boolean = false
     @Volatile private var presenterReconnectAttempts: Int = 0
@@ -211,6 +212,7 @@ class DesktopSessionController(
             st.activeExternalDisplayId == null && st.desktopBootPhase == DesktopBootPhase.READY
         ) {
             autoFullscreenAppliedForVisit = true
+            if (!st.desktopFullscreen) pendingFullscreenSettle = true
             updateDesktop { it.withDesktopFullscreen(true) }
         }
     }
@@ -224,6 +226,7 @@ class DesktopSessionController(
     fun refreshDeviceHz(): Int = detectDeviceRefreshHz().also { hz -> updateDesktop { it.copy(displayRefreshHz = hz) } }
     fun setDesktopFullscreen(enabled: Boolean) {
         if (!enabled) autoFullscreenAppliedForVisit = true
+        if (_desktopState.value.desktopFullscreen != enabled) pendingFullscreenSettle = true
         updateDesktop { if (enabled) it.withDesktopFullscreen(true) else it.withDesktopFullscreen(false).withSessionOrientationOverride(null) }
     }
     fun setSessionOrientationOverride(mode: DesktopOrientationMode?) =
@@ -585,11 +588,14 @@ class DesktopSessionController(
                 attachedViewW, attachedViewH, viewWidth, viewHeight, mode, scale, false, imeVisible,
                 canvas, refDisplayLongPx, refDisplayShortPx,
             )
-        ) return
+        ) {
+            reconfigureJob?.cancel(); reconfigureJob = null; pendingFullscreenSettle = false; return
+        }
         val instId = cur.desktopInstanceId ?: return
+        val debounceMs = DesktopResolutionPolicy.reconfigureDebounceMs(attachedViewW, attachedViewH, viewWidth, viewHeight, pendingFullscreenSettle)
         reconfigureJob?.cancel()
         reconfigureJob = scope.launch(ioDispatcher) {
-            delay(DesktopResolutionPolicy.RECONFIGURE_DEBOUNCE_MS)
+            delay(debounceMs); pendingFullscreenSettle = false
             if (lastImeVisible) return@launch
             val surf = activeSurface ?: return@launch
             val stNow = _desktopState.value
@@ -630,7 +636,7 @@ class DesktopSessionController(
         val genAtDetach = attachGeneration.get()
         val leavingDesktop = expectedSurface == null
         if (leavingDesktop) {
-            reconfigureJob?.cancel(); reconfigureJob = null
+            reconfigureJob?.cancel(); reconfigureJob = null; pendingFullscreenSettle = false
             activeSurface = null; attachedViewW = 0; attachedViewH = 0
         }
         scope.launch(ioDispatcher) {
@@ -655,7 +661,7 @@ class DesktopSessionController(
 
     fun detachDesktopSurfaceSync() {
         attachGeneration.incrementAndGet()
-        reconfigureJob?.cancel(); reconfigureJob = null
+        reconfigureJob?.cancel(); reconfigureJob = null; pendingFullscreenSettle = false
         bootController.cancelBootJob()
         activeSurface = null
         audioExternalBridge.clearExternalSurfaceRef()

@@ -1,5 +1,11 @@
 package io.github.beingnoability.aegisbox.ui
 
+import android.app.Application
+import android.content.ActivityNotFoundException
+import android.content.ContextWrapper
+import android.content.Intent
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -21,10 +27,13 @@ import androidx.compose.ui.test.then
 import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
 import io.github.beingnoability.aegisbox.core.InstanceConfig
 import io.github.beingnoability.aegisbox.ui.linux.InstanceDetailScreen
 import io.github.beingnoability.aegisbox.ui.settings.GraphicsDriversSettingsScreen
+import io.github.beingnoability.aegisbox.ui.settings.PowerSettingsScreen
 import io.github.beingnoability.aegisbox.ui.settings.SettingsTab
+import io.github.beingnoability.aegisbox.ui.settings.openBatteryOptimizationSettings
 import io.github.beingnoability.aegisbox.ui.theme.AegisBoxTheme
 import io.github.beingnoability.aegisbox.ui.theme.AegisThemeMode
 import org.junit.Assert.assertEquals
@@ -33,6 +42,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -129,10 +139,12 @@ class TurnipRuntimeUiTest {
 
         val rootBounds = rule.onNodeWithTag("narrow_viewport").getUnclippedBoundsInRoot()
 
-        // 1. Not installed -> Download & Enable
+        // 1. Not installed -> Download & Enable + default custom-driver empty subtitle
         assertWithinViewportWidth("official_turnip_card", rootBounds)
         assertWithinViewportWidth("official_turnip_status_pill", rootBounds)
         rule.onNodeWithTag("official_turnip_status_pill").assertTextContains("Not installed", substring = true)
+        rule.onNodeWithTag("settings_custom_drivers_empty_note").performScrollTo()
+            .assertTextContains("No custom drivers installed", substring = true)
         assertWithinViewportWidth("turnip_download_btn", rootBounds)
         rule.onNodeWithTag("turnip_download_btn").performClick()
         assertEquals(1, downloadCalls)
@@ -172,6 +184,8 @@ class TurnipRuntimeUiTest {
         }
         rule.waitForIdle()
         rule.onNodeWithTag("official_turnip_status_pill").assertTextContains("v26.3.3-r1", substring = true)
+        rule.onNodeWithTag("settings_custom_drivers_empty_note").performScrollTo()
+            .assertTextContains("Official Adreno Turnip (v26.3.3-r1) hardware acceleration is active", substring = true)
         assertWithinViewportWidth("official_turnip_meta", rootBounds)
         assertWithinViewportWidth("official_turnip_up_to_date", rootBounds)
         assertWithinViewportWidth("turnip_update_btn", rootBounds)
@@ -312,5 +326,73 @@ class TurnipRuntimeUiTest {
         rule.runOnIdle { supported.value = false }
         rule.waitForIdle()
         rule.onNodeWithText("Turnip").assertDoesNotExist()
+    }
+
+    @Test
+    fun customDriverSlotShowsVersionlessTurnipCopyWhenVersionBlankAndHidesWhenCustomImported() {
+        val turnipHolder = mutableStateOf(TurnipRuntimeUiState(installed = true, installedVersion = ""))
+        val profilesHolder = mutableStateOf(emptyList<String>())
+        setNarrowContent {
+            GraphicsDriversSettingsScreen(
+                state = AegisUiState(daemonConnected = true, driverProfiles = profilesHolder.value),
+                onBack = {},
+                turnipState = turnipHolder.value,
+                supportsOfficialTurnip = true,
+            )
+        }
+
+        rule.onNodeWithTag("settings_custom_drivers_empty_note").performScrollTo()
+            .assertTextContains("Official Adreno Turnip hardware acceleration is active", substring = true)
+
+        rule.runOnIdle { profilesHolder.value = listOf("custom_turnip.so") }
+        rule.waitForIdle()
+        rule.onNodeWithTag("settings_custom_drivers_empty_note").assertDoesNotExist()
+    }
+
+    @Test
+    fun powerSettingsScreenBatteryOptimizationCardAndSettingsFallbackAt360dp() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val pm = app.getSystemService(PowerManager::class.java)
+        Shadows.shadowOf(pm).setIgnoringBatteryOptimizations(app.packageName, false)
+
+        setNarrowContent {
+            PowerSettingsScreen(
+                state = AegisUiState(daemonConnected = true),
+                onBack = {},
+            )
+        }
+
+        val rootBounds = rule.onNodeWithTag("narrow_viewport").getUnclippedBoundsInRoot()
+        assertWithinViewportWidth("settings_battery_opt_card", rootBounds)
+        assertWithinViewportWidth("settings_battery_opt_status", rootBounds)
+        rule.onNodeWithTag("settings_battery_opt_status").assertTextContains("Restricted", substring = true)
+        assertWithinViewportWidth("settings_battery_opt_btn", rootBounds)
+        rule.onNodeWithTag("settings_battery_opt_btn").assertTextContains("Allow Unrestricted", substring = true)
+
+        // Primary intent opens ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+        val startedActions = mutableListOf<String?>()
+        val okCtx = object : ContextWrapper(app) {
+            override fun startActivity(intent: Intent) {
+                startedActions.add(intent.action)
+            }
+        }
+        openBatteryOptimizationSettings(okCtx)
+        assertEquals(listOf(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), startedActions)
+
+        // When primary settings activity is missing, safely falls back to ACTION_APPLICATION_DETAILS_SETTINGS
+        startedActions.clear()
+        val fallbackCtx = object : ContextWrapper(app) {
+            override fun startActivity(intent: Intent) {
+                startedActions.add(intent.action)
+                if (intent.action == Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS) {
+                    throw ActivityNotFoundException("missing battery optimization screen")
+                }
+            }
+        }
+        openBatteryOptimizationSettings(fallbackCtx)
+        assertEquals(
+            listOf(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS, Settings.ACTION_APPLICATION_DETAILS_SETTINGS),
+            startedActions,
+        )
     }
 }

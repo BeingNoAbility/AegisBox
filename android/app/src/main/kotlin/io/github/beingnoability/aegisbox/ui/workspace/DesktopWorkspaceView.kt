@@ -390,8 +390,16 @@ internal fun DesktopWorkspaceView(
                     showImeBar = showIme || imeVisible, showExtraKeysBar = showExtraKeysBar, landscapeLocked = isLandscape,
                     onToggleFullscreen = { vm.setDesktopFullscreen(!desktop.desktopFullscreen) },
                     onToggleRotate = {
-                        if (!desktop.desktopFullscreen) vm.toggleDesktopCanvasOrientation()
-                        else vm.setSessionOrientationOverride(if (isLandscape) DesktopOrientationMode.PORTRAIT else DesktopOrientationMode.LANDSCAPE)
+                        if (!desktop.desktopFullscreen) {
+                            val currentlyPortrait = if (desktop.desktopWidth > 0 && desktop.desktopHeight > 0) {
+                                desktop.desktopWidth < desktop.desktopHeight
+                            } else {
+                                !isLandscape
+                            }
+                            vm.toggleDesktopCanvasOrientation(currentlyPortrait)
+                        } else {
+                            vm.setSessionOrientationOverride(if (isLandscape) DesktopOrientationMode.PORTRAIT else DesktopOrientationMode.LANDSCAPE)
+                        }
                     },
                     onToggleTouchpad = { modeHintMode = vm.toggleDesktopInputMode() },
                     onSelectPreset = { vm.setDesktopAspectMode(it) },

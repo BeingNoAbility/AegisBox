@@ -2,8 +2,8 @@
 //! Rollback guard and stop logic live in `teardown.rs`.
 
 use aegis_proto::{
-    instance_uid, DesktopNetworkMode, GpuMode, InstanceState, InstanceSummary, OciHealthStatus,
-    OciRestartPolicy, SecurityTier, StartInstanceParams, DESKTOP_MAX_INSTANCE_ID,
+    instance_uid, AdrenoTurnipTier, DesktopNetworkMode, GpuMode, InstanceState, InstanceSummary,
+    OciHealthStatus, OciRestartPolicy, SecurityTier, StartInstanceParams, DESKTOP_MAX_INSTANCE_ID,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -17,7 +17,7 @@ use std::time::Instant;
 use crate::driver_bundle::{
     canonicalize_driver_overlay_dir, inspect_driver_overlay, DriverOverlayInfo,
 };
-use crate::driver_elf::detect_guest_libc;
+use crate::driver_elf::{detect_guest_libc, guest_has_vulkan_loader};
 use crate::oci_net::validate_port_slice;
 use crate::storage::{check_host_data_reserve, file_allocated_and_logical_bytes, run_e2fsck};
 use crate::sys::{
@@ -30,7 +30,7 @@ use crate::trust::{
 use crate::unix_util::{reap_pid_blocking, recv_single_fd};
 
 use super::bootstrap::{run_container_leader_child, LeaderBootstrapPlan, LeaderPipeFds};
-use super::display_gpu::{select_effective_gpu_mode, spawn_virgl_server};
+use super::display_gpu::{select_effective_gpu_mode, VirglReaperConfig};
 use super::health::spawn_oci_health_monitor;
 use super::mounts::collect_host_uid0_pids;
 use super::oci_ctl_srv::serve_oci_ctl_socket;
@@ -208,32 +208,43 @@ impl ContainerRuntime {
         } else {
             DriverOverlayInfo::default()
         };
+        let kgsl_eligible = if params.gpu_mode == GpuMode::Auto {
+            self.probe.adreno_allows_auto_turnip()
+        } else {
+            self.probe.has_kgsl
+        };
+        if !is_oci
+            && params.gpu_mode == GpuMode::Auto
+            && self.probe.has_kgsl
+            && self.probe.adreno_turnip_tier == AdrenoTurnipTier::Unsupported
+        {
+            let model = self.probe.adreno_gpu_model.as_deref().unwrap_or("unknown");
+            eprintln!("[aegisd] Adreno GPU ({model}) is unsupported by Turnip -> skipping Auto Track 1");
+        }
         let mut effective_gpu_mode = select_effective_gpu_mode(
             is_oci,
             params.gpu_mode,
-            self.probe.has_kgsl,
+            kgsl_eligible,
             virgl_bin_canon.is_some(),
             driver_overlay.has_auto_track1_vk_overlay(),
         );
+        if effective_gpu_mode == GpuMode::Track1AdrenoTurnip
+            && self.probe.adreno_turnip_tier == AdrenoTurnipTier::Experimental
+        {
+            let model = self.probe.adreno_gpu_model.as_deref().unwrap_or("unknown");
+            eprintln!(
+                "[aegisd] Track 1 Turnip active on experimental Adreno GPU ({model}); switch to VirGL if rendering artifacts occur"
+            );
+        }
 
         let mut virgl_pid: Option<i32> = None;
         if effective_gpu_mode == GpuMode::Track2VirglVenus {
-            if let Some(ref vbin) = virgl_bin_canon {
-                let virgl_sock = format!("{}/virgl.sock", params.host_socket_dir);
-                let _ = fs::remove_file(&virgl_sock);
-                match spawn_virgl_server(&vbin.to_string_lossy(), &virgl_sock) {
-                    Ok(vp) => {
-                        if let Err(e) = self.cgroups.attach_helper_pid(params.id, vp) {
-                            eprintln!(
-                                "[aegisd] warning: attach virgl pid {vp} to helpers cgroup failed: {e}"
-                            );
-                        }
-                        virgl_pid = Some(vp);
-                        rollback.virgl_pid = Some(vp);
-                    }
-                    Err(e) => eprintln!("[aegisd] Track 2 virgl_test_server warning: {e}"),
-                }
-            }
+            virgl_pid = self.try_start_virgl_for_instance(
+                params.id,
+                virgl_bin_canon.as_deref(),
+                &params.host_socket_dir,
+            );
+            rollback.virgl_pid = virgl_pid;
             if virgl_pid.is_none() {
                 effective_gpu_mode = GpuMode::Track3Software;
             }
@@ -618,6 +629,22 @@ impl ContainerRuntime {
 
         let leader_root_str = format!("/proc/{leader_pid}/root");
         let leader_root = Path::new(&leader_root_str);
+        if !is_oci
+            && params.gpu_mode == GpuMode::Auto
+            && effective_gpu_mode == GpuMode::Track1AdrenoTurnip
+            && !guest_has_vulkan_loader(leader_root)
+        {
+            let (fallback_mode, fallback_vpid) = self.fallback_auto_track1_missing_vulkan_loader(
+                params.id,
+                leader_pid,
+                virgl_bin_canon.as_deref(),
+                &params.host_socket_dir,
+            );
+            effective_gpu_mode = fallback_mode;
+            virgl_pid = fallback_vpid;
+            rollback.virgl_pid = fallback_vpid;
+        }
+        let virgl_stop = Arc::new(AtomicBool::new(false));
         let selected_driver_variant = if is_oci {
             None
         } else {
@@ -650,6 +677,7 @@ impl ContainerRuntime {
             xlorie_params: None,
             gpu_mode_active: effective_gpu_mode,
             virgl_pid,
+            virgl_stop: Arc::clone(&virgl_stop),
             driver_icd_in_container: selected_driver_variant.and_then(|v| v.icd_path.clone()),
             driver_has_dri_so: selected_driver_variant.is_some_and(|v| v.has_dri_so),
             has_sysvshm_shim: !is_oci
@@ -751,6 +779,17 @@ impl ContainerRuntime {
         }
         rollback.disarm();
         self.wake_storage_guard();
+
+        if let (Some(vp), Some(vbin)) = (virgl_pid, virgl_bin_canon) {
+            self.spawn_virgl_reaper(VirglReaperConfig {
+                id: summary_id,
+                inst_gen,
+                initial_pid: vp,
+                virgl_bin: vbin.to_string_lossy().into_owned(),
+                virgl_sock: format!("{}/virgl.sock", params.host_socket_dir),
+                virgl_stop,
+            });
+        }
 
         if let Some(listener) = sudo_listener {
             let rt_clone = Arc::clone(self);

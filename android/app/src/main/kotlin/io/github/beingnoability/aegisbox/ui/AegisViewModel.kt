@@ -632,7 +632,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     fun setDesktopCutoutSafeArea(enabled: Boolean) = workstationPrefs.setDesktopCutoutSafeArea(enabled)
     fun setDesktopAutoFullscreen(enabled: Boolean) = workstationPrefs.setDesktopAutoFullscreen(enabled)
     fun setDesktopCanvasOrientation(orientationId: String) = workstationPrefs.setDesktopCanvasOrientation(orientationId)
-    fun toggleDesktopCanvasOrientation(): DesktopCanvasOrientation = workstationPrefs.toggleDesktopCanvasOrientation()
+    fun toggleDesktopCanvasOrientation(currentlyPortrait: Boolean = false): DesktopCanvasOrientation = workstationPrefs.toggleDesktopCanvasOrientation(currentlyPortrait)
     fun setDesktopFullscreenOrientation(modeId: String) = workstationPrefs.setDesktopFullscreenOrientation(modeId)
     fun setDesktopKeepScreenOn(enabled: Boolean) = workstationPrefs.setDesktopKeepScreenOn(enabled)
     fun setDesktopHudStyle(styleId: String) = workstationPrefs.setDesktopHudStyle(styleId)

@@ -383,9 +383,56 @@ if (($ew -notmatch 'PFNEGLDESTROYSYNCKHRPROC eglDestroySyncKHR;') -or
     ($ew -match '(?<!\.)eglDestroySyncKHR\(')) {
     throw "Patch (e3c) verification failed in vrend_winsys_egl.c"
 }
+
+#    (e9) Prefer EGL_OPENGL_ES3_BIT (0x40) in eglChooseConfig with EGL_OPENGL_ES2_BIT fallback (Mali/Xclipse)
+if ($ew -notmatch 'conf_att\[3\] = EGL_OPENGL_ES3_BIT;') {
+    $patE9 = 'success = eglChooseConfig\(egl->egl_display, conf_att, &egl->egl_conf,\r?\n\s*1, &num_configs\);\r?\n\s*if \(!success \|\| num_configs != 1\)\r?\n\s*goto fail;'
+    $mE9 = [regex]::Matches($ew, $patE9)
+    if ($mE9.Count -ne 1) { throw "Patch (e9) eglChooseConfig anchor expected 1 match, got $($mE9.Count)" }
+    $repE9 = "if (gles) {`n      conf_att[3] = EGL_OPENGL_ES3_BIT;`n      num_configs = 0;`n      success = eglChooseConfig(egl->egl_display, conf_att, &egl->egl_conf,`n                                1, &num_configs);`n      if (!success || num_configs == 0) {`n         conf_att[3] = EGL_OPENGL_ES2_BIT;`n         num_configs = 0;`n         success = eglChooseConfig(egl->egl_display, conf_att, &egl->egl_conf,`n                                   1, &num_configs);`n      }`n   } else {`n      num_configs = 0;`n      success = eglChooseConfig(egl->egl_display, conf_att, &egl->egl_conf,`n                                1, &num_configs);`n   }`n   if (!success || num_configs != 1)`n      goto fail;"
+    $ew = [regex]::Replace($ew, $patE9, $repE9)
+    $ewChanged = $true
+}
+if (($ew -notmatch 'conf_att\[3\] = EGL_OPENGL_ES3_BIT;') -or
+    ($ew -notmatch 'if \(!success \|\| num_configs == 0\)')) {
+    throw "Patch (e9) verification failed in vrend_winsys_egl.c"
+}
+
+#    (e10) Resolve eglCreateSyncKHR via eglGetProcAddress & make EGL_SYNC_NATIVE_FENCE_ANDROID non-fatal (Mali/Xclipse)
+if ($ew -notmatch 'PFNEGLCREATESYNCKHRPROC eglCreateSyncKHR;') {
+    $patE10a = '(PFNEGLDESTROYSYNCKHRPROC eglDestroySyncKHR;)'
+    $mE10a = [regex]::Matches($ew, $patE10a)
+    if ($mE10a.Count -ne 1) { throw "Patch (e10a) struct egl_funcs anchor expected 1 match, got $($mE10a.Count)" }
+    $ew = [regex]::Replace($ew, $patE10a, "`$1`n   PFNEGLCREATESYNCKHRPROC eglCreateSyncKHR;")
+    $ewChanged = $true
+}
+if ($ew -notmatch 'egl->extension_bits &= ~EGL_KHR_FENCE_SYNC_ANDROID;') {
+    $patE10b = 'egl->signaled_fence = eglCreateSyncKHR\(egl->egl_display,\r?\n\s*EGL_SYNC_NATIVE_FENCE_ANDROID, NULL\);\r?\n\s*if \(!egl->signaled_fence\) \{\r?\n\s*virgl_error\("Failed to create signaled fence\\n"\);\r?\n\s*goto fail;\r?\n\s*\}\r?\n\r?\n\s*/\* flush to ensure a native fence object is created prior to exporting\. \*/\r?\n\s*glFlush\(\);'
+    $mE10b = [regex]::Matches($ew, $patE10b)
+    if ($mE10b.Count -ne 1) { throw "Patch (e10b) signaled_fence anchor expected 1 match, got $($mE10b.Count)" }
+    $repE10b = "egl->funcs.eglCreateSyncKHR = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress(`"eglCreateSyncKHR`");`n      egl->signaled_fence = (egl->funcs.eglCreateSyncKHR && egl->funcs.eglDestroySyncKHR)`n         ? egl->funcs.eglCreateSyncKHR(egl->egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL)`n         : EGL_NO_SYNC_KHR;`n      if (egl->signaled_fence == EGL_NO_SYNC_KHR) {`n         virgl_warn(`"Failed to create EGL_SYNC_NATIVE_FENCE_ANDROID; disabling native fence sync\n`");`n         egl->extension_bits &= ~EGL_KHR_FENCE_SYNC_ANDROID;`n      } else {`n         /* flush to ensure a native fence object is created prior to exporting. */`n         glFlush();`n      }"
+    $ew = [regex]::Replace($ew, $patE10b, $repE10b)
+    $ewChanged = $true
+}
+if ($ew -notmatch 'return egl->funcs\.eglCreateSyncKHR\(egl->egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL\);') {
+    $patE10c = 'if \(!egl \|\| !has_bit\(egl->extension_bits, EGL_KHR_FENCE_SYNC_ANDROID\)\) \{\r?\n\s*return EGL_NO_SYNC_KHR;\r?\n\s*\}\r?\n\r?\n\s*return eglCreateSyncKHR\(egl->egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL\);'
+    $mE10c = [regex]::Matches($ew, $patE10c)
+    if ($mE10c.Count -ne 1) { throw "Patch (e10c) virgl_egl_fence_create anchor expected 1 match, got $($mE10c.Count)" }
+    $repE10c = "if (!egl || !has_bit(egl->extension_bits, EGL_KHR_FENCE_SYNC_ANDROID) || !egl->funcs.eglCreateSyncKHR) {`n      return EGL_NO_SYNC_KHR;`n   }`n`n   return egl->funcs.eglCreateSyncKHR(egl->egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);"
+    $ew = [regex]::Replace($ew, $patE10c, $repE10c)
+    $ewChanged = $true
+}
+if (($ew -notmatch 'PFNEGLCREATESYNCKHRPROC eglCreateSyncKHR;') -or
+    ($ew -notmatch 'eglGetProcAddress\("eglCreateSyncKHR"\)') -or
+    ($ew -notmatch 'egl->extension_bits &= ~EGL_KHR_FENCE_SYNC_ANDROID;') -or
+    ($ew -notmatch 'return egl->funcs\.eglCreateSyncKHR\(egl->egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL\);') -or
+    ($ew -match 'Failed to create signaled fence') -or
+    ($ew -match '(?<!\.)eglCreateSyncKHR\(')) {
+    throw "Patch (e10) verification failed in vrend_winsys_egl.c"
+}
 if ($ewChanged) {
     Set-Content -Path $eglWinsysPath -Value $ew -NoNewline
-    Write-Host ">>> Patched virglrenderer/src/vrend/vrend_winsys_egl.c (e3a/e3b/e3c: EGLContext teardown & cached eglDestroySyncKHR)" -ForegroundColor Cyan
+    Write-Host ">>> Patched virglrenderer/src/vrend/vrend_winsys_egl.c (e3a/e3b/e3c, e9 ES3 config, e10 non-fatal native fence)" -ForegroundColor Cyan
 }
 
 # 3. Cross-compile for both arm64-v8a and x86_64

@@ -185,6 +185,51 @@ class DesktopViewportAndResolutionTest {
             ),
         )
 
+        // Gesture-pill 48px and threshold 24px vertical inset deltas (IME closed) -> MUST reconfigure
+        assertTrue(
+            DesktopResolutionPolicy.shouldReconfigureForViewportChange(
+                prevViewW = 1116,
+                prevViewH = 2432,
+                newViewW = 1116,
+                newViewH = 2480,
+                aspectMode = DesktopAspectMode.AUTO_FIT,
+                imeVisible = false,
+            ),
+        )
+        assertTrue(
+            DesktopResolutionPolicy.shouldReconfigureForViewportChange(
+                prevViewW = 1116,
+                prevViewH = 2456,
+                newViewW = 1116,
+                newViewH = 2480,
+                aspectMode = DesktopAspectMode.AUTO_FIT,
+                imeVisible = false,
+            ),
+        )
+        // Strict IME gating still blocks 48px height delta when soft keyboard is visible
+        assertFalse(
+            DesktopResolutionPolicy.shouldReconfigureForViewportChange(
+                prevViewW = 1116,
+                prevViewH = 2432,
+                newViewW = 1116,
+                newViewH = 2480,
+                aspectMode = DesktopAspectMode.AUTO_FIT,
+                imeVisible = true,
+            ),
+        )
+
+        // Sub-24px vertical jitter -> ignored
+        assertFalse(
+            DesktopResolutionPolicy.shouldReconfigureForViewportChange(
+                prevViewW = 1116,
+                prevViewH = 2457,
+                newViewW = 1116,
+                newViewH = 2480,
+                aspectMode = DesktopAspectMode.AUTO_FIT,
+                imeVisible = false,
+            ),
+        )
+
         // Tiny sub-threshold jitter -> ignored
         assertFalse(
             DesktopResolutionPolicy.shouldReconfigureForViewportChange(
@@ -195,6 +240,20 @@ class DesktopViewportAndResolutionTest {
                 aspectMode = DesktopAspectMode.AUTO_FIT,
                 imeVisible = false,
             ),
+        )
+
+        // Settle debounce selects longer window for fullscreen & same-width height transitions
+        assertEquals(
+            DesktopResolutionPolicy.FULLSCREEN_SETTLE_DEBOUNCE_MS,
+            DesktopResolutionPolicy.reconfigureDebounceMs(1056, 1760, 1116, 2320, fullscreenTransitionActive = true),
+        )
+        assertEquals(
+            DesktopResolutionPolicy.FULLSCREEN_SETTLE_DEBOUNCE_MS,
+            DesktopResolutionPolicy.reconfigureDebounceMs(1116, 2432, 1116, 2480, fullscreenTransitionActive = false),
+        )
+        assertEquals(
+            DesktopResolutionPolicy.RECONFIGURE_DEBOUNCE_MS,
+            DesktopResolutionPolicy.reconfigureDebounceMs(1116, 2480, 2480, 1116, fullscreenTransitionActive = false),
         )
 
         // Fixed aspect modes NEVER reconfigure on viewport resize

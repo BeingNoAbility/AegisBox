@@ -137,40 +137,62 @@ impl SeccompProfile {
     }
 }
 
-/// Install Seccomp filter. When `profile.needs_listener()` is true, returns `Some(listener_fd)` for the supervisor thread.
-pub fn install_seccomp(profile: SeccompProfile) -> Result<Option<RawFd>, String> {
-    if let SeccompProfile::LaneBOciService {
-        uid_base, uid_max, ..
-    } = profile
-    {
-        if !is_valid_oci_uid_block(uid_base, uid_max) {
-            return Err(format!(
-                "refusing invalid OCI UID block {uid_base}..={uid_max}"
-            ));
+/// Pre-built static Seccomp-BPF program ready for zero-allocation post-`fork()` installation.
+pub struct CompiledSeccompFilter {
+    filter: Vec<SockFilter>,
+    flags: libc::c_ulong,
+}
+
+impl CompiledSeccompFilter {
+    /// Build and validate the Seccomp-BPF program strictly BEFORE `fork()`.
+    pub fn compile(profile: SeccompProfile) -> Result<Self, String> {
+        if let SeccompProfile::LaneBOciService {
+            uid_base, uid_max, ..
+        } = profile
+        {
+            if !is_valid_oci_uid_block(uid_base, uid_max) {
+                return Err(format!(
+                    "refusing invalid OCI UID block {uid_base}..={uid_max}"
+                ));
+            }
+        }
+        let filter = bpf::build_filter(profile);
+        if u16::try_from(filter.len()).is_err() {
+            return Err("seccomp filter length exceeds u16::MAX".to_string());
+        }
+        let flags = if profile.needs_listener() {
+            SECCOMP_FILTER_FLAG_NEW_LISTENER
+        } else {
+            0
+        };
+        Ok(Self { filter, flags })
+    }
+
+    /// Install this pre-built filter via raw `SYS_seccomp` (or `PR_SET_SECCOMP` semantics)
+    /// with zero heap allocation; async-signal-safe in single-threaded post-`fork()` children.
+    /// Returns the raw syscall result (`>= 0` on success; `< 0` on error).
+    pub fn install_raw(&self) -> libc::c_long {
+        let prog = SockFprog {
+            len: self.filter.len() as u16,
+            filter: self.filter.as_ptr(),
+        };
+        // SAFETY: `prog` is a valid `#[repr(C)] struct sock_fprog` whose `filter` pointer remains
+        // live and readable for `prog.len` `SockFilter` instructions throughout `SYS_seccomp`.
+        unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                SECCOMP_SET_MODE_FILTER,
+                self.flags,
+                &prog as *const SockFprog,
+            )
         }
     }
-    let filter = bpf::build_filter(profile);
-    let len = u16::try_from(filter.len())
-        .map_err(|_| "seccomp filter length exceeds u16::MAX".to_string())?;
-    let prog = SockFprog {
-        len,
-        filter: filter.as_ptr(),
-    };
-    let flags = if profile.needs_listener() {
-        SECCOMP_FILTER_FLAG_NEW_LISTENER
-    } else {
-        0
-    };
-    // SAFETY: `prog` is a valid `#[repr(C)] struct sock_fprog` whose `filter` pointer remains
-    // live and readable for `prog.len` `SockFilter` instructions throughout `SYS_seccomp`.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_seccomp,
-            SECCOMP_SET_MODE_FILTER,
-            flags,
-            &prog as *const SockFprog,
-        )
-    };
+}
+
+/// Install Seccomp filter. When `profile.needs_listener()` is true, returns `Some(listener_fd)` for the supervisor thread.
+pub fn install_seccomp(profile: SeccompProfile) -> Result<Option<RawFd>, String> {
+    let compiled = CompiledSeccompFilter::compile(profile)?;
+    let rc = compiled.install_raw();
     if rc < 0 {
         return Err(format!(
             "seccomp({profile:?}) install failed: {}",

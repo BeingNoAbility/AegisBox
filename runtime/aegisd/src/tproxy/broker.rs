@@ -34,7 +34,21 @@ pub(crate) const BROKER_WORKERS: usize = 2;
 const BROKER_QUEUE_CAP: usize = 256;
 const BROKER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BROKER_IDLE_CLOSE: Duration = Duration::from_secs(60);
+const BROKER_BOUNCE_RETRY_DELAY: Duration = Duration::from_millis(150);
 const TOKEN_LEN: usize = 64;
+
+enum ConnectError {
+    Transient(String),
+    Fatal(String),
+}
+
+impl ConnectError {
+    fn into_string(self) -> String {
+        match self {
+            Self::Transient(s) | Self::Fatal(s) => s,
+        }
+    }
+}
 
 const _: () = assert!(std::mem::align_of::<usize>() >= std::mem::align_of::<libc::cmsghdr>());
 
@@ -230,31 +244,44 @@ impl PersistentBrokerConn {
             && constant_time_eq_bytes(self.token.as_bytes(), cfg.token.as_bytes())
     }
 
-    fn connect(cfg: &NetRelayConfig) -> Result<Self, String> {
+    fn connect(cfg: &NetRelayConfig) -> Result<Self, ConnectError> {
         if cfg.token.len() != TOKEN_LEN {
-            return Err(format!(
+            return Err(ConnectError::Fatal(format!(
                 "invalid net_relay token length {} (expected {TOKEN_LEN})",
                 cfg.token.len()
-            ));
+            )));
         }
-        let mut stream = UnixStream::connect(&cfg.sock_path)
-            .map_err(|e| format!("connect {} failed: {e}", cfg.sock_path))?;
+        let mut stream = UnixStream::connect(&cfg.sock_path).map_err(|e| {
+            let msg = format!("connect {} failed: {e}", cfg.sock_path);
+            let is_transient = matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) || matches!(
+                e.raw_os_error(),
+                Some(libc::ECONNREFUSED | libc::ENOENT)
+            );
+            if is_transient {
+                ConnectError::Transient(msg)
+            } else {
+                ConnectError::Fatal(msg)
+            }
+        })?;
         let _ = stream.set_read_timeout(Some(BROKER_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(BROKER_IO_TIMEOUT));
 
-        verify_peer_uid(stream.as_raw_fd(), cfg.expected_app_uid)?;
+        verify_peer_uid(stream.as_raw_fd(), cfg.expected_app_uid).map_err(ConnectError::Fatal)?;
 
         stream
             .write_all(cfg.token.as_bytes())
-            .map_err(|e| format!("broker auth write failed: {e}"))?;
+            .map_err(|e| ConnectError::Fatal(format!("broker auth write failed: {e}")))?;
         let mut echo = [0u8; TOKEN_LEN];
         stream
             .read_exact(&mut echo)
-            .map_err(|e| format!("broker auth echo read failed: {e}"))?;
+            .map_err(|e| ConnectError::Fatal(format!("broker auth echo read failed: {e}")))?;
         let ok = constant_time_eq_bytes(&echo, cfg.token.as_bytes());
         crate::unix_util::volatile_zeroize_bytes(&mut echo);
         if !ok {
-            return Err("broker mutual auth token mismatch".into());
+            return Err(ConnectError::Fatal("broker mutual auth token mismatch".into()));
         }
 
         Ok(Self {
@@ -360,6 +387,37 @@ fn wake_epoll(wake_wr: &Arc<Mutex<Option<File>>>) {
     }
 }
 
+/// Connect to the App broker socket on a dedicated `tproxy-brk-*` worker thread (NEVER on the
+/// main `epoll` thread). On transient `ECONNREFUSED`/`ENOENT` (brief Android `START_STICKY` FGS
+/// restart), performs at most ONE bounded 150ms sleep and re-reads `relay_cfg` before retrying.
+fn connect_with_bounce_retry(
+    relay_cfg: &Arc<Mutex<Option<NetRelayConfig>>>,
+    bounce_retried: &mut bool,
+) -> Result<Option<PersistentBrokerConn>, String> {
+    let cfg = match lock_or_recover(relay_cfg).as_ref() {
+        Some(c) => c.clone(),
+        None => return Ok(None),
+    };
+    match PersistentBrokerConn::connect(&cfg) {
+        Ok(c) => Ok(Some(c)),
+        Err(ConnectError::Fatal(msg)) => Err(msg),
+        Err(ConnectError::Transient(msg)) => {
+            if *bounce_retried {
+                return Err(msg);
+            }
+            *bounce_retried = true;
+            thread::sleep(BROKER_BOUNCE_RETRY_DELAY);
+            let refreshed = match lock_or_recover(relay_cfg).as_ref() {
+                Some(c) => c.clone(),
+                None => return Ok(None),
+            };
+            PersistentBrokerConn::connect(&refreshed)
+                .map(Some)
+                .map_err(ConnectError::into_string)
+        }
+    }
+}
+
 fn execute_with_reconnect(
     conn: &mut Option<PersistentBrokerConn>,
     relay_cfg: &Arc<Mutex<Option<NetRelayConfig>>>,
@@ -386,9 +444,19 @@ fn execute_with_reconnect(
         }
     }
 
+    let mut bounce_retried = false;
     let had_existing = conn.is_some();
     if conn.is_none() {
-        *conn = Some(PersistentBrokerConn::connect(&cfg)?);
+        match connect_with_bounce_retry(relay_cfg, &mut bounce_retried)? {
+            Some(fresh) => *conn = Some(fresh),
+            None => {
+                return Ok(MintReply {
+                    status: NET_RELAY_STATUS_CONNECT_ERR,
+                    net_gen: 0,
+                    fd: None,
+                });
+            }
+        }
     }
 
     if let Some(ref mut active) = *conn {
@@ -403,8 +471,18 @@ fn execute_with_reconnect(
         }
     }
 
-    // Auto-reconnect once on EOF/EPIPE of a previously persistent connection.
-    let mut fresh = PersistentBrokerConn::connect(&cfg)?;
+    // Auto-reconnect once on EOF/EPIPE of a previously persistent connection (with bounded 150ms
+    // retry if App's FGS is mid-restart and briefly returns ECONNREFUSED/ENOENT).
+    let mut fresh = match connect_with_bounce_retry(relay_cfg, &mut bounce_retried)? {
+        Some(c) => c,
+        None => {
+            return Ok(MintReply {
+                status: NET_RELAY_STATUS_CONNECT_ERR,
+                net_gen: 0,
+                fd: None,
+            });
+        }
+    };
     let reply = fresh.request(req)?;
     *conn = Some(fresh);
     Ok(reply)
@@ -494,5 +572,54 @@ fn worker_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn bounce_retry_recovers_from_brief_enoent_during_fgs_restart() {
+        let dir = std::env::temp_dir().join(format!("aegis_brk_bounce_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("net_relay.sock");
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let token = "a".repeat(TOKEN_LEN);
+        // SAFETY: `geteuid(2)` takes no arguments and always succeeds.
+        let my_uid = unsafe { libc::geteuid() };
+
+        let srv_path = sock_path.clone();
+        let srv_token = token.clone();
+        let srv = thread::spawn(move || {
+            // Simulate brief ~40ms FGS restart gap before net_relay.sock is re-bound.
+            thread::sleep(Duration::from_millis(40));
+            let listener = UnixListener::bind(&srv_path).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut tok_buf = [0u8; TOKEN_LEN];
+            stream.read_exact(&mut tok_buf).unwrap();
+            assert_eq!(&tok_buf, srv_token.as_bytes());
+            stream.write_all(&tok_buf).unwrap();
+            let mut req_buf = [0u8; 24];
+            stream.read_exact(&mut req_buf).unwrap();
+            // Reply with CONNECT_ERR (0 FD required) to verify end-to-end roundtrip.
+            let reply = [NET_RELAY_STATUS_CONNECT_ERR, 0, 0, 0, 42];
+            stream.write_all(&reply).unwrap();
+        });
+
+        let relay_cfg = Arc::new(Mutex::new(Some(NetRelayConfig {
+            sock_path: sock_str,
+            token,
+            expected_app_uid: my_uid,
+        })));
+        let mut conn: Option<PersistentBrokerConn> = None;
+        let req = encode_mint_request(NET_RELAY_OP_MINT_UDP_EIM, 1, None, NET_RELAY_AF_INET);
+        let reply = execute_with_reconnect(&mut conn, &relay_cfg, &req).unwrap();
+        assert_eq!(reply.status, NET_RELAY_STATUS_CONNECT_ERR);
+        assert_eq!(reply.net_gen, 42);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

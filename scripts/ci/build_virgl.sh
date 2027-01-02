@@ -465,6 +465,93 @@ assert (
     and not re.search(r"(?<!\.)eglDestroySyncKHR\(", txt)
 ), "Patch (e3c) verification failed in vrend_winsys_egl.c"
 
+# (e9) Prefer EGL_OPENGL_ES3_BIT (0x40) in eglChooseConfig with EGL_OPENGL_ES2_BIT fallback (Mali/Xclipse)
+if "conf_att[3] = EGL_OPENGL_ES3_BIT;" not in txt:
+    txt, n = re.subn(
+        r"success = eglChooseConfig\(egl->egl_display, conf_att, &egl->egl_conf,\r?\n\s*1, &num_configs\);\r?\n\s*if \(!success \|\| num_configs != 1\)\r?\n\s*goto fail;",
+        (
+            "if (gles) {\n"
+            "      conf_att[3] = EGL_OPENGL_ES3_BIT;\n"
+            "      num_configs = 0;\n"
+            "      success = eglChooseConfig(egl->egl_display, conf_att, &egl->egl_conf,\n"
+            "                                1, &num_configs);\n"
+            "      if (!success || num_configs == 0) {\n"
+            "         conf_att[3] = EGL_OPENGL_ES2_BIT;\n"
+            "         num_configs = 0;\n"
+            "         success = eglChooseConfig(egl->egl_display, conf_att, &egl->egl_conf,\n"
+            "                                   1, &num_configs);\n"
+            "      }\n"
+            "   } else {\n"
+            "      num_configs = 0;\n"
+            "      success = eglChooseConfig(egl->egl_display, conf_att, &egl->egl_conf,\n"
+            "                                1, &num_configs);\n"
+            "   }\n"
+            "   if (!success || num_configs != 1)\n"
+            "      goto fail;"
+        ),
+        txt,
+    )
+    assert n == 1, f"Patch (e9) eglChooseConfig anchor expected 1 match, got {n}"
+    changed = True
+assert (
+    "conf_att[3] = EGL_OPENGL_ES3_BIT;" in txt
+    and "if (!success || num_configs == 0)" in txt
+), "Patch (e9) verification failed in vrend_winsys_egl.c"
+
+# (e10) Resolve eglCreateSyncKHR via eglGetProcAddress & make EGL_SYNC_NATIVE_FENCE_ANDROID non-fatal (Mali/Xclipse)
+if "PFNEGLCREATESYNCKHRPROC eglCreateSyncKHR;" not in txt:
+    txt, n = re.subn(
+        r"(PFNEGLDESTROYSYNCKHRPROC eglDestroySyncKHR;)",
+        r"\1\n   PFNEGLCREATESYNCKHRPROC eglCreateSyncKHR;",
+        txt,
+    )
+    assert n == 1, f"Patch (e10a) struct egl_funcs anchor expected 1 match, got {n}"
+    changed = True
+
+if "egl->extension_bits &= ~EGL_KHR_FENCE_SYNC_ANDROID;" not in txt:
+    txt, n = re.subn(
+        r'egl->signaled_fence = eglCreateSyncKHR\(egl->egl_display,\r?\n\s*EGL_SYNC_NATIVE_FENCE_ANDROID, NULL\);\r?\n\s*if \(!egl->signaled_fence\) \{\r?\n\s*virgl_error\("Failed to create signaled fence\\n"\);\r?\n\s*goto fail;\r?\n\s*\}\r?\n\r?\n\s*/\* flush to ensure a native fence object is created prior to exporting\. \*/\r?\n\s*glFlush\(\);',
+        lambda _m: (
+            'egl->funcs.eglCreateSyncKHR = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");\n'
+            '      egl->signaled_fence = (egl->funcs.eglCreateSyncKHR && egl->funcs.eglDestroySyncKHR)\n'
+            '         ? egl->funcs.eglCreateSyncKHR(egl->egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL)\n'
+            '         : EGL_NO_SYNC_KHR;\n'
+            '      if (egl->signaled_fence == EGL_NO_SYNC_KHR) {\n'
+            '         virgl_warn("Failed to create EGL_SYNC_NATIVE_FENCE_ANDROID; disabling native fence sync\\n");\n'
+            '         egl->extension_bits &= ~EGL_KHR_FENCE_SYNC_ANDROID;\n'
+            '      } else {\n'
+            '         /* flush to ensure a native fence object is created prior to exporting. */\n'
+            '         glFlush();\n'
+            '      }'
+        ),
+        txt,
+    )
+    assert n == 1, f"Patch (e10b) signaled_fence anchor expected 1 match, got {n}"
+    changed = True
+
+if "return egl->funcs.eglCreateSyncKHR(egl->egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);" not in txt:
+    txt, n = re.subn(
+        r"if \(!egl \|\| !has_bit\(egl->extension_bits, EGL_KHR_FENCE_SYNC_ANDROID\)\) \{\r?\n\s*return EGL_NO_SYNC_KHR;\r?\n\s*\}\r?\n\r?\n\s*return eglCreateSyncKHR\(egl->egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL\);",
+        (
+            "if (!egl || !has_bit(egl->extension_bits, EGL_KHR_FENCE_SYNC_ANDROID) || !egl->funcs.eglCreateSyncKHR) {\n"
+            "      return EGL_NO_SYNC_KHR;\n"
+            "   }\n\n"
+            "   return egl->funcs.eglCreateSyncKHR(egl->egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);"
+        ),
+        txt,
+    )
+    assert n == 1, f"Patch (e10c) virgl_egl_fence_create anchor expected 1 match, got {n}"
+    changed = True
+
+assert (
+    "PFNEGLCREATESYNCKHRPROC eglCreateSyncKHR;" in txt
+    and 'eglGetProcAddress("eglCreateSyncKHR")' in txt
+    and "egl->extension_bits &= ~EGL_KHR_FENCE_SYNC_ANDROID;" in txt
+    and "return egl->funcs.eglCreateSyncKHR(egl->egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);" in txt
+    and "Failed to create signaled fence" not in txt
+    and not re.search(r"(?<!\.)eglCreateSyncKHR\(", txt)
+), "Patch (e10) verification failed in vrend_winsys_egl.c"
+
 if changed:
     open(p, "w", encoding="utf-8").write(txt)
 print(">>> Applied idempotent Android patches to virglrenderer")

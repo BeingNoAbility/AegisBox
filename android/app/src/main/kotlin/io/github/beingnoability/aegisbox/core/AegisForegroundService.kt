@@ -173,16 +173,6 @@ class AegisForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         AegisRuntimeHolder.init(applicationContext)
-        if (intent == null) {
-            // Self-recovery after Android START_STICKY process restart (DaemonClient's reconnect hook
-            // automatically re-syncs live DNS port, net_relay.sock, host network state, and fallback proxy!)
-            val port = AegisRuntimeHolder.dnsServer.start()
-            runCatching { AegisRuntimeHolder.networkMonitor.start() }
-            runCatching { AegisRuntimeHolder.netRelay.start() }
-            if (!AegisRuntimeHolder.daemon.isConnected) {
-                AegisRuntimeHolder.daemon.startServerAndConnect(port)
-            }
-        }
 
         val text = intent?.getStringExtra(EXTRA_STATUS_TEXT)
             ?: lastStatusText.ifBlank { getString(R.string.notif_ready) }
@@ -209,6 +199,21 @@ class AegisForegroundService : Service() {
         }
         lastStatusText = effectiveText
         startForeground(NOTIF_ID, buildNotification(effectiveText), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+
+        if (intent == null) {
+            // Self-recovery after Android START_STICKY process restart off the Main thread
+            // (DaemonClient's reconnect hook re-syncs live DNS port, net_relay.sock, host network state, and fallback proxy).
+            worker.execute {
+                runCatching {
+                    val port = AegisRuntimeHolder.dnsServer.start()
+                    runCatching { AegisRuntimeHolder.networkMonitor.start() }
+                    runCatching { AegisRuntimeHolder.netRelay.start() }
+                    if (!AegisRuntimeHolder.daemon.isConnected) {
+                        AegisRuntimeHolder.daemon.startServerAndConnect(port)
+                    }
+                }
+            }
+        }
 
         when (intent?.action) {
             ACTION_FREEZE_ALL -> worker.execute { freezeAllRunning() }

@@ -182,6 +182,7 @@ pub struct RunningInstance {
     pub xlorie_params: Option<(u32, u32, u32, u32)>,
     pub gpu_mode_active: GpuMode,
     pub virgl_pid: Option<i32>,
+    pub virgl_stop: Arc<AtomicBool>,
     pub driver_icd_in_container: Option<String>,
     pub driver_has_dri_so: bool,
     pub has_sysvshm_shim: bool,

@@ -11,7 +11,6 @@ use std::ffi::CString;
 use std::fs;
 use std::os::unix::io::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
-use std::thread;
 
 use crate::caps::{
     close_fds_from, drop_to_l3_anchor, drop_to_lane_a, drop_to_lane_b_oci, set_no_new_privs,
@@ -28,7 +27,7 @@ use crate::storage::{
 };
 use crate::sys::{
     chdir, chmod_cstr, chown_cstr, dup2_raw, mount, open_cloexec, pivot_root, read_fd, setns,
-    setsid, to_cstr, umount2, unshare, waitpid_status, write_all_fd,
+    setsid, to_cstr, umount2, unshare, write_all_fd,
 };
 use crate::trust::resolve_guest_tz_in_root;
 use crate::unix_util::send_single_fd;
@@ -397,6 +396,19 @@ pub(super) fn run_container_leader_child(
         }
     }
 
+    // Pre-create missing standard FHS top-level directories on writable Desktop rootfs BEFORE
+    // `pivot_root` / `apply_container_landlock()` so package managers (`apt`/`pacman`) installing
+    // into `/opt`, `/srv`, or `/mnt` under Landlock inherit full `rw_rights` without clobbering
+    // any existing directory or symlink.
+    if oci_spec.is_none() {
+        for fhs_dir in ["opt", "srv", "mnt"] {
+            let p = format!("{newroot}/{fhs_dir}");
+            if fs::symlink_metadata(&p).is_err() {
+                let _ = fs::create_dir(&p);
+            }
+        }
+    }
+
     let _ = fs::create_dir_all(format!("{newroot}/etc"));
     let _ = fs::remove_file(format!("{newroot}/etc/resolv.conf"));
     let _ = fs::write(format!("{newroot}/etc/resolv.conf"), "nameserver 127.0.53.1\n");
@@ -536,8 +548,9 @@ pub(super) fn run_container_leader_child(
         apply_container_landlock(probe.landlock_abi, true, true)?;
         drop_to_l3_anchor()?;
 
-        // SAFETY: Single-threaded L3 anchor forks `aegis-init` (closing FD 3 and execing or
-        // exiting via `_exit(1)`), then serves `run_l3_anchor_loop` on FD 3.
+        // SAFETY: Strictly single-threaded L3 anchor forks `aegis-init` (closing FD 3 and execing
+        // or exiting via `_exit(1)`), then enters the single-threaded `SIGCHLD` self-pipe
+        // `run_l3_anchor_loop` on FD 3 (which reaps `init_pid` and all spawned children via `WNOHANG`).
         let init_pid = unsafe { libc::fork() };
         if init_pid == 0 {
             // SAFETY: FD 3 is the parent anchor's control socket; close it before execing Lane A init.
@@ -550,16 +563,12 @@ pub(super) fn run_container_leader_child(
                 guest_locale,
                 desktop_transparent_active,
                 plan.system_http_proxy,
+                0,
             );
             // SAFETY: Child exits immediately if `exec_lane_a_init` returns an error.
             unsafe {
                 libc::_exit(1);
             }
-        }
-        if init_pid > 0 {
-            let _ = thread::spawn(move || {
-                let _ = waitpid_status(init_pid, 0);
-            });
         }
         run_l3_anchor_loop(3, plan.lane_a_uid);
         return Ok(());
@@ -573,6 +582,7 @@ pub(super) fn run_container_leader_child(
         guest_locale,
         desktop_transparent_active,
         plan.system_http_proxy,
+        probe.landlock_abi,
     )
 }
 
@@ -797,8 +807,12 @@ pub(super) fn exec_lane_a_init(
     guest_locale: ResolvedGuestLocale,
     transparent_net_active: bool,
     system_http_proxy: Option<&str>,
+    landlock_abi: i32,
 ) -> Result<(), String> {
     drop_to_lane_a(lane_a_uid, &[lane_a_uid, 3003])?;
+    if landlock_abi >= 1 {
+        apply_container_landlock(landlock_abi, false, landlock_abi >= 6)?;
+    }
     install_seccomp(SeccompProfile::LaneA)?;
 
     let set_env = |k: &str, v: &str| {

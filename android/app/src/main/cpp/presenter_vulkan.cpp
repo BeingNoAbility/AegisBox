@@ -76,8 +76,9 @@ bool AegisVulkanPresenter::init(uint32_t w, uint32_t h, const std::vector<AHardw
             return true;
         }
         LOGE("Vulkan AHB GPU canary failed/timed out -> falling back to CPU AHB");
-        cleanup_vulkan();
     }
+    cleanup_vulkan();
+    memset(&out_status, 0, sizeof(out_status));
     out_status.track_id = AEGIS_GPU_TRACK_CPU_AHB;
     strncpy(out_status.gpu_name, "CPU AHB Fallback (Zero-Fail)", sizeof(out_status.gpu_name) - 1);
     vulkan_active_ = false;
@@ -98,7 +99,8 @@ bool AegisVulkanPresenter::present_rgba(uint32_t idx, const uint8_t *rgba_pixels
 
 bool AegisVulkanPresenter::present_dmabuf_fd(uint32_t idx, int dmabuf_fd, uint32_t src_w, uint32_t src_h,
                                              uint32_t src_stride, uint32_t src_format, uint32_t src_offset) {
-    if (idx >= slots_.size() || !vulkan_active_ || !has_dmabuf_import_ || !pfnGetMemFdProps_ || dmabuf_fd < 0) {
+    if (idx >= slots_.size() || !vulkan_active_ || !has_graphics_queue_ || !has_dmabuf_import_ ||
+        !pfnGetMemFdProps_ || dmabuf_fd < 0) {
         return false;
     }
     if (src_w == 0 || src_h == 0 || src_w > 8192u || src_h > 8192u) return false;
@@ -192,7 +194,7 @@ bool AegisVulkanPresenter::present_dmabuf_fd(uint32_t idx, int dmabuf_fd, uint32
         close(dup_fd);
         return false;
     }
-    uint32_t mtype = find_mem_type(req.memoryTypeBits & fd_props.memoryTypeBits, 0);
+    uint32_t mtype = find_mem_type_pref(req.memoryTypeBits & fd_props.memoryTypeBits, 0, 0, nullptr);
     if (mtype == UINT32_MAX) {
         vkDestroyImage(device_, src_img, nullptr);
         close(dup_fd);
@@ -349,17 +351,39 @@ bool AegisVulkanPresenter::present_memfd_fd(uint32_t idx, int mem_fd, uint32_t k
     return present_rgba(idx, dst);
 }
 
-uint32_t AegisVulkanPresenter::find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags props) {
+static const char *vk_device_type_str(VkPhysicalDeviceType type) {
+    switch (type) {
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return "INTEGRATED_GPU";
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:   return "DISCRETE_GPU";
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:    return "VIRTUAL_GPU";
+        case VK_PHYSICAL_DEVICE_TYPE_CPU:            return "CPU";
+        case VK_PHYSICAL_DEVICE_TYPE_OTHER:          return "OTHER";
+        default:                                     return "UNKNOWN";
+    }
+}
+
+uint32_t AegisVulkanPresenter::find_mem_type_pref(uint32_t type_bits,
+                                                  VkMemoryPropertyFlags required,
+                                                  VkMemoryPropertyFlags preferred,
+                                                  bool *out_has_preferred) {
     VkPhysicalDeviceMemoryProperties mp{};
     vkGetPhysicalDeviceMemoryProperties(phys_dev_, &mp);
+    const VkMemoryPropertyFlags both = required | preferred;
     for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
-        if ((type_bits & (1u << i)) && ((mp.memoryTypes[i].propertyFlags & props) == props)) {
+        if ((type_bits & (1u << i)) && ((mp.memoryTypes[i].propertyFlags & both) == both)) {
+            if (out_has_preferred) *out_has_preferred = true;
             return i;
         }
     }
-    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
-        if (type_bits & (1u << i)) return i;
+    if (preferred != 0) {
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((type_bits & (1u << i)) && ((mp.memoryTypes[i].propertyFlags & required) == required)) {
+                if (out_has_preferred) *out_has_preferred = false;
+                return i;
+            }
+        }
     }
+    if (out_has_preferred) *out_has_preferred = false;
     return UINT32_MAX;
 }
 
@@ -381,65 +405,132 @@ bool AegisVulkanPresenter::init_vulkan_ahb(AegisGpuStatus &status) {
         return false;
     }
     std::vector<VkPhysicalDevice> devs(pcount);
-    vkEnumeratePhysicalDevices(instance_, &pcount, devs.data());
-    phys_dev_ = devs[0];
-
-    VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(phys_dev_, &props);
-    strncpy(status.gpu_name, props.deviceName, sizeof(status.gpu_name) - 1);
-
-    uint32_t ext_count = 0;
-    vkEnumerateDeviceExtensionProperties(phys_dev_, nullptr, &ext_count, nullptr);
-    std::vector<VkExtensionProperties> exts(ext_count);
-    vkEnumerateDeviceExtensionProperties(phys_dev_, nullptr, &ext_count, exts.data());
-
-    bool has_ahb = false;
-    bool has_dmabuf = false;
-    bool has_ext_mem_fd = false;
-    bool has_dedicated = false;
-    bool has_ext_mem = false;
-    bool has_queue_foreign = false;
-    bool has_drm_modifier = false;
-    bool has_bind_mem2 = false;
-    bool has_sampler_ycbcr = false;
-    bool has_img_fmt_list = false;
-    for (const auto &e : exts) {
-        if (strcmp(e.extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0) has_ahb = true;
-        if (strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0) has_dmabuf = true;
-        if (strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0) has_ext_mem_fd = true;
-        if (strcmp(e.extensionName, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME) == 0) has_dedicated = true;
-        if (strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) == 0) has_ext_mem = true;
-        if (strcmp(e.extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0) has_queue_foreign = true;
-        if (strcmp(e.extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0) has_drm_modifier = true;
-        if (strcmp(e.extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0) has_bind_mem2 = true;
-        if (strcmp(e.extensionName, VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME) == 0) has_sampler_ycbcr = true;
-        if (strcmp(e.extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME) == 0) has_img_fmt_list = true;
+    VkResult enum_res = vkEnumeratePhysicalDevices(instance_, &pcount, devs.data());
+    if ((enum_res != VK_SUCCESS && enum_res != VK_INCOMPLETE) || pcount == 0) {
+        return false;
     }
-    status.has_dmabuf_ext = (has_dmabuf && has_ext_mem_fd) ? 1u : 0u;
-    if (!has_ahb) {
-        LOGE("GPU %s lacks VK_ANDROID_external_memory_android_hardware_buffer", props.deviceName);
+    devs.resize(pcount);
+
+    struct CandidateGpu {
+        VkPhysicalDevice dev = VK_NULL_HANDLE;
+        VkPhysicalDeviceProperties props{};
+        uint32_t queue_family = UINT32_MAX;
+        bool has_graphics_queue = false;
+        bool has_dmabuf = false;
+        bool has_ext_mem_fd = false;
+        bool has_dedicated = false;
+        bool has_ext_mem = false;
+        bool has_queue_foreign = false;
+        bool has_drm_modifier = false;
+        bool has_bind_mem2 = false;
+        bool has_sampler_ycbcr = false;
+        bool has_img_fmt_list = false;
+        int score = -1;
+    };
+
+    CandidateGpu best{};
+    for (VkPhysicalDevice dev : devs) {
+        CandidateGpu cand{};
+        cand.dev = dev;
+        vkGetPhysicalDeviceProperties(dev, &cand.props);
+
+        uint32_t ext_count = 0;
+        if (vkEnumerateDeviceExtensionProperties(dev, nullptr, &ext_count, nullptr) != VK_SUCCESS) {
+            continue;
+        }
+        std::vector<VkExtensionProperties> exts(ext_count);
+        if (ext_count > 0 &&
+            vkEnumerateDeviceExtensionProperties(dev, nullptr, &ext_count, exts.data()) != VK_SUCCESS) {
+            continue;
+        }
+
+        bool has_ahb = false;
+        for (const auto &e : exts) {
+            if (strcmp(e.extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0) has_ahb = true;
+            if (strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0) cand.has_dmabuf = true;
+            if (strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0) cand.has_ext_mem_fd = true;
+            if (strcmp(e.extensionName, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME) == 0) cand.has_dedicated = true;
+            if (strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) == 0) cand.has_ext_mem = true;
+            if (strcmp(e.extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0) cand.has_queue_foreign = true;
+            if (strcmp(e.extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0) cand.has_drm_modifier = true;
+            if (strcmp(e.extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0) cand.has_bind_mem2 = true;
+            if (strcmp(e.extensionName, VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME) == 0) cand.has_sampler_ycbcr = true;
+            if (strcmp(e.extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME) == 0) cand.has_img_fmt_list = true;
+        }
+        if (!has_ahb) {
+            LOGI("Skipping Vulkan GPU %s (type=%s): lacks VK_ANDROID_external_memory_android_hardware_buffer",
+                 cand.props.deviceName, vk_device_type_str(cand.props.deviceType));
+            continue;
+        }
+
+        uint32_t qcount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(dev, &qcount, nullptr);
+        if (qcount == 0) continue;
+        std::vector<VkQueueFamilyProperties> qprops(qcount);
+        vkGetPhysicalDeviceQueueFamilyProperties(dev, &qcount, qprops.data());
+
+        uint32_t first_gfx = UINT32_MAX;
+        uint32_t first_xfer = UINT32_MAX;
+        for (uint32_t i = 0; i < qcount; i++) {
+            if (qprops[i].queueCount == 0) continue;
+            if (first_gfx == UINT32_MAX && (qprops[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+                first_gfx = i;
+            }
+            if (first_xfer == UINT32_MAX && (qprops[i].queueFlags & VK_QUEUE_TRANSFER_BIT)) {
+                first_xfer = i;
+            }
+        }
+        if (first_gfx != UINT32_MAX) {
+            cand.queue_family = first_gfx;
+            cand.has_graphics_queue = true;
+        } else if (first_xfer != UINT32_MAX) {
+            cand.queue_family = first_xfer;
+            cand.has_graphics_queue = false;
+        } else {
+            continue;
+        }
+
+        int score = 0;
+        switch (cand.props.deviceType) {
+            case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
+            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
+                score += 1000;
+                break;
+            case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
+                score += 500;
+                break;
+            case VK_PHYSICAL_DEVICE_TYPE_OTHER:
+                score += 200;
+                break;
+            case VK_PHYSICAL_DEVICE_TYPE_CPU:
+                score += 50;
+                break;
+            default:
+                break;
+        }
+        if (cand.has_graphics_queue) score += 100;
+        if (cand.has_dmabuf && cand.has_ext_mem_fd) score += 20;
+        cand.score = score;
+
+        if (cand.score > best.score) {
+            best = cand;
+        }
+    }
+
+    if (best.dev == VK_NULL_HANDLE) {
+        LOGE("No eligible Vulkan physical device found (enumerated=%u; require AHB + graphics/transfer queue)", pcount);
         return false;
     }
 
-    bool has_kgsl = (access("/dev/kgsl-3d0", F_OK) == 0);
-    if (has_kgsl && strstr(props.deviceName, "Adreno") != nullptr && has_dmabuf && has_ext_mem_fd) {
-        status.track_id = AEGIS_GPU_TRACK_TURNIP_KGSL;
-    } else {
-        status.track_id = AEGIS_GPU_TRACK_VULKAN_AHB;
-    }
-
-    uint32_t qcount = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(phys_dev_, &qcount, nullptr);
-    std::vector<VkQueueFamilyProperties> qprops(qcount);
-    vkGetPhysicalDeviceQueueFamilyProperties(phys_dev_, &qcount, qprops.data());
-    queue_family_ = UINT32_MAX;
-    for (uint32_t i = 0; i < qcount; i++) {
-        if (qprops[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT)) {
-            queue_family_ = i;
-            break;
-        }
-    }
-    if (queue_family_ == UINT32_MAX) return false;
+    phys_dev_ = best.dev;
+    queue_family_ = best.queue_family;
+    has_graphics_queue_ = best.has_graphics_queue;
+    memset(status.gpu_name, 0, sizeof(status.gpu_name));
+    strncpy(status.gpu_name, best.props.deviceName, sizeof(status.gpu_name) - 1);
+    LOGI("Selected Vulkan GPU: %s (type=%s, score=%d, qfam=%u, gfx=%d, dmabuf_ext=%d)",
+         best.props.deviceName, vk_device_type_str(best.props.deviceType),
+         best.score, queue_family_, has_graphics_queue_ ? 1 : 0,
+         (best.has_dmabuf && best.has_ext_mem_fd) ? 1 : 0);
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{};
@@ -451,12 +542,17 @@ bool AegisVulkanPresenter::init_vulkan_ahb(AegisGpuStatus &status) {
     std::vector<const char *> dev_exts = {
         VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
     };
-    if (has_ext_mem) dev_exts.push_back(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
-    if (has_ext_mem_fd) dev_exts.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
-    if (has_dmabuf && has_ext_mem_fd) dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
-    if (has_dedicated) dev_exts.push_back(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
-    if (has_queue_foreign) dev_exts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
-    const bool can_enable_drm_mod = has_drm_modifier && has_bind_mem2 && has_sampler_ycbcr && has_img_fmt_list;
+    if (best.has_ext_mem) dev_exts.push_back(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+    if (best.has_dedicated) dev_exts.push_back(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
+    if (best.has_queue_foreign) dev_exts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+    const bool enable_dmabuf_exts = has_graphics_queue_ && best.has_dmabuf && best.has_ext_mem_fd;
+    if (enable_dmabuf_exts) {
+        dev_exts.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+        dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    }
+    const bool can_enable_drm_mod =
+        enable_dmabuf_exts && best.has_drm_modifier && best.has_bind_mem2 &&
+        best.has_sampler_ycbcr && best.has_img_fmt_list;
     if (can_enable_drm_mod) {
         dev_exts.push_back(VK_KHR_BIND_MEMORY_2_EXTENSION_NAME);
         dev_exts.push_back(VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME);
@@ -474,13 +570,24 @@ bool AegisVulkanPresenter::init_vulkan_ahb(AegisGpuStatus &status) {
         return false;
     }
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
-    has_queue_foreign_ = has_queue_foreign;
+    has_queue_foreign_ = best.has_queue_foreign;
     has_drm_modifier_ = can_enable_drm_mod;
 
-    if (has_dmabuf && has_ext_mem_fd) {
+    if (enable_dmabuf_exts) {
         pfnGetMemFdProps_ = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
             vkGetDeviceProcAddr(device_, "vkGetMemoryFdPropertiesKHR"));
         has_dmabuf_import_ = (pfnGetMemFdProps_ != nullptr);
+    } else {
+        pfnGetMemFdProps_ = nullptr;
+        has_dmabuf_import_ = false;
+    }
+    status.has_dmabuf_ext = has_dmabuf_import_ ? 1u : 0u;
+
+    bool has_kgsl = (access("/dev/kgsl-3d0", F_OK) == 0);
+    if (has_kgsl && strstr(best.props.deviceName, "Adreno") != nullptr && has_dmabuf_import_) {
+        status.track_id = AEGIS_GPU_TRACK_TURNIP_KGSL;
+    } else {
+        status.track_id = AEGIS_GPU_TRACK_VULKAN_AHB;
     }
 
     auto pfnGetAhbProps = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
@@ -512,7 +619,7 @@ bool AegisVulkanPresenter::init_vulkan_ahb(AegisGpuStatus &status) {
         imci.arrayLayers = 1;
         imci.samples = VK_SAMPLE_COUNT_1_BIT;
         imci.tiling = VK_IMAGE_TILING_OPTIMAL;
-        imci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        imci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         imci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         imci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (vkCreateImage(device_, &imci, nullptr, &slot.image) != VK_SUCCESS) {
@@ -528,7 +635,7 @@ bool AegisVulkanPresenter::init_vulkan_ahb(AegisGpuStatus &status) {
         ded_info.pNext = &import_info;
         ded_info.image = slot.image;
 
-        uint32_t mtype = find_mem_type(ahb_props.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        uint32_t mtype = find_mem_type_pref(ahb_props.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, nullptr);
         if (mtype == UINT32_MAX) return false;
 
         VkMemoryAllocateInfo mai{};
@@ -554,10 +661,17 @@ bool AegisVulkanPresenter::init_vulkan_ahb(AegisGpuStatus &status) {
 
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(device_, staging_buf_, &req);
-    uint32_t stype = find_mem_type(
+    bool staging_coherent = false;
+    uint32_t stype = find_mem_type_pref(
         req.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (stype == UINT32_MAX) return false;
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        &staging_coherent);
+    if (stype == UINT32_MAX) {
+        LOGE("No HOST_VISIBLE memory type available for staging buffer (typeBits=0x%x)", req.memoryTypeBits);
+        return false;
+    }
+    staging_coherent_ = staging_coherent;
 
     VkMemoryAllocateInfo smai{};
     smai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -566,7 +680,7 @@ bool AegisVulkanPresenter::init_vulkan_ahb(AegisGpuStatus &status) {
     if (vkAllocateMemory(device_, &smai, nullptr, &staging_mem_) != VK_SUCCESS) return false;
     if (vkBindBufferMemory(device_, staging_buf_, staging_mem_, 0) != VK_SUCCESS) return false;
     void *mapped = nullptr;
-    if (vkMapMemory(device_, staging_mem_, 0, buf_bytes, 0, &mapped) != VK_SUCCESS) return false;
+    if (vkMapMemory(device_, staging_mem_, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) return false;
     staging_mapped_ = static_cast<uint8_t *>(mapped);
 
     VkCommandPoolCreateInfo cpci{};
@@ -658,6 +772,15 @@ bool AegisVulkanPresenter::submit_staging_to_slot(uint32_t idx, uint64_t timeout
 
     if (vkEndCommandBuffer(cmd_buf_) != VK_SUCCESS) return false;
 
+    if (!staging_coherent_) {
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        range.memory = staging_mem_;
+        range.offset = 0;
+        range.size = VK_WHOLE_SIZE;
+        if (vkFlushMappedMemoryRanges(device_, 1, &range) != VK_SUCCESS) return false;
+    }
+
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
@@ -673,6 +796,7 @@ bool AegisVulkanPresenter::submit_staging_to_slot(uint32_t idx, uint64_t timeout
 
 bool AegisVulkanPresenter::blit_image_to_slot(VkImage src_img, uint32_t src_w, uint32_t src_h,
                                               uint32_t idx, uint64_t timeout_ns) {
+    if (!has_graphics_queue_) return false;
     vkResetFences(device_, 1, &fence_);
     vkResetCommandBuffer(cmd_buf_, 0);
 
@@ -778,7 +902,7 @@ void AegisVulkanPresenter::cleanup_vulkan() {
         vkDeviceWaitIdle(device_);
         if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
         if (cmd_pool_ != VK_NULL_HANDLE) vkDestroyCommandPool(device_, cmd_pool_, nullptr);
-        if (staging_mapped_) vkUnmapMemory(device_, staging_mem_);
+        if (staging_mapped_ && staging_mem_ != VK_NULL_HANDLE) vkUnmapMemory(device_, staging_mem_);
         if (staging_buf_ != VK_NULL_HANDLE) vkDestroyBuffer(device_, staging_buf_, nullptr);
         if (staging_mem_ != VK_NULL_HANDLE) vkFreeMemory(device_, staging_mem_, nullptr);
         for (auto &s : slots_) {
@@ -786,6 +910,8 @@ void AegisVulkanPresenter::cleanup_vulkan() {
             if (s.memory != VK_NULL_HANDLE) vkFreeMemory(device_, s.memory, nullptr);
             s.image = VK_NULL_HANDLE;
             s.memory = VK_NULL_HANDLE;
+            s.initialized_layout = false;
+            s.released_to_foreign = false;
         }
         vkDestroyDevice(device_, nullptr);
         device_ = VK_NULL_HANDLE;
@@ -794,11 +920,21 @@ void AegisVulkanPresenter::cleanup_vulkan() {
         vkDestroyInstance(instance_, nullptr);
         instance_ = VK_NULL_HANDLE;
     }
+    phys_dev_ = VK_NULL_HANDLE;
+    queue_ = VK_NULL_HANDLE;
+    queue_family_ = 0;
     fence_ = VK_NULL_HANDLE;
     cmd_pool_ = VK_NULL_HANDLE;
+    cmd_buf_ = VK_NULL_HANDLE;
     staging_buf_ = VK_NULL_HANDLE;
     staging_mem_ = VK_NULL_HANDLE;
     staging_mapped_ = nullptr;
+    staging_coherent_ = false;
+    has_graphics_queue_ = false;
+    has_dmabuf_import_ = false;
+    has_queue_foreign_ = false;
+    has_drm_modifier_ = false;
+    pfnGetMemFdProps_ = nullptr;
 }
 
 void AegisVulkanPresenter::cleanup() {

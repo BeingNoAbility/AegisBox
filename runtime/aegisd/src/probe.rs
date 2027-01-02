@@ -1,12 +1,134 @@
 use aegis_proto::{
-    compute_safe_max_disk_gb, host_data_reserve_bytes, CgroupProbe, GpuMode, ProbeReport,
-    SecurityTier, DAEMON_PROTOCOL_REV, DISK_LINUX_MAX_GB, HOST_DATA_LOW_WARNING_BUFFER_BYTES,
+    compute_safe_max_disk_gb, host_data_reserve_bytes, AdrenoTurnipTier, CgroupProbe, GpuMode,
+    ProbeReport, SecurityTier, DAEMON_PROTOCOL_REV, DISK_LINUX_MAX_GB,
+    HOST_DATA_LOW_WARNING_BUFFER_BYTES,
 };
 use std::ffi::{CStr, CString};
 use std::fs;
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 use crate::landlock::probe_landlock_abi;
+
+const KGSL_PROP_DEVICE_INFO: u32 = 0x1;
+/// Linux 64-bit `_IOWR(0x09, 0x2, struct kgsl_device_getproperty)` where `sizeof == 24` (`0x18`).
+const IOCTL_KGSL_DEVICE_GETPROPERTY: u32 = 0xC018_0902;
+
+#[repr(C)]
+struct KgslDeviceGetProperty {
+    prop_type: u32,
+    _pad: u32,
+    value: *mut libc::c_void,
+    sizebytes: usize,
+}
+
+#[repr(C)]
+struct KgslDevInfo {
+    device_id: u32,
+    chip_id: u32,
+    mmu_enabled: u32,
+    gmem_gpubaseaddr: libc::c_ulong,
+    gpu_id: u32,
+    gmem_sizebytes: usize,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<KgslDeviceGetProperty>() == 24);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<KgslDevInfo>() == 40);
+
+fn parse_adreno_series_from_model(model: &str) -> Option<u32> {
+    let lower = model.to_ascii_lowercase();
+    let idx = lower.find("adreno")?;
+    let rest = &lower[idx + "adreno".len()..];
+    let trimmed = rest.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    // Adreno X1-xx (Snapdragon X Elite) belongs to A7xx Gen2.
+    if trimmed.starts_with("x1") {
+        return Some(7);
+    }
+    let digits_start = rest.find(|c: char| c.is_ascii_digit())?;
+    let digits: String = rest[digits_start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.len() >= 3 {
+        let num = digits[..3].parse::<u32>().ok()?;
+        Some(num / 100)
+    } else {
+        None
+    }
+}
+
+/// Classify Qualcomm Adreno GPU Turnip support tier from sysfs `gpu_model` and/or KGSL `chip_id`:
+/// - A5xx and older (`Adreno[1-5]xx`, legacy `chip_id >> 24` in `1..=5`): `Unsupported`
+/// - A6xx / A7xx (`Adreno[67]xx`, `AdrenoX1-*`, legacy major `6`/`7`, or Gen7 `0x43xxxxxx` e.g.
+///   A740 `0x43050a01` / A750 `0x43051401` / X1-85 `0x43050c01`): `Supported`
+/// - A8xx+ (`Adreno[89]xx`, Gen8 `0x44xxxxxx` e.g. A825 `0x44030000` / A830 `0x44050000`,
+///   or legacy major `8..=0x3f`): `Experimental`
+/// - Otherwise: `Unknown` (fail-open for `GpuMode::Auto`).
+pub(crate) fn classify_adreno_turnip_tier(
+    gpu_model: Option<&str>,
+    chip_id: Option<u32>,
+) -> AdrenoTurnipTier {
+    if let Some(series) = gpu_model.and_then(parse_adreno_series_from_model) {
+        return match series {
+            1..=5 => AdrenoTurnipTier::Unsupported,
+            6 | 7 => AdrenoTurnipTier::Supported,
+            8.. => AdrenoTurnipTier::Experimental,
+            _ => AdrenoTurnipTier::Unknown,
+        };
+    }
+    if let Some(id) = chip_id.filter(|&v| v != 0) {
+        let major = id >> 24;
+        return match major {
+            1..=5 => AdrenoTurnipTier::Unsupported,
+            6 | 7 | 0x43 => AdrenoTurnipTier::Supported,
+            8..=0x3f | 0x44..=u32::MAX => AdrenoTurnipTier::Experimental,
+            _ => AdrenoTurnipTier::Unknown,
+        };
+    }
+    AdrenoTurnipTier::Unknown
+}
+
+fn probe_kgsl_chip_id() -> Option<u32> {
+    let fd = crate::sys::open_cloexec(c"/dev/kgsl-3d0", libc::O_RDONLY, 0)
+        .or_else(|_| crate::sys::open_cloexec(c"/dev/kgsl-3d0", libc::O_RDWR, 0))
+        .ok()?;
+    let mut info = KgslDevInfo {
+        device_id: 0,
+        chip_id: 0,
+        mmu_enabled: 0,
+        gmem_gpubaseaddr: 0,
+        gpu_id: 0,
+        gmem_sizebytes: 0,
+    };
+    let mut prop = KgslDeviceGetProperty {
+        prop_type: KGSL_PROP_DEVICE_INFO,
+        _pad: 0,
+        value: (&mut info as *mut KgslDevInfo).cast::<libc::c_void>(),
+        sizebytes: std::mem::size_of::<KgslDevInfo>(),
+    };
+    // SAFETY: `fd` is an open `/dev/kgsl-3d0` descriptor, `prop` matches the 64-bit Linux KGSL
+    // `struct kgsl_device_getproperty` ABI (24 bytes), and `prop.value` points to valid writable
+    // `KgslDevInfo` storage of `prop.sizebytes` bytes for the duration of the ioctl.
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), IOCTL_KGSL_DEVICE_GETPROPERTY as _, &mut prop) };
+    if rc == 0 && info.chip_id != 0 {
+        Some(info.chip_id)
+    } else {
+        None
+    }
+}
+
+fn probe_adreno_kgsl() -> (Option<String>, AdrenoTurnipTier) {
+    let sysfs_model = fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpu_model")
+        .ok()
+        .map(|s| s.trim_end_matches('\0').trim().to_string())
+        .filter(|s| !s.is_empty());
+    let chip_id = probe_kgsl_chip_id();
+    let tier = classify_adreno_turnip_tier(sysfs_model.as_deref(), chip_id);
+    let model = sysfs_model.or_else(|| chip_id.map(|id| format!("Adreno(0x{id:08x})")));
+    (model, tier)
+}
 
 #[cfg(target_os = "android")]
 extern "C" {
@@ -249,6 +371,11 @@ pub fn probe_system() -> ProbeReport {
             .unwrap_or(false);
 
     let has_kgsl = Path::new("/dev/kgsl-3d0").exists();
+    let (adreno_gpu_model, adreno_turnip_tier) = if has_kgsl {
+        probe_adreno_kgsl()
+    } else {
+        (None, AdrenoTurnipTier::Unknown)
+    };
     let has_mali = Path::new("/dev/mali0").exists();
     let has_dma_heap_system = Path::new("/dev/dma_heap/system").exists();
     let has_dma_heap_qcom = Path::new("/dev/dma_heap/qcom,system").exists();
@@ -294,6 +421,8 @@ pub fn probe_system() -> ProbeReport {
         has_seccomp_unotify,
         has_binfmt_misc,
         has_kgsl,
+        adreno_gpu_model,
+        adreno_turnip_tier,
         has_mali,
         has_dma_heap_system,
         has_dma_heap_qcom,
@@ -308,5 +437,107 @@ pub fn probe_system() -> ProbeReport {
         daemon_protocol_rev: DAEMON_PROTOCOL_REV,
         daemon_exe_deleted: crate::watchdog::is_self_exe_deleted(),
         cgroup,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_adreno_unsupported_a5xx_and_older() {
+        assert_eq!(
+            classify_adreno_turnip_tier(Some("Adreno540"), None),
+            AdrenoTurnipTier::Unsupported
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(Some("Adreno (TM) 530"), Some(0x0503_0004)),
+            AdrenoTurnipTier::Unsupported
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(Some("Adreno430"), None),
+            AdrenoTurnipTier::Unsupported
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(Some("Adreno330"), None),
+            AdrenoTurnipTier::Unsupported
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(None, Some(0x0504_0001)),
+            AdrenoTurnipTier::Unsupported
+        );
+    }
+
+    #[test]
+    fn classify_adreno_supported_a6xx_and_a7xx() {
+        assert_eq!(
+            classify_adreno_turnip_tier(Some("Adreno650"), None),
+            AdrenoTurnipTier::Supported
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(Some("Adreno740v1"), Some(0x4305_0a01)),
+            AdrenoTurnipTier::Supported
+        );
+        // Chip-ID-only fallback: A650 (0x06050000), A730 (0x07030001), A740 (0x43050a01), A750 (0x43051401)
+        assert_eq!(
+            classify_adreno_turnip_tier(None, Some(0x0605_0000)),
+            AdrenoTurnipTier::Supported
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(None, Some(0x0703_0001)),
+            AdrenoTurnipTier::Supported
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(None, Some(0x4305_0a01)),
+            AdrenoTurnipTier::Supported
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(None, Some(0x4305_1401)),
+            AdrenoTurnipTier::Supported
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(Some("AdrenoX1-85"), Some(0x4305_0c01)),
+            AdrenoTurnipTier::Supported
+        );
+    }
+
+    #[test]
+    fn classify_adreno_experimental_a8xx() {
+        assert_eq!(
+            classify_adreno_turnip_tier(Some("Adreno830"), None),
+            AdrenoTurnipTier::Experimental
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(Some("Adreno (TM) 830"), Some(0x4405_0001)),
+            AdrenoTurnipTier::Experimental
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(None, Some(0x4405_0000)),
+            AdrenoTurnipTier::Experimental
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(None, Some(0x4403_0000)),
+            AdrenoTurnipTier::Experimental
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(None, Some(0x0803_0000)),
+            AdrenoTurnipTier::Experimental
+        );
+    }
+
+    #[test]
+    fn classify_adreno_unknown_fails_open() {
+        assert_eq!(
+            classify_adreno_turnip_tier(None, None),
+            AdrenoTurnipTier::Unknown
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(Some("CustomVendorGPU"), Some(0)),
+            AdrenoTurnipTier::Unknown
+        );
+        assert_eq!(
+            classify_adreno_turnip_tier(Some("Adreno"), None),
+            AdrenoTurnipTier::Unknown
+        );
     }
 }

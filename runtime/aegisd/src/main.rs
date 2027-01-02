@@ -32,38 +32,57 @@ use std::fs;
 use std::io::BufRead;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsFd, AsRawFd, IntoRawFd, OwnedFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use aegis_proto::ANDROID_AID_USER_OFFSET;
 use crate::cgroup::HybridCgroupManager;
 use crate::container::ContainerRuntime;
 use crate::dns_fwd::DnsForwarder;
 use crate::vpn_bridge::VpnProxyBridge;
 
+fn current_selinux_label() -> String {
+    fs::read_to_string("/proc/self/attr/current")
+        .unwrap_or_else(|_| "unknown".into())
+        .trim_end_matches('\0')
+        .trim()
+        .to_string()
+}
+
 /// Break out of Android Zygote's per-app `IsolateAppData` Mount Namespace into PID 1's
 /// Global Mount Namespace (equivalent to `su --mount-master` without hardcoding any root
 /// manager CLI flag). Must run while single-threaded, before spawning any worker thread.
 /// Containers still create private `unshare(CLONE_NEWNS) + MS_PRIVATE` namespaces.
-fn enter_global_mount_namespace() {
-    if let Ok(fd) = crate::sys::open_cloexec(c"/proc/1/ns/mnt", libc::O_RDONLY, 0) {
-        if crate::sys::setns(fd.as_fd(), libc::CLONE_NEWNS).is_ok() {
-            let _ = crate::sys::chdir(c"/");
+fn enter_global_mount_namespace() -> Result<(), String> {
+    if let (Ok(self_ns), Ok(init_ns)) = (
+        fs::read_link("/proc/self/ns/mnt"),
+        fs::read_link("/proc/1/ns/mnt"),
+    ) {
+        if self_ns == init_ns {
+            return Ok(());
         }
     }
+    let fd = crate::sys::open_cloexec(c"/proc/1/ns/mnt", libc::O_RDONLY, 0)
+        .map_err(|e| format!("open /proc/1/ns/mnt failed: {e}"))?;
+    crate::sys::setns(fd.as_fd(), libc::CLONE_NEWNS)
+        .map_err(|e| format!("setns(/proc/1/ns/mnt, CLONE_NEWNS) failed: {e}"))?;
+    let _ = crate::sys::chdir(c"/");
+    Ok(())
 }
 
 /// Clean up any idle stale `libaegisd.so` whose executable was unlinked (`/proc/<pid>/exe` ends
 /// with `" (deleted)"`) from EITHER an in-place APK upgrade of THIS app (`old_uid == my_app_uid`)
-/// OR a previously uninstalled installation (`!is_package_installed(old_pkg)`).
+/// OR a previously uninstalled installation (`!is_package_installed(old_pkg, old_user_id)`).
 /// Strictly aborts if ANY non-supervisor workload slice (`inst_*`, `helpers_*`, `pod_*`) holds
 /// live processes so an APK upgrade NEVER kills running containers or pods!
 fn reap_stale_deleted_daemons(my_app_uid: u32) {
-    let aegis_root = Path::new("/sys/fs/cgroup/aegis");
+    let cg_v2_root = probe::probe_cgroups().v2_root;
+    let aegis_root = PathBuf::from(&cg_v2_root).join("aegis");
     // Abort cleanup if any container, helper, or pod slice still holds live processes
-    if let Ok(entries) = fs::read_dir(aegis_root) {
+    if let Ok(entries) = fs::read_dir(&aegis_root) {
         for ent in entries.flatten() {
             let name = ent.file_name().to_string_lossy().to_string();
             if name == "supervisor" {
@@ -111,11 +130,12 @@ fn reap_stale_deleted_daemons(my_app_uid: u32) {
             }
         }
         let is_same_app_upgrade = old_uid == Some(my_app_uid);
-        let is_uninstalled_other = old_uid.map(|u| u != my_app_uid).unwrap_or(false)
-            && old_pkg
-                .as_deref()
-                .map(|p| !watchdog::is_package_installed(p))
-                .unwrap_or(false);
+        let is_uninstalled_other = match (old_uid, old_pkg.as_deref()) {
+            (Some(u), Some(p)) if u != my_app_uid => {
+                !watchdog::is_package_installed(p, u / ANDROID_AID_USER_OFFSET)
+            }
+            _ => false,
+        };
         if is_same_app_upgrade || is_uninstalled_other {
             targets.push(pid);
         }
@@ -134,29 +154,7 @@ fn reap_stale_deleted_daemons(my_app_uid: u32) {
     }
 }
 
-fn daemonize() -> Result<(), String> {
-    // SAFETY: `daemonize` is called strictly while `aegisd` is single-threaded at startup
-    // (before any background thread spawns), so `fork(2)` cannot inherit locked Rust mutexes.
-    let p1 = unsafe { libc::fork() };
-    if p1 < 0 {
-        return Err("first fork failed".into());
-    }
-    if p1 > 0 {
-        // SAFETY: Parent exits immediately after first fork without running destructors
-        // that could flush shared buffers twice.
-        unsafe { libc::_exit(0) };
-    }
-    crate::sys::setsid().map_err(|_| "setsid failed".to_string())?;
-    // SAFETY: Still strictly single-threaded in the intermediate session leader prior to
-    // spawning any daemon threads; second `fork(2)` ensures daemon cannot reacquire a tty.
-    let p2 = unsafe { libc::fork() };
-    if p2 < 0 {
-        return Err("second fork failed".into());
-    }
-    if p2 > 0 {
-        // SAFETY: Session-leader parent exits immediately without unwinding or double-flushing.
-        unsafe { libc::_exit(0) };
-    }
+fn redirect_stdio_to_devnull() {
     if let Ok(devnull) = crate::sys::open_raw(c"/dev/null", libc::O_RDWR, 0) {
         let raw = devnull.as_raw_fd();
         let _ = crate::sys::dup2_raw(raw, 0);
@@ -167,7 +165,207 @@ fn daemonize() -> Result<(), String> {
             let _ = devnull.into_raw_fd();
         }
     }
-    Ok(())
+}
+
+fn wait_daemon_status(status_rd: OwnedFd) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(2000);
+    let mut buf = Vec::with_capacity(256);
+    let mut tmp = [0u8; 256];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(
+                "daemon failed before ready: timed out waiting for startup status (check root/SELinux profile)".into(),
+            );
+        }
+        let timeout_ms = remaining.as_millis().min(2000) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: status_rd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid stack-allocated `pollfd` entry referencing `status_rd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("daemon status poll failed: {err}"));
+        }
+        if rc == 0 {
+            return Err(
+                "daemon failed before ready: timed out waiting for startup status (check root/SELinux profile)".into(),
+            );
+        }
+        match crate::sys::read_fd(status_rd.as_fd(), &mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(1024usize.saturating_sub(buf.len()));
+                buf.extend_from_slice(&tmp[..take]);
+                if buf.contains(&b'\n') || buf.len() >= 1024 {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("daemon status read failed: {e}")),
+        }
+    }
+    let msg = String::from_utf8_lossy(&buf).trim().to_string();
+    if msg == "OK" {
+        Ok(())
+    } else if let Some(err_detail) = msg.strip_prefix("ERR:") {
+        Err(err_detail.trim().to_string())
+    } else {
+        Err("daemon failed before ready (check root/SELinux profile)".into())
+    }
+}
+
+/// Double-fork daemonize with a `O_CLOEXEC` startup status pipe so the parent stays alive
+/// up to 2000ms until the grandchild finishes Mount NS breakout, singleton lock, system probe,
+/// and cgroup supervisor setup — surfacing exact root/SELinux diagnostics on stderr on failure.
+fn daemonize() -> Result<OwnedFd, String> {
+    let (status_rd, status_wr) =
+        crate::sys::pipe2_cloexec().map_err(|e| format!("status pipe2 failed: {e}"))?;
+
+    // SAFETY: `daemonize` is called strictly while `aegisd` is single-threaded at startup
+    // (before any background thread spawns), so `fork(2)` cannot inherit locked Rust mutexes.
+    let p1 = unsafe { libc::fork() };
+    if p1 < 0 {
+        return Err("first fork failed".into());
+    }
+    if p1 > 0 {
+        drop(status_wr);
+        let status_res = wait_daemon_status(status_rd);
+        let _ = crate::sys::waitpid_status(p1, 0);
+        match status_res {
+            Ok(()) => std::process::exit(0),
+            Err(msg) => {
+                eprintln!("[aegisd] {msg}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    drop(status_rd);
+    if let Err(e) = crate::sys::setsid() {
+        let msg = format!("ERR:setsid failed: {e}\n");
+        let _ = crate::sys::write_all_fd(status_wr.as_fd(), msg.as_bytes());
+        drop(status_wr);
+        // SAFETY: Forked intermediate child exits immediately without running parent destructors.
+        unsafe { libc::_exit(1) };
+    }
+    // SAFETY: Still strictly single-threaded in the intermediate session leader prior to
+    // spawning any daemon threads; second `fork(2)` ensures daemon cannot reacquire a tty.
+    let p2 = unsafe { libc::fork() };
+    if p2 < 0 {
+        let _ = crate::sys::write_all_fd(status_wr.as_fd(), b"ERR:second fork failed\n");
+        drop(status_wr);
+        // SAFETY: Forked intermediate child exits immediately without unwinding.
+        unsafe { libc::_exit(1) };
+    }
+    if p2 > 0 {
+        drop(status_wr);
+        // SAFETY: Session-leader parent exits immediately without unwinding or double-flushing.
+        unsafe { libc::_exit(0) };
+    }
+    Ok(status_wr)
+}
+
+fn report_startup_error(status_wr: Option<OwnedFd>, reason: &str) -> ! {
+    // SAFETY: `geteuid(2)` takes no arguments and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    let label = current_selinux_label();
+    let full = format!("{reason} (euid={euid}, label={label})");
+    if let Some(wr) = status_wr {
+        let line = format!("ERR:{full}\n");
+        let _ = crate::sys::write_all_fd(wr.as_fd(), line.as_bytes());
+        drop(wr);
+    } else {
+        eprintln!("[aegisd] {full}");
+    }
+    std::process::exit(1);
+}
+
+fn report_startup_ok(status_wr: Option<OwnedFd>, redirect_stdio: bool) {
+    if let Some(wr) = status_wr {
+        let _ = crate::sys::write_all_fd(wr.as_fd(), b"OK\n");
+        drop(wr);
+        if redirect_stdio {
+            redirect_stdio_to_devnull();
+        }
+    }
+}
+
+/// Hardened singleton daemon lock strictly inside App's persistent vault dir
+/// (`/data/user/<user_id>/<pkg>/files/vault/.aegisd.lock` — immune to Android "Clear Cache" yet
+/// 100% erased on uninstall). Uses `O_NOFOLLOW + fstat(S_ISREG) + flock + lstat` inode
+/// verification loop + `fchown(app_uid)` + Fail-Closed on `ELOOP`/error!
+/// Returns `Ok(None)` when another active daemon already holds the lock (clean idempotent exit).
+fn acquire_singleton_lock(app_data_dir: &str, app_uid: u32) -> Result<Option<OwnedFd>, String> {
+    let files_dir = PathBuf::from(app_data_dir).join("files");
+    let vault_dir = files_dir.join("vault");
+    let check_dir_no_symlink = |p: &Path| -> bool {
+        fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
+    };
+    if !vault_dir.exists() {
+        fs::create_dir_all(&vault_dir)
+            .map_err(|e| format!("fail-closed: create_dir_all({}) failed: {e}", vault_dir.display()))?;
+        if app_uid > 0 {
+            if let Ok(vc) = std::ffi::CString::new(vault_dir.to_string_lossy().as_bytes()) {
+                let _ = crate::sys::chown_cstr(&vc, app_uid, app_uid);
+            }
+            storage::restore_parent_selinux_context(&vault_dir.to_string_lossy());
+        }
+    }
+    if !check_dir_no_symlink(&files_dir) || !check_dir_no_symlink(&vault_dir) {
+        return Err(format!(
+            "fail-closed: vault directory {} is missing or symlink",
+            vault_dir.display()
+        ));
+    }
+    let lock_path = vault_dir.join(".aegisd.lock");
+    let lock_c = std::ffi::CString::new(lock_path.to_string_lossy().as_bytes())
+        .map_err(|_| "invalid lock path".to_string())?;
+    for _attempt in 0..8 {
+        let lfd = crate::sys::open_cloexec(
+            &lock_c,
+            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW,
+            0o600,
+        )
+        .map_err(|err| format!("fail-closed: open({}) failed: {err}", lock_path.display()))?;
+        let fst = match crate::sys::fstat(lfd.as_fd()) {
+            Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG => st,
+            _ => {
+                return Err(format!(
+                    "fail-closed: {} is not a regular file",
+                    lock_path.display()
+                ));
+            }
+        };
+        // SAFETY: `lfd` is a valid owned file descriptor and `LOCK_EX | LOCK_NB` is a scalar flag mask.
+        if unsafe { libc::flock(lfd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            drop(lfd);
+            if err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN)
+            {
+                return Ok(None);
+            }
+            return Err(format!("fail-closed: flock failed: {err}"));
+        }
+        // Verify path was not unlinked/swapped between open() and flock()
+        if let Ok(lst) = fs::symlink_metadata(&lock_path) {
+            if lst.dev() == fst.st_dev as u64 && lst.ino() == fst.st_ino as u64 {
+                let _ = crate::sys::fchown(lfd.as_fd(), app_uid, app_uid);
+                storage::restore_parent_selinux_context(&lock_path.to_string_lossy());
+                return Ok(Some(lfd));
+            }
+        }
+    }
+    Err("fail-closed: could not stabilize singleton lock inode".into())
 }
 
 /// Raise `RLIMIT_NOFILE` soft limit to `min(rlim_max, 65536)` at startup so unified `epoll`
@@ -205,6 +403,17 @@ fn main() {
         return;
     }
 
+    // Fail-fast root privilege check BEFORE reading stdin or daemonizing.
+    // SAFETY: `geteuid(2)` takes no arguments and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    if euid != 0 {
+        let selinux_label = current_selinux_label();
+        eprintln!(
+            "[aegisd] ROOT_NOT_GRANTED: requires euid=0, got euid={euid} (label={selinux_label})"
+        );
+        std::process::exit(1);
+    }
+
     let mut app_uid: Option<u32> = None;
     let mut pkg_name: Option<String> = None;
     let mut ctrl_sock: Option<String> = None;
@@ -235,6 +444,10 @@ fn main() {
                 do_daemonize = true;
                 i += 1;
             }
+            "--foreground" => {
+                do_daemonize = false;
+                i += 1;
+            }
             "--token-stdin" => {
                 let mut line = String::new();
                 let _ = std::io::stdin().lock().read_line(&mut line);
@@ -252,8 +465,10 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let user_id = watchdog::user_id_from_app_uid(app_uid);
     let pkg_name = pkg_name.unwrap_or_else(|| "io.github.beingnoability.aegisbox".into());
-    let ctrl_sock = ctrl_sock.unwrap_or_else(|| format!("/data/user/0/{pkg_name}/cache/run/ctrl.sock"));
+    let app_data_dir = format!("/data/user/{user_id}/{pkg_name}");
+    let ctrl_sock = ctrl_sock.unwrap_or_else(|| format!("{app_data_dir}/cache/run/ctrl.sock"));
     let auth_token = match token_arg {
         Some(t) if t.len() >= 32 => t,
         _ => {
@@ -262,115 +477,40 @@ fn main() {
         }
     };
 
-    if do_daemonize {
-        if let Err(e) = daemonize() {
-            eprintln!("[aegisd] daemonize failed: {e}");
-            std::process::exit(1);
+    let status_wr = if do_daemonize {
+        match daemonize() {
+            Ok(wr) => {
+                // Re-assert non-dumpable after double fork
+                caps::set_non_dumpable();
+                Some(wr)
+            }
+            Err(e) => {
+                eprintln!("[aegisd] daemonize failed: {e}");
+                std::process::exit(1);
+            }
         }
-        // Re-assert non-dumpable after double fork
-        caps::set_non_dumpable();
-    }
+    } else {
+        None
+    };
 
     // 0. Exit Zygote's IsolateAppData Mount NS so uninstall watchdog sees true global ENOENT
-    //    and aegisd never pins a zombie bind-mount on /data/user/0/<pkg> on KernelSU!
-    enter_global_mount_namespace();
+    //    and aegisd never pins a zombie bind-mount on /data/user/<user_id>/<pkg> on KernelSU!
+    if let Err(e) = enter_global_mount_namespace() {
+        report_startup_error(status_wr, &e);
+    }
     reap_stale_deleted_daemons(app_uid);
 
-    // 0b. Hardened singleton daemon lock strictly inside App's persistent vault dir
-    //     (`/data/user/0/<pkg>/files/vault/.aegisd.lock` — immune to Android "Clear Cache" yet
-    //     100% erased on uninstall). Uses O_NOFOLLOW + fstat(S_ISREG) + flock + lstat inode
-    //     verification loop + fchown(app_uid) + Fail-Closed on ELOOP/error!
-    let _singleton_lock_fd: OwnedFd = {
-        let files_dir = std::path::PathBuf::from(format!("/data/user/0/{pkg_name}/files"));
-        let vault_dir = files_dir.join("vault");
-        let check_dir_no_symlink = |p: &std::path::Path| -> bool {
-            fs::symlink_metadata(p)
-                .map(|m| m.file_type().is_dir())
-                .unwrap_or(false)
-        };
-        if !vault_dir.exists() {
-            if let Err(e) = std::fs::create_dir_all(&vault_dir) {
-                eprintln!("[aegisd] fail-closed: create_dir_all({}) failed: {e}", vault_dir.display());
-                std::process::exit(1);
-            }
-            if app_uid > 0 {
-                if let Ok(vc) = std::ffi::CString::new(vault_dir.to_string_lossy().as_bytes()) {
-                    let _ = crate::sys::chown_cstr(&vc, app_uid, app_uid);
-                }
-                storage::restore_parent_selinux_context(&vault_dir.to_string_lossy());
-            }
-        }
-        if !check_dir_no_symlink(&files_dir) || !check_dir_no_symlink(&vault_dir) {
+    // 0b. Acquire singleton daemon lock inside /data/user/<user_id>/<pkg>/files/vault/.aegisd.lock
+    let _singleton_lock_fd: OwnedFd = match acquire_singleton_lock(&app_data_dir, app_uid) {
+        Ok(Some(fd)) => fd,
+        Ok(None) => {
             eprintln!(
-                "[aegisd] fail-closed: vault directory {} is missing or symlink",
-                vault_dir.display()
+                "[aegisd] active daemon already holds {app_data_dir}/files/vault/.aegisd.lock; exiting cleanly so existing daemon reconnects"
             );
-            std::process::exit(1);
+            report_startup_ok(status_wr, false);
+            std::process::exit(0);
         }
-        let lock_path = vault_dir.join(".aegisd.lock");
-        let lock_c = match std::ffi::CString::new(lock_path.to_string_lossy().as_bytes()) {
-            Ok(c) => c,
-            Err(_) => {
-                eprintln!("[aegisd] invalid lock path");
-                std::process::exit(1);
-            }
-        };
-        let mut acquired_fd: Option<OwnedFd> = None;
-        for _attempt in 0..8 {
-            let lfd = match crate::sys::open_cloexec(
-                &lock_c,
-                libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW,
-                0o600,
-            ) {
-                Ok(fd) => fd,
-                Err(err) => {
-                    eprintln!(
-                        "[aegisd] fail-closed: open({}) failed: {err}",
-                        lock_path.display()
-                    );
-                    std::process::exit(1);
-                }
-            };
-            let fst = match crate::sys::fstat(lfd.as_fd()) {
-                Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG => st,
-                _ => {
-                    eprintln!("[aegisd] fail-closed: {} is not a regular file", lock_path.display());
-                    std::process::exit(1);
-                }
-            };
-            // SAFETY: `lfd` is a valid owned file descriptor and `LOCK_EX | LOCK_NB` is a scalar flag mask.
-            if unsafe { libc::flock(lfd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                let err = std::io::Error::last_os_error();
-                drop(lfd);
-                if err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                    || err.raw_os_error() == Some(libc::EAGAIN)
-                {
-                    eprintln!(
-                        "[aegisd] active daemon already holds {}; exiting cleanly so existing daemon reconnects",
-                        lock_path.display()
-                    );
-                    std::process::exit(0);
-                }
-                eprintln!("[aegisd] fail-closed: flock failed: {err}");
-                std::process::exit(1);
-            }
-            // Verify path was not unlinked/swapped between open() and flock()
-            if let Ok(lst) = fs::symlink_metadata(&lock_path) {
-                if lst.dev() == fst.st_dev as u64 && lst.ino() == fst.st_ino as u64 {
-                    let _ = crate::sys::fchown(lfd.as_fd(), app_uid, app_uid);
-                    storage::restore_parent_selinux_context(&lock_path.to_string_lossy());
-                    acquired_fd = Some(lfd);
-                    break;
-                }
-            }
-        }
-        match acquired_fd {
-            Some(fd) => fd,
-            None => {
-                eprintln!("[aegisd] fail-closed: could not stabilize singleton lock inode");
-                std::process::exit(1);
-            }
-        }
+        Err(e) => report_startup_error(status_wr, &e),
     };
 
     // 1. Dynamic runtime kernel/hardware probe (never infers kernel features from Android SDK!)
@@ -379,11 +519,13 @@ fn main() {
     // 2. Setup Hybrid Cgroup v1/v2 supervisor slice (immune to Phantom Process Killer, oom_score_adj = -500)
     let cgroups = Arc::new(HybridCgroupManager::new(sys_probe.cgroup.clone()));
     if let Err(e) = cgroups.setup_supervisor() {
-        eprintln!("[aegisd] warning: setup_supervisor failed: {e}");
+        report_startup_error(status_wr, &format!("setup_supervisor failed: {e}"));
     }
 
+    // All privileged startup prerequisites succeeded: release daemonize parent and detach stdio.
+    report_startup_ok(status_wr, true);
+
     let shutdown = Arc::new(AtomicBool::new(false));
-    let app_data_dir = format!("/data/user/0/{pkg_name}");
 
     // 3. Start 127.0.53.1:53 DNS forwarder -> App DnsResolver
     let dns = match DnsForwarder::start(dns_port, Arc::clone(&shutdown)) {
@@ -433,6 +575,7 @@ fn main() {
         let sh_u = Arc::clone(&shutdown);
         watchdog::spawn_uninstall_watchdog(
             pkg_name,
+            user_id,
             app_data_dir,
             Arc::clone(&shutdown),
             move || rt_w.has_active_workloads(),

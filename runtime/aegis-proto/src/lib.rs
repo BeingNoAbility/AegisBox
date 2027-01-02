@@ -152,6 +152,16 @@ pub enum GpuMode {
     Track3Software,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdrenoTurnipTier {
+    #[default]
+    Unknown,
+    Supported,
+    Experimental,
+    Unsupported,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SecurityTier {
     /// GKI 5.15 (Android 13 or GRF Android 15 on 5.15): no Landlock, no PID_NS.
@@ -197,6 +207,10 @@ pub struct ProbeReport {
     pub has_seccomp_unotify: bool,
     pub has_binfmt_misc: bool,
     pub has_kgsl: bool,
+    #[serde(default)]
+    pub adreno_gpu_model: Option<String>,
+    #[serde(default)]
+    pub adreno_turnip_tier: AdrenoTurnipTier,
     pub has_mali: bool,
     pub has_dma_heap_system: bool,
     pub has_dma_heap_qcom: bool,
@@ -217,6 +231,14 @@ pub struct ProbeReport {
     #[serde(default)]
     pub daemon_exe_deleted: bool,
     pub cgroup: CgroupProbe,
+}
+
+impl ProbeReport {
+    /// Whether `GpuMode::Auto` may select Track 1 (Adreno Turnip): requires KGSL and fails open
+    /// on `Supported`/`Experimental`/`Unknown`, blocking only known-unsupported A5xx-and-older GPUs.
+    pub fn adreno_allows_auto_turnip(&self) -> bool {
+        self.has_kgsl && self.adreno_turnip_tier != AdrenoTurnipTier::Unsupported
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

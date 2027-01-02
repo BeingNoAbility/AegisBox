@@ -148,10 +148,15 @@ static void aegisResizeNotifyCallback(int fd, int __unused ready, void __unused 
     $io = $io -replace '(SetNotifyFd\(eventFd, lorieWorkingQueueCallback, X_NOTIFY_READ, NULL\);)', "`$1`n    if (g_aegis_vsync_fd >= 0) SetNotifyFd(g_aegis_vsync_fd, aegisVsyncNotifyCallback, X_NOTIFY_READ, NULL);`n    if (g_aegis_resize_fd >= 0) SetNotifyFd(g_aegis_resize_fd, aegisResizeNotifyCallback, X_NOTIFY_READ, NULL);`n    if (aegis_xlorie_register_input_fds) aegis_xlorie_register_input_fds();"
     # Fix upstream termux-x11 bug where mmHeight mistakenly used mode->mode.width instead of mode->mode.height!
     $io = $io -replace 'mmHeight = \(\(double\) \(mode->mode\.width\)\) \* 25\.4 / monitorResolution;', 'mmHeight = ((double) (mode->mode.height)) * 25.4 / monitorResolution;'
+    # Standard Xorg RandR 1.2 order: resize screen/root window first, then update output mode + CRTC, then RRTellChanged
+    $io = $io -replace 'RROutputSetModes\(output, &mode, 1, 0\);\r?\n(\s*)RRCrtcNotify\(RRFirstEnabledCrtc\(pScreen\), mode, 0, 0, RR_Rotate_0, NULL, 1, &output\);\r?\n\s*RRScreenSizeSet\(pScreen, mode->mode\.width, mode->mode\.height, mmWidth, mmHeight\);', "RRScreenSizeSet(pScreen, mode->mode.width, mode->mode.height, mmWidth, mmHeight);`n`$1RROutputSetModes(output, &mode, 1, 0);`n`$1RRCrtcNotify(RRFirstEnabledCrtc(pScreen), mode, 0, 0, RR_Rotate_0, NULL, 1, &output);`n`$1RRTellChanged(pScreen);"
+    if ($io -notmatch 'RRTellChanged\(pScreen\);') {
+        throw "Failed to patch lorieConfigureNotify RandR 1.2 order in InitOutput.c"
+    }
     # Preserve exact even display width in lorieCvt() instead of libxcvt's 8-pixel CRT floor / 1360->1366 adjustment (keeps 1:1 NEON blit!)
     $io = $io -replace '(modeinfo\.hTotal\s+=\s+info->htotal;)', "`$1`n    if (width > 0 && modeinfo.width != (CARD16)width) {`n        int diff = width - (int)modeinfo.width;`n        modeinfo.width = (CARD16)width;`n        modeinfo.hSyncStart += diff;`n        modeinfo.hSyncEnd += diff;`n        modeinfo.hTotal += diff;`n        snprintf(name, sizeof name, `"%dx%d`", width, height);`n        modeinfo.nameLength = strlen(name);`n    }"
     Set-Content -Path $initOutC -Value $io -NoNewline
-    Write-Host ">>> Patched lorie/xserver/InitOutput.c (initial_mode + dpi + vsync_fd + resize_fd + mmHeight fix + on_ready)" -ForegroundColor Cyan
+    Write-Host ">>> Patched lorie/xserver/InitOutput.c (initial_mode + dpi + vsync_fd + resize_fd + mmHeight + RandR 1.2 order + on_ready)" -ForegroundColor Cyan
 }
 
 #    (c) Append standalone headless PIE target `aegis_xlorie` into recipes/xserver.cmake

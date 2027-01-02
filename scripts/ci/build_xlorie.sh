@@ -150,6 +150,13 @@ void ddxReady(void) {
         "mmHeight = ((double) (mode->mode.height)) * 25.4 / monitorResolution;",
         1,
     )
+    txt, n_rr = re.subn(
+        r"RROutputSetModes\(output, &mode, 1, 0\);\n(\s*)RRCrtcNotify\(RRFirstEnabledCrtc\(pScreen\), mode, 0, 0, RR_Rotate_0, NULL, 1, &output\);\n\s*RRScreenSizeSet\(pScreen, mode->mode\.width, mode->mode\.height, mmWidth, mmHeight\);",
+        r"RRScreenSizeSet(pScreen, mode->mode.width, mode->mode.height, mmWidth, mmHeight);\n\1RROutputSetModes(output, &mode, 1, 0);\n\1RRCrtcNotify(RRFirstEnabledCrtc(pScreen), mode, 0, 0, RR_Rotate_0, NULL, 1, &output);\n\1RRTellChanged(pScreen);",
+        txt,
+        count=1,
+    )
+    assert n_rr == 1, "Failed to patch lorieConfigureNotify RandR 1.2 order in InitOutput.c"
     txt = txt.replace(
         "modeinfo.hTotal     = info->htotal;",
         """modeinfo.hTotal     = info->htotal;

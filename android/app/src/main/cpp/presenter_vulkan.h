@@ -44,9 +44,11 @@ private:
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     bool vulkan_active_ = false;
+    bool has_graphics_queue_ = false;
     bool has_dmabuf_import_ = false;
     bool has_queue_foreign_ = false;
     bool has_drm_modifier_ = false;
+    bool staging_coherent_ = false;
     PFN_vkGetMemoryFdPropertiesKHR pfnGetMemFdProps_ = nullptr;
     std::vector<VulkanSlot> slots_;
 
@@ -62,7 +64,10 @@ private:
     VkDeviceMemory staging_mem_ = VK_NULL_HANDLE;
     uint8_t *staging_mapped_ = nullptr;
 
-    uint32_t find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags props);
+    uint32_t find_mem_type_pref(uint32_t type_bits,
+                                VkMemoryPropertyFlags required,
+                                VkMemoryPropertyFlags preferred,
+                                bool *out_has_preferred);
     bool init_vulkan_ahb(AegisGpuStatus &status);
     bool run_200ms_canary();
     bool upload_via_vulkan(uint32_t idx, const uint8_t *rgba_pixels);

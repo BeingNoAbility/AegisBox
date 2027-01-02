@@ -2,6 +2,7 @@
 //! `media_rw_data_file` <-> `app_data_file` SELinux MCS transitions, and `FITRIM` hole-punching.
 
 use aegis_proto::StorageOpResult;
+use std::cell::RefCell;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
@@ -191,18 +192,83 @@ pub fn run_e2fsck(image_path: &str) -> Result<(), String> {
     }
 }
 
+thread_local! {
+    static LAST_LOOP_RELABEL_WARN: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+}
+
+fn store_relabel_warn(dev_path: &str, warn: Option<&str>) {
+    LAST_LOOP_RELABEL_WARN.with(|slot| {
+        *slot.borrow_mut() = warn.map(|w| (dev_path.to_string(), w.to_string()));
+    });
+}
+
+fn take_relabel_warn(dev_path: &str) -> Option<String> {
+    LAST_LOOP_RELABEL_WARN.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        match guard.as_ref() {
+            Some((d, _)) if d == dev_path => guard.take().map(|(_, w)| w),
+            _ => None,
+        }
+    })
+}
+
 /// Set SELinux context `u:object_r:media_rw_data_file:s0` on `image_path` before loop attach.
 /// Allows both `u:r:kernel:s0` loop kworker I/O AND `u:r:installd:s0` traceless uninstall unlink
 /// under stock Enforcing `plat_sepolicy.cil` with zero `sepolicy.rule` patches!
-fn set_loop_selinux_context(image_path: &str) {
+/// Returns `None` on success or `ENOTSUP`/`EOPNOTSUPP`, or a diagnostic warning string on denial.
+fn set_loop_selinux_context(image_path: &str) -> Option<String> {
     let Ok(p) = CString::new(image_path) else {
-        return;
+        return Some("relabel to media_rw_data_file failed (invalid path NUL)".into());
     };
-    let _ = lsetxattr(
+    match lsetxattr(
         &p,
         c"security.selinux",
         b"u:object_r:media_rw_data_file:s0\0",
-    );
+    ) {
+        Ok(()) => None,
+        Err(e) => {
+            let raw = e.raw_os_error();
+            if raw == Some(libc::ENOTSUP) || raw == Some(libc::EOPNOTSUPP) {
+                return None;
+            }
+            let cur_label = lgetxattr(&p, c"security.selinux")
+                .ok()
+                .map(|bytes| {
+                    String::from_utf8_lossy(&bytes)
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".into());
+            Some(format!(
+                "relabel to media_rw_data_file failed (current={cur_label}, err={e})"
+            ))
+        }
+    }
+}
+
+fn format_mount_ext4_error(
+    dev_path: &str,
+    target_dir: &str,
+    read_only: bool,
+    err: &std::io::Error,
+    relabel_warn: Option<&str>,
+) -> String {
+    let base = if read_only {
+        format!("mount ext4 RO {dev_path} -> {target_dir} failed: {err}")
+    } else {
+        format!("mount ext4 {dev_path} -> {target_dir} failed: {err}")
+    };
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EIO | libc::EACCES | libc::EPERM)
+    ) {
+        if let Some(warn) = relabel_warn {
+            return format!("SELINUX_LOOP_RELABEL_DENIED: {warn} ({base})");
+        }
+    }
+    base
 }
 
 /// Wait deterministically for the Linux kernel's async `delayed_fput` / `LO_FLAGS_AUTOCLEAR`
@@ -280,9 +346,15 @@ pub fn restore_parent_selinux_context(image_path: &str) {
 }
 
 /// Attach `image_path` to a dynamically allocated loop device with `LO_FLAGS_AUTOCLEAR`,
-/// returning an RAII `OwnedFd` for the loop device. NEVER enables `LO_FLAGS_DIRECT_IO`!
-fn attach_loop_autoclear_owned(image_path: &str) -> Result<(OwnedFd, String), String> {
-    set_loop_selinux_context(image_path);
+/// returning an RAII `OwnedFd` for the loop device plus any SELinux relabel warning.
+/// NEVER enables `LO_FLAGS_DIRECT_IO`!
+fn attach_loop_autoclear_owned(
+    image_path: &str,
+) -> Result<(OwnedFd, String, Option<String>), String> {
+    let relabel_warn = set_loop_selinux_context(image_path);
+    if let Some(ref warn) = relabel_warn {
+        eprintln!("[aegisd] warning: {warn} ({image_path})");
+    }
 
     let img_file = OpenOptions::new()
         .read(true)
@@ -352,7 +424,8 @@ fn attach_loop_autoclear_owned(image_path: &str) -> Result<(OwnedFd, String), St
 
         drop(ctrl_fd);
         drop(img_file);
-        return Ok((loop_fd, dev_path));
+        store_relabel_warn(&dev_path, relabel_warn.as_deref());
+        return Ok((loop_fd, dev_path, relabel_warn));
     }
 
     Err("exhausted retries allocating free loop device".into())
@@ -361,7 +434,7 @@ fn attach_loop_autoclear_owned(image_path: &str) -> Result<(OwnedFd, String), St
 /// Attach `image_path` to a dynamically allocated loop device with `LO_FLAGS_AUTOCLEAR`.
 /// NEVER enables `LO_FLAGS_DIRECT_IO` on sparse `fscrypt` images!
 pub fn attach_loop_autoclear(image_path: &str) -> Result<(RawFd, String), String> {
-    let (fd, dev_path) = attach_loop_autoclear_owned(image_path)?;
+    let (fd, dev_path, _) = attach_loop_autoclear_owned(image_path)?;
     Ok((fd.into_raw_fd(), dev_path))
 }
 
@@ -372,23 +445,22 @@ pub(crate) fn attach_and_mount_ext4_loop(
     target_dir: &str,
     read_only: bool,
 ) -> Result<(), String> {
-    let (loop_fd, dev_path) = attach_loop_autoclear_owned(image_path)?;
+    let (loop_fd, dev_path, relabel_warn) = attach_loop_autoclear_owned(image_path)?;
+    let _ = take_relabel_warn(&dev_path);
     let res = if read_only {
-        mount_ext4_loop_ro(&dev_path, target_dir)
+        mount_ext4_loop_ro_with_warn(&dev_path, target_dir, relabel_warn.as_deref())
     } else {
-        mount_ext4_loop(&dev_path, target_dir)
+        mount_ext4_loop_with_warn(&dev_path, target_dir, relabel_warn.as_deref())
     };
     drop(loop_fd);
     res
 }
 
-/// Mount ext4 image with safe buffered I/O + `data=ordered,barrier=1,noinit_itable`.
-/// - `noinit_itable` stays active on ALL kernels so neither fresh formatting (A13 fallback)
-///   nor offline `resize2fs` (which marks new block groups `EXT2_BG_INODE_UNINIT`) wakes
-///   `ext4lazyinit` to inflate sparse backing images!
-/// - Inline `-o discard` is intentionally omitted to avoid F2FS fragmentation & sync storms
-///   during `apt`/`cargo` deletes; space reclamation uses clean stop/Tier-1/manual `FITRIM`.
-pub fn mount_ext4_loop(dev_path: &str, target_dir: &str) -> Result<(), String> {
+fn mount_ext4_loop_with_warn(
+    dev_path: &str,
+    target_dir: &str,
+    relabel_warn: Option<&str>,
+) -> Result<(), String> {
     let src = to_cstr(dev_path, "ext4 dev_path")?;
     let dst = to_cstr(target_dir, "ext4 target_dir")?;
 
@@ -408,9 +480,20 @@ pub fn mount_ext4_loop(dev_path: &str, target_dir: &str) -> Result<(), String> {
             libc::MS_NOATIME,
             Some(c"data=ordered,barrier=1"),
         )
-        .map_err(|e| format!("mount ext4 {dev_path} -> {target_dir} failed: {e}"))?;
+        .map_err(|e| format_mount_ext4_error(dev_path, target_dir, false, &e, relabel_warn))?;
     }
     Ok(())
+}
+
+/// Mount ext4 image with safe buffered I/O + `data=ordered,barrier=1,noinit_itable`.
+/// - `noinit_itable` stays active on ALL kernels so neither fresh formatting (A13 fallback)
+///   nor offline `resize2fs` (which marks new block groups `EXT2_BG_INODE_UNINIT`) wakes
+///   `ext4lazyinit` to inflate sparse backing images!
+/// - Inline `-o discard` is intentionally omitted to avoid F2FS fragmentation & sync storms
+///   during `apt`/`cargo` deletes; space reclamation uses clean stop/Tier-1/manual `FITRIM`.
+pub fn mount_ext4_loop(dev_path: &str, target_dir: &str) -> Result<(), String> {
+    let relabel_warn = take_relabel_warn(dev_path);
+    mount_ext4_loop_with_warn(dev_path, target_dir, relabel_warn.as_deref())
 }
 
 /// RAII guard ensuring an image's SELinux label is ALWAYS restored to its parent's native
@@ -422,8 +505,11 @@ impl Drop for SelinuxRestoreGuard {
     }
 }
 
-/// Mount ext4 image read-only (used for single-layer OverlayFS `base.img` lowerdir or RO volumes).
-pub fn mount_ext4_loop_ro(dev_path: &str, target_dir: &str) -> Result<(), String> {
+fn mount_ext4_loop_ro_with_warn(
+    dev_path: &str,
+    target_dir: &str,
+    relabel_warn: Option<&str>,
+) -> Result<(), String> {
     let src = to_cstr(dev_path, "ext4 dev_path")?;
     let dst = to_cstr(target_dir, "ext4 target_dir")?;
 
@@ -443,9 +529,15 @@ pub fn mount_ext4_loop_ro(dev_path: &str, target_dir: &str) -> Result<(), String
             libc::MS_RDONLY | libc::MS_NOATIME,
             Some(c"noload"),
         )
-        .map_err(|e| format!("mount ext4 RO {dev_path} -> {target_dir} failed: {e}"))?;
+        .map_err(|e| format_mount_ext4_error(dev_path, target_dir, true, &e, relabel_warn))?;
     }
     Ok(())
+}
+
+/// Mount ext4 image read-only (used for single-layer OverlayFS `base.img` lowerdir or RO volumes).
+pub fn mount_ext4_loop_ro(dev_path: &str, target_dir: &str) -> Result<(), String> {
+    let relabel_warn = take_relabel_warn(dev_path);
+    mount_ext4_loop_ro_with_warn(dev_path, target_dir, relabel_warn.as_deref())
 }
 
 /// Issue `FITRIM` ioctl directly on an open directory FD with configurable `minlen`.
@@ -638,5 +730,35 @@ pub(crate) fn read_child_pipe_result(
         }
     } else {
         Err(msg.strip_prefix("ERR:").unwrap_or(&msg).to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_ext4_error_enriches_eio_and_eacces_when_relabel_warn_present() {
+        let warn = "relabel to media_rw_data_file failed (current=u:object_r:app_data_file:s0:c512,c768, err=Permission denied)";
+        for raw_err in [libc::EIO, libc::EACCES, libc::EPERM] {
+            let io_err = std::io::Error::from_raw_os_error(raw_err);
+            let msg = format_mount_ext4_error("/dev/block/loop0", "/mnt", false, &io_err, Some(warn));
+            assert!(
+                msg.starts_with("SELINUX_LOOP_RELABEL_DENIED: "),
+                "expected SELINUX_LOOP_RELABEL_DENIED prefix for errno {raw_err}, got: {msg}"
+            );
+            assert!(msg.contains(warn));
+        }
+        // Unrelated errno or missing relabel warning keeps standard mount error
+        let einval = std::io::Error::from_raw_os_error(libc::EINVAL);
+        assert!(
+            !format_mount_ext4_error("/dev/block/loop0", "/mnt", false, &einval, Some(warn))
+                .contains("SELINUX_LOOP_RELABEL_DENIED")
+        );
+        let eio = std::io::Error::from_raw_os_error(libc::EIO);
+        assert!(
+            !format_mount_ext4_error("/dev/block/loop0", "/mnt", true, &eio, None)
+                .contains("SELINUX_LOOP_RELABEL_DENIED")
+        );
     }
 }

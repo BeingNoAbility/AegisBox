@@ -5,14 +5,17 @@ import android.os.Process
 import io.github.beingnoability.aegisbox.BuildConfig
 import kotlinx.serialization.Serializable
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 @Serializable
 private data class PeerAuthHandshake(
@@ -34,6 +37,42 @@ class DaemonTransport(
     private val liveDnsPortProvider: () -> Int = { 0 },
     private val onReconnected: (dnsPort: Int) -> Unit = {},
 ) {
+    companion object {
+        internal const val MAX_SU_OUTPUT_BYTES = 2048
+        private val HEX_TOKEN_RE = Regex("(?i)[0-9a-f]{64,}")
+        private val WHITESPACE_RE = Regex("\\s+")
+
+        internal fun readBoundedStream(input: InputStream, maxBytes: Int = MAX_SU_OUTPUT_BYTES): String {
+            val out = ByteArrayOutputStream(minOf(maxBytes, 512))
+            val buf = ByteArray(512)
+            var kept = 0
+            while (true) {
+                val n = try {
+                    input.read(buf)
+                } catch (_: IOException) {
+                    break
+                }
+                if (n <= 0) break
+                val take = (maxBytes - kept).coerceAtMost(n)
+                if (take > 0) {
+                    out.write(buf, 0, take)
+                    kept += take
+                }
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
+
+        internal fun formatSuExitFailure(code: Int, rawOutput: String, sessionToken: String? = null): String {
+            var cleaned = rawOutput
+            if (!sessionToken.isNullOrBlank()) {
+                cleaned = cleaned.replace(sessionToken, "[REDACTED]")
+            }
+            cleaned = HEX_TOKEN_RE.replace(cleaned, "[REDACTED]")
+            val snippet = WHITESPACE_RE.replace(cleaned, " ").trim()
+            return if (snippet.isEmpty()) "su exited with code $code" else "su exited with code $code: $snippet"
+        }
+    }
+
     private val rpcLock = Any()
     private val acceptLoopRunning = AtomicBoolean(false)
     private val loopGen = AtomicLong(0L)
@@ -205,17 +244,36 @@ class DaemonTransport(
         return try {
             val pb = ProcessBuilder(suBin, "-c", cmd).redirectErrorStream(true)
             val proc = pb.start()
-            proc.outputStream.use { os ->
-                os.write("$token\n".toByteArray(Charsets.UTF_8))
-                os.flush()
+            val capturedOutput = AtomicReference("")
+            val drainThread = Thread({
+                capturedOutput.set(readBoundedStream(proc.inputStream, MAX_SU_OUTPUT_BYTES))
+            }, "aegis-su-drain").apply {
+                isDaemon = true
+                start()
+            }
+            try {
+                proc.outputStream.use { os ->
+                    os.write("$token\n".toByteArray(Charsets.UTF_8))
+                    os.flush()
+                }
+            } catch (_: IOException) {
+                // Process may exit early (e.g. root denied) before consuming stdin; still inspect exit code & stderr
             }
             val exited = proc.waitFor(5, TimeUnit.SECONDS)
             if (!exited) {
                 proc.destroy()
+                runCatching { proc.inputStream.close() }
                 return null
             }
             val code = proc.exitValue()
-            if (code == 0) null else "su exited with code $code"
+            if (code == 0) {
+                runCatching { proc.inputStream.close() }
+                return null
+            }
+            runCatching { drainThread.join(250L) }
+            runCatching { proc.inputStream.close() }
+            runCatching { drainThread.join(100L) }
+            formatSuExitFailure(code, capturedOutput.get(), token)
         } catch (e: Exception) {
             e.message ?: "su invocation denied"
         }

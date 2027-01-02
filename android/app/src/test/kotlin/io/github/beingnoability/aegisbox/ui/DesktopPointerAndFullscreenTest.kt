@@ -31,6 +31,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -430,6 +431,99 @@ class DesktopPointerAndFullscreenTest {
             assertEquals(1904, env.controller.desktopState.value.desktopHeight)
             assertEquals(3, env.createSessionCount)
             assertEquals(3, env.daemon.launchPresenterCount)
+        } finally {
+            surf.release()
+            tex.release()
+            env.dispose()
+        }
+    }
+
+    @Test
+    fun toggleDesktopCanvasOrientationCoversAllFourTransitions() = runTest {
+        val env = createSessionEnv()
+        try {
+            val uiState = MutableStateFlow(AegisUiState())
+            val prefs = WorkstationPrefsController(env.vault, uiState, env.controller)
+
+            // 1. MATCH_WINDOW while currently portrait -> jumps directly to LANDSCAPE
+            prefs.setDesktopCanvasOrientation(DesktopCanvasOrientation.MATCH_WINDOW.id)
+            assertEquals(
+                DesktopCanvasOrientation.LANDSCAPE,
+                prefs.toggleDesktopCanvasOrientation(currentlyPortrait = true),
+            )
+            assertEquals(DesktopCanvasOrientation.LANDSCAPE.id, uiState.value.desktopCanvasOrientation)
+
+            // 2. LANDSCAPE -> flips to PORTRAIT
+            assertEquals(
+                DesktopCanvasOrientation.PORTRAIT,
+                prefs.toggleDesktopCanvasOrientation(currentlyPortrait = false),
+            )
+            assertEquals(DesktopCanvasOrientation.PORTRAIT.id, uiState.value.desktopCanvasOrientation)
+
+            // 3. PORTRAIT -> flips to LANDSCAPE
+            assertEquals(
+                DesktopCanvasOrientation.LANDSCAPE,
+                prefs.toggleDesktopCanvasOrientation(currentlyPortrait = true),
+            )
+            assertEquals(DesktopCanvasOrientation.LANDSCAPE.id, uiState.value.desktopCanvasOrientation)
+
+            // 4. MATCH_WINDOW while currently landscape -> jumps directly to PORTRAIT
+            prefs.setDesktopCanvasOrientation(DesktopCanvasOrientation.MATCH_WINDOW.id)
+            assertEquals(
+                DesktopCanvasOrientation.PORTRAIT,
+                prefs.toggleDesktopCanvasOrientation(currentlyPortrait = false),
+            )
+            assertEquals(DesktopCanvasOrientation.PORTRAIT.id, uiState.value.desktopCanvasOrientation)
+        } finally {
+            env.dispose()
+        }
+    }
+
+    @Test
+    fun portraitWindowedToFullscreenCoalescesSystemBarAnimationAndHandles48PxInsetDelta() = runTest {
+        val env = createSessionEnv()
+        val tex = SurfaceTexture(0)
+        val surf = Surface(tex)
+        try {
+            val uiState = MutableStateFlow(AegisUiState())
+            val prefs = WorkstationPrefsController(env.vault, uiState, env.controller)
+            prefs.setDesktopCanvasOrientation(DesktopCanvasOrientation.MATCH_WINDOW.id)
+
+            // Attach portrait windowed (1056x1760 @ 125% -> 844x1408)
+            env.controller.openDesktopTab(1)
+            env.controller.attachDesktopSurfaceAdaptive(1, surf, 1056, 1760)
+            advanceUntilIdle()
+            requireNotNull(env.lastCallback).onGpuStatus(1, true, "Turnip")
+            advanceUntilIdle()
+            assertEquals(844, env.controller.desktopState.value.desktopWidth)
+            assertEquals(1408, env.controller.desktopState.value.desktopHeight)
+            assertEquals(1, env.createSessionCount)
+
+            // Enter portrait fullscreen: chrome hides at t=0, status bar at t=200ms, 48px gesture pill at t=400ms
+            env.controller.setDesktopFullscreen(true)
+            env.controller.updateDesktopSurfaceSize(1116, 2320, imeVisible = false)
+            advanceTimeBy(200L)
+            assertEquals("Must not fire intermediate RandR resize mid-animation", 1, env.createSessionCount)
+
+            env.controller.updateDesktopSurfaceSize(1116, 2432, imeVisible = false)
+            advanceTimeBy(200L)
+            assertEquals("Must stay coalesced across system-bar hide steps", 1, env.createSessionCount)
+
+            env.controller.updateDesktopSurfaceSize(1116, 2480, imeVisible = false)
+            advanceUntilIdle()
+
+            // Exactly ONE settled fullscreen reconfigure at final 1116x2480 -> 892x1984
+            assertEquals(2, env.createSessionCount)
+            assertEquals(2, env.daemon.launchPresenterCount)
+            assertEquals(892, env.controller.desktopState.value.desktopWidth)
+            assertEquals(1984, env.controller.desktopState.value.desktopHeight)
+
+            // Subsequent standalone 48px gesture-pill delta (IME closed) MUST NOT be dropped
+            env.controller.updateDesktopSurfaceSize(1116, 2432, imeVisible = false)
+            advanceUntilIdle()
+            assertEquals(3, env.createSessionCount)
+            assertEquals(892, env.controller.desktopState.value.desktopWidth)
+            assertEquals(1946, env.controller.desktopState.value.desktopHeight)
         } finally {
             surf.release()
             tex.release()

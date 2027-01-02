@@ -186,6 +186,60 @@ fn serve_udp(
     }
 }
 
+/// Write an RFC 1035 TCP DNS `SERVFAIL` response with its 2-byte big-endian length prefix.
+pub(crate) fn write_tcp_servfail(client: &mut impl Write, query: &[u8]) -> std::io::Result<()> {
+    let resp = build_servfail(query);
+    if resp.is_empty() || resp.len() > u16::MAX as usize {
+        return Ok(());
+    }
+    let len_be = (resp.len() as u16).to_be_bytes();
+    client.write_all(&len_be)?;
+    client.write_all(&resp)
+}
+
+fn handle_tcp_client(mut client: TcpStream, port: u16) {
+    let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut len_buf = [0u8; 2];
+    if client.read_exact(&mut len_buf).is_err() {
+        return;
+    }
+    let qlen = u16::from_be_bytes(len_buf) as usize;
+    if qlen < 12 {
+        return;
+    }
+    let mut q = vec![0u8; qlen];
+    if client.read_exact(&mut q).is_err() {
+        return;
+    }
+
+    let mut replied = false;
+    if port != 0 {
+        let dst = SocketAddr::from(([127, 0, 0, 1], port));
+        if let Ok(mut upstream) = TcpStream::connect_timeout(&dst, Duration::from_secs(4)) {
+            let _ = upstream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = upstream.set_write_timeout(Some(Duration::from_secs(5)));
+            if upstream.write_all(&len_buf).is_ok() && upstream.write_all(&q).is_ok() {
+                let mut rlen_buf = [0u8; 2];
+                if upstream.read_exact(&mut rlen_buf).is_ok() {
+                    let rlen = u16::from_be_bytes(rlen_buf) as usize;
+                    if rlen > 0 {
+                        let mut r = vec![0u8; rlen];
+                        if upstream.read_exact(&mut r).is_ok() {
+                            let _ = client.write_all(&rlen_buf);
+                            let _ = client.write_all(&r);
+                            replied = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !replied {
+        let _ = write_tcp_servfail(&mut client, &q);
+    }
+}
+
 fn serve_tcp(
     listener: TcpListener,
     app_port: Arc<AtomicU16>,
@@ -204,49 +258,74 @@ fn serve_tcp(
         if prc <= 0 || (pfd.revents & libc::POLLIN) == 0 {
             continue;
         }
-        match listener.accept() {
-            Ok((mut client, _)) => {
-                let port = app_port.load(Ordering::Relaxed);
-                if port == 0 {
-                    continue;
-                }
-                let Some(slot) = try_acquire_slot(&inflight) else {
-                    continue;
-                };
-                let _ = thread::Builder::new().name("dns-t-w".into()).spawn(move || {
-                    let _guard = slot;
-                    let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
-                    let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
-                    if let Ok(mut upstream) = TcpStream::connect(format!("127.0.0.1:{port}")) {
-                        let _ = upstream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let _ = upstream.set_write_timeout(Some(Duration::from_secs(5)));
-                        let mut len_buf = [0u8; 2];
-                        if client.read_exact(&mut len_buf).is_ok() {
-                            let qlen = u16::from_be_bytes(len_buf) as usize;
-                            if qlen > 0 && qlen <= 65535 {
-                                let mut q = vec![0u8; qlen];
-                                if client.read_exact(&mut q).is_ok()
-                                    && upstream.write_all(&len_buf).is_ok()
-                                    && upstream.write_all(&q).is_ok()
-                                {
-                                    let mut rlen_buf = [0u8; 2];
-                                    if upstream.read_exact(&mut rlen_buf).is_ok() {
-                                        let rlen = u16::from_be_bytes(rlen_buf) as usize;
-                                        if rlen > 0 && rlen <= 65535 {
-                                            let mut r = vec![0u8; rlen];
-                                            if upstream.read_exact(&mut r).is_ok() {
-                                                let _ = client.write_all(&rlen_buf);
-                                                let _ = client.write_all(&r);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-            Err(_) => {}
+        if let Ok((client, _)) = listener.accept() {
+            let port = app_port.load(Ordering::Relaxed);
+            let Some(slot) = try_acquire_slot(&inflight) else {
+                continue;
+            };
+            let _ = thread::Builder::new().name("dns-t-w".into()).spawn(move || {
+                let _guard = slot;
+                handle_tcp_client(client, port);
+            });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_dns_query() -> Vec<u8> {
+        // TXID=0x1234, RD=1, QDCOUNT=1, QNAME="example.com", QTYPE=A(1), QCLASS=IN(1)
+        vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
+            0x00, 0x01, 0x00, 0x01,
+        ]
+    }
+
+    #[test]
+    fn write_tcp_servfail_emits_two_byte_be_length_prefix() {
+        let query = sample_dns_query();
+        let mut wire = Vec::new();
+        write_tcp_servfail(&mut wire, &query).unwrap();
+        assert!(wire.len() > 2);
+        let declared_len = u16::from_be_bytes([wire[0], wire[1]]) as usize;
+        let payload = &wire[2..];
+        assert_eq!(declared_len, payload.len());
+        assert_eq!(&payload[0..2], &[0x12, 0x34]); // TXID preserved
+        assert_eq!(payload[2], 0x81); // QR=1, RD=1
+        assert_eq!(payload[3], 0x82); // RA=1, RCODE=SERVFAIL(2)
+        assert_eq!(&payload[4..6], &[0x00, 0x01]); // QDCOUNT=1 preserved
+        assert_eq!(&payload[6..12], &[0; 6]);
+    }
+
+    #[test]
+    fn handle_tcp_client_returns_length_prefixed_servfail_on_upstream_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            // port=0 triggers immediate upstream failure -> length-prefixed SERVFAIL
+            handle_tcp_client(sock, 0);
+        });
+
+        let query = sample_dns_query();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(&(query.len() as u16).to_be_bytes())
+            .unwrap();
+        client.write_all(&query).unwrap();
+
+        let mut rlen_buf = [0u8; 2];
+        client.read_exact(&mut rlen_buf).unwrap();
+        let rlen = u16::from_be_bytes(rlen_buf) as usize;
+        assert_eq!(rlen, query.len());
+        let mut resp = vec![0u8; rlen];
+        client.read_exact(&mut resp).unwrap();
+        assert_eq!(&resp[0..2], &[0x12, 0x34]);
+        assert_eq!(resp[2] & 0x80, 0x80); // QR=1
+        assert_eq!(resp[3] & 0x0F, 0x02); // RCODE=SERVFAIL
+        let _ = srv.join();
     }
 }

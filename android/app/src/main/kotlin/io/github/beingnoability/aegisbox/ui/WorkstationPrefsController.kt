@@ -106,12 +106,16 @@ internal class WorkstationPrefsController(
         applyToState(saved, triggerReconfigure = true)
     }
 
-    fun toggleDesktopCanvasOrientation(): DesktopCanvasOrientation {
+    fun toggleDesktopCanvasOrientation(currentlyPortrait: Boolean = false): DesktopCanvasOrientation {
         val cur = DesktopCanvasOrientation.fromId(stateFlow.value.desktopCanvasOrientation)
-        val next = if (cur == DesktopCanvasOrientation.PORTRAIT) {
-            DesktopCanvasOrientation.LANDSCAPE
-        } else {
-            DesktopCanvasOrientation.PORTRAIT
+        val next = when (cur) {
+            DesktopCanvasOrientation.PORTRAIT -> DesktopCanvasOrientation.LANDSCAPE
+            DesktopCanvasOrientation.LANDSCAPE -> DesktopCanvasOrientation.PORTRAIT
+            DesktopCanvasOrientation.MATCH_WINDOW -> if (currentlyPortrait) {
+                DesktopCanvasOrientation.LANDSCAPE
+            } else {
+                DesktopCanvasOrientation.PORTRAIT
+            }
         }
         setDesktopCanvasOrientation(next.id)
         return next

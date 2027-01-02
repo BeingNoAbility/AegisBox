@@ -164,6 +164,7 @@ impl ContainerRuntime {
         if let Some(inst) = lock_or_recover(&self.instances).get(&id) {
             inst.cancel_restart.store(true, Ordering::SeqCst);
             inst.cancel_health.store(true, Ordering::SeqCst);
+            inst.virgl_stop.store(true, Ordering::SeqCst);
         }
 
         let lc_mu = self.lifecycle_mutex(id);
@@ -179,6 +180,7 @@ impl ContainerRuntime {
         if let Some(mut inst) = removed {
             inst.cancel_restart.store(true, Ordering::SeqCst);
             inst.cancel_health.store(true, Ordering::SeqCst);
+            inst.virgl_stop.store(true, Ordering::SeqCst);
             if let Some(ref mut p) = inst.oci_restart_params {
                 zeroize_start_params(p);
             }
@@ -278,6 +280,7 @@ impl ContainerRuntime {
             let guard = lock_or_recover(&self.instances);
             for inst in guard.values() {
                 inst.cancel_restart.store(true, Ordering::SeqCst);
+                inst.virgl_stop.store(true, Ordering::SeqCst);
             }
             guard.keys().copied().collect()
         };

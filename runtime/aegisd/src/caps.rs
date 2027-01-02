@@ -49,14 +49,14 @@ const LANE_B_KEEP_CAPS: &[u32] = &[
     CAP_AUDIT_WRITE,
 ];
 
-fn max_cap() -> u32 {
+pub fn max_cap() -> u32 {
     fs::read_to_string("/proc/sys/kernel/cap_last_cap")
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(CAP_LAST_CAP_UPPER)
 }
 
-fn capset_mask(mask: u64) -> Result<(), String> {
+fn capset_mask_raw(mask: u64) -> Result<(), std::io::Error> {
     let hdr = CapUserHeader {
         version: LINUX_CAPABILITY_VERSION_3,
         pid: 0,
@@ -77,7 +77,68 @@ fn capset_mask(mask: u64) -> Result<(), String> {
     // calling thread (`pid == 0`), and `data` supplies the 2-element `CapUserData` array required by `capset(2)`.
     let rc = unsafe { libc::syscall(libc::SYS_capset, &hdr, data.as_ptr()) };
     if rc != 0 {
-        return Err(format!("capset failed: {}", std::io::Error::last_os_error()));
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn capset_mask(mask: u64) -> Result<(), String> {
+    capset_mask_raw(mask).map_err(|e| format!("capset failed: {e}"))
+}
+
+/// Zero-allocation async-signal-safe Lane A capability drop using a pre-cached `last_cap`.
+/// Safe to invoke in a single-threaded post-`fork()` child without touching `/proc` or the heap.
+pub fn drop_to_lane_a_async_safe(
+    uid: u32,
+    extra_gids: &[u32],
+    last_cap: u32,
+) -> Result<(), &'static str> {
+    for cap in 0..=last_cap {
+        let _ = crate::sys::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
+    }
+
+    let _ = crate::sys::set_supplementary_groups(extra_gids);
+    if crate::sys::setresgid_all(uid).is_err() {
+        return Err("setresgid failed");
+    }
+    if crate::sys::setresuid_all(uid).is_err() {
+        return Err("setresuid failed");
+    }
+    if capset_mask_raw(0).is_err() {
+        return Err("capset failed");
+    }
+    if crate::sys::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).is_err() {
+        return Err("PR_SET_NO_NEW_PRIVS failed");
+    }
+    Ok(())
+}
+
+/// Zero-allocation async-signal-safe Lane B capability drop using a pre-cached `last_cap`.
+/// Safe to invoke in a single-threaded post-`fork()` child without touching `/proc` or the heap.
+pub fn drop_to_lane_b_async_safe(last_cap: u32) -> Result<(), &'static str> {
+    let lane_b_gids: [u32; 2] = [0, 3003];
+    let _ = crate::sys::set_supplementary_groups(&lane_b_gids);
+    let _ = crate::sys::setresgid_all(0);
+    let _ = crate::sys::setresuid_all(0);
+
+    let mut keep_mask: u64 = 0;
+    for &c in LANE_B_KEEP_CAPS {
+        if c <= last_cap {
+            keep_mask |= 1u64 << c;
+        }
+    }
+
+    for cap in 0..=last_cap {
+        if (keep_mask & (1u64 << cap)) == 0 {
+            let _ = crate::sys::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
+        }
+    }
+
+    if capset_mask_raw(keep_mask).is_err() {
+        return Err("capset failed");
+    }
+    if crate::sys::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).is_err() {
+        return Err("PR_SET_NO_NEW_PRIVS failed");
     }
     Ok(())
 }

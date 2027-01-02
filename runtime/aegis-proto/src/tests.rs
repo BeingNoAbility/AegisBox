@@ -772,6 +772,8 @@ fn probe_report_and_instance_summary_full_roundtrip() {
         has_seccomp_unotify: true,
         has_binfmt_misc: true,
         has_kgsl: true,
+        adreno_gpu_model: Some("Adreno740v1".into()),
+        adreno_turnip_tier: AdrenoTurnipTier::Supported,
         has_mali: false,
         has_dma_heap_system: true,
         has_dma_heap_qcom: true,
@@ -804,6 +806,9 @@ fn probe_report_and_instance_summary_full_roundtrip() {
     assert_eq!(pr_dec.security_tier, SecurityTier::L3LandlockV6);
     assert!(pr_dec.has_netns_tproxy);
     assert!(pr_dec.has_netns_tproxy_v6);
+    assert_eq!(pr_dec.adreno_gpu_model.as_deref(), Some("Adreno740v1"));
+    assert_eq!(pr_dec.adreno_turnip_tier, AdrenoTurnipTier::Supported);
+    assert!(pr_dec.adreno_allows_auto_turnip());
     assert_eq!(pr_dec.daemon_protocol_rev, DAEMON_PROTOCOL_REV);
     assert!(!pr_dec.daemon_exe_deleted);
 
@@ -889,4 +894,28 @@ fn external_input_rpc_and_status_roundtrip() {
         _ => panic!("expected Ok"),
     }
     assert!(!serde_json::to_string(&ExternalInputStatus::default()).unwrap().contains("\"instance_id\""));
+}
+
+#[test]
+fn adreno_turnip_tier_serde_legacy_compat_and_auto_gate() {
+    for (tier, expected) in [
+        (AdrenoTurnipTier::Unknown, "\"unknown\""),
+        (AdrenoTurnipTier::Supported, "\"supported\""),
+        (AdrenoTurnipTier::Experimental, "\"experimental\""),
+        (AdrenoTurnipTier::Unsupported, "\"unsupported\""),
+    ] {
+        assert_eq!(serde_json::to_string(&tier).unwrap(), expected);
+        assert_eq!(serde_json::from_str::<AdrenoTurnipTier>(expected).unwrap(), tier);
+    }
+    let legacy_json = r#"{"kernel_release":"5.15.167","arch":"aarch64","page_size":4096,"selinux_enforcing":true,"selinux_label":"u:r:ksu:s0","landlock_abi":0,"security_tier":"L1Stock515","has_uts_ns":true,"has_pid_ns":false,"has_ipc_ns":false,"has_net_ns":true,"has_netns_tproxy":true,"has_user_ns":false,"has_sysvipc":false,"has_seccomp_unotify":true,"has_binfmt_misc":true,"has_kgsl":true,"has_mali":false,"has_dma_heap_system":true,"has_dma_heap_qcom":true,"gpu_egl_hardware":"adreno","recommended_gpu_mode":"track2_virgl_venus","data_total_bytes":1,"data_avail_bytes":1,"cgroup":{"v2_root":"/sys/fs/cgroup","v2_has_kill":true,"v2_has_freeze":true,"v2_has_memory":false,"v2_has_cpuset":false,"v2_has_cpu":false,"v1_memcg_root":null,"v1_cpuset_root":null,"v1_cpuset_noprefix":false,"v1_cpuctl_root":null}}"#;
+    let mut pr: ProbeReport = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(pr.adreno_gpu_model, None);
+    assert_eq!(pr.adreno_turnip_tier, AdrenoTurnipTier::Unknown);
+    assert!(pr.adreno_allows_auto_turnip());
+    pr.adreno_turnip_tier = AdrenoTurnipTier::Unsupported;
+    assert!(!pr.adreno_allows_auto_turnip());
+    pr.adreno_turnip_tier = AdrenoTurnipTier::Experimental;
+    assert!(pr.adreno_allows_auto_turnip());
+    pr.has_kgsl = false;
+    assert!(!pr.adreno_allows_auto_turnip());
 }

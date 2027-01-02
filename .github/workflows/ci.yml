@@ -42,6 +42,10 @@ jobs:
         working-directory: runtime
         run: cargo test -p aegis-proto -p aegis-init -p aegis-sudo --locked
 
+      - name: Run Live Linux Kernel Landlock Integration Test
+        working-directory: runtime
+        run: cargo test -p aegis-init --test landlock_linux --locked -- --nocapture
+
       - name: Run Rust production Clippy gate (host unix crates)
         working-directory: runtime
         run: cargo clippy -p aegis-proto -p aegis-init -p aegis-sudo -p aegis-oci --lib --bins --locked -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::undocumented_unsafe_blocks
