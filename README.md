@@ -22,15 +22,15 @@
 
 ## Why AegisBox?
 
-Running Linux on Android typically involves a trade-off between unprivileged `proot` environments, which add syscall overhead and compatibility quirks, and traditional root `chroot` setups that require manual mount management, root modules, or broad filesystem access.
+Running Linux on Android typically involves a trade-off between unprivileged `proot` environments, which add syscall overhead and toolchain quirks, and traditional root `chroot` setups that depend on manual mount scripts, root modules, or broad filesystem access.
 
-**AegisBox** brings native Linux distributions and OCI/Docker containers to KernelSU-rooted Android devices as a self-contained app — combining near-native performance and hardware-accelerated graphics with clean, sandboxed lifecycle management suitable for a daily-driver phone.
+**AegisBox** delivers native Linux distributions, OCI/Docker containers, an embedded terminal, and a hardware-accelerated Linux desktop as a self-contained Android app — pairing near-native execution speed with strict sandbox isolation designed for daily-driver phones and tablets.
 
 ### Design Principles
 
-1. **System-Partition Clean** — Runs as a regular APK using on-demand `su` under stock `Enforcing` SELinux, requiring no `/system`, `/vendor`, or `/boot` modifications, root modules, kernel modules, or boot scripts.
-2. **Scoped Storage** — Keeps Linux filesystems, container volumes, and caches inside the app's private sandbox without requesting broad storage or media permissions (`MANAGE_EXTERNAL_STORAGE`, `READ_MEDIA_*`, `READ_EXTERNAL_STORAGE`). Individual files can be transferred on demand via Android's system file picker into `~/Exchange`, while global Android settings, `iptables`, and `/etc/hosts` remain untouched.
-3. **Clean Lifecycle & Uninstall** — All disk images and container mounts live inside private mount namespaces with automatic loop teardown. Stopping or uninstalling AegisBox cleanly stops running hosts, unmounts every image, and clears its cgroups and sandbox data, while normal APK upgrades preserve running hosts.
+1. **System-Partition Clean** — Runs as a regular APK using on-demand `su` under stock `Enforcing` SELinux, with zero modifications to `/system`, `/vendor`, or `/boot`, and no root modules, kernel modules, or boot scripts.
+2. **Scoped Storage & Untouched Host State** — Keeps all Linux disk images, container volumes, and GPU driver bundles inside the app's private vault without requesting broad storage or media permissions (`MANAGE_EXTERNAL_STORAGE`, `READ_MEDIA_*`, `READ_EXTERNAL_STORAGE`). Files transfer on demand into `~/Exchange` via Android's system file picker or Android Share, while global Android settings, `iptables`, and `/etc/hosts` stay untouched.
+3. **Clean Lifecycle & Traceless Uninstall** — All rootfs images and mounts live exclusively inside private RAM mount namespaces with automatic loop teardown. One-tap clean uninstall or standard Android uninstallation stops active workloads, unmounts every image, clears cgroups, and removes all sandbox data, while regular APK upgrades keep running hosts alive.
 
 ---
 
@@ -49,14 +49,17 @@ Running Linux on Android typically involves a trade-off between unprivileged `pr
 
 ---
 
-## What You Can Do
+## Features
 
-- **Multi-Distro Linux Hosts in Minutes** — One-tap SHA-256-verified installation of **Ubuntu 24.04.5 LTS**, **Debian 13 Trixie**, **Debian 12 Bookworm**, **Alpine Linux 3.21**, or **Arch Linux**, plus custom `.tar.*` import, built-in key-only **Dropbear SSH** (with live port publishing), and `.abox` full-host backup & restore.
-- **Instant Checkpoints & Fast Rollback** — Take a clean OverlayFS checkpoint before experimenting with packages or system configs; roll back in a second or commit permanently when satisfied.
-- **Native OCI / Docker Containers (No `dockerd`)** — Pull images over HTTPS from Docker Hub, GHCR, or custom mirrors (or import `docker save` / `oci-archive` tarballs), mount persistent ext4 volumes, map TCP/UDP ports, run multi-service **`compose.yaml`** stacks in isolated Pods, configure healthchecks and restart policies, and store registry credentials & secrets in Android Keystore.
-- **Built-in Terminal & Hardware-Accelerated Linux Desktop** — Multi-tab native terminal (`termlib`) paired with a 60/120 Hz zero-copy X11 desktop supporting one-tap **Openbox**, **XFCE**, and **LXQt** presets (or custom `~/.xinitrc`), resolution/DPI & input customization, bidirectional desktop clipboard sync, Adreno Turnip + Zink / VirGL 3D / CPU graphics tracks (plus an external read-only Linux Vulkan driver slot), low-latency AAudio sound, and USB-C DisplayPort Alt Mode external monitor output.
-- **Unified Transparent Networking** — Transparent TCP, UDP, and IPv6 networking across Linux hosts, OCI containers, and Pods that automatically follows Android's active network and VPNs (Clash, V2Ray, WireGuard, etc.) under Android 15/16 background rules, complete with App-UID DNS bridging, automatic `localhost` port mirroring, and an optional loopback proxy fallback for host-shared mode or older kernels.
-- **Power-Aware Scheduling** — Automatic screen-off `cgroup.freeze` pauses balanced Linux hosts to save battery and resumes instantly on wake, alongside optional crash-loop-protected boot auto-start.
+- **Multi-Distro Linux Hosts** — One-tap SHA-256-verified installation of **Ubuntu 24.04.5 LTS**, **Debian 13 Trixie**, **Debian 12 Bookworm**, **Alpine Linux 3.21**, and **Arch Linux**, plus custom `.tar.*` rootfs import, built-in key-only **Dropbear SSH** with live port publishing, single-layer OverlayFS checkpoints with 1-second rollback and commit, streaming `.abox` SAF backup & restore, and **Android Share → `~/Exchange`** streaming file import.
+- **Native OCI / Docker Containers (No `dockerd`)** — Direct HTTPS pulls from Docker Hub, GHCR, or custom mirrors, offline `docker save` / `oci-archive` import, persistent sparse `ext4` volumes, TCP/UDP port mapping, multi-service **`compose.yaml`** Pods, unified `HEALTHCHECK`, crash-loop-protected restart policies, Android Keystore-encrypted credentials & secrets, and the opt-in `aegis-oci` container CLI.
+- **Hardware-Accelerated Graphics (All Brands)**:
+  - **Track 1 — Adreno Turnip KGSL + Zink + Vulkan Compute**: One-tap in-app download of the official dual-libc (`glibc` + `musl`) **Mesa `26.3.3` Turnip KGSL** runtime (SLSA attested, automatic per-distro ABI selection, strict vault confinement), delivering **Vulkan 1.4** and **OpenGL 4.6** across all 5 official distros, alongside a custom read-only Vulkan driver overlay slot (`/run/aegis/drivers`).
+  - **Track 2 — Brand-Agnostic VirGL 3D**: Built-in upstream `virglrenderer` (`libaegis_virgl.so`, **OpenGL 3.3 / OpenGL ES 3.2**) hardened for Android GLES across Adreno, Mali, PowerVR, and AVD — running Chromium WebGL 2.0, Blender 3.x, SuperTuxKart, and GIMP across all 5 distros (including Debian 12 `Mesa 22.3.6`).
+  - **Track 3 — CPU Software**: `llvmpipe` software rendering fallback.
+- **Workstation, Tablet Input & Peripherals** — Multi-tab `termlib` native terminal paired with a 60/120 Hz zero-copy headless `Xlorie` desktop (**Openbox**, **XFCE**, **LXQt**, or custom `~/.xinitrc`) that preserves custom guest DPI at 100% native resolution with Vulkan direct staging blit; real-tablet multi-touch, native XI2 smooth scroll/fling, 6-axis stylus, and trackpad controls; independent portrait/landscape desktop orientation lock decoupled from the Android app UI; bidirectional desktop clipboard sync; low-latency AAudio sound; USB-C DisplayPort Alt Mode external display output; exclusive external USB/Bluetooth keyboard & mouse capture (`EVIOCGRAB` → `evdev.sock`); and safe allowlisted USB device passthrough (development boards, USB-serial adapters, ADB/Fastboot).
+- **Unified Transparent Networking** — Default private-NetNS `AnyIP-lo + TPROXY + App-Minted Socket FD Broker + epoll` engine across desktop hosts, OCI containers, and Pods: transparent TCP, UDP, and IPv6 routing automatically following Android's active network and VPNs (Clash, V2Ray, WireGuard, etc.), `127.0.53.1:53` App-UID DNS bridging, automatic `localhost` port mirroring, live port publishing, and a dormant 256-cap loopback proxy fallback for host-shared mode or kernels without netns `TPROXY`.
+- **Power, Updates & Lifecycle** — Manual zero-telemetry GitHub Releases update check, automatic screen-off `cgroup.freeze` with instant wake resume, crash-loop-protected boot auto-start, Material 3 Light/Dark themes, full English & Simplified Chinese localization, and one-tap clean uninstall.
 
 ---
 
@@ -71,12 +74,12 @@ Running Linux on Android typically involves a trade-off between unprivileged `pr
 ### Getting Started
 
 1. Download the latest **`AegisBox-v*-github-arm64-v8a.apk`** (or `universal.apk`) from [GitHub Releases](https://github.com/BeingNoAbility/AegisBox/releases) and install it.
-2. Open your **KernelSU Manager**, grant superuser permission to **AegisBox** (package `io.github.beingnoability.aegisbox.github`), and keep the default profile (no kernel modules or extra scripts required).
-3. Launch **AegisBox**, tap **Connect**, then tap **Create First Linux Host** to install your preferred Linux distribution — or open the **Containers** tab to pull an OCI image or deploy a `compose.yaml` stack.
+2. Open your **KernelSU Manager**, grant superuser permission to **AegisBox** (package `io.github.beingnoability.aegisbox.github`), and keep the default profile (no kernel modules or boot scripts needed).
+3. Launch **AegisBox**, tap **Connect**, and install a Linux distribution — or open the **Containers** tab to pull an OCI image or deploy a `compose.yaml` stack. On Qualcomm Adreno devices, you can also download the official **Mesa `26.3.3` Turnip KGSL** runtime in one tap under **Settings → Graphics**.
 
 ### Distribution Variants
 
-AegisBox uses Gradle product flavors and a `.debug` build suffix so release and test builds can coexist side by side with completely separate private sandboxes:
+AegisBox uses Gradle product flavors and a `.debug` build suffix so release and debug builds coexist side by side with completely separate private sandboxes:
 
 | Variant | Package Name (`applicationId`) | Intended Use |
 | :--- | :--- | :--- |
@@ -89,46 +92,50 @@ AegisBox uses Gradle product flavors and a `.debug` build suffix so release and 
 
 ## Technical Reference
 
-> The sections below cover AegisBox's internal kernel isolation model, storage/network/graphics pipelines, and source build instructions. Click any section to expand.
+> The sections below cover AegisBox's kernel isolation model, storage/network/graphics/peripherals pipelines, and source build instructions. Click any section to expand.
 >
-> **Docs:** [Architecture](docs/ARCHITECTURE.md) · [Custom Rootfs & Runtime Compatibility](docs/CUSTOM_ROOTFS.md) · [Release Runbook](docs/RELEASING.md)
+> **Docs:** [Architecture](docs/ARCHITECTURE.md) · [Custom Rootfs & Runtime Compatibility](docs/CUSTOM_ROOTFS.md) · [Release Runbook](docs/RELEASING.md) · [Roadmap & Research Backlog](docs/TODO.md) · [Changelog](CHANGELOG.md) · [Security Policy](SECURITY.md)
 
 <details>
 <summary><strong>Architecture &amp; Kernel Isolation Model</strong></summary>
 
-AegisBox probes kernel capabilities dynamically at runtime (never inferring kernel support from `Build.VERSION.SDK_INT`, cleanly supporting GRF devices such as Android 15 running on GKI 5.15).
+AegisBox probes kernel capabilities dynamically at runtime rather than inferring kernel features from `Build.VERSION.SDK_INT`, cleanly supporting GRF devices such as Android 15 running on GKI 5.15.
 
-- **Privileged On-Demand Daemon (`aegisd`)**: Compiled as a 16 KB-aligned Android NDK PIE (`libaegisd.so` inside read-only `nativeLibraryDir`), started via standard `su` with `PR_SET_DUMPABLE=0` and `oom_score_adj=-500`. On startup while single-threaded, `aegisd` calls `setns("/proc/1/ns/mnt", CLONE_NEWNS)` to escape KernelSU/Zygote's per-app `IsolateAppData` tmpfs mount namespace so forced uninstalls never pin zombie mounts; all container mounts live strictly inside private child `unshare(CLONE_NEWNS) + MS_PRIVATE` namespaces.
-- **SELinux `Enforcing` Zero-AVC Reverse-Connect IPC**: The unprivileged Android app (`untrusted_app`) binds filesystem-path Unix domain sockets inside `/data/user/0/<pkg>/cache/run/` (never abstract sockets). Privileged processes (`u:r:ksu:s0` / `u:r:su:s0`) connect inward and perform mutual authentication via `SO_PEERCRED` + Android Keystore-derived 256-bit tokens. Root-domain-owned FDs (`DMA-BUF`, `memfd`, `sync_file`) are never passed to `untrusted_app`.
+- **Privileged On-Demand Daemon (`aegisd`)**: Compiled as a 16 KB-aligned Android NDK PIE (`libaegisd.so` in read-only `nativeLibraryDir`), started via standard `su` with `PR_SET_DUMPABLE=0` and `oom_score_adj=-500`. While single-threaded at startup, `aegisd` calls `setns("/proc/1/ns/mnt", CLONE_NEWNS)` to leave KernelSU/Zygote's per-app `IsolateAppData` tmpfs mount namespace so uninstall never pins zombie mounts; all container mounts live strictly inside private child `unshare(CLONE_NEWNS) + MS_PRIVATE` namespaces.
+- **SELinux `Enforcing` Zero-AVC Reverse-Connect IPC**: The unprivileged Android app (`untrusted_app`) binds filesystem-path Unix domain sockets inside `/data/user/0/<pkg>/cache/run/` (no abstract sockets). Privileged processes (`u:r:ksu:s0` / `u:r:su:s0`) connect inward and mutually authenticate with `SO_PEERCRED` + Android Keystore-derived 256-bit tokens. Root-domain-owned FDs (`DMA-BUF`, `memfd`, `sync_file`) are never passed to `untrusted_app`.
 - **Dual Execution Lanes &amp; `/proc` Hardening**:
-  - **Lane A (Default Desktop / CLI — `UID 8000 + inst_id`, `8001..=8999`)**: `setsid()`, permanent capability drop (including `CAP_KILL`, `CAP_SYS_PTRACE`, `CAP_SYS_ADMIN`, `CAP_DAC_OVERRIDE`), `PR_SET_NO_NEW_PRIVS`, static Seccomp-BPF filter (zero `USER_NOTIF` overhead). Strictly inside AOSP unassigned `8000..=9996` (`< AID_APP_START 10_000`), passing all 4 Android 15+ `netd` eBPF firewall chains cleanly via `is_system_uid(uid)` while never colliding with Android `AID_SYSTEM (1000)`.
-  - **Lane B (On-Demand Admin via non-SUID `aegis-sudo` socket proxy — `UID 0`)**: `setsid()`, `close_range(3, ~0U, 0)`, host-dangerous capability drop, `PR_SET_NO_NEW_PRIVS`, independent per-superblock procfs mounted with `hidepid=2,gid=65533,nosuid,nodev,noexec`.
-  - **Dynamic 3-Tier Security Enforcement**:
-    - **L3 (GKI 6.12+, Landlock ABI ≥ 6)**: `aegis-anchor` applies dynamic `readdir("/") \ {"proc", "sys"}` Landlock FS rules (`/proc` &amp; `/sys` strictly 0 write permission) + `LANDLOCK_SCOPE_SIGNAL` + `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`.
-    - **L2 (GKI 6.1–6.6, Landlock ABI 1–5)**: Dynamic Landlock FS rules + 4-branch `SECCOMP_RET_USER_NOTIF` signal/scheduling confinement.
+  - **Lane A (Default Desktop / CLI — `UID 8000 + inst_id`, `8001..=8999`)**: `setsid()`, permanent capability drop (including `CAP_KILL`, `CAP_SYS_PTRACE`, `CAP_SYS_ADMIN`, `CAP_DAC_OVERRIDE`), `PR_SET_NO_NEW_PRIVS`, and static Seccomp-BPF (zero `USER_NOTIF` overhead). UIDs reside strictly inside AOSP unassigned `8000..=9996` (`< AID_APP_START 10_000`), passing all 4 Android 15+ `netd` eBPF firewall chains via `is_system_uid(uid)` without colliding with `AID_SYSTEM (1000)`.
+  - **Lane B (On-Demand Admin via non-SUID `aegis-sudo` socket proxy — `UID 0`)**: `setsid()`, `close_range(3, ~0U, 0)`, host-dangerous capability drop, `PR_SET_NO_NEW_PRIVS`, and an independent per-superblock `procfs` mounted with `hidepid=2,gid=65533,nosuid,nodev,noexec`.
+  - **Dynamic 3-Tier Enforcement**:
+    - **L3 (GKI 6.12+, Landlock ABI ≥ 6)**: `aegis-anchor` applies dynamic `readdir("/") \ {"proc", "sys"}` Landlock FS rules (`/proc` and `/sys` strictly 0 write permission) + `LANDLOCK_SCOPE_SIGNAL` + `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`.
+    - **L2 (GKI 6.1–6.6, Landlock ABI 1–5)**: Dynamic Landlock FS rules + 4-branch `SECCOMP_RET_USER_NOTIF` signal and scheduling confinement.
     - **L1 (GKI 5.15 / non-Landlock GKI)**: Read-only native `procfs` (`ro,hidepid=2,gid=65533`) + static bind-mask of host core `UID 0` PID directories + 4-branch `SECCOMP_RET_USER_NOTIF`.
-- **Synthetic High-UserId OCI UID Blocks**: Each OCI container receives a disjoint 100-ID block at `200_008_000..=1_999_908_099` (`(2000 + slot) * 100_000 + 8000`, `appId` in `8000..=8099 < 10_000`), keeping containers strictly isolated from each other while naturally exempt from all 4 Android 15+ `netd` eBPF firewall chains (`is_system_uid(uid)`) without mutating host BPF or `iptables`.
-- **Hybrid Cgroup v1/v2 &amp; Dual-AND Watchdog**: Uses cgroup v2 (`/sys/fs/cgroup/aegis/inst_<id>/`) for `cgroup.freeze`, `cgroup.kill`, and Phantom Process Killer immunity while dynamically probing v2/v1 `cpuset` (handling `noprefix`), `cpu`, and `memory` with 3-tier OOM fallback. The uninstall watchdog enforces a dual-AND check (app data unlinked **AND** package confirmed uninstalled) plus Bionic `__system_property_wait("sys.shutdown.requested")` clean shutdown.
+- **Synthetic High-UserId OCI UID Blocks**: Each OCI container receives a disjoint 100-ID block in `200_008_000..=1_999_908_099` (`(2000 + slot) * 100_000 + 8000`, `appId` in `8000..=8099 < 10_000`), isolating containers from each other while remaining exempt from all 4 Android 15+ `netd` eBPF firewall chains (`is_system_uid(uid)`) with zero host BPF or `iptables` mutations.
+- **Hybrid Cgroup v1/v2 &amp; Dual-AND Watchdog**: Uses cgroup v2 (`/sys/fs/cgroup/aegis/inst_<id>/`) for `cgroup.freeze`, `cgroup.kill`, and Phantom Process Killer immunity while dynamically probing v2/v1 `cpuset` (including `noprefix`), `cpu`, and `memory` with 3-tier OOM fallback. The uninstall watchdog enforces a dual-AND check (app data unlinked **AND** package confirmed uninstalled) alongside Bionic `__system_property_wait("sys.shutdown.requested")` clean shutdown and one-tap clean uninstall orphan cleanup.
 
 For the full architectural specification, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 </details>
 
 <details>
-<summary><strong>Storage, Networking &amp; Graphics Stack</strong></summary>
+<summary><strong>Storage, Networking, Graphics &amp; Peripherals Stack</strong></summary>
 
-- **Elastic Sparse `ext4` Storage & Guard**: All host (2–256 GB), OCI rootfs (1–64 GB), and Named Volume (1–128 GB) images are sparse `ext4 -b 4096 -i 32768` files (portable across 4 KB and 16 KB kernels, `-m 1` for Linux hosts / `-m 0` for OCI, zero-preallocation metadata with `noinit_itable`) mounted with `LO_FLAGS_AUTOCLEAR` and buffered I/O (`data=ordered,barrier=1`, never `O_DIRECT` on sparse `fscrypt` files). Supports lossless offline grow-only expansion (`e2fsck -p` + same-inode `ftruncate64` + `resize2fs`), automatic `FITRIM` hole-punching on clean stop with physical `st_blocks` accounting, and a zero-idle-wakeup runtime `/data` storage guard (`max(8 GB, 10%)` reserve, auto-trim at `reserve + 2 GB`, atomic `cgroup.freeze` below reserve).
+- **Elastic Sparse `ext4` Storage &amp; Guard**: All Linux host (2–256 GB), OCI rootfs (1–64 GB), and Named Volume (1–128 GB) images use sparse `ext4 -b 4096 -i 32768` (portable across 4 KB and 16 KB kernels, `-m 1` for hosts / `-m 0` for OCI, `noinit_itable`) mounted with `LO_FLAGS_AUTOCLEAR` and buffered I/O (`data=ordered,barrier=1`, never `O_DIRECT` on sparse `fscrypt` files). Supports lossless offline grow-only expansion (`e2fsck -p` + same-inode `ftruncate64` + `resize2fs`), automatic `FITRIM` hole-punching on clean stop with physical `st_blocks` accounting, and a zero-idle-wakeup runtime `/data` reserve guard (`max(8 GB, 10%)` reserve, auto-trim at `reserve + 2 GB`, atomic `cgroup.freeze` below reserve).
 - **Zero-Policy SELinux Loop Bridge**: `aegisd` labels image files `u:object_r:media_rw_data_file:s0` prior to `LOOP_SET_FD` (the intersection permitted for both `kernel` loop kworkers and `installd` uninstall cleanup) while parent directories remain `0700` App-UID `app_data_file` MCS, restoring MCS labels on clean unmount with zero AVC denials.
-- **Checkpoints &amp; `.abox` Backups**: Single-layer OverlayFS (`rootfs.img` RO + `delta.img` RW) provides instant rollback and cold commit; `.abox` streams `tar.zst` + `AGSP` sparse extent maps + SHA-256 verification directly through Android SAF without temporary host copies.
+- **Checkpoints, `.abox` Backups &amp; `~/Exchange`**: Single-layer OverlayFS (`rootfs.img` RO + `delta.img` RW) provides 1-second rollback and cold commit; `.abox` streams `tar.zst` + `AGSP` sparse extent maps + SHA-256 verification directly through Android SAF without temporary copies; Android Share and SAF picker transfers stream into `/home/aegis/Exchange` using `O_NOFOLLOW` directory/file confinement.
 - **Unified Transparent Networking Engine**:
-  - **Default Transparent Mode (Desktop Hosts, OCI Containers &amp; Opt-In Pods)**: Runs inside a private `CLONE_NEWNET` namespace with AnyIP-`lo` (`10.88.0.2` and live IPv6 `fd88:ae61::2` gated by `AegisNetworkMonitor`) and single-table `mangle PREROUTING TPROXY` (`has_netns_tproxy` / `has_netns_tproxy_v6` probed dynamically at runtime). Intercepted TCP and UDP flows are relayed by `aegisd`'s native `epoll` loop using App-UID sockets minted on demand over a persistent `0600` reverse `AF_UNIX` **App-Minted Socket FD Broker** (`net_relay.sock`, `SO_PEERCRED == 0` + 256-bit Keystore token, SSRF-guarded and bound to `ConnectivityManager.activeNetwork` via `SCM_RIGHTS`), naturally following Android's active network and `VpnService` with no userspace TCP stack or `/dev/tun` interface.
-  - **DNS, Localhost Port Mirroring &amp; Live Publishing**: `aegisd` binds `127.0.53.1:53` (avoiding Clash/AdGuard on `127.0.0.1:53`) and forwards queries to Android's unprivileged `DnsResolver` (plus Compose internal service discovery inside Pods). Desktop `Transparent` hosts automatically mirror guest `localhost` listeners and support live `UpdatePublishedPorts` (e.g., Dropbear SSH with optional LAN binding), alongside optional `oci-ctl.sock` (`aegis-oci` static CLI).
+  - **Default Transparent Mode (Desktop Hosts, OCI Containers &amp; Opt-In Pods)**: Runs inside a private `CLONE_NEWNET` namespace with AnyIP-`lo` (`10.88.0.2` and live IPv6 `fd88:ae61::2` gated by `AegisNetworkMonitor`) and single-table `mangle PREROUTING TPROXY` (`has_netns_tproxy` / `has_netns_tproxy_v6` probed dynamically at runtime). Intercepted TCP and UDP flows are relayed by `aegisd`'s native `epoll` loop over App-UID sockets minted on demand via a persistent `0600` reverse `AF_UNIX` **App-Minted Socket FD Broker** (`net_relay.sock`, `SO_PEERCRED == 0` + 256-bit Keystore token, SSRF-guarded and bound to `ConnectivityManager.activeNetwork` via `SCM_RIGHTS`), naturally following Android's active network and `VpnService` with no userspace TCP stack or `/dev/tun` interface.
+  - **DNS, Localhost Port Mirroring &amp; Live Publishing**: `aegisd` binds `127.0.53.1:53` (avoiding Clash/AdGuard on `127.0.0.1:53`) and forwards queries to Android's unprivileged `DnsResolver` (plus Compose service discovery inside Pods). Desktop `Transparent` hosts automatically mirror guest `localhost` listeners and support live `UpdatePublishedPorts` (e.g., Dropbear SSH with optional LAN binding), alongside opt-in `oci-ctl.sock` (`aegis-oci` static CLI).
   - **Dormant Loopback Proxy Fallback**: An authenticated App-UID HTTP/HTTPS loopback proxy (SSRF-guarded, 256-connection cap) activates only for opt-in `HostShared` desktop hosts or kernels where `has_netns_tproxy == false`.
 - **Graphics &amp; Zero-Copy Display**:
-  - **Display Server**: Standalone headless 16 KB PIE `Xlorie` (`libaegis_xlorie.so`, process-isolated in `helpers_<id>`, DRI3 + Present + `XShmAttachFd` + dynamic 60/120 Hz refresh rate).
-  - **Presenter**: Privileged `aegis-presenter` (`libaegis_presenter.so`, C++20 PIE, `PR_SET_DUMPABLE=0`) imports the App's triple-buffered `AHardwareBuffer` swapchain via `AHardwareBuffer_recvHandleFromUnixSocket()`, waits on GPU fences inside the privileged domain, and sends 8-byte `FrameReady` notifications so the App calls `ASurfaceTransaction_setBuffer(..., acquireFenceFd = -1)` with zero cross-domain FD AVC denials.
-  - **GPU Tracks**: Track 1 Adreno Turnip KGSL + Zink + Vulkan Compute (whitelisting `/dev/kgsl-3d0` &amp; `/dev/dma_heap/*`), Track 2 brand-agnostic upstream `virglrenderer` (`libaegis_virgl.so`, VirGL EGL/GLES + experimental opt-in `--venus`), Track 3 software fallback, plus a read-only external Linux Vulkan driver overlay slot (`/run/aegis/drivers`).
-  - **SysV SHM Shim**: Zero-`libc` (`DT_NEEDED: none`, raw syscalls) `libaegis_sysvshm.so` preload shim supporting X11/Chromium/PulseAudio on stock `CONFIG_SYSVIPC=n` GKI kernels.
+  - **Display Server &amp; Presenter**: Standalone headless 16 KB PIE `Xlorie` (`libaegis_xlorie.so`, process-isolated in `helpers_<id>`, DRI3 + Present + `XShmAttachFd` + dynamic 60/120 Hz refresh rate, preserving custom guest DPI at 100% native resolution) pairs with privileged C++20 `aegis-presenter` (`libaegis_presenter.so`, `PR_SET_DUMPABLE=0`). `aegis-presenter` imports the App's triple-buffered `AHardwareBuffer` swapchain via `AHardwareBuffer_recvHandleFromUnixSocket()`, performs direct Vulkan staging blits, waits on GPU fences inside the privileged domain, and sends 8-byte `FrameReady` notifications so the App commits frames with `acquireFenceFd = -1` and zero cross-domain FD AVC denials.
+  - **Track 1 — Adreno Turnip KGSL + Zink + Vulkan Compute**: Whitelists `/dev/kgsl-3d0` and `/dev/dma_heap/*` and supports one-tap in-app installation of the official dual-libc (`glibc` + `musl`) **Mesa `26.3.3`** `libvulkan_freedreno.so` bundle (strict host allowlist, archive + per-variant SHA-256 verification, ELF64 ABI inspection, atomic directory swap inside the vault, automatic per-distro libc selection), plus a custom read-only Vulkan driver overlay slot (`/run/aegis/drivers`).
+  - **Track 2 — Brand-Agnostic VirGL 3D**: Built-in upstream `virglrenderer` (`libaegis_virgl.so`, `GALLIUM_DRIVER=virpipe`, `MESA_GL_VERSION_OVERRIDE=3.3` / `MESA_GLSL_VERSION_OVERRIDE=330`, `VTEST_SOCKET_NAME=/run/aegis/host/virgl.sock`, plus a root-owned `/tmp/.virgl_test` compatibility symlink for Debian 12 `Mesa 22.3.6`, alongside an experimental opt-in `--venus` flag).
+  - **Track 3 — CPU Software &amp; SysV SHM Shim**: `llvmpipe` fallback, plus the zero-`libc` (`DT_NEEDED: none`, raw syscalls) `libaegis_sysvshm.so` preload shim for X11/Chromium/PulseAudio on stock `CONFIG_SYSVIPC=n` GKI kernels.
+- **Input &amp; Peripherals**:
+  - **Touch, Stylus &amp; Orientation**: Real-tablet multi-touch, native XI2 smooth scroll/fling, 6-axis stylus, trackpad controls, bidirectional desktop clipboard sync, independent portrait/landscape desktop orientation lock, AAudio bridge, and USB-C DisplayPort Alt Mode external display support.
+  - **Exclusive External Keyboard/Mouse Capture**: Captures external USB/Bluetooth keyboards and mice via `EVIOCGRAB` → `evdev.sock` for full raw desktop shortcut and gaming input with a hardware release shortcut.
+  - **Allowlisted USB Device Passthrough**: Single-device `libusb` and stock `cdc_acm` passthrough for development boards, USB-serial adapters, and ADB/Fastboot devices, enforced by a 3-layer sysfs host-subsystem, driver, and multi-configuration descriptor audit.
 
 </details>
 
@@ -169,9 +176,15 @@ cd .. && ./scripts/ci/verify_16kb_elf.sh android/app/build/outputs/apk/github/de
 .\scripts\build_m1.ps1 -Flavor github -BuildType release -Verify16KB
 ```
 
+**Official Dual-Libc Adreno Turnip KGSL Runtime (ARM64 Linux / Docker):**
+```bash
+# Builds and ELF-verifies glibc + musl Mesa 26.3.3 libvulkan_freedreno.so, zip, manifest, and SHA256SUMS.txt
+./scripts/ci/build_turnip_kgsl.sh --mode docker-all
+```
+
 ### Release Signing &amp; Official Releases
 
-Release builds read signing credentials from environment variables (`ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) and support per-ABI split APKs (`-PaegisSplitApks=true`) and explicit version overrides (`-PaegisVersionName=1.0.0 -PaegisVersionCode=10000`). See [docs/RELEASING.md](docs/RELEASING.md) for the complete maintainer release checklist.
+Release builds read signing credentials from environment variables (`ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) and support per-ABI split APKs (`-PaegisSplitApks=true`) and explicit version overrides (`-PaegisVersionName=1.4.0 -PaegisVersionCode=10400`). See [docs/RELEASING.md](docs/RELEASING.md) for the complete maintainer release checklist.
 
 </details>
 
@@ -189,19 +202,20 @@ Release builds read signing credentials from environment variables (`ANDROID_KEY
 │       └── res/              # Bilingual EN/ZH strings, L3+ adaptive/monochrome/status-bar vectors
 ├── runtime/                  # 16 KB-aligned Rust workspace
 │   ├── aegis-proto/          # Shared JSON-RPC protocol, PTY framing, golden contract tests
-│   ├── aegisd/               # Privileged on-demand host daemon (cgroups, namespaces, Landlock/Seccomp, TPROXY/epoll networking)
+│   ├── aegisd/               # Privileged host daemon (cgroups, namespaces, Landlock/Seccomp, TPROXY/epoll, evdev, USB)
 │   ├── aegis-init/           # Static 16 KB Bionic container subreaper/supervisor
 │   ├── aegis-sudo/           # Static 16 KB Bionic non-SUID Lane A -> Lane B SCM_RIGHTS proxy
 │   ├── aegis-oci/            # Static 16 KB Bionic container-side OCI control CLI
-│   └── aegis-redteam/        # Automated AVD destructive security & isolation test runner (never bundled in APK)
-├── scripts/                  # Reproducible Windows (PowerShell) & Linux CI (Bash) build and verification scripts
+│   └── aegis-redteam/        # Automated AVD destructive security & isolation test runner (not bundled in APK)
+├── scripts/                  # Reproducible Windows (PowerShell) & Linux CI (Bash) build, Turnip, and verification scripts
 ├── tests/                    # End-to-end AVD red-team orchestration scripts
-├── docs/                     # Architecture spec, golden RPC contract, brand assets, release guide
-└── .github/workflows/        # GitHub Actions CI & automated Release pipelines
+├── docs/                     # Architecture spec, custom rootfs guide, roadmap backlog, brand assets, release guide
+└── .github/workflows/        # GitHub Actions CI, automated Release, and SLSA Turnip runtime pipelines
 ```
 
 ### Key Upstream Components &amp; Attributions
 
+- **[Mesa Turnip (`freedreno`)](https://mesa3d.org/)** — MIT, compiled from pinned upstream Mesa (`26.3.3`) as an on-demand dual-libc (`glibc` + `musl`) AArch64 KGSL Vulkan ICD bundle with SLSA build provenance attestations.
 - **[Termux:X11 (`Xlorie`)](https://github.com/termux/termux-x11)** — GPLv3, compiled from a pinned commit as a standalone, process-isolated headless executable (`libaegis_xlorie.so`) communicating strictly over sockets/buffers.
 - **[virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer)** &amp; **[libepoxy](https://github.com/anholt/libepoxy)** — MIT, compiled from pinned commits as a standalone executable (`libaegis_virgl.so`).
 - **[ConnectBot `termlib`](https://github.com/connectbot/termlib)** — Apache-2.0, embedded native terminal emulator.
