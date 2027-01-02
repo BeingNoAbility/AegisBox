@@ -17,6 +17,7 @@ mod mounts;
 mod oci_ctl_srv;
 mod pod;
 mod pty;
+mod shm_gc;
 mod start_oci;
 mod storage_ops;
 mod sudo_pty;
@@ -718,21 +719,25 @@ impl ContainerRuntime {
         let _lc_guard = lock_or_recover(&lc_mu);
         self.external_input.release_if_instance(id);
         self.cgroups.freeze(id)?;
-        let bridge = {
+        let (bridge, leader_pid) = {
             let mut guard = lock_or_recover(&self.instances);
             if let Some(inst) = guard.get_mut(&id) {
                 inst.state = InstanceState::Frozen;
-                if inst.oci_pod_id.is_none() {
+                let br = if inst.oci_pod_id.is_none() {
                     inst.oci_net_bridge.clone()
                 } else {
                     None
-                }
+                };
+                (br, Some(inst.leader_pid))
             } else {
-                None
+                (None, None)
             }
         };
         if let Some(br) = bridge {
             br.set_frozen(true);
+        }
+        if let Some(lpid) = leader_pid {
+            let _ = shm_gc::sweep_instance_shm_rm(&self.cgroups.info.v2_root, id, lpid);
         }
         Ok(())
     }

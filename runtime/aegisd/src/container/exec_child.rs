@@ -175,218 +175,242 @@ pub(super) fn run_l3_anchor_loop(ctrl_fd: RawFd, lane_a_uid: u32) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn exec_child_in_container(
-    probe: &ProbeReport,
-    leader_pid: i32,
-    exec_uid: u32,
-    exec_gid: u32,
-    lane_b: bool,
-    pid_ns_active: bool,
-    oci_uid_range: Option<(u32, u32)>,
-    oci_net_isolated: bool,
-    prepared: &PreparedExec,
-    stdio_fds: [RawFd; 3],
-    set_ctty: bool,
-    host_root_pids: &[i32],
-    notif_send_fd: Option<RawFd>,
-) -> String {
-    if let Err(e) = (|| -> Result<(), String> {
-        // 1. Enter container Mount NS (+ UTS NS / CLONE_NEWNET / Tier 2 PID NS if active)
-        enter_ns(leader_pid, "mnt", libc::CLONE_NEWNS)?;
-        if probe.has_uts_ns {
-            let _ = enter_ns(leader_pid, "uts", libc::CLONE_NEWUTS);
-        }
-        if oci_net_isolated {
-            enter_ns(leader_pid, "net", libc::CLONE_NEWNET)?;
-        }
-        if pid_ns_active {
-            enter_ns(leader_pid, "pid", libc::CLONE_NEWPID)?;
-            // SAFETY: Single-threaded post-fork child forks a grandchild inside the target PID NS;
-            // parent half forwards signals and reaps `gp`, exiting strictly via `libc::_exit`.
-            let gp = unsafe { libc::fork() };
-            if gp < 0 {
-                return Err("Tier 2 PID_NS inner fork failed".into());
-            }
-            if gp == 0 {
-                let _ = prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as _, 0, 0, 0);
-                // SAFETY: Inside a fresh PID NS after parent death, `getppid() == 0` when the
-                // outer parent lives outside the namespace; non-zero indicates an unexpected reparent.
-                unsafe {
-                    if libc::getppid() != 0 {
-                        libc::_exit(137);
-                    }
-                }
-            } else {
-                // SAFETY: The PID-NS wrapper closes all inherited FDs before blocking in `waitpid`
-                // and exits unconditionally via `libc::_exit`, so no `OwnedFd` can double-close.
-                unsafe {
-                    for fd in stdio_fds {
-                        if fd >= 0 {
-                            libc::close(fd);
-                        }
-                    }
-                    if let Some(nfd) = notif_send_fd {
-                        libc::close(nfd);
-                    }
-                }
-                close_fds_from(0);
-                set_non_dumpable();
-                static PIDNS_GP: std::sync::atomic::AtomicI32 =
-                    std::sync::atomic::AtomicI32::new(0);
-                PIDNS_GP.store(gp, Ordering::SeqCst);
-                extern "C" fn forward_sig(sig: libc::c_int) {
-                    let target = PIDNS_GP.load(Ordering::SeqCst);
-                    if target > 0 {
-                        let out_sig = if sig == libc::SIGUSR1 {
-                            libc::SIGKILL
-                        } else {
-                            sig
-                        };
-                        // SAFETY: `kill(2)` is async-signal-safe and `target > 0` is an atomic PID.
-                        unsafe {
-                            let _ = libc::kill(-target, out_sig);
-                            let _ = libc::kill(target, out_sig);
-                        }
-                    }
-                }
-                // SAFETY: `forward_sig` is an `extern "C"` async-signal-safe handler reading only
-                // `PIDNS_GP` and invoking `libc::kill`.
-                unsafe {
-                    libc::signal(libc::SIGTERM, forward_sig as *const () as usize);
-                    libc::signal(libc::SIGHUP, forward_sig as *const () as usize);
-                    libc::signal(libc::SIGINT, forward_sig as *const () as usize);
-                    libc::signal(libc::SIGUSR1, forward_sig as *const () as usize);
-                }
-                let _ = drop_to_lane_b();
-                let code = loop {
-                    match waitpid_status(gp, 0) {
-                        Ok((_, st)) => break wait_status_to_exit_code(st),
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break 1,
-                    }
-                };
-                // SAFETY: Wrapper exits with the grandchild's status without running parent destructors.
-                unsafe {
-                    libc::_exit(code);
-                }
-            }
-        }
+/// Pre-`fork()` immutable execution parameters for `exec_child_in_container`.
+/// Constructed strictly before `fork()` so the post-fork child performs zero extra heap
+/// allocations while assembling its namespace/exec context.
+pub(super) struct ExecChildPlan<'a> {
+    pub(super) probe: &'a ProbeReport,
+    pub(super) leader_pid: i32,
+    pub(super) exec_uid: u32,
+    pub(super) exec_gid: u32,
+    pub(super) lane_b: bool,
+    pub(super) pid_ns_active: bool,
+    pub(super) oci_uid_range: Option<(u32, u32)>,
+    pub(super) oci_net_isolated: bool,
+    pub(super) prepared: &'a PreparedExec,
+    pub(super) set_ctty: bool,
+    pub(super) host_root_pids: &'a [i32],
+}
 
-        // 2. L1 (GKI 5.15) Lane B: fail-closed sub-Mount-NS RO procfs + static host UID 0 PID bind-masks!
-        if !pid_ns_active && lane_b && probe.security_tier == SecurityTier::L1Stock515 {
-            unshare(libc::CLONE_NEWNS)
-                .map_err(|e| format!("fail-closed: L1 Lane B unshare(CLONE_NEWNS) failed: {e}"))?;
-            mount(None, c"/", None, libc::MS_REC | libc::MS_PRIVATE, None)
-                .map_err(|e| format!("fail-closed: L1 Lane B MS_PRIVATE failed: {e}"))?;
-            mount_hardened_proc("/proc", true)?;
-            mask_host_uid0_proc_dirs(host_root_pids);
+/// Named child-side file descriptors transferred across `fork()` to `exec_child_in_container`,
+/// preventing positional `RawFd` mix-ups at compile time.
+#[derive(Clone, Copy)]
+pub(super) struct ExecChildFds {
+    pub(super) stdin_fd: RawFd,
+    pub(super) stdout_fd: RawFd,
+    pub(super) stderr_fd: RawFd,
+    pub(super) notif_send_fd: Option<RawFd>,
+}
+
+pub(super) fn exec_child_in_container(plan: ExecChildPlan<'_>, fds: ExecChildFds) -> ! {
+    let err = match exec_child_in_container_inner(&plan, fds) {
+        Ok(()) => "unexpected return from execve".into(),
+        Err(e) => e,
+    };
+    let msg = format!("aegisd exec error: {err}\n");
+    // SAFETY: Post-fork child writes any exec failure to FD 2 and terminates via `_exit(126)`
+    // so parent destructors never run.
+    unsafe {
+        let _ = libc::write(2, msg.as_ptr().cast::<libc::c_void>(), msg.len());
+        libc::_exit(126);
+    }
+}
+
+fn exec_child_in_container_inner(
+    plan: &ExecChildPlan<'_>,
+    fds: ExecChildFds,
+) -> Result<(), String> {
+    let probe = plan.probe;
+    // 1. Enter container Mount NS (+ UTS NS / CLONE_NEWNET / Tier 2 PID NS if active)
+    enter_ns(plan.leader_pid, "mnt", libc::CLONE_NEWNS)?;
+    if probe.has_uts_ns {
+        let _ = enter_ns(plan.leader_pid, "uts", libc::CLONE_NEWUTS);
+    }
+    if plan.oci_net_isolated {
+        enter_ns(plan.leader_pid, "net", libc::CLONE_NEWNET)?;
+    }
+    if plan.pid_ns_active {
+        enter_ns(plan.leader_pid, "pid", libc::CLONE_NEWPID)?;
+        // SAFETY: Single-threaded post-fork child forks a grandchild inside the target PID NS;
+        // parent half forwards signals and reaps `gp`, exiting strictly via `libc::_exit`.
+        let gp = unsafe { libc::fork() };
+        if gp < 0 {
+            return Err("Tier 2 PID_NS inner fork failed".into());
         }
-
-        // 3. Session separation & stdio wiring
-        let _ = setsid();
-        let _ = chdir(c"/");
-        // SAFETY: Single-threaded post-fork child duplicates `notif_send_fd` and `stdio_fds` to
-        // high temporary FDs (`>= 10` / `>= 20`) before `dup2` onto 0/1/2/3 and `close_fds_from`,
-        // preventing FD overlap collisions; no `OwnedFd` is live across this sequence.
-        unsafe {
-            let keep_notif_fd = if let Some(nfd) = notif_send_fd {
-                if nfd != 3 {
-                    let duped = libc::fcntl(nfd, libc::F_DUPFD_CLOEXEC, 10);
-                    let _ = libc::close(nfd);
-                    duped
-                } else {
-                    nfd
-                }
-            } else {
-                -1
-            };
-
-            let s0 = libc::fcntl(stdio_fds[0], libc::F_DUPFD_CLOEXEC, 20);
-            let s1 = libc::fcntl(stdio_fds[1], libc::F_DUPFD_CLOEXEC, 20);
-            let s2 = libc::fcntl(stdio_fds[2], libc::F_DUPFD_CLOEXEC, 20);
-            if s0 >= 0 {
-                let _ = dup2_raw(s0, 0);
-            }
-            if s1 >= 0 {
-                let _ = dup2_raw(s1, 1);
-            }
-            if s2 >= 0 {
-                let _ = dup2_raw(s2, 2);
-            }
-            if set_ctty {
-                let _ = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
-            }
-
-            if keep_notif_fd >= 0 {
-                if keep_notif_fd != 3 {
-                    let _ = dup2_raw(keep_notif_fd, 3);
-                }
-                close_fds_from(4);
-            } else {
-                close_fds_from(3);
-            }
-        }
-
-        // 4. Apply RLIMIT_NPROC
-        let lim = libc::rlimit {
-            rlim_cur: RLIMIT_NPROC_DEFAULT,
-            rlim_max: RLIMIT_NPROC_DEFAULT,
-        };
-        // SAFETY: `lim` is a valid stack `libc::rlimit` struct for `RLIMIT_NPROC`.
-        unsafe {
-            let _ = libc::setrlimit(libc::RLIMIT_NPROC, &lim);
-        }
-
-        // 5. Drop capabilities, apply Landlock, install Seccomp
-        if lane_b {
-            if let Some((uid_base, uid_max)) = oci_uid_range {
-                drop_to_lane_b_oci()?;
-                if probe.landlock_abi >= 1 {
-                    apply_container_landlock(probe.landlock_abi, false, probe.landlock_abi >= 6)?;
-                }
-                let use_unotify = notif_send_fd.is_some();
-                let prof = SeccompProfile::LaneBOciService {
-                    uid_base,
-                    uid_max,
-                    use_user_notif: use_unotify,
-                };
-                finish_seccomp_notif_handoff(install_seccomp(prof)?, use_unotify);
-            } else {
-                drop_to_lane_b()?;
-                if probe.landlock_abi >= 1 {
-                    apply_container_landlock(probe.landlock_abi, false, probe.landlock_abi >= 6)?;
-                }
-                if notif_send_fd.is_some() {
-                    finish_seccomp_notif_handoff(
-                        install_seccomp(SeccompProfile::LaneBUserNotif)?,
-                        true,
-                    );
-                } else {
-                    install_seccomp(SeccompProfile::LaneBL3Static)?;
+        if gp == 0 {
+            let _ = prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as _, 0, 0, 0);
+            // SAFETY: Inside a fresh PID NS after parent death, `getppid() == 0` when the
+            // outer parent lives outside the namespace; non-zero indicates an unexpected reparent.
+            unsafe {
+                if libc::getppid() != 0 {
+                    libc::_exit(137);
                 }
             }
         } else {
-            let gids_single = [3003u32];
-            let gids_pair = [exec_gid, 3003u32];
-            let gids: &[u32] = if exec_gid == 3003 {
-                &gids_single
-            } else {
-                &gids_pair
+            // SAFETY: The PID-NS wrapper closes all inherited FDs before blocking in `waitpid`
+            // and exits unconditionally via `libc::_exit`, so no `OwnedFd` can double-close.
+            unsafe {
+                for fd in [fds.stdin_fd, fds.stdout_fd, fds.stderr_fd] {
+                    if fd >= 0 {
+                        libc::close(fd);
+                    }
+                }
+                if let Some(nfd) = fds.notif_send_fd {
+                    libc::close(nfd);
+                }
+            }
+            close_fds_from(0);
+            set_non_dumpable();
+            static PIDNS_GP: std::sync::atomic::AtomicI32 =
+                std::sync::atomic::AtomicI32::new(0);
+            PIDNS_GP.store(gp, Ordering::SeqCst);
+            extern "C" fn forward_sig(sig: libc::c_int) {
+                let target = PIDNS_GP.load(Ordering::SeqCst);
+                if target > 0 {
+                    let out_sig = if sig == libc::SIGUSR1 {
+                        libc::SIGKILL
+                    } else {
+                        sig
+                    };
+                    // SAFETY: `kill(2)` is async-signal-safe and `target > 0` is an atomic PID.
+                    unsafe {
+                        let _ = libc::kill(-target, out_sig);
+                        let _ = libc::kill(target, out_sig);
+                    }
+                }
+            }
+            // SAFETY: `forward_sig` is an `extern "C"` async-signal-safe handler reading only
+            // `PIDNS_GP` and invoking `libc::kill`.
+            unsafe {
+                libc::signal(libc::SIGTERM, forward_sig as *const () as usize);
+                libc::signal(libc::SIGHUP, forward_sig as *const () as usize);
+                libc::signal(libc::SIGINT, forward_sig as *const () as usize);
+                libc::signal(libc::SIGUSR1, forward_sig as *const () as usize);
+            }
+            let _ = drop_to_lane_b();
+            let code = loop {
+                match waitpid_status(gp, 0) {
+                    Ok((_, st)) => break wait_status_to_exit_code(st),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break 1,
+                }
             };
-            drop_to_lane_a(exec_uid, gids)?;
+            // SAFETY: Wrapper exits with the grandchild's status without running parent destructors.
+            unsafe {
+                libc::_exit(code);
+            }
+        }
+    }
+
+    // 2. L1 (GKI 5.15) Lane B: fail-closed sub-Mount-NS RO procfs + static host UID 0 PID bind-masks!
+    if !plan.pid_ns_active && plan.lane_b && probe.security_tier == SecurityTier::L1Stock515 {
+        unshare(libc::CLONE_NEWNS)
+            .map_err(|e| format!("fail-closed: L1 Lane B unshare(CLONE_NEWNS) failed: {e}"))?;
+        mount(None, c"/", None, libc::MS_REC | libc::MS_PRIVATE, None)
+            .map_err(|e| format!("fail-closed: L1 Lane B MS_PRIVATE failed: {e}"))?;
+        mount_hardened_proc("/proc", true)?;
+        mask_host_uid0_proc_dirs(plan.host_root_pids);
+    }
+
+    // 3. Session separation & stdio wiring
+    let _ = setsid();
+    let _ = chdir(c"/");
+    // SAFETY: Single-threaded post-fork child duplicates `notif_send_fd` and stdio FDs to
+    // high temporary FDs (`>= 10` / `>= 20`) before `dup2` onto 0/1/2/3 and `close_fds_from`,
+    // preventing FD overlap collisions; no `OwnedFd` is live across this sequence.
+    unsafe {
+        let keep_notif_fd = if let Some(nfd) = fds.notif_send_fd {
+            if nfd != 3 {
+                let duped = libc::fcntl(nfd, libc::F_DUPFD_CLOEXEC, 10);
+                let _ = libc::close(nfd);
+                duped
+            } else {
+                nfd
+            }
+        } else {
+            -1
+        };
+
+        let s0 = libc::fcntl(fds.stdin_fd, libc::F_DUPFD_CLOEXEC, 20);
+        let s1 = libc::fcntl(fds.stdout_fd, libc::F_DUPFD_CLOEXEC, 20);
+        let s2 = libc::fcntl(fds.stderr_fd, libc::F_DUPFD_CLOEXEC, 20);
+        if s0 >= 0 {
+            let _ = dup2_raw(s0, 0);
+        }
+        if s1 >= 0 {
+            let _ = dup2_raw(s1, 1);
+        }
+        if s2 >= 0 {
+            let _ = dup2_raw(s2, 2);
+        }
+        if plan.set_ctty {
+            let _ = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+        }
+
+        if keep_notif_fd >= 0 {
+            if keep_notif_fd != 3 {
+                let _ = dup2_raw(keep_notif_fd, 3);
+            }
+            close_fds_from(4);
+        } else {
+            close_fds_from(3);
+        }
+    }
+
+    // 4. Apply RLIMIT_NPROC
+    let lim = libc::rlimit {
+        rlim_cur: RLIMIT_NPROC_DEFAULT,
+        rlim_max: RLIMIT_NPROC_DEFAULT,
+    };
+    // SAFETY: `lim` is a valid stack `libc::rlimit` struct for `RLIMIT_NPROC`.
+    unsafe {
+        let _ = libc::setrlimit(libc::RLIMIT_NPROC, &lim);
+    }
+
+    // 5. Drop capabilities, apply Landlock, install Seccomp
+    if plan.lane_b {
+        if let Some((uid_base, uid_max)) = plan.oci_uid_range {
+            drop_to_lane_b_oci()?;
             if probe.landlock_abi >= 1 {
                 apply_container_landlock(probe.landlock_abi, false, probe.landlock_abi >= 6)?;
             }
-            install_seccomp(SeccompProfile::LaneA)?;
+            let use_unotify = fds.notif_send_fd.is_some();
+            let prof = SeccompProfile::LaneBOciService {
+                uid_base,
+                uid_max,
+                use_user_notif: use_unotify,
+            };
+            finish_seccomp_notif_handoff(install_seccomp(prof)?, use_unotify);
+        } else {
+            drop_to_lane_b()?;
+            if probe.landlock_abi >= 1 {
+                apply_container_landlock(probe.landlock_abi, false, probe.landlock_abi >= 6)?;
+            }
+            if fds.notif_send_fd.is_some() {
+                finish_seccomp_notif_handoff(
+                    install_seccomp(SeccompProfile::LaneBUserNotif)?,
+                    true,
+                );
+            } else {
+                install_seccomp(SeccompProfile::LaneBL3Static)?;
+            }
         }
-
-        do_execve_prepared(prepared)
-    })() {
-        e
     } else {
-        "unexpected return from execve".into()
+        let gids_single = [3003u32];
+        let gids_pair = [plan.exec_gid, 3003u32];
+        let gids: &[u32] = if plan.exec_gid == 3003 {
+            &gids_single
+        } else {
+            &gids_pair
+        };
+        drop_to_lane_a(plan.exec_uid, gids)?;
+        if probe.landlock_abi >= 1 {
+            apply_container_landlock(probe.landlock_abi, false, probe.landlock_abi >= 6)?;
+        }
+        install_seccomp(SeccompProfile::LaneA)?;
     }
+
+    do_execve_prepared(plan.prepared)
 }
 
 fn finish_seccomp_notif_handoff(listener_fd: Option<RawFd>, close_sock: bool) {

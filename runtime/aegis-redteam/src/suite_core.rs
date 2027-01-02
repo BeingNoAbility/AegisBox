@@ -80,6 +80,68 @@ pub fn run(ctx: &mut RedTeamCtx) {
         ),
     );
 
+    // M2a: Pre-created root:root 0644 non-symlink /dev/shm/.aegis_shm_gc.lock (protected_regular=2 safe)
+    let r_gc_lock = ctx
+        .client
+        .exec(
+            1,
+            false,
+            &shell_bin,
+            "test -f /dev/shm/.aegis_shm_gc.lock && test ! -L /dev/shm/.aegis_shm_gc.lock && test -r /dev/shm/.aegis_shm_gc.lock && test ! -w /dev/shm/.aegis_shm_gc.lock && META=$(stat -c '%u:%g:%a' /dev/shm/.aegis_shm_gc.lock 2>/dev/null || ls -ln /dev/shm/.aegis_shm_gc.lock) && (rm -f /dev/shm/.aegis_shm_gc.lock 2>/dev/null && echo UNLINKED || echo STICKY_OK) && echo \"LOCK_META=$META\"",
+        )
+        .expect("sysvshm gc lock check");
+    let gc_lock_meta_ok = r_gc_lock.stdout.contains("LOCK_META=0:0:644")
+        || r_gc_lock.stdout.contains("LOCK_META=0:0:0644")
+        || (r_gc_lock.stdout.contains("-rw-r--r--") && r_gc_lock.stdout.contains(" 0 "));
+    ctx.record(
+        "M2A-SysvShmGcLockPrecreated",
+        r_gc_lock.exit_code == 0
+            && gc_lock_meta_ok
+            && r_gc_lock.stdout.contains("STICKY_OK")
+            && !r_gc_lock.stdout.contains("UNLINKED"),
+        format!(
+            "rc={} out={} err={}",
+            r_gc_lock.exit_code,
+            r_gc_lock.stdout.trim().replace('\n', " | "),
+            r_gc_lock.stderr.trim()
+        ),
+    );
+
+    // M2a Layer 2: Zero-idle-wakeup host cgroup /proc/<pid>/maps SHM GC on freeze_instance
+    // Reaps unmapped aged .aegis_shm_rm_* orphans while strictly preserving active .aegis_shm_2*
+    // named segments (POSIX) and pre-created .aegis_shm_gc.lock.
+    let _ = ctx.client.exec(
+        1,
+        false,
+        &shell_bin,
+        "printf 'ORPHAN' > /dev/shm/.aegis_shm_rm_deadbeef && printf 'NAMED' > /dev/shm/.aegis_shm_2000cafe",
+    );
+    thread::sleep(Duration::from_secs(3));
+    let _ = ctx.client.rpc(&ControlRequest::FreezeInstance { id: 1 });
+    let _ = ctx.client.rpc(&ControlRequest::ThawInstance { id: 1 });
+    let r_l2_gc = ctx
+        .client
+        .exec(
+            1,
+            false,
+            &shell_bin,
+            "([ ! -e /dev/shm/.aegis_shm_rm_deadbeef ] && echo ORPHAN_REAPED || echo ORPHAN_STUCK); ([ -f /dev/shm/.aegis_shm_2000cafe ] && echo NAMED_KEPT || echo NAMED_LOST); ([ -f /dev/shm/.aegis_shm_gc.lock ] && echo LOCK_KEPT || echo LOCK_LOST); rm -f /dev/shm/.aegis_shm_2000cafe",
+        )
+        .expect("layer2 shm gc check");
+    ctx.record(
+        "M2A-Layer2ShmRmCgroupSweep",
+        r_l2_gc.exit_code == 0
+            && r_l2_gc.stdout.contains("ORPHAN_REAPED")
+            && r_l2_gc.stdout.contains("NAMED_KEPT")
+            && r_l2_gc.stdout.contains("LOCK_KEPT"),
+        format!(
+            "rc={} out={} err={}",
+            r_l2_gc.exit_code,
+            r_l2_gc.stdout.trim().replace('\n', " | "),
+            r_l2_gc.stderr.trim()
+        ),
+    );
+
     // M2a + Audit #4: SAF Exchange path confinement + symlink privilege escalation defense!
     let host_outside = format!("{}/outside_sample.txt", ctx.work_dir);
     fs::write(&host_outside, b"OUTSIDE_MUST_REJECT\n").expect("write outside");

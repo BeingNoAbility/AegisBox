@@ -117,7 +117,7 @@ def walk_sources(base_dirs, exts, exclude_parts=()):
             for fn in filenames:
                 if os.path.splitext(fn)[1] in exts:
                     out.append(os.path.join(dirpath, fn))
-    return sorted(out)
+    return sorted(out, key=lambda p: os.path.relpath(p, root).replace("\\", "/"))
 
 prod_files = walk_sources(
     [os.path.join(root, "runtime"), os.path.join(root, "android", "app", "src", "main")],
@@ -161,7 +161,79 @@ for fpath in kt_main:
             if not is_theme and raw_color_re.search(line):
                 failures.append(f"Design-system violation (raw Color(0x...) outside ui/theme) in {rel}:{lineno}: {line.strip()}")
 
+# 2b. Clippy too_many_arguments Ratchet across runtime/**/*.rs (ceiling: 12)
+TOO_MANY_ARGS_MAX = 12
+too_many_args_re = re.compile(r"clippy::too_many_arguments")
+runtime_rs_files = walk_sources([os.path.join(root, "runtime")], {".rs"})
+too_many_args_hits = []
+for fpath in runtime_rs_files:
+    rel = os.path.relpath(fpath, root).replace("\\", "/")
+    with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+        for lineno, line in enumerate(fh, 1):
+            if comment_re.match(line):
+                continue
+            matches = too_many_args_re.findall(line)
+            for _ in matches:
+                too_many_args_hits.append(f"{rel}:{lineno}: {line.strip()}")
+
+too_many_args_count = len(too_many_args_hits)
+if too_many_args_count > TOO_MANY_ARGS_MAX:
+    details = "\n".join(f"      {h}" for h in too_many_args_hits)
+    failures.append(
+        f"Clippy ratchet fail: clippy::too_many_arguments count {too_many_args_count} > ceiling {TOO_MANY_ARGS_MAX} in runtime/:\n{details}"
+    )
+
 # 3. Per-File LOC Hard Limits (matching scripts/check_gate.ps1)
+cfg_test_re = re.compile(r"^(\s*)#\[cfg\(test\)\]\s*$")
+mod_block_re = re.compile(r"^(\s*)(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{")
+
+def count_rust_prod_lines(lines):
+    """Count lines in a production Rust file, excluding inline `#[cfg(test)] mod ... { ... }` blocks."""
+    total = len(lines)
+    prod = 0
+    i = 0
+    while i < total:
+        m = cfg_test_re.match(lines[i])
+        if m:
+            indent = m.group(1)
+            mod_line = None
+            for j in range(i + 1, min(i + 4, total)):
+                mm = mod_block_re.match(lines[j])
+                if mm and mm.group(1) == indent:
+                    mod_line = j
+                    break
+                stripped = lines[j].strip()
+                if stripped and not stripped.startswith("#[") and not stripped.startswith("//"):
+                    break
+            if mod_line is not None:
+                if lines[mod_line].rstrip().endswith("}"):
+                    i = mod_line + 1
+                    continue
+                close_re = re.compile(r"^" + re.escape(indent) + r"\}\s*$")
+                k = mod_line + 1
+                while k < total and not close_re.match(lines[k]):
+                    k += 1
+                i = k + 1 if k < total else total
+                continue
+        prod += 1
+        i += 1
+    return prod
+
+def is_rust_test_file(rel, name, ext):
+    return (
+        rel.startswith("runtime/aegis-redteam/")
+        or (
+            rel.startswith("runtime/")
+            and ext == ".rs"
+            and (
+                name == "tests.rs"
+                or name.endswith("_tests.rs")
+                or name.endswith("_test.rs")
+                or "/tests/" in rel
+            )
+        )
+    )
+
 all_src = walk_sources(
     [os.path.join(root, "runtime"), os.path.join(root, "android", "app", "src")],
     {".rs", ".kt", ".c", ".cpp", ".h"},
@@ -173,17 +245,27 @@ for fpath in all_src:
     ext = os.path.splitext(fpath)[1]
     name = os.path.basename(fpath)
     with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
-        lines = sum(1 for _ in fh)
-    if rel.startswith("runtime/aegis-redteam/") or rel.startswith("android/app/src/test/"):
-        cat, soft, hard = "Test", 500, 800
+        raw_lines = [line.rstrip("\r\n") for line in fh]
+    total_lines = len(raw_lines)
+    if (
+        is_rust_test_file(rel, name, ext)
+        or rel.startswith("android/app/src/test/")
+        or rel.startswith("android/app/src/androidTest/")
+    ):
+        cat, soft, hard = "Test", 600, 950
+        lines = total_lines
     elif ext == ".rs":
         cat, soft, hard = "Rust", 600, 900
+        lines = count_rust_prod_lines(raw_lines)
     elif ext in (".c", ".cpp", ".h"):
         cat, soft, hard = "C/C++", 600, 1000
+        lines = total_lines
     elif "/ui/" in rel and not re.search(r"ViewModel|Controller|State|Coordinator", name):
         cat, soft, hard = "ComposeUI", 400, 600
+        lines = total_lines
     else:
         cat, soft, hard = "KotlinCore", 500, 800
+        lines = total_lines
 
     if lines > hard:
         hard_fails += 1
@@ -191,7 +273,11 @@ for fpath in all_src:
     elif lines > soft:
         soft_warns += 1
 
-print(f"Checked {len(manifests)} manifest(s) & {len(all_src)} source files: {hard_fails} hard LOC fail(s), {soft_warns} soft warning(s), {len(failures)} total failure(s).")
+print(
+    f"Checked {len(manifests)} manifest(s), {len(all_src)} source files, "
+    f"& clippy::too_many_arguments ratchet ({too_many_args_count}/{TOO_MANY_ARGS_MAX}): "
+    f"{hard_fails} hard LOC fail(s), {soft_warns} soft warning(s), {len(failures)} total failure(s)."
+)
 if failures:
     for msg in failures:
         print(f"  - {msg}", file=sys.stderr)

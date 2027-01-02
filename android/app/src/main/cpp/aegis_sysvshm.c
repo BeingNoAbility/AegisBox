@@ -4,8 +4,13 @@
  *
  * - Passes through natively if kernel supports SYS_shmget (Tier 2 kernels).
  * - When kernel returns -ENOSYS, emulates shmget/shmat/shmdt/shmctl across processes using
- *   file-backed shared memory in /dev/shm/.aegis_shm_<id> + mmap(MAP_SHARED) so X11 MIT-SHM,
- *   Chromium, Firefox, and Electron share memory cleanly across separate container processes.
+ *   file-backed shared memory in /dev/shm/.aegis_shm_<id> + mmap(MAP_SHARED) so in-container
+ *   guest-to-guest SysV SHM workloads (PostgreSQL, Chromium/Electron fallbacks, ALSA dmix,
+ *   Python sysv_ipc) share memory cleanly across separate container processes.
+ *   (Note: Xlorie runs in the host Mount NS using XShmAttachFd/DRI3, not /dev/shm/.aegis_shm_*.)
+ * - Lock-free ABA-free per-process mapping table (zero global spinlock, fork-safe!) and
+ *   zero-persistent-FD kernel F_SETLEASE(F_WRLCK) VMA refcount probing for deferred IPC_RMID
+ *   and opportunistic GC.
  * - Zero Bionic/glibc/musl DT_NEEDED dependencies, zero global UND symbols (compiled with
  *   -mno-outline-atomics -fno-builtin -Wl,--no-undefined): works identically under Alpine musl,
  *   Debian/Ubuntu glibc, Arch, Fedora, and both 4KB & 16KB page-size kernels.
@@ -16,19 +21,40 @@
 
 #define EPERM   1
 #define ENOENT  2
+#define EINTR   4
+#define EAGAIN  11
 #define ENOMEM  12
 #define EACCES  13
 #define EFAULT  14
 #define EEXIST  17
 #define EINVAL  22
+#define ENOSPC  28
 #define ENOSYS  38
 
-#define O_RDONLY  0
-#define O_RDWR    2
-#define O_CREAT   0100
-#define O_EXCL    0200
-#define O_CLOEXEC 02000000
-#define AT_FDCWD  (-100)
+#define O_RDONLY   0
+#define O_RDWR     2
+#define O_CREAT    0100
+#define O_EXCL     0200
+#define O_NONBLOCK 04000
+#define O_CLOEXEC  02000000
+#define AT_FDCWD   (-100)
+#define F_OK       0
+
+#define RENAME_NOREPLACE 1
+
+#define LOCK_SH 1
+#define LOCK_EX 2
+#define LOCK_NB 4
+#define LOCK_UN 8
+
+#define F_SETSIG   10
+#define F_SETLEASE 1024
+#define F_WRLCK    1
+#define F_UNLCK    2
+#define SIGURG     23
+
+#define DT_UNKNOWN 0
+#define DT_REG     8
 
 #define PROT_READ  1
 #define PROT_WRITE 2
@@ -51,6 +77,8 @@
 #define SHM_REMAP   040000
 #define SHM_DEST    01000
 
+#define AEGIS_SHM_GC_LOCK_PATH "/dev/shm/.aegis_shm_gc.lock"
+
 /* Weak errno accessors: resolved at load time by glibc/musl (__errno_location) or Bionic (__errno).
  * Weak undefined symbols never fail DF_BIND_NOW / RTLD_NOW even if absent. */
 __attribute__((weak)) extern int *__errno_location(void);
@@ -64,22 +92,30 @@ static void set_errno(int err) {
     }
 }
 
-/* Linux syscall numbers & kernel struct stat for aarch64 & x86_64 */
+/* Linux syscall numbers, arch-specific open flags & kernel struct stat for aarch64 & x86_64 */
 #if defined(__aarch64__)
-#define NR_openat    56
-#define NR_close     57
-#define NR_ftruncate 46
-#define NR_fchmod    52
-#define NR_fstat     80
-#define NR_unlinkat  35
-#define NR_renameat2 276
-#define NR_mmap      222
-#define NR_munmap    215
-#define NR_getpid    172
-#define NR_shmget    194
-#define NR_shmctl    195
-#define NR_shmat     196
-#define NR_shmdt     197
+#define O_DIRECTORY  040000
+#define O_NOFOLLOW   0100000
+
+#define NR_fcntl      25
+#define NR_flock      32
+#define NR_unlinkat   35
+#define NR_ftruncate  46
+#define NR_faccessat  48
+#define NR_fchmod     52
+#define NR_openat     56
+#define NR_close      57
+#define NR_getdents64 61
+#define NR_fstat       80
+#define NR_sched_yield 124
+#define NR_getpid      172
+#define NR_shmget     194
+#define NR_shmctl     195
+#define NR_shmat      196
+#define NR_shmdt      197
+#define NR_munmap     215
+#define NR_mmap       222
+#define NR_renameat2  276
 
 struct aegis_kstat {
     uint64_t st_dev;
@@ -119,20 +155,28 @@ static inline long raw_syscall6(long n, long a0, long a1, long a2, long a3, long
     return x0;
 }
 #elif defined(__x86_64__)
-#define NR_openat    257
-#define NR_close     3
-#define NR_ftruncate 77
-#define NR_fchmod    91
-#define NR_fstat     5
-#define NR_unlinkat  263
-#define NR_renameat2 316
-#define NR_mmap      9
-#define NR_munmap    11
-#define NR_getpid    39
-#define NR_shmget    29
-#define NR_shmctl    31
-#define NR_shmat     30
-#define NR_shmdt     67
+#define O_DIRECTORY  0200000
+#define O_NOFOLLOW   0400000
+
+#define NR_close      3
+#define NR_fstat      5
+#define NR_mmap       9
+#define NR_munmap      11
+#define NR_sched_yield 24
+#define NR_shmget      29
+#define NR_shmat      30
+#define NR_shmctl     31
+#define NR_getpid     39
+#define NR_shmdt      67
+#define NR_fcntl      72
+#define NR_flock      73
+#define NR_ftruncate  77
+#define NR_fchmod     91
+#define NR_getdents64 217
+#define NR_openat     257
+#define NR_unlinkat   263
+#define NR_faccessat  269
+#define NR_renameat2  316
 
 struct aegis_kstat {
     uint64_t st_dev;
@@ -176,7 +220,7 @@ static inline long sc3(long n, long a0, long a1, long a2) { return raw_syscall6(
 static inline long sc4(long n, long a0, long a1, long a2, long a3) { return raw_syscall6(n, a0, a1, a2, a3, 0, 0); }
 static inline long sc5(long n, long a0, long a1, long a2, long a3, long a4) { return raw_syscall6(n, a0, a1, a2, a3, a4, 0); }
 
-/* Exact Linux UAPI 64-bit struct ipc64_perm (48 bytes) & struct shmid64_ds (112 bytes) */
+/* Exact Linux UAPI 64-bit struct ipc64_perm (48 bytes), shmid64_ds (112 bytes), linux_dirent64 */
 struct aegis_ipc64_perm {
     int32_t  key;
     uint32_t uid;
@@ -204,34 +248,40 @@ struct aegis_shmid64_ds {
     uint64_t __unused5;
 };
 
+struct aegis_dirent64 {
+    uint64_t d_ino;
+    int64_t  d_off;
+    uint16_t d_reclen;
+    uint8_t  d_type;
+    char     d_name[];
+};
+
 _Static_assert(sizeof(struct aegis_ipc64_perm) == 48, "ipc64_perm must be 48 bytes");
 _Static_assert(sizeof(struct aegis_shmid64_ds) == 112, "shmid64_ds must be 112 bytes");
+_Static_assert(offsetof(struct aegis_dirent64, d_reclen) == 16, "linux_dirent64 d_reclen offset");
+_Static_assert(offsetof(struct aegis_dirent64, d_type) == 18, "linux_dirent64 d_type offset");
+_Static_assert(offsetof(struct aegis_dirent64, d_name) == 19, "linux_dirent64 d_name offset");
 
-/* Lightweight spinlock (built with -mno-outline-atomics on aarch64 so zero helper calls are emitted) */
-static volatile int g_lock = 0;
-static inline void lock_acquire(void) {
-    while (__atomic_exchange_n(&g_lock, 1, __ATOMIC_ACQUIRE)) {
-#if defined(__aarch64__)
-        __asm__ __volatile__("yield");
-#else
-        __asm__ __volatile__("pause");
-#endif
-    }
-}
-static inline void lock_release(void) {
-    __atomic_store_n(&g_lock, 0, __ATOMIC_RELEASE);
-}
+/* Lock-free ABA-free per-process mapping table (zero global spinlock; 100% fork-safe!).
+ * Slot state is encoded directly in `addr`:
+ *   0       = FREE
+ *   1       = RESERVED (in-flight shmat insert or shmdt/SHM_REMAP eviction)
+ *   >= 4096 = LIVE (page-aligned mmap virtual address)
+ * Built with -mno-outline-atomics on aarch64 so zero compiler-rt helper calls are emitted. */
+#define MAX_MAPPINGS  2048
+#define SLOT_FREE     ((uintptr_t)0)
+#define SLOT_RESERVED ((uintptr_t)1)
+#define SLOT_MIN_ADDR ((uintptr_t)4096)
 
-#define MAX_MAPPINGS 2048
 struct shm_map_entry {
-    void *addr;
-    size_t len;
-    int shmid;
-    int in_use;
+    uintptr_t addr;
+    size_t    len;
+    int       shmid;
 };
 
 static struct shm_map_entry g_maps[MAX_MAPPINGS];
 static volatile uint32_t g_seq = 1;
+static volatile uint32_t g_gc_tick = 0;
 static volatile int g_kernel_has_sysvipc = -1; /* -1 unknown, 0 no, 1 yes */
 
 static void zero_bytes(void *ptr, size_t n) {
@@ -239,6 +289,15 @@ static void zero_bytes(void *ptr, size_t n) {
     for (size_t i = 0; i < n; i++) {
         p[i] = 0;
     }
+}
+
+static int str_starts_with(const char *s, const char *prefix) {
+    while (*prefix) {
+        if (*s != *prefix) return 0;
+        s++;
+        prefix++;
+    }
+    return 1;
 }
 
 static void fmt_path_with_prefix(char *buf, const char *prefix, int shmid) {
@@ -263,14 +322,196 @@ static void fmt_shm_rm_path(char *buf, int shmid) {
     fmt_path_with_prefix(buf, "/dev/shm/.aegis_shm_rm_", shmid);
 }
 
-static int count_local_attaches_locked(int shmid) {
+static int count_local_attaches(int shmid) {
     int count = 0;
     for (int i = 0; i < MAX_MAPPINGS; i++) {
-        if (g_maps[i].in_use && g_maps[i].shmid == shmid) {
-            count++;
+        uintptr_t a = __atomic_load_n(&g_maps[i].addr, __ATOMIC_ACQUIRE);
+        if (a >= SLOT_MIN_ADDR) {
+            int id = __atomic_load_n(&g_maps[i].shmid, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (id == shmid && __atomic_load_n(&g_maps[i].addr, __ATOMIC_ACQUIRE) == a) {
+                count++;
+            }
         }
     }
     return count;
+}
+
+/* Short-lived GC serialization lock on pre-created root:root 0644 /dev/shm/.aegis_shm_gc.lock.
+ * Never passes O_CREAT (safe under fs.protected_regular=2 and sticky /dev/shm).
+ * On non-blocking LOCK_NB calls, performs up to 4 bounded sched_yield retries on -EAGAIN to
+ * drain concurrent 3us shmdt()/IPC_RMID overlap while remaining 100% SIGSTOP/freeze-safe. */
+static long gc_lock_open_and_acquire(int lock_op) {
+    long fd = sc4(NR_openat, AT_FDCWD, (long)AEGIS_SHM_GC_LOCK_PATH,
+                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0) {
+        return fd; /* Preserve -ENOENT (standalone fallback) vs transient -EACCES/-EMFILE */
+    }
+    int max_tries = (lock_op & LOCK_NB) ? 5 : 1;
+    long r = -EAGAIN;
+    for (int attempt = 0; attempt < max_tries; attempt++) {
+        do {
+            r = sc2(NR_flock, fd, (long)lock_op);
+        } while (r == -EINTR);
+        if (r == 0 || r != -EAGAIN || attempt + 1 >= max_tries) {
+            break;
+        }
+        sc1(NR_sched_yield, 0);
+    }
+    if (r < 0) {
+        sc1(NR_close, fd);
+        return r; /* Preserves -EAGAIN / -EWOULDBLOCK on LOCK_NB contention */
+    }
+    return fd;
+}
+
+static void gc_lock_release_and_close(long fd) {
+    if (fd >= 0) {
+        /* MANDATORY INVARIANT (#631): Always execute explicit LOCK_UN BEFORE close()!
+         * If a sibling thread fork()s without exec() while this FD is open, O_CLOEXEC does
+         * not close the child's dup; explicit LOCK_UN releases the shared OFD flock immediately. */
+        long r;
+        do {
+            r = sc2(NR_flock, fd, LOCK_UN);
+        } while (r == -EINTR);
+        sc1(NR_close, fd);
+    }
+}
+
+enum attach_probe_res {
+    PROBE_UNATTACHED = 0,
+    PROBE_ATTACHED   = 1,
+    PROBE_UNKNOWN    = 2
+};
+
+/* Layer 1 zero-persistent-FD kernel VMA refcount probe using F_SETLEASE(F_WRLCK).
+ * Returns PROBE_ATTACHED (-EAGAIN) if any O_RDWR or SHM_RDONLY MAP_SHARED VMA (or open FD)
+ * is alive anywhere in the container, PROBE_UNATTACHED (0 or -ENOENT) if genuinely unattached,
+ * and PROBE_UNKNOWN on cross-UID -EACCES / disabled leases (fail-safe: NEVER unlink!). */
+static enum attach_probe_res probe_segment_attached_impl(
+    const char *path,
+    int hold_gc_ex,
+    int unlink_if_free
+) {
+    long gc_fd = -1;
+    if (hold_gc_ex) {
+        gc_fd = gc_lock_open_and_acquire(LOCK_EX | LOCK_NB);
+        if (gc_fd == -EAGAIN) {
+            /* Concurrent shmat()/IPC_STAT holds LOCK_SH: fail-safe as attached, never unlink */
+            return PROBE_ATTACHED;
+        }
+        if (gc_fd < 0 && gc_fd != -ENOENT) {
+            /* Transient open/flock error (-EACCES/-EMFILE/-ENOLCK): fail-safe, never unlink */
+            return PROBE_UNKNOWN;
+        }
+    }
+
+    long pfd = sc4(NR_openat, AT_FDCWD, (long)path,
+                   O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0);
+    if (pfd == -EACCES) {
+        pfd = sc4(NR_openat, AT_FDCWD, (long)path,
+                  O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0);
+    }
+    if (pfd == -ENOENT) {
+        gc_lock_release_and_close(gc_fd);
+        return PROBE_UNATTACHED;
+    }
+    if (pfd == -EAGAIN) {
+        gc_lock_release_and_close(gc_fd);
+        return PROBE_ATTACHED;
+    }
+    if (pfd < 0) {
+        gc_lock_release_and_close(gc_fd);
+        return PROBE_UNKNOWN;
+    }
+
+    /* Defense-in-depth: redirect lease-break signal away from default-Term SIGIO */
+    sc3(NR_fcntl, pfd, F_SETSIG, SIGURG);
+    long lr = sc3(NR_fcntl, pfd, F_SETLEASE, F_WRLCK);
+    if (lr == 0) {
+        sc3(NR_fcntl, pfd, F_SETLEASE, F_UNLCK);
+        sc1(NR_close, pfd);
+        if (unlink_if_free) {
+            /* Unlink WHILE STILL HOLDING gc_lock LOCK_EX to close probe -> unlink TOCTOU */
+            sc3(NR_unlinkat, AT_FDCWD, (long)path, 0);
+        }
+        gc_lock_release_and_close(gc_fd);
+        return PROBE_UNATTACHED;
+    }
+
+    sc1(NR_close, pfd);
+    gc_lock_release_and_close(gc_fd);
+    return (lr == -EAGAIN) ? PROBE_ATTACHED : PROBE_UNKNOWN;
+}
+
+static enum attach_probe_res probe_segment_attached(const char *path, int hold_gc_ex) {
+    return probe_segment_attached_impl(path, hold_gc_ex, 0);
+}
+
+static enum attach_probe_res probe_and_maybe_unlink_rm(const char *rm_path) {
+    return probe_segment_attached_impl(rm_path, 1, 1);
+}
+
+/* Bounded opportunistic GC of orphaned deferred-IPC_RMID (.aegis_shm_rm_*) segments in /dev/shm.
+ * Counts `probed` strictly on .aegis_shm_rm_* entries (paired with a 4096 total-dentry cap) so
+ * active segments never starve orphan cleanup. Never touches active segments or .aegis_shm_gc.lock. */
+static void gc_sweep_rm_segments(int max_rm_probes) {
+    if (max_rm_probes <= 0) return;
+
+    long dirfd = sc4(NR_openat, AT_FDCWD, (long)"/dev/shm",
+                     O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (dirfd < 0) return;
+
+    /* Small 2 KB stack buffer stays safe inside musl threads with 128 KB stacks */
+    uint8_t dent_buf[2048];
+    int probed = 0;
+    int total_seen = 0;
+
+    while (probed < max_rm_probes && total_seen < 4096) {
+        long nread = sc3(NR_getdents64, dirfd, (long)dent_buf, (long)sizeof(dent_buf));
+        if (nread <= 0) break;
+
+        long pos = 0;
+        while (pos + 20 <= nread && probed < max_rm_probes && total_seen < 4096) {
+            const uint8_t *raw = dent_buf + pos;
+            uint16_t reclen = (uint16_t)raw[16] | ((uint16_t)raw[17] << 8);
+            if (reclen < 20 || pos + (long)reclen > nread) break;
+
+            uint8_t dtype = raw[18];
+            const char *name = (const char *)(raw + 19);
+            size_t max_name = (size_t)reclen - 19;
+            size_t nlen = 0;
+            while (nlen < max_name && name[nlen] != '\0') {
+                nlen++;
+            }
+            total_seen++;
+
+            if (nlen < max_name &&
+                (dtype == DT_REG || dtype == DT_UNKNOWN) &&
+                str_starts_with(name, ".aegis_shm_rm_")) {
+                probed++;
+                char full_path[64];
+                const char *dir = "/dev/shm/";
+                const size_t dlen = 9;
+                if (dlen + nlen + 1 <= sizeof(full_path)) {
+                    for (size_t k = 0; k < dlen; k++) full_path[k] = dir[k];
+                    for (size_t k = 0; k < nlen; k++) full_path[dlen + k] = name[k];
+                    full_path[dlen + nlen] = '\0';
+                    probe_and_maybe_unlink_rm(full_path);
+                }
+            }
+            pos += (long)reclen;
+        }
+    }
+    sc1(NR_close, dirfd);
+}
+
+static long open_existing_shm_fd(const char *path) {
+    long fd = sc4(NR_openat, AT_FDCWD, (long)path, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd == -EACCES) {
+        fd = sc4(NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+    }
+    return fd;
 }
 
 static int probe_kernel_sysvipc(void) {
@@ -299,10 +540,15 @@ int shmget(int key, size_t size, int shmflg) {
         return (int)r;
     }
 
+    if ((__atomic_fetch_add(&g_gc_tick, 1u, __ATOMIC_RELAXED) & 15u) == 15u) {
+        gc_sweep_rm_segments(64);
+    }
+
     int mode = (shmflg & 0777);
     if (mode == 0) mode = 0600;
 
     char path[64];
+    char rm_path[64];
     int shmid = -1;
     long fd = -1;
     int created = 0;
@@ -318,8 +564,14 @@ int shmget(int key, size_t size, int shmflg) {
             /* 20-bit sequence + 8-bit pid salt under 0x10000000 private namespace; O_EXCL prevents collisions */
             uint32_t cand = 0x10000000u | (((uint32_t)pid & 0xFFu) << 20) | (seq & 0x0FFFFFu);
             shmid = (int)cand;
+            fmt_shm_rm_path(rm_path, shmid);
+            if (sc3(NR_faccessat, AT_FDCWD, (long)rm_path, F_OK) != -ENOENT) {
+                /* Avoid colliding with a live deferred-IPC_RMID segment sharing this candidate ID */
+                continue;
+            }
             fmt_shm_path(path, shmid);
-            fd = sc4(NR_openat, AT_FDCWD, (long)path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+            fd = sc4(NR_openat, AT_FDCWD, (long)path,
+                     O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
             if (fd >= 0) {
                 created = 1;
                 break;
@@ -338,42 +590,26 @@ int shmget(int key, size_t size, int shmflg) {
         fmt_shm_path(path, shmid);
 
         if (shmflg & IPC_CREAT) {
-            if (shmflg & IPC_EXCL) {
-                fd = sc4(NR_openat, AT_FDCWD, (long)path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+            fd = sc4(NR_openat, AT_FDCWD, (long)path,
+                     O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+            if (fd >= 0) {
+                created = 1;
+            } else if (!(shmflg & IPC_EXCL) && fd == -EEXIST) {
+                fd = open_existing_shm_fd(path);
                 if (fd < 0) {
                     set_errno((int)(-fd));
                     return -1;
                 }
-                created = 1;
             } else {
-                fd = sc4(NR_openat, AT_FDCWD, (long)path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, mode);
-                if (fd >= 0) {
-                    created = 1;
-                } else if (fd == -EEXIST) {
-                    fd = sc4(NR_openat, AT_FDCWD, (long)path, O_RDWR | O_CLOEXEC, 0);
-                    if (fd == -EACCES) {
-                        fd = sc4(NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0);
-                    }
-                    if (fd < 0) {
-                        set_errno((int)(-fd));
-                        return -1;
-                    }
-                    created = 0;
-                } else {
-                    set_errno((int)(-fd));
-                    return -1;
-                }
+                set_errno((int)(-fd));
+                return -1;
             }
         } else {
-            fd = sc4(NR_openat, AT_FDCWD, (long)path, O_RDWR | O_CLOEXEC, 0);
-            if (fd == -EACCES) {
-                fd = sc4(NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0);
-            }
+            fd = open_existing_shm_fd(path);
             if (fd < 0) {
                 set_errno((int)(-fd));
                 return -1;
             }
-            created = 0;
         }
     }
 
@@ -387,6 +623,10 @@ int shmget(int key, size_t size, int shmflg) {
         /* Enforce requested permissions explicitly even if process umask restricted openat */
         sc2(NR_fchmod, fd, mode);
         long tr = sc2(NR_ftruncate, fd, (long)size);
+        if (tr == -ENOSPC) {
+            gc_sweep_rm_segments(512);
+            tr = sc2(NR_ftruncate, fd, (long)size);
+        }
         if (tr < 0) {
             sc1(NR_close, fd);
             sc3(NR_unlinkat, AT_FDCWD, (long)path, 0);
@@ -429,13 +669,20 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     fmt_shm_path(path, shmid);
     fmt_shm_rm_path(rm_path, shmid);
 
-    int open_flags = (shmflg & SHM_RDONLY) ? (O_RDONLY | O_CLOEXEC) : (O_RDWR | O_CLOEXEC);
+    /* Lockless fast path for active .aegis_shm_<id> (GC never unlinks active files, and our open
+     * fd immediately blocks Layer 1 F_SETLEASE if IPC_RMID renames concurrently). Only acquire
+     * blocking LOCK_SH on the rare deferred-IPC_RMID (.aegis_shm_rm_<id>) fallback path. */
+    int open_flags = (shmflg & SHM_RDONLY)
+                         ? (O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                         : (O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    long gc_fd = -1;
     long fd = sc4(NR_openat, AT_FDCWD, (long)path, open_flags, 0);
     if (fd == -ENOENT) {
-        /* Support deferred IPC_RMID: Xorg / sibling process may shmat() after creator calls IPC_RMID */
+        gc_fd = gc_lock_open_and_acquire(LOCK_SH);
         fd = sc4(NR_openat, AT_FDCWD, (long)rm_path, open_flags, 0);
     }
     if (fd < 0) {
+        gc_lock_release_and_close(gc_fd);
         set_errno((fd == -ENOENT) ? EINVAL : (int)(-fd));
         return MAP_FAILED;
     }
@@ -445,6 +692,7 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     long sr = sc2(NR_fstat, fd, (long)&st);
     if (sr < 0) {
         sc1(NR_close, fd);
+        gc_lock_release_and_close(gc_fd);
         set_errno((int)(-sr));
         return MAP_FAILED;
     }
@@ -457,32 +705,66 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     }
     long addr = raw_syscall6(NR_mmap, (long)shmaddr, (long)sz, prot, mflags, fd, 0);
     sc1(NR_close, fd);
+    gc_lock_release_and_close(gc_fd);
 
     if (addr < 0 && addr > -4096) {
         set_errno((int)(-addr));
         return MAP_FAILED;
     }
 
-    int stored = 0;
-    lock_acquire();
-    for (int i = 0; i < MAX_MAPPINGS; i++) {
-        if (!g_maps[i].in_use) {
-            g_maps[i].addr = (void *)addr;
-            g_maps[i].len = sz;
-            g_maps[i].shmid = shmid;
-            g_maps[i].in_use = 1;
-            stored = 1;
-            break;
+    uintptr_t mapped = (uintptr_t)addr;
+    if (mapped < SLOT_MIN_ADDR) {
+        sc2(NR_munmap, addr, (long)sz);
+        set_errno(ENOMEM);
+        return MAP_FAILED;
+    }
+
+    /* On SHM_REMAP, mmap(MAP_FIXED) atomically replaced any previous mapping at `mapped`:
+     * evict any stale g_maps entry without calling munmap() on the freshly installed VMA. */
+    if ((shmflg & SHM_REMAP) && shmaddr != NULL) {
+        for (int j = 0; j < MAX_MAPPINGS; j++) {
+            if (__atomic_load_n(&g_maps[j].addr, __ATOMIC_RELAXED) == mapped) {
+                uintptr_t expected = mapped;
+                if (__atomic_compare_exchange_n(
+                        &g_maps[j].addr, &expected, SLOT_RESERVED, 0,
+                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                    int old_shmid = __atomic_load_n(&g_maps[j].shmid, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_maps[j].len, 0, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_maps[j].shmid, 0, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_maps[j].addr, SLOT_FREE, __ATOMIC_RELEASE);
+                    if (old_shmid != 0 && old_shmid != shmid &&
+                        count_local_attaches(old_shmid) == 0) {
+                        char old_rm[64];
+                        fmt_shm_rm_path(old_rm, old_shmid);
+                        probe_and_maybe_unlink_rm(old_rm);
+                    }
+                }
+            }
         }
     }
-    lock_release();
+
+    int stored = 0;
+    for (int i = 0; i < MAX_MAPPINGS; i++) {
+        if (__atomic_load_n(&g_maps[i].addr, __ATOMIC_RELAXED) == SLOT_FREE) {
+            uintptr_t expected = SLOT_FREE;
+            if (__atomic_compare_exchange_n(
+                    &g_maps[i].addr, &expected, SLOT_RESERVED, 0,
+                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&g_maps[i].len, sz, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_maps[i].shmid, shmid, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_maps[i].addr, mapped, __ATOMIC_RELEASE);
+                stored = 1;
+                break;
+            }
+        }
+    }
 
     if (!stored) {
         sc2(NR_munmap, addr, (long)sz);
         set_errno(ENOMEM);
         return MAP_FAILED;
     }
-    return (void *)addr;
+    return (void *)mapped;
 }
 
 __attribute__((visibility("default")))
@@ -496,39 +778,50 @@ int shmdt(const void *shmaddr) {
         return 0;
     }
 
-    size_t len = 0;
-    int shmid = 0;
-    int remaining = 0;
-
-    lock_acquire();
-    for (int i = 0; i < MAX_MAPPINGS; i++) {
-        if (g_maps[i].in_use && g_maps[i].addr == shmaddr) {
-            len = g_maps[i].len;
-            shmid = g_maps[i].shmid;
-            g_maps[i].in_use = 0;
-            g_maps[i].addr = NULL;
-            g_maps[i].len = 0;
-            g_maps[i].shmid = 0;
-            break;
-        }
-    }
-    if (len > 0) {
-        remaining = count_local_attaches_locked(shmid);
-    }
-    lock_release();
-
-    if (len == 0) {
+    uintptr_t target = (uintptr_t)shmaddr;
+    if (target < SLOT_MIN_ADDR) {
         set_errno(EINVAL);
         return -1;
     }
-    long r = sc2(NR_munmap, (long)shmaddr, (long)len);
 
-    /* If this was our last attachment to a deferred-IPC_RMID segment, clean up its rm file.
-     * Any other process that already shmat()'d keeps its valid kernel page-cache mapping! */
-    if (remaining == 0) {
+    size_t len = 0;
+    int shmid = 0;
+    int slot = -1;
+
+    for (int i = 0; i < MAX_MAPPINGS; i++) {
+        if (__atomic_load_n(&g_maps[i].addr, __ATOMIC_RELAXED) == target) {
+            uintptr_t expected = target;
+            if (__atomic_compare_exchange_n(
+                    &g_maps[i].addr, &expected, SLOT_RESERVED, 0,
+                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                len = __atomic_load_n(&g_maps[i].len, __ATOMIC_RELAXED);
+                shmid = __atomic_load_n(&g_maps[i].shmid, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_maps[i].len, 0, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_maps[i].shmid, 0, __ATOMIC_RELAXED);
+                slot = i;
+                break;
+            }
+        }
+    }
+
+    if (slot < 0 || len == 0) {
+        if (slot >= 0) {
+            __atomic_store_n(&g_maps[slot].addr, SLOT_FREE, __ATOMIC_RELEASE);
+        }
+        set_errno(EINVAL);
+        return -1;
+    }
+
+    /* Call munmap() BEFORE releasing slot (1 -> 0) so the kernel cannot recycle `target` into
+     * a concurrent shmat() while this slot transitions, and so __fput() synchronously drops
+     * the VMA file refcount before F_SETLEASE(F_WRLCK) runs below. */
+    long r = sc2(NR_munmap, (long)target, (long)len);
+    __atomic_store_n(&g_maps[slot].addr, SLOT_FREE, __ATOMIC_RELEASE);
+
+    if (count_local_attaches(shmid) == 0) {
         char rm_path[64];
         fmt_shm_rm_path(rm_path, shmid);
-        sc3(NR_unlinkat, AT_FDCWD, (long)rm_path, 0);
+        probe_and_maybe_unlink_rm(rm_path);
     }
 
     if (r < 0) {
@@ -556,38 +849,39 @@ int shmctl(int shmid, int cmd, void *buf) {
     fmt_shm_rm_path(rm_path, shmid);
 
     if (base_cmd == IPC_RMID) {
-        lock_acquire();
-        int local_attaches = count_local_attaches_locked(shmid);
-        lock_release();
-
-        if (local_attaches > 0) {
-            /* Deferred removal: hide active key name, allow Xorg/peers to shmat() until shmdt() */
-            long rn = sc5(NR_renameat2, AT_FDCWD, (long)path, AT_FDCWD, (long)rm_path, 0);
-            if (rn == 0) {
+        /* Always attempt atomic hide path -> rm_path via RENAME_NOREPLACE first so active keys
+         * leave the namespace immediately while live peer VMAs / deferred shmat() remain valid. */
+        long rn = sc5(NR_renameat2, AT_FDCWD, (long)path, AT_FDCWD, (long)rm_path, RENAME_NOREPLACE);
+        if (rn == -EEXIST) {
+            /* An older deferred-IPC_RMID segment occupies rm_path (reused named key): reap it if
+             * unattached and retry once before falling back to direct unlink of the newer path. */
+            if (probe_and_maybe_unlink_rm(rm_path) == PROBE_UNATTACHED) {
+                rn = sc5(NR_renameat2, AT_FDCWD, (long)path, AT_FDCWD, (long)rm_path, RENAME_NOREPLACE);
+            }
+            if (rn == -EEXIST) {
+                long ur = sc3(NR_unlinkat, AT_FDCWD, (long)path, 0);
+                if (ur < 0 && ur != -ENOENT) {
+                    set_errno((int)(-ur));
+                    return -1;
+                }
                 return 0;
             }
-            if (rn == -ENOENT) {
-                long check_fd = sc4(NR_openat, AT_FDCWD, (long)rm_path, O_RDONLY | O_CLOEXEC, 0);
-                if (check_fd >= 0) {
-                    sc1(NR_close, check_fd);
-                    return 0;
-                }
+        }
+        if (rn == -ENOENT) {
+            if (sc3(NR_faccessat, AT_FDCWD, (long)rm_path, F_OK) != 0) {
                 set_errno(EINVAL);
                 return -1;
             }
+            /* Already marked for deferred removal; fall through to probe-and-unlink if free */
+        } else if (rn < 0) {
             set_errno((int)(-rn));
             return -1;
-        } else {
-            long ur = sc3(NR_unlinkat, AT_FDCWD, (long)path, 0);
-            if (ur == -ENOENT) {
-                ur = sc3(NR_unlinkat, AT_FDCWD, (long)rm_path, 0);
-            }
-            if (ur < 0) {
-                set_errno((ur == -ENOENT) ? EINVAL : (int)(-ur));
-                return -1;
-            }
-            return 0;
         }
+
+        if (count_local_attaches(shmid) == 0) {
+            probe_and_maybe_unlink_rm(rm_path);
+        }
+        return 0;
     }
 
     if (base_cmd == IPC_STAT || base_cmd == SHM_STAT) {
@@ -595,13 +889,19 @@ int shmctl(int shmid, int cmd, void *buf) {
             set_errno(EFAULT);
             return -1;
         }
+
+        long gc_fd = -1;
         int is_rm = 0;
-        long fd = sc4(NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0);
+        const char *stat_path = path;
+        long fd = sc4(NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
         if (fd == -ENOENT) {
-            fd = sc4(NR_openat, AT_FDCWD, (long)rm_path, O_RDONLY | O_CLOEXEC, 0);
+            gc_fd = gc_lock_open_and_acquire(LOCK_SH);
+            fd = sc4(NR_openat, AT_FDCWD, (long)rm_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
             is_rm = 1;
+            stat_path = rm_path;
         }
         if (fd < 0) {
+            gc_lock_release_and_close(gc_fd);
             set_errno((fd == -ENOENT) ? EINVAL : (int)(-fd));
             return -1;
         }
@@ -610,17 +910,29 @@ int shmctl(int shmid, int cmd, void *buf) {
         zero_bytes(&st, sizeof(st));
         long sr = sc2(NR_fstat, fd, (long)&st);
         sc1(NR_close, fd);
+        gc_lock_release_and_close(gc_fd);
         if (sr < 0) {
             set_errno((int)(-sr));
             return -1;
         }
 
+        int local_attaches = count_local_attaches(shmid);
+        uint64_t nattch = (uint64_t)local_attaches;
+        if (local_attaches == 0) {
+            /* Probe F_SETLEASE(F_WRLCK) under LOCK_EX|LOCK_NB without unlinking so a concurrent
+             * shmat() holding LOCK_SH immediately reads as PROBE_ATTACHED without lease contention. */
+            enum attach_probe_res pr = probe_segment_attached(stat_path, 1);
+            if (pr == PROBE_ATTACHED) {
+                nattch = 1;
+            } else if (pr == PROBE_UNATTACHED) {
+                nattch = 0;
+            } else {
+                nattch = is_rm ? 1 : 0;
+            }
+        }
+
         struct aegis_shmid64_ds *ds = (struct aegis_shmid64_ds *)buf;
         zero_bytes(ds, sizeof(struct aegis_shmid64_ds));
-
-        lock_acquire();
-        int local_attaches = count_local_attaches_locked(shmid);
-        lock_release();
 
         ds->shm_perm.key  = ((uint32_t)shmid & 0x20000000u) ? (int32_t)((uint32_t)shmid & 0x0FFFFFFFu) : IPC_PRIVATE;
         ds->shm_perm.uid  = st.st_uid;
@@ -632,7 +944,7 @@ int shmctl(int shmid, int cmd, void *buf) {
         ds->shm_atime     = st.st_atime_sec;
         ds->shm_dtime     = st.st_mtime_sec;
         ds->shm_ctime     = st.st_ctime_sec;
-        ds->shm_nattch    = (uint64_t)(local_attaches > 0 ? local_attaches : (is_rm ? 1 : 0));
+        ds->shm_nattch    = nattch;
         return (base_cmd == SHM_STAT) ? shmid : 0;
     }
 
@@ -642,16 +954,20 @@ int shmctl(int shmid, int cmd, void *buf) {
             return -1;
         }
         const struct aegis_shmid64_ds *ds = (const struct aegis_shmid64_ds *)buf;
-        long fd = sc4(NR_openat, AT_FDCWD, (long)path, O_RDWR | O_CLOEXEC, 0);
+        long gc_fd = -1;
+        long fd = sc4(NR_openat, AT_FDCWD, (long)path, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
         if (fd == -ENOENT) {
-            fd = sc4(NR_openat, AT_FDCWD, (long)rm_path, O_RDWR | O_CLOEXEC, 0);
+            gc_fd = gc_lock_open_and_acquire(LOCK_SH);
+            fd = sc4(NR_openat, AT_FDCWD, (long)rm_path, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
         }
         if (fd < 0) {
+            gc_lock_release_and_close(gc_fd);
             set_errno((fd == -ENOENT) ? EINVAL : (int)(-fd));
             return -1;
         }
         long cr = sc2(NR_fchmod, fd, (long)(ds->shm_perm.mode & 0777u));
         sc1(NR_close, fd);
+        gc_lock_release_and_close(gc_fd);
         if (cr < 0) {
             set_errno((int)(-cr));
             return -1;

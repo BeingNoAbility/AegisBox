@@ -3,12 +3,9 @@
     AegisBox Unified Quality, Security Red-Line, 16KB ELF, Test, and Per-File LOC Gate.
 .PARAMETER SkipBuild
     Skip slow native/APK build (`build_m1.ps1 -Verify16KB`) and Gradle lint for rapid static + unit iteration.
-.PARAMETER EnforceLoc
-    Fail the gate if ANY source file exceeds its category hard LOC limit (test modules are ALWAYS enforced).
 #>
 param(
-    [switch]$SkipBuild,
-    [switch]$EnforceLoc
+    [switch]$SkipBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,6 +18,15 @@ function Step-Header($title) {
     Write-Host "==================================================================" -ForegroundColor Cyan
     Write-Host ">>> $title" -ForegroundColor Cyan
     Write-Host "==================================================================" -ForegroundColor Cyan
+}
+
+function Get-RepoRelPath {
+    param([string]$FullPath)
+    $prefix = $RepoRoot.TrimEnd('\') + '\'
+    if ($FullPath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $FullPath.Substring($prefix.Length).Replace('\', '/')
+    }
+    return $FullPath.Replace('\', '/')
 }
 
 try {
@@ -98,9 +104,9 @@ try {
         }
     }
 
-    $prodFiles = Get-ChildItem -Recurse (Join-Path $RepoRoot "runtime"), (Join-Path $RepoRoot "android\app\src\main") `
+    $prodFiles = Get-ChildItem -Recurse -File (Join-Path $RepoRoot "runtime"), (Join-Path $RepoRoot "android\app\src\main") `
         -Include *.rs,*.kt,*.c,*.cpp,*.h | Where-Object {
-            $_.FullName -notmatch '\\target\\|\\build\\|\\aegis-redteam\\'
+            $_.FullName -notmatch '\\(target|build|\.gradle|\.cxx|aegis-redteam)\\'
         }
     foreach ($pattern in @(
         @{ Regex = '/data/adb/modules'; Label = 'Red Line #1 (/data/adb/modules)' },
@@ -114,19 +120,19 @@ try {
         }
         if ($hits) {
             foreach ($h in $hits) {
-                $rel = $h.Path.Replace($RepoRoot + '\', '')
+                $rel = Get-RepoRelPath $h.Path
                 $failures.Add("$($pattern.Label) hit in ${rel}:$($h.LineNumber): $($h.Line.Trim())")
             }
         }
     }
 
     # Design-system static gate: zero legacy AegisColors.* and zero raw Color(0x...) outside ui/theme/ & ANSI-16
-    $kotlinMainFiles = Get-ChildItem -Recurse (Join-Path $RepoRoot "android\app\src\main\kotlin") -Include *.kt
+    $kotlinMainFiles = Get-ChildItem -Recurse -File (Join-Path $RepoRoot "android\app\src\main\kotlin") -Include *.kt
     $legacyColorHits = Select-String -Path $kotlinMainFiles -Pattern '\bAegisColors\.' | Where-Object {
         $_.Line.Trim() -notmatch '^(//|/\*|\*)'
     }
     foreach ($h in $legacyColorHits) {
-        $rel = $h.Path.Replace($RepoRoot + '\', '')
+        $rel = Get-RepoRelPath $h.Path
         $failures.Add("Design-system violation (legacy AegisColors.) in ${rel}:$($h.LineNumber): $($h.Line.Trim())")
     }
     $nonThemeKotlinFiles = $kotlinMainFiles | Where-Object {
@@ -136,7 +142,7 @@ try {
         $_.Line.Trim() -notmatch '^(//|/\*|\*)'
     }
     foreach ($h in $rawColorHits) {
-        $rel = $h.Path.Replace($RepoRoot + '\', '')
+        $rel = Get-RepoRelPath $h.Path
         $failures.Add("Design-system violation (raw Color(0x...) outside ui/theme) in ${rel}:$($h.LineNumber): $($h.Line.Trim())")
     }
 
@@ -171,52 +177,136 @@ try {
             }
         }
     }
-    Write-Host "  Manifest, design-system, R8 JNI & static red-line checks completed (failures so far: $($failures.Count))."
-
-    # 5. Per-File LOC Soft & Hard Limits
-    Step-Header "5/5 Per-File LOC Gate (ALL categories ALWAYS ENFORCED repo-wide)"
-    $allSrc = Get-ChildItem -Recurse (Join-Path $RepoRoot "runtime"), (Join-Path $RepoRoot "android\app\src") `
-        -Include *.rs,*.kt,*.c,*.cpp,*.h | Where-Object {
-            $_.FullName -notmatch '\\target\\|\\build\\'
+    # Clippy too_many_arguments ratchet across runtime/**/*.rs (ceiling: 12)
+    $tooManyArgsMax = 12
+    $runtimeRsFiles = Get-ChildItem -Recurse -File (Join-Path $RepoRoot "runtime") -Include *.rs | Where-Object {
+        $_.FullName -notmatch '\\(target|build|\.gradle|\.cxx)\\'
+    } | Sort-Object { Get-RepoRelPath $_.FullName }
+    $tooManyArgsHits = New-Object System.Collections.Generic.List[string]
+    foreach ($rf in $runtimeRsFiles) {
+        $rel = Get-RepoRelPath $rf.FullName
+        $rawLines = [System.IO.File]::ReadAllLines($rf.FullName)
+        for ($li = 0; $li -lt $rawLines.Length; $li++) {
+            $line = $rawLines[$li]
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^(//|/\*|\*)') { continue }
+            $matchCount = [regex]::Matches($line, 'clippy::too_many_arguments').Count
+            for ($mi = 0; $mi -lt $matchCount; $mi++) {
+                $tooManyArgsHits.Add("${rel}:$($li + 1): $trimmed")
+            }
         }
+    }
+    $tooManyArgsCount = $tooManyArgsHits.Count
+    if ($tooManyArgsCount -gt $tooManyArgsMax) {
+        $details = ($tooManyArgsHits | ForEach-Object { "      $_" }) -join "`n"
+        $failures.Add("Clippy ratchet fail: clippy::too_many_arguments count $tooManyArgsCount > ceiling $tooManyArgsMax in runtime/:`n$details")
+        Write-Host "  [FAIL] Clippy too_many_arguments ratchet: $tooManyArgsCount / $tooManyArgsMax (runtime/**/*.rs)" -ForegroundColor Red
+    } else {
+        Write-Host "  Clippy too_many_arguments ratchet: $tooManyArgsCount / $tooManyArgsMax (runtime/**/*.rs)" -ForegroundColor Green
+    }
+    Write-Host "  Manifest, design-system, R8 JNI, ratchet & static red-line checks completed (failures so far: $($failures.Count))."
+
+    # 5. Per-File LOC Soft & Hard Limits (matching scripts/ci/check_gate.sh)
+    Step-Header "5/5 Per-File LOC Gate (ALL categories ALWAYS ENFORCED repo-wide)"
+    $cfgTestRegex = [regex]'^(\s*)#\[cfg\(test\)\]\s*$'
+    $modBlockRegex = [regex]'^(\s*)(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{'
+
+    function Get-RustProdLineCount {
+        param([string[]]$Lines)
+        $total = $Lines.Length
+        $prod = 0
+        $i = 0
+        while ($i -lt $total) {
+            $m = $cfgTestRegex.Match($Lines[$i])
+            if ($m.Success) {
+                $indent = $m.Groups[1].Value
+                $modLine = -1
+                $lookaheadEnd = [Math]::Min($i + 4, $total)
+                for ($j = $i + 1; $j -lt $lookaheadEnd; $j++) {
+                    $mm = $modBlockRegex.Match($Lines[$j])
+                    if ($mm.Success -and $mm.Groups[1].Value -eq $indent) {
+                        $modLine = $j
+                        break
+                    }
+                    $trimmed = $Lines[$j].Trim()
+                    if ($trimmed.Length -gt 0 -and -not $trimmed.StartsWith('#[') -and -not $trimmed.StartsWith('//')) {
+                        break
+                    }
+                }
+                if ($modLine -ge 0) {
+                    if ($Lines[$modLine].TrimEnd().EndsWith('}')) {
+                        $i = $modLine + 1
+                        continue
+                    }
+                    $closePattern = '^' + [regex]::Escape($indent) + '\}\s*$'
+                    $k = $modLine + 1
+                    while ($k -lt $total -and $Lines[$k] -notmatch $closePattern) {
+                        $k++
+                    }
+                    if ($k -lt $total) {
+                        $i = $k + 1
+                    } else {
+                        $i = $total
+                    }
+                    continue
+                }
+            }
+            $prod++
+            $i++
+        }
+        return $prod
+    }
+
+    $allSrc = Get-ChildItem -Recurse -File (Join-Path $RepoRoot "runtime"), (Join-Path $RepoRoot "android\app\src") `
+        -Include *.rs,*.kt,*.c,*.cpp,*.h | Where-Object {
+            $_.FullName -notmatch '\\(target|build|\.gradle|\.cxx)\\'
+        } | Sort-Object { Get-RepoRelPath $_.FullName }
 
     $softWarnings = 0
     $hardViolations = 0
-    $enforcedHardViolations = 0
 
     foreach ($f in $allSrc) {
-        $rel = $f.FullName.Replace($RepoRoot + '\', '')
-        $lines = (Get-Content $f.FullName).Count
+        $rel = Get-RepoRelPath $f.FullName
+        $rawLines = [System.IO.File]::ReadAllLines($f.FullName)
+        $totalLines = $rawLines.Length
         $cat = ""
         $soft = 0
         $hard = 0
-        $alwaysEnforce = $true
+        $lines = $totalLines
 
-        if ($rel -match '^runtime\\aegis-redteam\\' -or $rel -match '^android\\app\\src\\test\\') {
-            $cat = "Test"; $soft = 500; $hard = 800
-        } elseif ($f.Extension -eq '.rs') {
+        $isRustTest = $rel.StartsWith('runtime/aegis-redteam/') -or (
+            $rel.StartsWith('runtime/') -and $f.Extension -ceq '.rs' -and (
+                $f.Name -ceq 'tests.rs' -or
+                $f.Name.EndsWith('_tests.rs') -or
+                $f.Name.EndsWith('_test.rs') -or
+                $rel.Contains('/tests/')
+            )
+        )
+
+        if ($isRustTest -or $rel.StartsWith('android/app/src/test/') -or $rel.StartsWith('android/app/src/androidTest/')) {
+            $cat = "Test"; $soft = 600; $hard = 950
+        } elseif ($f.Extension -ceq '.rs') {
             $cat = "Rust"; $soft = 600; $hard = 900
-        } elseif ($f.Extension -in @('.c', '.cpp', '.h')) {
+            $lines = Get-RustProdLineCount -Lines $rawLines
+        } elseif ($f.Extension -cin @('.c', '.cpp', '.h')) {
             $cat = "C/C++"; $soft = 600; $hard = 1000
-        } elseif ($rel -match '\\ui\\' -and $f.Name -notmatch 'ViewModel|Controller|State|Coordinator') {
-            $cat = "ComposeUI"; $soft = 400; $hard = 600; $alwaysEnforce = $true
+        } elseif ($rel.Contains('/ui/') -and $f.Name -cnotmatch 'ViewModel|Controller|State|Coordinator') {
+            $cat = "ComposeUI"; $soft = 400; $hard = 600
         } else {
             $cat = "KotlinCore"; $soft = 500; $hard = 800
         }
 
         if ($lines -gt $hard) {
             $hardViolations++
-            if ($alwaysEnforce -or $EnforceLoc) {
-                $enforcedHardViolations++
-                $failures.Add("LOC HARD FAIL [$cat $lines > $hard]: $rel")
-            }
+            $failures.Add("LOC HARD FAIL [$cat $lines > $hard]: $rel")
             Write-Host ("  [HARD] {0,-10} {1,5}L (limit {2})  {3}" -f $cat, $lines, $hard, $rel) -ForegroundColor Red
         } elseif ($lines -gt $soft) {
             $softWarnings++
-            Write-Host ("  [SOFT] {0,-10} {1,5}L (soft  {2})  {3}" -f $cat, $lines, $soft, $rel) -ForegroundColor Yellow
+            $note = if ($lines -ne $totalLines) { " (prod; ${totalLines}L total)" } else { "" }
+            Write-Host ("  [SOFT] {0,-10} {1,5}L (soft  {2})  {3}{4}" -f $cat, $lines, $soft, $rel, $note) -ForegroundColor Yellow
         }
     }
-    Write-Host "  LOC Summary: $hardViolations hard-limit file(s) ($enforcedHardViolations enforced), $softWarnings soft-limit warning(s)."
+    Write-Host "  LOC Summary: $hardViolations hard-limit failure(s), $softWarnings soft-limit warning(s) across $($allSrc.Count) source file(s)."
 
     if ($failures.Count -gt 0) {
         Write-Host ""

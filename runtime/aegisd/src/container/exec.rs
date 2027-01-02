@@ -22,8 +22,9 @@ use crate::sys::{
 use crate::unix_util::{recv_single_fd, volatile_zeroize_bytes, zeroize_string};
 
 use super::exchange::sanitize_exchange_import_filename;
-use super::exec_child::{exec_child_in_container, spawn_via_l3_anchor};
+use super::exec_child::{exec_child_in_container, spawn_via_l3_anchor, ExecChildFds, ExecChildPlan};
 use super::mounts::{collect_host_uid0_pids, enter_ns};
+use super::shm_gc;
 use super::{ContainerRuntime, SpawnHandle};
 
 fn push_strs(env: &mut Vec<String>, items: &[&str]) {
@@ -330,6 +331,18 @@ impl ContainerRuntime {
         let stdout = String::from_utf8_lossy(&t_out.join().unwrap_or_default()).into_owned();
         let stderr = String::from_utf8_lossy(&t_err.join().unwrap_or_default()).into_owned();
 
+        let leader_pid = lock_or_recover(&self.instances)
+            .get(&id)
+            .map(|inst| inst.leader_pid);
+        if let Some(lpid) = leader_pid {
+            let _ = shm_gc::sweep_instance_shm_rm_throttled(
+                &self.cgroups.info.v2_root,
+                id,
+                lpid,
+                2,
+            );
+        }
+
         Ok(ExecResult {
             exit_code,
             stdout,
@@ -598,9 +611,30 @@ impl ContainerRuntime {
         let (go_rd, go_wr) =
             pipe2_cloexec().map_err(|_| "pipe2 go_pipe failed".to_string())?;
 
-        // SAFETY: `PreparedExec` was pre-allocated before `fork()`. The child immediately converts
-        // all inherited `OwnedFd`s via `into_raw_fd()` so `Drop` never double-closes across
-        // `close_fds_from`, then enters the container namespaces and exits via `execve`/`_exit(126)`.
+        let child_plan = ExecChildPlan {
+            probe: &self.probe,
+            leader_pid,
+            exec_uid,
+            exec_gid,
+            lane_b,
+            pid_ns_active,
+            oci_uid_range,
+            oci_net_isolated,
+            prepared: &prepared,
+            set_ctty,
+            host_root_pids: &host_root_pids,
+        };
+        let child_fds = ExecChildFds {
+            stdin_fd: stdio_fds[0],
+            stdout_fd: stdio_fds[1],
+            stderr_fd: stdio_fds[2],
+            notif_send_fd: notif_pair.as_ref().map(|(_, c)| c.as_raw_fd()),
+        };
+
+        // SAFETY: `PreparedExec`, `child_plan`, and `child_fds` are all constructed before
+        // `fork()`. The child releases inherited `OwnedFd` ownership via `into_raw_fd()` so `Drop`
+        // never double-closes across `close_fds_from`, then enters the container namespaces and
+        // diverges in `exec_child_in_container` (`execve`/`_exit(126)`).
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             return Err("fork spawn_in_container failed".into());
@@ -609,10 +643,10 @@ impl ContainerRuntime {
         if pid == 0 {
             let go_rd_fd = go_rd.into_raw_fd();
             let go_wr_fd = go_wr.into_raw_fd();
-            let (notif_parent_fd, notif_child_fd) = match notif_pair {
-                Some((p, c)) => (Some(p.into_raw_fd()), Some(c.into_raw_fd())),
-                None => (None, None),
-            };
+            let notif_parent_fd = notif_pair.map(|(p, c)| {
+                let _ = c.into_raw_fd();
+                p.into_raw_fd()
+            });
             // SAFETY: Unused parent ends and the synchronization pipe read FD are raw FDs
             // exclusively owned by this child after `into_raw_fd()`.
             unsafe {
@@ -625,28 +659,7 @@ impl ContainerRuntime {
                 libc::close(go_rd_fd);
             }
 
-            let err = exec_child_in_container(
-                &self.probe,
-                leader_pid,
-                exec_uid,
-                exec_gid,
-                lane_b,
-                pid_ns_active,
-                oci_uid_range,
-                oci_net_isolated,
-                &prepared,
-                stdio_fds,
-                set_ctty,
-                &host_root_pids,
-                notif_child_fd,
-            );
-            let msg = format!("aegisd exec error: {err}\n");
-            // SAFETY: Child writes any exec failure to FD 2 and terminates via `_exit(126)` so
-            // parent destructors never run.
-            unsafe {
-                let _ = libc::write(2, msg.as_ptr().cast::<libc::c_void>(), msg.len());
-                libc::_exit(126);
-            }
+            exec_child_in_container(child_plan, child_fds);
         }
 
         drop(go_rd);

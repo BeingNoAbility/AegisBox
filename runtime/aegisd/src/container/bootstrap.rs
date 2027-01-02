@@ -73,32 +73,56 @@ fn wait_net_sync_pipe(net_sync_rd: Option<RawFd>) -> Result<(u16, bool), String>
     Ok((u16::from_ne_bytes([pb[0], pb[1]]), pb[2] != 0))
 }
 
+/// Pre-`fork()` immutable configuration borrowed by the container leader child.
+/// Constructed before `fork()` so the child performs zero extra heap allocations to assemble
+/// its bootstrap context.
+pub(super) struct LeaderBootstrapPlan<'a> {
+    pub(super) probe: &'a ProbeReport,
+    pub(super) params: &'a StartInstanceParams,
+    pub(super) requested_locale: Option<&'a str>,
+    pub(super) effective_gpu_mode: GpuMode,
+    pub(super) driver_overlay: &'a DriverOverlayInfo,
+    pub(super) lane_a_uid: u32,
+    pub(super) use_pid_ns: bool,
+    pub(super) oci_vol_specs: &'a [(String, String, bool)],
+    pub(super) oci_cmd_argv: &'a [String],
+    pub(super) oci_host_root_pids: &'a [i32],
+    pub(super) host_proxy_url: Option<&'a str>,
+    pub(super) system_http_proxy: Option<&'a str>,
+    pub(super) isolated_net: bool,
+}
+
+/// Named child-side pipe/socket descriptors transferred across `fork()` to the container leader,
+/// eliminating positional `RawFd` confusion at compile time.
+#[derive(Clone, Copy)]
+pub(super) struct LeaderPipeFds {
+    pub(super) ready_fd: RawFd,
+    pub(super) l3_anchor_ctrl: Option<RawFd>,
+    pub(super) ov_fd_send: Option<RawFd>,
+    pub(super) pod_net_fd: Option<RawFd>,
+    pub(super) net_sync_rd: Option<RawFd>,
+    pub(super) oci_notif_send_fd: Option<RawFd>,
+}
+
+struct OciLeaderContext<'a> {
+    oci: &'a OciRunSpec,
+    target_uid: u32,
+    target_gid: u32,
+    uid_base: u32,
+    uid_max: u32,
+    guest_tz: Option<&'a str>,
+}
+
 /// Set up isolated Mount NS (+ optional `CLONE_NEWNET` for Desktop Transparent or OCI/Pod),
 /// synthetic `/dev`, RO `/sys`, `hidepid=2,gid=65533` `/proc`, Named Volumes, `pivot_root`, and
 /// launch either L3 shared-domain `aegis-anchor`, OCI `LaneBOciService`/mapped-user `aegis-init`,
 /// or Lane A desktop `aegis-init`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run_container_leader_child(
-    probe: &ProbeReport,
-    params: &StartInstanceParams,
-    requested_locale: Option<&str>,
-    effective_gpu_mode: GpuMode,
-    driver_overlay: &DriverOverlayInfo,
-    lane_a_uid: u32,
-    use_pid_ns: bool,
-    ready_fd: RawFd,
-    l3_anchor_ctrl: Option<RawFd>,
-    ov_fd_send: Option<RawFd>,
-    oci_vol_specs: &[(String, String, bool)],
-    oci_cmd_argv: &[String],
-    oci_host_root_pids: &[i32],
-    host_proxy_url: Option<&str>,
-    system_http_proxy: Option<&str>,
-    isolated_net: bool,
-    pod_net_fd: Option<RawFd>,
-    net_sync_rd: Option<RawFd>,
-    oci_notif_send_fd: Option<RawFd>,
+    plan: LeaderBootstrapPlan<'_>,
+    mut fds: LeaderPipeFds,
 ) -> Result<(), String> {
+    let probe = plan.probe;
+    let params = plan.params;
     let oci_spec = params.oci.as_ref();
 
     // 1. New session & isolated Mount NS (+ UTS NS + Pod setns(CLONE_NEWNET) OR fresh unshare(CLONE_NEWNET)!)
@@ -107,17 +131,17 @@ pub(super) fn run_container_leader_child(
     if probe.has_uts_ns {
         ns_flags |= libc::CLONE_NEWUTS;
     }
-    if isolated_net && pod_net_fd.is_none() {
+    if plan.isolated_net && fds.pod_net_fd.is_none() {
         ns_flags |= libc::CLONE_NEWNET;
     }
     unshare(ns_flags).map_err(|e| format!("unshare failed: {e}"))?;
-    if let Some(pfd) = pod_net_fd {
+    if let Some(pfd) = fds.pod_net_fd.take() {
         // SAFETY: Parent handed exclusive ownership of `pod_net_fd` to this leader child;
         // wrapping ensures it is closed immediately after `setns` (long before Step 9).
         let pfd_owned = unsafe { OwnedFd::from_raw_fd(pfd) };
         setns(pfd_owned.as_fd(), libc::CLONE_NEWNET)
             .map_err(|e| format!("setns(pod_net_fd, CLONE_NEWNET) failed: {e}"))?;
-    } else if isolated_net {
+    } else if plan.isolated_net {
         bring_up_loopback()?;
     }
     if probe.has_uts_ns {
@@ -186,7 +210,7 @@ pub(super) fn run_container_leader_child(
         });
         ov_res.map_err(|e| format!("mount single-layer overlayfs failed: {e}"))?;
 
-        if let Some(sfd) = ov_fd_send {
+        if let Some(sfd) = fds.ov_fd_send.take() {
             // SAFETY: Parent transferred exclusive ownership of `ov_fd_send` to this child;
             // wrapping closes it immediately after sending `/mnt/ov_upper` (before Step 9).
             let send_sock = unsafe { OwnedFd::from_raw_fd(sfd) };
@@ -203,7 +227,7 @@ pub(super) fn run_container_leader_child(
     }
 
     // 3b. Mount single-writer Named Volumes inside container's private Mount NS BEFORE pivot_root
-    for (vol_img, target_rel, read_only) in oci_vol_specs {
+    for (vol_img, target_rel, read_only) in plan.oci_vol_specs {
         let rel_trim = target_rel.trim_start_matches('/');
         let dst_path = resolve_confined_dest(Path::new(newroot), Path::new(rel_trim))?;
         let resolved_rel = dst_path
@@ -229,13 +253,13 @@ pub(super) fn run_container_leader_child(
     }
 
     // 4. Populate synthetic minimal /dev (NO /dev/block/*, /dev/mem, /dev/binder!)
-    setup_minimal_dev(newroot, effective_gpu_mode == GpuMode::Track1AdrenoTurnip)?;
+    setup_minimal_dev(newroot, plan.effective_gpu_mode == GpuMode::Track1AdrenoTurnip)?;
 
     // 5. Mount independent per-superblock /proc with hidepid=2,gid=65533,nosuid,nodev,noexec
     let proc_dir = format!("{newroot}/proc");
     let _ = fs::create_dir_all(&proc_dir);
     let oci_l1_ro_proc = oci_spec.is_some()
-        && !use_pid_ns
+        && !plan.use_pid_ns
         && probe.security_tier == SecurityTier::L1Stock515;
     mount_hardened_proc(&proc_dir, oci_l1_ro_proc)?;
 
@@ -253,10 +277,10 @@ pub(super) fn run_container_leader_child(
     fs::create_dir_all(&bin_dst).map_err(|e| format!("mkdir /run/aegis/bin: {e}"))?;
     fs::create_dir_all(&host_dst).map_err(|e| format!("mkdir /run/aegis/host: {e}"))?;
     if oci_spec.is_none() {
-        let user_run = format!("{run_dir}/user/{lane_a_uid}");
+        let user_run = format!("{run_dir}/user/{}", plan.lane_a_uid);
         if fs::create_dir_all(&user_run).is_ok() {
             if let Ok(uc) = CString::new(user_run.as_str()) {
-                let _ = chown_cstr(&uc, lane_a_uid, lane_a_uid);
+                let _ = chown_cstr(&uc, plan.lane_a_uid, plan.lane_a_uid);
                 let _ = chmod_cstr(&uc, 0o700);
             }
         }
@@ -265,7 +289,7 @@ pub(super) fn run_container_leader_child(
     let ready_file = format!("{run_dir}/aegis/init.ready");
     if fs::write(&ready_file, b"").is_ok() {
         if let Ok(rc) = CString::new(ready_file.as_str()) {
-            let _ = chown_cstr(&rc, lane_a_uid, lane_a_uid);
+            let _ = chown_cstr(&rc, plan.lane_a_uid, plan.lane_a_uid);
             let _ = chmod_cstr(&rc, 0o644);
         }
     }
@@ -316,7 +340,7 @@ pub(super) fn run_container_leader_child(
         if fs::symlink_metadata(&virgl_compat_link).is_ok_and(|meta| !meta.is_dir()) {
             let _ = fs::remove_file(&virgl_compat_link);
         }
-        if effective_gpu_mode == GpuMode::Track2VirglVenus {
+        if plan.effective_gpu_mode == GpuMode::Track2VirglVenus {
             let _ = std::os::unix::fs::symlink("/run/aegis/host/virgl.sock", &virgl_compat_link);
         }
     }
@@ -346,7 +370,8 @@ pub(super) fn run_container_leader_child(
     if oci_spec.is_none() {
         let newroot_path = Path::new(newroot);
         let guest_libc = detect_guest_libc(newroot_path);
-        if let Some(var) = driver_overlay
+        if let Some(var) = plan
+            .driver_overlay
             .variant_for(guest_libc)
             .filter(|v| v.has_valid_linux_so())
         {
@@ -363,7 +388,7 @@ pub(super) fn run_container_leader_child(
                 }
             }
         }
-        if effective_gpu_mode == GpuMode::Track1AdrenoTurnip
+        if plan.effective_gpu_mode == GpuMode::Track1AdrenoTurnip
             && !guest_has_vulkan_loader(newroot_path)
         {
             eprintln!(
@@ -401,7 +426,7 @@ pub(super) fn run_container_leader_child(
         params.tz_posix.as_deref(),
     );
     let guest_locale = if oci_spec.is_none() {
-        resolve_guest_locale_in_root(Path::new("/"), requested_locale)
+        resolve_guest_locale_in_root(Path::new("/"), plan.requested_locale)
     } else {
         ResolvedGuestLocale::default()
     };
@@ -477,7 +502,7 @@ pub(super) fn run_container_leader_child(
     {
         // SAFETY: Parent handed exclusive ownership of `ready_fd` to this leader child; closing it
         // immediately after signalling readiness happens strictly before Step 9's `close_fds_from`.
-        let ready = unsafe { OwnedFd::from_raw_fd(ready_fd) };
+        let ready = unsafe { OwnedFd::from_raw_fd(fds.ready_fd) };
         let _ = write_all_fd(ready.as_fd(), ready_msg.as_bytes());
     }
 
@@ -485,31 +510,23 @@ pub(super) fn run_container_leader_child(
     if let (Some(oci), Some((target_uid, target_gid, uid_base, uid_max))) =
         (oci_spec, oci_resolved_user)
     {
-        return exec_oci_leader(
-            probe,
+        let oci_ctx = OciLeaderContext {
             oci,
-            isolated_net,
-            use_pid_ns,
             target_uid,
             target_gid,
             uid_base,
             uid_max,
-            oci_cmd_argv,
-            oci_host_root_pids,
-            host_proxy_url,
-            system_http_proxy,
-            guest_tz.as_deref(),
-            net_sync_rd,
-            oci_notif_send_fd,
-        );
+            guest_tz: guest_tz.as_deref(),
+        };
+        return exec_oci_leader(&plan, fds, oci_ctx);
     }
 
     // Wait for parent `aegisd` to finish installing TPROXY + DNS + published ports in our NetNS
     // before launching desktop `aegis-init` or L3 `aegis-anchor`.
-    let (_desktop_egress_port, desktop_transparent_active) = wait_net_sync_pipe(net_sync_rd)?;
+    let (_desktop_egress_port, desktop_transparent_active) = wait_net_sync_pipe(fds.net_sync_rd)?;
 
     // 9A. L3 (Landlock ABI >= 6): become shared-domain aegis-anchor!
-    if let Some(ctrl_fd) = l3_anchor_ctrl {
+    if let Some(ctrl_fd) = fds.l3_anchor_ctrl {
         set_non_dumpable();
         if ctrl_fd != 3 {
             let _ = dup2_raw(ctrl_fd, 3);
@@ -528,11 +545,11 @@ pub(super) fn run_container_leader_child(
                 libc::close(3);
             }
             let _ = exec_lane_a_init(
-                lane_a_uid,
+                plan.lane_a_uid,
                 guest_tz.as_deref(),
                 guest_locale,
                 desktop_transparent_active,
-                system_http_proxy,
+                plan.system_http_proxy,
             );
             // SAFETY: Child exits immediately if `exec_lane_a_init` returns an error.
             unsafe {
@@ -544,51 +561,40 @@ pub(super) fn run_container_leader_child(
                 let _ = waitpid_status(init_pid, 0);
             });
         }
-        run_l3_anchor_loop(3, lane_a_uid);
+        run_l3_anchor_loop(3, plan.lane_a_uid);
         return Ok(());
     }
 
     // 9B. L1/L2 (GKI 5.15-6.6): drop directly into unprivileged Lane A aegis-init
     close_fds_from(3);
     exec_lane_a_init(
-        lane_a_uid,
+        plan.lane_a_uid,
         guest_tz.as_deref(),
         guest_locale,
         desktop_transparent_active,
-        system_http_proxy,
+        plan.system_http_proxy,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn exec_oci_leader(
-    probe: &ProbeReport,
-    oci: &OciRunSpec,
-    isolated_net: bool,
-    use_pid_ns: bool,
-    target_uid: u32,
-    target_gid: u32,
-    uid_base: u32,
-    uid_max: u32,
-    oci_cmd_argv: &[String],
-    oci_host_root_pids: &[i32],
-    host_proxy_url: Option<&str>,
-    system_http_proxy: Option<&str>,
-    guest_tz: Option<&str>,
-    net_sync_rd: Option<RawFd>,
-    oci_notif_send_fd: Option<RawFd>,
+    plan: &LeaderBootstrapPlan<'_>,
+    fds: LeaderPipeFds,
+    ctx: OciLeaderContext<'_>,
 ) -> Result<(), String> {
-    let (egress_port, transparent_net_active) = wait_net_sync_pipe(net_sync_rd)?;
+    let probe = plan.probe;
+    let oci = ctx.oci;
+    let (egress_port, transparent_net_active) = wait_net_sync_pipe(fds.net_sync_rd)?;
 
-    if target_uid == 0 && !use_pid_ns && probe.security_tier == SecurityTier::L1Stock515 {
-        mask_host_uid0_proc_dirs(oci_host_root_pids);
+    if ctx.target_uid == 0 && !plan.use_pid_ns && probe.security_tier == SecurityTier::L1Stock515 {
+        mask_host_uid0_proc_dirs(plan.oci_host_root_pids);
     }
 
     // SAFETY: Single-threaded OCI leader relocates `oci_notif_send_fd` onto FD 3 (when root),
     // wires stdio 0/1/2 to `/dev/null`, and closes all remaining descriptors via `close_fds_from`
     // with no live `OwnedFd` in scope.
     let keep_notif = unsafe {
-        let kn = if target_uid == 0 {
-            if let Some(nfd) = oci_notif_send_fd {
+        let kn = if ctx.target_uid == 0 {
+            if let Some(nfd) = fds.oci_notif_send_fd {
                 if nfd != 3 {
                     let duped = libc::fcntl(nfd, libc::F_DUPFD_CLOEXEC, 10);
                     libc::close(nfd);
@@ -606,7 +612,7 @@ fn exec_oci_leader(
                 -1
             }
         } else {
-            if let Some(nfd) = oci_notif_send_fd {
+            if let Some(nfd) = fds.oci_notif_send_fd {
                 libc::close(nfd);
             }
             -1
@@ -629,12 +635,13 @@ fn exec_oci_leader(
         close_fds_from(3);
     }
 
-    let effective_proxy = if isolated_net && transparent_net_active {
-        system_http_proxy.map(str::to_string)
-    } else if isolated_net && egress_port > 0 {
-        host_proxy_url.and_then(|u| rewrite_proxy_url_for_netns(u, egress_port))
+    let effective_proxy = if plan.isolated_net && transparent_net_active {
+        plan.system_http_proxy.map(str::to_string)
+    } else if plan.isolated_net && egress_port > 0 {
+        plan.host_proxy_url
+            .and_then(|u| rewrite_proxy_url_for_netns(u, egress_port))
     } else {
-        host_proxy_url.map(str::to_string)
+        plan.host_proxy_url.map(str::to_string)
     };
 
     let mut env_list: Vec<String> = Vec::new();
@@ -670,7 +677,7 @@ fn exec_oci_leader(
         env_list.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
     }
     if !has_tz {
-        if let Some(tz) = guest_tz {
+        if let Some(tz) = ctx.guest_tz {
             env_list.push(format!("TZ={tz}"));
         }
     }
@@ -704,7 +711,7 @@ fn exec_oci_leader(
         init_argv.push(oci.working_dir.trim().to_string());
     }
     init_argv.push("--".into());
-    init_argv.extend(oci_cmd_argv.iter().cloned());
+    init_argv.extend(plan.oci_cmd_argv.iter().cloned());
 
     let c_args: Vec<CString> = init_argv
         .iter()
@@ -715,8 +722,8 @@ fn exec_oci_leader(
         .map(|s| to_cstr(s, "oci init env"))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let oci_scope_signal = !use_pid_ns && probe.landlock_abi >= 6;
-    if target_uid == 0 {
+    let oci_scope_signal = !plan.use_pid_ns && probe.landlock_abi >= 6;
+    if ctx.target_uid == 0 {
         drop_to_lane_b_oci()?;
         if probe.landlock_abi >= 1 {
             apply_container_landlock(
@@ -727,8 +734,8 @@ fn exec_oci_leader(
         }
         let use_unotify = keep_notif >= 0;
         let profile = SeccompProfile::LaneBOciService {
-            uid_base,
-            uid_max,
+            uid_base: ctx.uid_base,
+            uid_max: ctx.uid_max,
             use_user_notif: use_unotify,
         };
         if let Some(listener_fd) = install_seccomp(profile)? {
@@ -746,19 +753,20 @@ fn exec_oci_leader(
             }
         }
     } else {
-        if !is_allowed_oci_uid(target_uid, uid_base, uid_max)
-            || !is_allowed_oci_gid(target_gid, uid_base, uid_max)
+        if !is_allowed_oci_uid(ctx.target_uid, ctx.uid_base, ctx.uid_max)
+            || !is_allowed_oci_gid(ctx.target_gid, ctx.uid_base, ctx.uid_max)
         {
             return Err(format!(
-                "fail-closed: target OCI user {target_uid}:{target_gid} outside {uid_base}..={uid_max}"
+                "fail-closed: target OCI user {}:{} outside {}..={}",
+                ctx.target_uid, ctx.target_gid, ctx.uid_base, ctx.uid_max
             ));
         }
-        let gids = if target_gid == AID_INET_GID {
+        let gids = if ctx.target_gid == AID_INET_GID {
             vec![AID_INET_GID]
         } else {
-            vec![target_gid, AID_INET_GID]
+            vec![ctx.target_gid, AID_INET_GID]
         };
-        drop_to_lane_a(target_uid, &gids)?;
+        drop_to_lane_a(ctx.target_uid, &gids)?;
         if probe.landlock_abi >= 1 {
             apply_container_landlock(
                 probe.landlock_abi,

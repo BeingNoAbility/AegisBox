@@ -29,7 +29,7 @@ use crate::trust::{
 };
 use crate::unix_util::{reap_pid_blocking, recv_single_fd};
 
-use super::bootstrap::run_container_leader_child;
+use super::bootstrap::{run_container_leader_child, LeaderBootstrapPlan, LeaderPipeFds};
 use super::display_gpu::{select_effective_gpu_mode, spawn_virgl_server};
 use super::health::spawn_oci_health_monitor;
 use super::mounts::collect_host_uid0_pids;
@@ -333,9 +333,43 @@ impl ContainerRuntime {
             None
         };
 
-        // SAFETY: Child disarms `StartRollbackGuard`, closes parent IPC ends, converts every
-        // child-owned `OwnedFd` via `into_raw_fd()` before `run_container_leader_child` (which
-        // calls `close_fds_from`), and always terminates via `exec*` or `libc::_exit`.
+        let pod_net_file = prepared_oci.as_mut().and_then(|o| o.pod_net_file.take());
+        let empty_vols: &[(String, String, bool)] = &[];
+        let empty_argv: &[String] = &[];
+        let leader_plan = LeaderBootstrapPlan {
+            probe: &self.probe,
+            params,
+            requested_locale: requested_locale.as_deref(),
+            effective_gpu_mode,
+            driver_overlay: &driver_overlay,
+            lane_a_uid,
+            use_pid_ns,
+            oci_vol_specs: prepared_oci
+                .as_ref()
+                .map(|o| o.vol_specs.as_slice())
+                .unwrap_or(empty_vols),
+            oci_cmd_argv: prepared_oci
+                .as_ref()
+                .map(|o| o.cmd_argv.as_slice())
+                .unwrap_or(empty_argv),
+            oci_host_root_pids: &oci_host_root_pids,
+            host_proxy_url: validated_proxy_url.as_deref(),
+            system_http_proxy: system_http_proxy.as_deref(),
+            isolated_net,
+        };
+        let leader_fds = LeaderPipeFds {
+            ready_fd: ready_wr.as_raw_fd(),
+            l3_anchor_ctrl: anchor_pair.as_ref().map(|(_, c)| c.as_raw_fd()),
+            ov_fd_send: ov_fd_pair.as_ref().map(|(_, c)| c.as_raw_fd()),
+            pod_net_fd: pod_net_file.as_ref().map(AsRawFd::as_raw_fd),
+            net_sync_rd: net_sync_pipe.as_ref().map(|(r, _)| r.as_raw_fd()),
+            oci_notif_send_fd: oci_notif_pair.as_ref().map(|(_, c)| c.as_raw_fd()),
+        };
+
+        // SAFETY: `leader_plan` and `leader_fds` are constructed before `fork()` with zero
+        // post-fork heap allocation. Child disarms `StartRollbackGuard`, drops parent IPC ends,
+        // releases child `OwnedFd` ownership via `into_raw_fd()` before `run_container_leader_child`
+        // (which calls `close_fds_from`), and always terminates via `exec*` or `libc::_exit`.
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             return Err("fork container leader failed".into());
@@ -344,27 +378,26 @@ impl ContainerRuntime {
         if pid == 0 {
             rollback.disarm();
             drop(ready_rd);
-            let ready_wr_fd = ready_wr.into_raw_fd();
-            let anchor_wr_fd = anchor_pair.map(|(p, c)| {
+            let _ = ready_wr.into_raw_fd();
+            if let Some((p, c)) = anchor_pair {
                 drop(p);
-                c.into_raw_fd()
-            });
-            let ov_wr_fd = ov_fd_pair.map(|(p, c)| {
+                let _ = c.into_raw_fd();
+            }
+            if let Some((p, c)) = ov_fd_pair {
                 drop(p);
-                c.into_raw_fd()
-            });
-            let net_sync_rd_fd = net_sync_pipe.map(|(r, w)| {
+                let _ = c.into_raw_fd();
+            }
+            if let Some((r, w)) = net_sync_pipe {
                 drop(w);
-                r.into_raw_fd()
-            });
-            let oci_notif_wr_fd = oci_notif_pair.map(|(p, c)| {
+                let _ = r.into_raw_fd();
+            }
+            if let Some((p, c)) = oci_notif_pair {
                 drop(p);
-                c.into_raw_fd()
-            });
-            let pod_net_fd = prepared_oci
-                .as_mut()
-                .and_then(|o| o.pod_net_file.take())
-                .map(IntoRawFd::into_raw_fd);
+                let _ = c.into_raw_fd();
+            }
+            if let Some(f) = pod_net_file {
+                let _ = f.into_raw_fd();
+            }
             drop(sudo_listener);
             drop(oci_ctl_listener);
 
@@ -378,7 +411,7 @@ impl ContainerRuntime {
                 if let Err(e) = unshare(libc::CLONE_NEWPID) {
                     drop(out_wr);
                     fail_leader_child_and_exit(
-                        ready_wr_fd,
+                        leader_fds.ready_fd,
                         &format!("ERR:unshare(CLONE_NEWPID) failed: {e}"),
                     );
                 }
@@ -387,52 +420,26 @@ impl ContainerRuntime {
                 let gp = unsafe { libc::fork() };
                 if gp < 0 {
                     drop(out_wr);
-                    fail_leader_child_and_exit(ready_wr_fd, "ERR:fork PID 1 leader failed");
+                    fail_leader_child_and_exit(
+                        leader_fds.ready_fd,
+                        "ERR:fork PID 1 leader failed",
+                    );
                 }
                 if gp > 0 {
                     let _ = write_all_fd(out_wr.as_fd(), &gp.to_ne_bytes());
                     drop(out_wr);
                     // SAFETY: Middle process exits cleanly after handing off grandchild PID;
-                    // closing `ready_wr_fd` prevents keeping parent's read end open on error.
+                    // closing `ready_fd` prevents keeping parent's read end open on error.
                     unsafe {
-                        libc::close(ready_wr_fd);
+                        libc::close(leader_fds.ready_fd);
                         libc::_exit(0);
                     }
                 }
                 drop(out_wr);
             }
 
-            let empty_vols: &[(String, String, bool)] = &[];
-            let empty_argv: &[String] = &[];
-            let res = run_container_leader_child(
-                &self.probe,
-                params,
-                requested_locale.as_deref(),
-                effective_gpu_mode,
-                &driver_overlay,
-                lane_a_uid,
-                use_pid_ns,
-                ready_wr_fd,
-                anchor_wr_fd,
-                ov_wr_fd,
-                prepared_oci
-                    .as_ref()
-                    .map(|o| o.vol_specs.as_slice())
-                    .unwrap_or(empty_vols),
-                prepared_oci
-                    .as_ref()
-                    .map(|o| o.cmd_argv.as_slice())
-                    .unwrap_or(empty_argv),
-                &oci_host_root_pids,
-                validated_proxy_url.as_deref(),
-                system_http_proxy.as_deref(),
-                isolated_net,
-                pod_net_fd,
-                net_sync_rd_fd,
-                oci_notif_wr_fd,
-            );
-            if let Err(e) = res {
-                fail_leader_child_and_exit(ready_wr_fd, &format!("ERR:{e}"));
+            if let Err(e) = run_container_leader_child(leader_plan, leader_fds) {
+                fail_leader_child_and_exit(leader_fds.ready_fd, &format!("ERR:{e}"));
             }
             // SAFETY: Leader child finished cleanly without running parent destructors.
             unsafe {
@@ -441,9 +448,7 @@ impl ContainerRuntime {
         }
 
         // Parent (aegisd): drop child-only pipe/socket ends & arm post-fork rollback tracking!
-        if let Some(ref mut po) = prepared_oci {
-            po.pod_net_file = None;
-        }
+        drop(pod_net_file);
         drop(ready_wr);
         let anchor_rd = anchor_pair.map(|(p, c)| {
             drop(c);

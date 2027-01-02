@@ -8,7 +8,7 @@ use std::fs;
 use std::os::unix::io::AsFd;
 use std::path::Path;
 
-use crate::sys::{chmod_cstr, mknod_dev, mount, open_cloexec, setns, to_cstr};
+use crate::sys::{chmod_cstr, chown_cstr, mknod_dev, mount, open_cloexec, setns, to_cstr};
 
 pub(super) fn setup_minimal_dev(newroot: &str, enable_gpu: bool) -> Result<(), String> {
     let dev = format!("{newroot}/dev");
@@ -53,6 +53,21 @@ pub(super) fn setup_minimal_dev(newroot: &str, enable_gpu: bool) -> Result<(), S
     let shm = format!("{dev}/shm");
     let _ = fs::create_dir_all(&shm);
     mount_tmpfs(&shm, "mode=1777,size=512M", false, false)?;
+
+    // Pre-create root:root 0644 GC serialization lock file for libaegis-sysvshm.so so guest
+    // processes open it strictly O_RDONLY | O_NOFOLLOW | O_CLOEXEC (no O_CREAT -> 100% safe
+    // under fs.protected_regular=2 and un-replaceable inside sticky 1777 /dev/shm).
+    let shm_gc_lock = to_cstr(&format!("{shm}/.aegis_shm_gc.lock"), "shm gc lock path")?;
+    let _lock_fd = open_cloexec(
+        &shm_gc_lock,
+        libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW,
+        0o644,
+    )
+    .map_err(|e| format!("create /dev/shm/.aegis_shm_gc.lock: {e}"))?;
+    chown_cstr(&shm_gc_lock, 0, 0)
+        .map_err(|e| format!("chown /dev/shm/.aegis_shm_gc.lock: {e}"))?;
+    chmod_cstr(&shm_gc_lock, 0o644)
+        .map_err(|e| format!("chmod /dev/shm/.aegis_shm_gc.lock: {e}"))?;
 
     // Optional Adreno GPU whitelist (/dev/kgsl-3d0 + /dev/dma_heap/system + /dev/dma_heap/qcom,system)
     if enable_gpu && Path::new("/dev/kgsl-3d0").exists() {
