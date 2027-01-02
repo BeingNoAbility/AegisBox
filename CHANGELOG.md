@@ -4,6 +4,23 @@ All notable changes to **AegisBox** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2027-01-02
+
+### Added
+- **Two-Layer Zero-FD Orphan SHM Garbage Collection**: Adds opportunistic Layer 1 `F_SETLEASE(F_WRLCK)` sweeps inside `libaegis-sysvshm.so` (serialized via pre-created `root:root 0644` `/dev/shm/.aegis_shm_gc.lock`) paired with zero-idle-wakeup Layer 2 host cgroup `/proc/<pid>/maps` sweeps in `aegisd` (`shm_gc.rs`), reclaiming `.aegis_shm_rm_*` segments left behind by `SIGKILL`-terminated guest apps (`231c8ff`).
+- **Dynamic GPU Compatibility, Self-Healing & Diagnostics**: Adds Adreno `chip_id`/`gpu_model` runtime tiering (`Supported` A6xx/A7xx, `Experimental` A8xx, `Unsupported` A5xx) in `aegisd --probe`, a `1500 ms` startup `vtest` EGL canary and crash reaper for Track 2 VirGL, hardware Vulkan GPU scoring & `GRAPHICS_BIT` gating in `aegis-presenter`, `BatteryOptimizationCard` in Power & Startup settings (zero manifest changes), fail-fast `ROOT_NOT_GRANTED` / `SELINUX_LOOP_RELABEL_DENIED` diagnostics, and bounded token-redacted `su` stderr capture (`b7b8c4c`).
+- **Live Linux Kernel Landlock CI Gate & `clippy::too_many_arguments` Ratchet**: Runs real Linux kernel Landlock integration tests (`runtime/aegis-init/tests/landlock_linux.rs`) on CI, enforces parity between `check_gate.sh` and `check_gate.ps1`, and caps Rust function arity (`<= 12`) with typed pre-`fork()` context structs (`231c8ff`, `b7b8c4c`).
+
+### Fixed
+- **Lock-Free Fork-Safe SysV SHM Emulation**: Replaces the global spinlock in `libaegis-sysvshm.so` with an ABA-free lock-free `addr`-CAS per-slot state machine (`FREE` / `RESERVED` / `LIVE`), eliminating multi-threaded `fork()` spinlock deadlocks (`231c8ff`).
+- **L2/L3 Landlock Isolation & FHS Hardening**: Makes L3 `aegis-anchor` single-threaded and async-signal-safe, closes `/` symlink-bypass gaps in `landlock.rs`, pre-creates FHS `/opt`, `/srv`, and `/mnt` before `pivot_root`, and applies Landlock confinement to L2 Lane A init (`b7b8c4c`).
+- **Multi-User, OEM Background Survival & Network Resilience**: Supports Android secondary/work-profile `/data/user/{user_id}/{pkg}` paths and `--user` uninstall watchdog checks, dynamically probes the cgroup v2 root when reaping stale daemons, hardens `AegisForegroundService` `START_STICKY` off the main thread, retries `net_relay.sock` broker handshakes across transient bounces, and returns RFC-compliant TCP `SERVFAIL` responses in `dns_fwd.rs` (`b7b8c4c`).
+- **Cross-GPU VirGL & Vulkan Presenter Compatibility**: Adds Mali/Xclipse `(e9)`/`(e10)` VirGL EGL patches, `Auto`-mode fallback when guest `libvulkan.so.1` is absent, non-coherent `vkFlushMappedMemoryRanges(VK_WHOLE_SIZE)`, slim `TRANSFER_DST_BIT` AHB usage, and clean mid-init `cleanup_vulkan()` teardown (`b7b8c4c`).
+- **Desktop Orientation, Fullscreen Dock & Driver Slot UX (`U1`–`U3`)**: Fixes 1-tap Rotate Canvas flipping immediately from Follow Window (`MATCH_WINDOW`) portrait to landscape, aligns `Xlorie` RandR 1.2 notification order with a `24 px` fullscreen floor and `550 ms` settle coalescing so the XFCE bottom dock snaps flush on portrait fullscreen, and updates the custom driver slot subtitle when Official Adreno Turnip is active (`b7b8c4c`).
+
+### Documentation
+- **Present-Tense Documentation Refresh**: Updates `README.md`, `README.zh-CN.md`, `docs/ARCHITECTURE.md`, `docs/CUSTOM_ROOTFS.md`, `docs/RELEASING.md`, `SECURITY.md`, and `docs/TODO.md` to reflect the current v1.4 architecture (`5b453fc`).
+
 ## [1.4.0] - 2027-01-02
 
 ### Added
@@ -90,6 +107,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Workstation & Hardware-Accelerated Graphics**: Multi-tab `termlib` terminal, process-isolated 60/120 Hz headless `Xlorie` + zero-copy Vulkan triple-buffered `AHardwareBuffer` presenter, Track 1 Adreno Turnip+Zink / Track 2 upstream `virglrenderer` / Track 3 CPU rendering, read-only external Linux Vulkan driver slot, low-latency AAudio bridge, and USB-C DP Alt Mode external display support.
 - **Appliance-Grade Material 3 UI**: Calm Precision Light & Dark dual themes, English & Simplified Chinese localization, distribution product flavors (`github` / `standard`) with `.debug` coexistence, and L3+ adaptive/monochrome/status-bar icons.
 
+[1.4.1]: https://github.com/BeingNoAbility/AegisBox/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/BeingNoAbility/AegisBox/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/BeingNoAbility/AegisBox/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/BeingNoAbility/AegisBox/compare/v1.1.4...v1.2.0
