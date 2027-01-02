@@ -147,22 +147,43 @@ EGLContext share_ctx = vparams->shared ? eglGetCurrentContext() : EGL_NO_CONTEXT
     Write-Host ">>> Patched virglrenderer/src/vrend/vrend_winsys_egl.c for universal Android EGL (1x1 Pbuffer + GLES3 fallback)" -ForegroundColor Cyan
 }
 
-#    (e1) Clear feat_dual_src_blend on Android GLES (src/vrend/vrend_renderer.c):
-#         Fixes Qualcomm Adreno GLES "Output fsout_c1 location or component exceeds max allowed"
-#         crash and upstream GLES !write_all_cbufs MRT missing layout(location) bug.
+#    (e1) Keyed dual_src_blend on Android GLES (vrend_renderer.c, vrend_shader.h, vrend_shader.c):
+#         Runtime-probe GL_MAX_DUAL_SOURCE_DRAW_BUFFERS_EXT and key EXT_blend_func_extended +
+#         layout(location = 0, index = 0/1) on active dual-source blending without breaking GLES MRT
+#         or write_all_cbufs shaders.
 #    (e2) Fix upstream swapped sRGB blit feature flags (src/vrend/vrend_renderer.c).
+#    (e4) Enable use_integer() on Android GLES (fixes invisible Skia text/icons on Adreno/PowerVR).
+#    (e5) Fix vrend_format_is_emulated_alpha() for GL_R8-emulated A8_UNORM/A16_UNORM on GLES.
+#    (e6) Invalidate stale vrend_texture swizzle/level/sRGB cache after vrend_renderer_blit_gl().
+#    (e7) Enable GLES 3.2 core + GL_OES_texture_buffer for arb_or_gles_ext_texture_buffer.
+#    (e8) Fix glVertexBindingDivisor passing attribute index i instead of vertex_buffer_index.
 $vrendRendererPath = Join-Path $virglSrc 'src\vrend\vrend_renderer.c'
 $vr = Get-Content -Raw $vrendRendererPath
 $vrChanged = $false
-if ($vr -notmatch 'clear_feature\(feat_dual_src_blend\);') {
-    $patE1 = '(if \(!vrend_winsys_has_gl_colorspace\(\)\)\r?\n\s*clear_feature\(feat_srgb_write_control\)\s*;)'
-    $mE1 = [regex]::Matches($vr, $patE1)
-    if ($mE1.Count -ne 1) { throw "Patch (e1) anchor in vrend_renderer.c expected 1 match, got $($mE1.Count)" }
-    $vr = [regex]::Replace($vr, $patE1, "`$1`n#ifdef __ANDROID__`n   if (vrend_state.use_gles)`n      clear_feature(feat_dual_src_blend);`n#endif")
+if ($vr -notmatch 'GL_MAX_DUAL_SOURCE_DRAW_BUFFERS_EXT') {
+    $patE1a = '(if \(!vrend_winsys_has_gl_colorspace\(\)\)\r?\n\s*clear_feature\(feat_srgb_write_control\)\s*;)'
+    $mE1a = [regex]::Matches($vr, $patE1a)
+    if ($mE1a.Count -ne 1) { throw "Patch (e1a) anchor in vrend_renderer.c expected 1 match, got $($mE1a.Count)" }
+    $repE1a = "`$1`n#ifdef __ANDROID__`n   if (vrend_state.use_gles && has_feature(feat_dual_src_blend)) {`n      GLint max_dual_src = 0;`n#ifdef GL_MAX_DUAL_SOURCE_DRAW_BUFFERS_EXT`n      glGetIntegerv(GL_MAX_DUAL_SOURCE_DRAW_BUFFERS_EXT, &max_dual_src);`n#else`n      glGetIntegerv(0x88FC, &max_dual_src);`n#endif`n      if (max_dual_src < 1)`n         clear_feature(feat_dual_src_blend);`n   }`n#endif"
+    $vr = [regex]::Replace($vr, $patE1a, $repE1a)
     $vrChanged = $true
 }
-if ($vr -notmatch 'clear_feature\(feat_dual_src_blend\);') {
-    throw "Patch (e1) verification failed in vrend_renderer.c"
+if (($vr -notmatch 'GL_MAX_DUAL_SOURCE_DRAW_BUFFERS_EXT') -or
+    ($vr -notmatch 'if \(max_dual_src < 1\)') -or
+    ($vr -notmatch 'clear_feature\(feat_dual_src_blend\);')) {
+    throw "Patch (e1a) verification failed in vrend_renderer.c"
+}
+
+if ($vr -notmatch 'key->fs\.dual_src_blend = util_blend_state_is_dual\(&sub_ctx->blend_state, 0\);') {
+    $patE1c = '(if \(vrend_state\.use_gles && can_emulate_logicop\(sub_ctx->blend_state\.logicop_func\)\) \{\r?\n\s*key->fs\.logicop_enabled = sub_ctx->blend_state\.logicop_enable;\r?\n\s*key->fs\.logicop_func = sub_ctx->blend_state\.logicop_func;\r?\n\s*\})'
+    $mE1c = [regex]::Matches($vr, $patE1c)
+    if ($mE1c.Count -ne 1) { throw "Patch (e1c) anchor in vrend_renderer.c expected 1 match, got $($mE1c.Count)" }
+    $repE1c = "`$1`n      if (vrend_state.use_gles && has_feature(feat_dual_src_blend))`n         key->fs.dual_src_blend = util_blend_state_is_dual(&sub_ctx->blend_state, 0);"
+    $vr = [regex]::Replace($vr, $patE1c, $repE1c)
+    $vrChanged = $true
+}
+if ($vr -notmatch 'key->fs\.dual_src_blend = util_blend_state_is_dual\(&sub_ctx->blend_state, 0\);') {
+    throw "Patch (e1c) verification failed in vrend_renderer.c"
 }
 
 if ($vr -notmatch 'blit_info\.has_srgb_write_control = has_feature\(feat_srgb_write_control\);') {
@@ -177,12 +198,124 @@ if (($vr -notmatch 'blit_info\.has_srgb_write_control = has_feature\(feat_srgb_w
     ($vr -match 'blit_info\.has_srgb_write_control = has_feature\(feat_texture_srgb_decode\);')) {
     throw "Patch (e2) verification failed in vrend_renderer.c"
 }
-if ($vrChanged) {
-    Set-Content -Path $vrendRendererPath -Value $vr -NoNewline
-    Write-Host ">>> Patched virglrenderer/src/vrend/vrend_renderer.c (e1: clear feat_dual_src_blend on Android GLES, e2: fix swapped sRGB blit flags)" -ForegroundColor Cyan
+
+if ($vr -notmatch 'if \(getenv\("VIRGL_USE_INTEGER"\)\)\r?\n\s*return true;\r?\n#ifdef __ANDROID__') {
+    $patE4 = '(static bool use_integer\(void\) \{\r?\n\s*if \(getenv\("VIRGL_USE_INTEGER"\)\)\r?\n\s*return true;)'
+    $mE4 = [regex]::Matches($vr, $patE4)
+    if ($mE4.Count -ne 1) { throw "Patch (e4) anchor in vrend_renderer.c expected 1 match, got $($mE4.Count)" }
+    $vr = [regex]::Replace($vr, $patE4, "`$1`n#ifdef __ANDROID__`n   if (vrend_state.use_gles)`n      return true;`n#endif")
+    $vrChanged = $true
+}
+if ($vr -notmatch 'if \(getenv\("VIRGL_USE_INTEGER"\)\)\r?\n\s*return true;\r?\n#ifdef __ANDROID__\r?\n\s*if \(vrend_state\.use_gles\)\r?\n\s*return true;\r?\n#endif') {
+    throw "Patch (e4) verification failed in vrend_renderer.c"
 }
 
-#    (e3) Guard & unbind current EGLContext on teardown (src/vrend/vrend_winsys_egl.c)
+if ($vr -notmatch 'return tex_conv_table\[format\]\.glformat == GL_RED;') {
+    $patE5 = 'bool vrend_format_is_emulated_alpha\(enum virgl_formats format\)\r?\n\{\r?\n\s*if \(vrend_state\.use_gles \|\| !vrend_state\.use_core_profile\)\r?\n\s*return false;\r?\n\s*return \(format == VIRGL_FORMAT_A8_UNORM \|\|\r?\n\s*format == VIRGL_FORMAT_A16_UNORM\);\r?\n\}'
+    $mE5 = [regex]::Matches($vr, $patE5)
+    if ($mE5.Count -ne 1) { throw "Patch (e5) anchor in vrend_renderer.c expected 1 match, got $($mE5.Count)" }
+    $repE5 = "bool vrend_format_is_emulated_alpha(enum virgl_formats format)`n{`n   if (format == VIRGL_FORMAT_A8_UNORM ||`n       format == VIRGL_FORMAT_A16_UNORM)`n      return tex_conv_table[format].glformat == GL_RED;`n   return false;`n}"
+    $vr = [regex]::Replace($vr, $patE5, $repE5)
+    $vrChanged = $true
+}
+if (($vr -notmatch 'return tex_conv_table\[format\]\.glformat == GL_RED;') -or
+    ($vr -match 'if \(vrend_state\.use_gles \|\| !vrend_state\.use_core_profile\)')) {
+    throw "Patch (e5) verification failed in vrend_renderer.c"
+}
+
+if ($vr -notmatch 'blit_info\.src_view == src_res->gl_id && src_res->base\.target != PIPE_BUFFER') {
+    $patE6 = '(vrend_renderer_blit_gl\(ctx, src_res, dst_res, &blit_info\);)'
+    $mE6 = [regex]::Matches($vr, $patE6)
+    if ($mE6.Count -ne 1) { throw "Patch (e6) anchor in vrend_renderer.c expected 1 match, got $($mE6.Count)" }
+    $repE6 = "`$1`n      if (blit_info.src_view == src_res->gl_id && src_res->base.target != PIPE_BUFFER) {`n         struct vrend_texture *src_tex = (struct vrend_texture *)src_res;`n         src_tex->cur_swizzle[0] = src_tex->cur_swizzle[1] =`n            src_tex->cur_swizzle[2] = src_tex->cur_swizzle[3] = -1;`n         src_tex->cur_base = (GLuint)-1;`n         src_tex->cur_max = 10000;`n         src_tex->cur_srgb_decode = 0;`n      }"
+    $vr = [regex]::Replace($vr, $patE6, $repE6)
+    $vrChanged = $true
+}
+if (($vr -notmatch 'blit_info\.src_view == src_res->gl_id && src_res->base\.target != PIPE_BUFFER') -or
+    ($vr -notmatch 'src_tex->cur_srgb_decode = 0;')) {
+    throw "Patch (e6) verification failed in vrend_renderer.c"
+}
+
+if ($vr -notmatch 'FEAT\(arb_or_gles_ext_texture_buffer, 31, 32, "GL_ARB_texture_buffer_object", "GL_EXT_texture_buffer", "GL_OES_texture_buffer"\),') {
+    $patE7 = 'FEAT\(arb_or_gles_ext_texture_buffer, 31, UNAVAIL, "GL_ARB_texture_buffer_object", "GL_EXT_texture_buffer", NULL\),'
+    $mE7 = [regex]::Matches($vr, $patE7)
+    if ($mE7.Count -ne 1) { throw "Patch (e7) anchor in vrend_renderer.c expected 1 match, got $($mE7.Count)" }
+    $vr = [regex]::Replace($vr, $patE7, 'FEAT(arb_or_gles_ext_texture_buffer, 31, 32, "GL_ARB_texture_buffer_object", "GL_EXT_texture_buffer", "GL_OES_texture_buffer"),')
+    $vrChanged = $true
+}
+if (($vr -notmatch 'FEAT\(arb_or_gles_ext_texture_buffer, 31, 32, "GL_ARB_texture_buffer_object", "GL_EXT_texture_buffer", "GL_OES_texture_buffer"\),') -or
+    ($vr -match 'FEAT\(arb_or_gles_ext_texture_buffer, 31, UNAVAIL,')) {
+    throw "Patch (e7) verification failed in vrend_renderer.c"
+}
+
+if ($vr -notmatch 'glVertexBindingDivisor\(ve->base\.vertex_buffer_index, ve->base\.instance_divisor\);') {
+    $patE8 = 'glVertexAttribBinding\(i, ve->base\.vertex_buffer_index\);\r?\n([ \t]*)glVertexBindingDivisor\(i, ve->base\.instance_divisor\);'
+    $mE8 = [regex]::Matches($vr, $patE8)
+    if ($mE8.Count -ne 1) { throw "Patch (e8) anchor in vrend_renderer.c expected 1 match, got $($mE8.Count)" }
+    $vr = [regex]::Replace($vr, $patE8, "glVertexAttribBinding(i, ve->base.vertex_buffer_index);`n`${1}glVertexBindingDivisor(ve->base.vertex_buffer_index, ve->base.instance_divisor);")
+    $vrChanged = $true
+}
+if (($vr -notmatch 'glVertexBindingDivisor\(ve->base\.vertex_buffer_index, ve->base\.instance_divisor\);') -or
+    ($vr -match 'glVertexBindingDivisor\(i, ve->base\.instance_divisor\);')) {
+    throw "Patch (e8) verification failed in vrend_renderer.c"
+}
+
+if ($vrChanged) {
+    Set-Content -Path $vrendRendererPath -Value $vr -NoNewline
+    Write-Host ">>> Patched virglrenderer/src/vrend/vrend_renderer.c (e1a/e1c, e2, e4, e5, e6, e7, e8)" -ForegroundColor Cyan
+}
+
+#    (e1b) Add dual_src_blend bit to struct vrend_shader_key::fs (src/vrend/vrend_shader.h)
+$vrendShaderHPath = Join-Path $virglSrc 'src\vrend\vrend_shader.h'
+$sh = Get-Content -Raw $vrendShaderHPath
+if ($sh -notmatch 'uint32_t dual_src_blend : 1;') {
+    $patE1b = '(uint32_t logicop_enabled : 1;)'
+    $mE1b = [regex]::Matches($sh, $patE1b)
+    if ($mE1b.Count -ne 1) { throw "Patch (e1b) anchor in vrend_shader.h expected 1 match, got $($mE1b.Count)" }
+    $sh = [regex]::Replace($sh, $patE1b, "`$1`n         uint32_t dual_src_blend : 1;")
+    Set-Content -Path $vrendShaderHPath -Value $sh -NoNewline
+    Write-Host ">>> Patched virglrenderer/src/vrend/vrend_shader.h (e1b: dual_src_blend shader key)" -ForegroundColor Cyan
+}
+if ($sh -notmatch 'uint32_t dual_src_blend : 1;') {
+    throw "Patch (e1b) verification failed in vrend_shader.h"
+}
+
+#    (e1d, e1e) Key EXT_blend_func_extended & GLES dual-src layout(location=0, index=0/1) (src/vrend/vrend_shader.c)
+$vrendShaderCPath = Join-Path $virglSrc 'src\vrend\vrend_shader.c'
+$sc = Get-Content -Raw $vrendShaderCPath
+$scChanged = $false
+if ($sc -notmatch 'ctx->cfg->has_dual_src_blend &&') {
+    $patE1d = 'if \(ctx->cfg->has_dual_src_blend\)\r?\n\s*emit_ext\(glsl_strbufs, "EXT_blend_func_extended", "require"\);'
+    $mE1d = [regex]::Matches($sc, $patE1d)
+    if ($mE1d.Count -ne 1) { throw "Patch (e1d) anchor in vrend_shader.c expected 1 match, got $($mE1d.Count)" }
+    $repE1d = "if (ctx->cfg->has_dual_src_blend &&`n             ctx->key->fs.dual_src_blend &&`n             !ctx->write_all_cbufs &&`n             ctx->num_outputs > 1)`n            emit_ext(glsl_strbufs, `"EXT_blend_func_extended`", `"require`");"
+    $sc = [regex]::Replace($sc, $patE1d, $repE1d)
+    $scChanged = $true
+}
+if (($sc -notmatch 'ctx->key->fs\.dual_src_blend &&') -or
+    ($sc -notmatch '!ctx->write_all_cbufs &&') -or
+    ($sc -match 'if \(ctx->cfg->has_dual_src_blend\)')) {
+    throw "Patch (e1d) verification failed in vrend_shader.c"
+}
+
+if ($sc -notmatch 'layout\(location = 0, index = %d\)') {
+    $patE1e = 'if \(ctx->cfg->use_gles &&\r?\n\s*ctx->outputs\[i\]\.name == TGSI_SEMANTIC_COLOR &&\r?\n\s*!ctx->cfg->has_dual_src_blend\)\r?\n\s*sprintf\(prefix, "layout\(location = %d\)", ctx->outputs\[i\]\.sid\);'
+    $mE1e = [regex]::Matches($sc, $patE1e)
+    if ($mE1e.Count -ne 1) { throw "Patch (e1e) anchor in vrend_shader.c expected 1 match, got $($mE1e.Count)" }
+    $repE1e = "if (ctx->cfg->use_gles &&`n                ctx->outputs[i].name == TGSI_SEMANTIC_COLOR) {`n               if (ctx->cfg->has_dual_src_blend &&`n                   ctx->key->fs.dual_src_blend &&`n                   ctx->num_outputs > 1 &&`n                   ctx->outputs[i].sid <= 1) {`n                  if (ctx->cfg->glsl_version >= 300)`n                     sprintf(prefix, `"layout(location = 0, index = %d)`", ctx->outputs[i].sid);`n               } else {`n                  sprintf(prefix, `"layout(location = %d)`", ctx->outputs[i].sid);`n               }`n            }"
+    $sc = [regex]::Replace($sc, $patE1e, $repE1e)
+    $scChanged = $true
+}
+if (($sc -notmatch 'layout\(location = 0, index = %d\)') -or
+    ($sc -match '!ctx->cfg->has_dual_src_blend')) {
+    throw "Patch (e1e) verification failed in vrend_shader.c"
+}
+if ($scChanged) {
+    Set-Content -Path $vrendShaderCPath -Value $sc -NoNewline
+    Write-Host ">>> Patched virglrenderer/src/vrend/vrend_shader.c (e1d/e1e: keyed GLES dual_src_blend)" -ForegroundColor Cyan
+}
+
+#    (e3) Guard & unbind current EGLContext on teardown + cache eglDestroySyncKHR via eglGetProcAddress (src/vrend/vrend_winsys_egl.c)
 $ew = Get-Content -Raw $eglWinsysPath
 $ewChanged = $false
 if ($ew -notmatch 'if \(eglGetCurrentContext\(\) == egl_ctx\)') {
@@ -208,9 +341,51 @@ if ($ew -notmatch 'if \(egl->egl_ctx != EGL_NO_CONTEXT\) eglDestroyContext\(egl-
 if ($ew -notmatch 'if \(egl->egl_ctx != EGL_NO_CONTEXT\) eglDestroyContext\(egl->egl_display, egl->egl_ctx\);') {
     throw "Patch (e3b) verification failed in vrend_winsys_egl.c"
 }
+
+if ($ew -notmatch 'PFNEGLDESTROYSYNCKHRPROC eglDestroySyncKHR;') {
+    $patE3c1 = '(PFNEGLQUERYDEVICEATTRIBEXTPROC eglQueryDeviceAttrib;)'
+    $mE3c1 = [regex]::Matches($ew, $patE3c1)
+    if ($mE3c1.Count -ne 1) { throw "Patch (e3c-1) struct egl_funcs anchor expected 1 match, got $($mE3c1.Count)" }
+    $ew = [regex]::Replace($ew, $patE3c1, "`$1`n   PFNEGLDESTROYSYNCKHRPROC eglDestroySyncKHR;")
+    $ewChanged = $true
+}
+if ($ew -notmatch 'eglGetProcAddress\("eglDestroySyncKHR"\)') {
+    $patE3c2 = '(if \(virgl_egl_supports_fences\(egl\)\) \{)'
+    $mE3c2 = [regex]::Matches($ew, $patE3c2)
+    if ($mE3c2.Count -ne 1) { throw "Patch (e3c-2) virgl_egl_supports_fences anchor expected 1 match, got $($mE3c2.Count)" }
+    $repE3c2 = "`$1`n      egl->funcs.eglDestroySyncKHR = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress(`"eglDestroySyncKHR`");`n      if (!egl->funcs.eglDestroySyncKHR)`n         egl->funcs.eglDestroySyncKHR = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress(`"eglDestroySync`");"
+    $ew = [regex]::Replace($ew, $patE3c2, $repE3c2)
+    $ewChanged = $true
+}
+if ($ew -notmatch 'egl->funcs\.eglDestroySyncKHR\(egl->egl_display, egl->signaled_fence\);') {
+    $patE3c3 = '(?<!\.)eglDestroySyncKHR\(egl->egl_display, egl->signaled_fence\);'
+    $mE3c3 = [regex]::Matches($ew, $patE3c3)
+    if ($mE3c3.Count -ne 1) { throw "Patch (e3c-3) virgl_egl_destroy sync anchor expected 1 match, got $($mE3c3.Count)" }
+    $repE3c3 = "if (egl->funcs.eglDestroySyncKHR)`n         egl->funcs.eglDestroySyncKHR(egl->egl_display, egl->signaled_fence);`n      egl->signaled_fence = EGL_NO_SYNC_KHR;"
+    $ew = [regex]::Replace($ew, $patE3c3, $repE3c3)
+    $ewChanged = $true
+}
+if ($ew -notmatch 'egl->funcs\.eglDestroySyncKHR\(egl->egl_display, fence\);') {
+    $patE3c4 = '(?<!\.)eglDestroySyncKHR\(egl->egl_display, fence\);'
+    $mE3c4 = [regex]::Matches($ew, $patE3c4)
+    if ($mE3c4.Count -ne 1) { throw "Patch (e3c-4) virgl_egl_fence_destroy sync anchor expected 1 match, got $($mE3c4.Count)" }
+    $repE3c4 = "if (egl && fence != EGL_NO_SYNC_KHR && egl->funcs.eglDestroySyncKHR)`n      egl->funcs.eglDestroySyncKHR(egl->egl_display, fence);"
+    $ew = [regex]::Replace($ew, $patE3c4, $repE3c4)
+    $ewChanged = $true
+}
+if (($ew -notmatch 'PFNEGLDESTROYSYNCKHRPROC eglDestroySyncKHR;') -or
+    ($ew -notmatch 'eglGetProcAddress\("eglDestroySyncKHR"\)') -or
+    ($ew -notmatch 'eglGetProcAddress\("eglDestroySync"\)') -or
+    ($ew -notmatch 'egl->funcs\.eglDestroySyncKHR\(egl->egl_display, egl->signaled_fence\);') -or
+    ($ew -notmatch 'egl->signaled_fence = EGL_NO_SYNC_KHR;') -or
+    ($ew -notmatch 'if \(egl && fence != EGL_NO_SYNC_KHR && egl->funcs\.eglDestroySyncKHR\)') -or
+    ($ew -notmatch 'egl->funcs\.eglDestroySyncKHR\(egl->egl_display, fence\);') -or
+    ($ew -match '(?<!\.)eglDestroySyncKHR\(')) {
+    throw "Patch (e3c) verification failed in vrend_winsys_egl.c"
+}
 if ($ewChanged) {
     Set-Content -Path $eglWinsysPath -Value $ew -NoNewline
-    Write-Host ">>> Patched virglrenderer/src/vrend/vrend_winsys_egl.c (e3: guard & unbind current EGLContext on teardown)" -ForegroundColor Cyan
+    Write-Host ">>> Patched virglrenderer/src/vrend/vrend_winsys_egl.c (e3a/e3b/e3c: EGLContext teardown & cached eglDestroySyncKHR)" -ForegroundColor Cyan
 }
 
 # 3. Cross-compile for both arm64-v8a and x86_64

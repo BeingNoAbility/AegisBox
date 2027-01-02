@@ -55,6 +55,7 @@
 ### 9. 细节体验打磨 Backlog
 - **大字号「关于 AegisBox」卡片断行微调**（`D2-T1-05`）：`1.3x` 字号下将版本号移至标题行右侧或放宽简介宽度，避免中文词语中间断行。
 - **更多安全 USB 外设白名单调研**：在严格维持 3 层 sysfs / 驱动白名单 / 多配置描述符审计与三道红线的前提下，视用户真实硬件需求评估其他用户态安全外设类型（如特定调试探针、音频/MIDI/智能卡接口等）。
+- **Track 2 VirGL 下 Ubuntu 24.04 Qt5 `Falkon`（`QtWebEngine`）FBO 兼容调研**：在 VirGL 模式（非 Turnip）下，Ubuntu 24.04 Qt5 `Falkon` 创建 `QOpenGLFramebufferObject` 时会触发 `virgl_vtest` `No headers available / failed to get fd`（而同机 Chromium 136/156/159、Blender 3.4.1、SuperTuxKart、GIMP 及 Turnip 下的 Falkon 均 100% 正常）；后续可抓一次 `libaegis_virgl.so` 前台 `stderr` 定位 `vrend_resource_create` 参数（如 `nr_samples` 或零尺寸初始 FBO）以进一步提升老旧 Qt5 WebEngine 应用在非 Adreno 设备上的兼容性。
 
 ---
 

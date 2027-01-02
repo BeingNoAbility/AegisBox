@@ -157,19 +157,49 @@ if "dummy_surface" not in txt:
     )
     open(p, "w", encoding="utf-8").write(txt)
 
-# (e1) Clear feat_dual_src_blend on Android GLES + (e2) Fix upstream swapped sRGB blit feature flags
+# (e1a, e1c, e2, e4, e5, e6, e7, e8) src/vrend/vrend_renderer.c
 p = os.path.join(virgl_src, "src", "vrend", "vrend_renderer.c")
 txt = open(p, "r", encoding="utf-8").read()
 changed = False
-if "clear_feature(feat_dual_src_blend);" not in txt:
+if "GL_MAX_DUAL_SOURCE_DRAW_BUFFERS_EXT" not in txt:
     txt, n = re.subn(
         r"(if \(!vrend_winsys_has_gl_colorspace\(\)\)\r?\n\s*clear_feature\(feat_srgb_write_control\)\s*;)",
-        r"\1\n#ifdef __ANDROID__\n   if (vrend_state.use_gles)\n      clear_feature(feat_dual_src_blend);\n#endif",
+        (
+            r"\1"
+            "\n#ifdef __ANDROID__"
+            "\n   if (vrend_state.use_gles && has_feature(feat_dual_src_blend)) {"
+            "\n      GLint max_dual_src = 0;"
+            "\n#ifdef GL_MAX_DUAL_SOURCE_DRAW_BUFFERS_EXT"
+            "\n      glGetIntegerv(GL_MAX_DUAL_SOURCE_DRAW_BUFFERS_EXT, &max_dual_src);"
+            "\n#else"
+            "\n      glGetIntegerv(0x88FC, &max_dual_src);"
+            "\n#endif"
+            "\n      if (max_dual_src < 1)"
+            "\n         clear_feature(feat_dual_src_blend);"
+            "\n   }"
+            "\n#endif"
+        ),
         txt,
     )
-    assert n == 1, f"Patch (e1) anchor in vrend_renderer.c expected 1 match, got {n}"
+    assert n == 1, f"Patch (e1a) anchor in vrend_renderer.c expected 1 match, got {n}"
     changed = True
-assert "clear_feature(feat_dual_src_blend);" in txt, "Patch (e1) verification failed in vrend_renderer.c"
+assert (
+    "GL_MAX_DUAL_SOURCE_DRAW_BUFFERS_EXT" in txt
+    and "if (max_dual_src < 1)" in txt
+    and "clear_feature(feat_dual_src_blend);" in txt
+), "Patch (e1a) verification failed in vrend_renderer.c"
+
+if "key->fs.dual_src_blend = util_blend_state_is_dual(&sub_ctx->blend_state, 0);" not in txt:
+    txt, n = re.subn(
+        r"(if \(vrend_state\.use_gles && can_emulate_logicop\(sub_ctx->blend_state\.logicop_func\)\) \{\r?\n\s*key->fs\.logicop_enabled = sub_ctx->blend_state\.logicop_enable;\r?\n\s*key->fs\.logicop_func = sub_ctx->blend_state\.logicop_func;\r?\n\s*\})",
+        r"\1\n      if (vrend_state.use_gles && has_feature(feat_dual_src_blend))\n         key->fs.dual_src_blend = util_blend_state_is_dual(&sub_ctx->blend_state, 0);",
+        txt,
+    )
+    assert n == 1, f"Patch (e1c) anchor in vrend_renderer.c expected 1 match, got {n}"
+    changed = True
+assert (
+    "key->fs.dual_src_blend = util_blend_state_is_dual(&sub_ctx->blend_state, 0);" in txt
+), "Patch (e1c) verification failed in vrend_renderer.c"
 
 if "blit_info.has_srgb_write_control = has_feature(feat_srgb_write_control);" not in txt:
     txt, n = re.subn(
@@ -184,10 +214,159 @@ assert (
     and "blit_info.has_texture_srgb_decode = has_feature(feat_texture_srgb_decode);" in txt
     and "blit_info.has_srgb_write_control = has_feature(feat_texture_srgb_decode);" not in txt
 ), "Patch (e2) verification failed in vrend_renderer.c"
+
+if not re.search(r'if \(getenv\("VIRGL_USE_INTEGER"\)\)\r?\n\s*return true;\r?\n#ifdef __ANDROID__', txt):
+    txt, n = re.subn(
+        r'(static bool use_integer\(void\) \{\r?\n\s*if \(getenv\("VIRGL_USE_INTEGER"\)\)\r?\n\s*return true;)',
+        r"\1\n#ifdef __ANDROID__\n   if (vrend_state.use_gles)\n      return true;\n#endif",
+        txt,
+    )
+    assert n == 1, f"Patch (e4) anchor in vrend_renderer.c expected 1 match, got {n}"
+    changed = True
+assert re.search(
+    r'if \(getenv\("VIRGL_USE_INTEGER"\)\)\r?\n\s*return true;\r?\n#ifdef __ANDROID__\r?\n\s*if \(vrend_state\.use_gles\)\r?\n\s*return true;\r?\n#endif',
+    txt,
+), "Patch (e4) verification failed in vrend_renderer.c"
+
+if "return tex_conv_table[format].glformat == GL_RED;" not in txt:
+    txt, n = re.subn(
+        r"bool vrend_format_is_emulated_alpha\(enum virgl_formats format\)\r?\n\{\r?\n\s*if \(vrend_state\.use_gles \|\| !vrend_state\.use_core_profile\)\r?\n\s*return false;\r?\n\s*return \(format == VIRGL_FORMAT_A8_UNORM \|\|\r?\n\s*format == VIRGL_FORMAT_A16_UNORM\);\r?\n\}",
+        (
+            "bool vrend_format_is_emulated_alpha(enum virgl_formats format)\n"
+            "{\n"
+            "   if (format == VIRGL_FORMAT_A8_UNORM ||\n"
+            "       format == VIRGL_FORMAT_A16_UNORM)\n"
+            "      return tex_conv_table[format].glformat == GL_RED;\n"
+            "   return false;\n"
+            "}"
+        ),
+        txt,
+    )
+    assert n == 1, f"Patch (e5) anchor in vrend_renderer.c expected 1 match, got {n}"
+    changed = True
+assert (
+    "return tex_conv_table[format].glformat == GL_RED;" in txt
+    and "if (vrend_state.use_gles || !vrend_state.use_core_profile)" not in txt
+), "Patch (e5) verification failed in vrend_renderer.c"
+
+if "blit_info.src_view == src_res->gl_id && src_res->base.target != PIPE_BUFFER" not in txt:
+    txt, n = re.subn(
+        r"(vrend_renderer_blit_gl\(ctx, src_res, dst_res, &blit_info\);)",
+        (
+            r"\1"
+            "\n      if (blit_info.src_view == src_res->gl_id && src_res->base.target != PIPE_BUFFER) {"
+            "\n         struct vrend_texture *src_tex = (struct vrend_texture *)src_res;"
+            "\n         src_tex->cur_swizzle[0] = src_tex->cur_swizzle[1] ="
+            "\n            src_tex->cur_swizzle[2] = src_tex->cur_swizzle[3] = -1;"
+            "\n         src_tex->cur_base = (GLuint)-1;"
+            "\n         src_tex->cur_max = 10000;"
+            "\n         src_tex->cur_srgb_decode = 0;"
+            "\n      }"
+        ),
+        txt,
+    )
+    assert n == 1, f"Patch (e6) anchor in vrend_renderer.c expected 1 match, got {n}"
+    changed = True
+assert (
+    "blit_info.src_view == src_res->gl_id && src_res->base.target != PIPE_BUFFER" in txt
+    and "src_tex->cur_srgb_decode = 0;" in txt
+), "Patch (e6) verification failed in vrend_renderer.c"
+
+if 'FEAT(arb_or_gles_ext_texture_buffer, 31, 32, "GL_ARB_texture_buffer_object", "GL_EXT_texture_buffer", "GL_OES_texture_buffer"),' not in txt:
+    txt, n = re.subn(
+        r'FEAT\(arb_or_gles_ext_texture_buffer, 31, UNAVAIL, "GL_ARB_texture_buffer_object", "GL_EXT_texture_buffer", NULL\),',
+        'FEAT(arb_or_gles_ext_texture_buffer, 31, 32, "GL_ARB_texture_buffer_object", "GL_EXT_texture_buffer", "GL_OES_texture_buffer"),',
+        txt,
+    )
+    assert n == 1, f"Patch (e7) anchor in vrend_renderer.c expected 1 match, got {n}"
+    changed = True
+assert (
+    'FEAT(arb_or_gles_ext_texture_buffer, 31, 32, "GL_ARB_texture_buffer_object", "GL_EXT_texture_buffer", "GL_OES_texture_buffer"),' in txt
+    and "FEAT(arb_or_gles_ext_texture_buffer, 31, UNAVAIL," not in txt
+), "Patch (e7) verification failed in vrend_renderer.c"
+
+if "glVertexBindingDivisor(ve->base.vertex_buffer_index, ve->base.instance_divisor);" not in txt:
+    txt, n = re.subn(
+        r"glVertexAttribBinding\(i, ve->base\.vertex_buffer_index\);\r?\n([ \t]*)glVertexBindingDivisor\(i, ve->base\.instance_divisor\);",
+        r"glVertexAttribBinding(i, ve->base.vertex_buffer_index);\n\1glVertexBindingDivisor(ve->base.vertex_buffer_index, ve->base.instance_divisor);",
+        txt,
+    )
+    assert n == 1, f"Patch (e8) anchor in vrend_renderer.c expected 1 match, got {n}"
+    changed = True
+assert (
+    "glVertexBindingDivisor(ve->base.vertex_buffer_index, ve->base.instance_divisor);" in txt
+    and "glVertexBindingDivisor(i, ve->base.instance_divisor);" not in txt
+), "Patch (e8) verification failed in vrend_renderer.c"
+
 if changed:
     open(p, "w", encoding="utf-8").write(txt)
 
-# (e3) Guard & unbind current EGLContext on teardown in src/vrend/vrend_winsys_egl.c
+# (e1b) Add dual_src_blend bit to struct vrend_shader_key::fs in src/vrend/vrend_shader.h
+p = os.path.join(virgl_src, "src", "vrend", "vrend_shader.h")
+txt = open(p, "r", encoding="utf-8").read()
+if "uint32_t dual_src_blend : 1;" not in txt:
+    txt, n = re.subn(
+        r"(uint32_t logicop_enabled : 1;)",
+        r"\1\n         uint32_t dual_src_blend : 1;",
+        txt,
+    )
+    assert n == 1, f"Patch (e1b) anchor in vrend_shader.h expected 1 match, got {n}"
+    open(p, "w", encoding="utf-8").write(txt)
+assert "uint32_t dual_src_blend : 1;" in txt, "Patch (e1b) verification failed in vrend_shader.h"
+
+# (e1d, e1e) Key EXT_blend_func_extended & GLES dual-src layout(location=0, index=0/1) in src/vrend/vrend_shader.c
+p = os.path.join(virgl_src, "src", "vrend", "vrend_shader.c")
+txt = open(p, "r", encoding="utf-8").read()
+changed = False
+if "ctx->cfg->has_dual_src_blend &&" not in txt:
+    txt, n = re.subn(
+        r'if \(ctx->cfg->has_dual_src_blend\)\r?\n\s*emit_ext\(glsl_strbufs, "EXT_blend_func_extended", "require"\);',
+        (
+            "if (ctx->cfg->has_dual_src_blend &&\n"
+            "             ctx->key->fs.dual_src_blend &&\n"
+            "             !ctx->write_all_cbufs &&\n"
+            "             ctx->num_outputs > 1)\n"
+            '            emit_ext(glsl_strbufs, "EXT_blend_func_extended", "require");'
+        ),
+        txt,
+    )
+    assert n == 1, f"Patch (e1d) anchor in vrend_shader.c expected 1 match, got {n}"
+    changed = True
+assert (
+    "ctx->key->fs.dual_src_blend &&" in txt
+    and "!ctx->write_all_cbufs &&" in txt
+    and "if (ctx->cfg->has_dual_src_blend)" not in txt
+), "Patch (e1d) verification failed in vrend_shader.c"
+
+if "layout(location = 0, index = %d)" not in txt:
+    txt, n = re.subn(
+        r'if \(ctx->cfg->use_gles &&\r?\n\s*ctx->outputs\[i\]\.name == TGSI_SEMANTIC_COLOR &&\r?\n\s*!ctx->cfg->has_dual_src_blend\)\r?\n\s*sprintf\(prefix, "layout\(location = %d\)", ctx->outputs\[i\]\.sid\);',
+        (
+            "if (ctx->cfg->use_gles &&\n"
+            "                ctx->outputs[i].name == TGSI_SEMANTIC_COLOR) {\n"
+            "               if (ctx->cfg->has_dual_src_blend &&\n"
+            "                   ctx->key->fs.dual_src_blend &&\n"
+            "                   ctx->num_outputs > 1 &&\n"
+            "                   ctx->outputs[i].sid <= 1) {\n"
+            "                  if (ctx->cfg->glsl_version >= 300)\n"
+            '                     sprintf(prefix, "layout(location = 0, index = %d)", ctx->outputs[i].sid);\n'
+            "               } else {\n"
+            '                  sprintf(prefix, "layout(location = %d)", ctx->outputs[i].sid);\n'
+            "               }\n"
+            "            }"
+        ),
+        txt,
+    )
+    assert n == 1, f"Patch (e1e) anchor in vrend_shader.c expected 1 match, got {n}"
+    changed = True
+assert (
+    "layout(location = 0, index = %d)" in txt
+    and "!ctx->cfg->has_dual_src_blend" not in txt
+), "Patch (e1e) verification failed in vrend_shader.c"
+if changed:
+    open(p, "w", encoding="utf-8").write(txt)
+
+# (e3) Guard & unbind current EGLContext on teardown + cache eglDestroySyncKHR via eglGetProcAddress in src/vrend/vrend_winsys_egl.c
 p = os.path.join(virgl_src, "src", "vrend", "vrend_winsys_egl.c")
 txt = open(p, "r", encoding="utf-8").read()
 changed = False
@@ -226,6 +405,66 @@ if "if (egl->egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(egl->egl_display, egl-
 assert (
     "if (egl->egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(egl->egl_display, egl->egl_ctx);" in txt
 ), "Patch (e3b) verification failed in vrend_winsys_egl.c"
+
+if "PFNEGLDESTROYSYNCKHRPROC eglDestroySyncKHR;" not in txt:
+    txt, n = re.subn(
+        r"(PFNEGLQUERYDEVICEATTRIBEXTPROC eglQueryDeviceAttrib;)",
+        r"\1\n   PFNEGLDESTROYSYNCKHRPROC eglDestroySyncKHR;",
+        txt,
+    )
+    assert n == 1, f"Patch (e3c-1) struct egl_funcs anchor expected 1 match, got {n}"
+    changed = True
+
+if 'eglGetProcAddress("eglDestroySyncKHR")' not in txt:
+    txt, n = re.subn(
+        r"(if \(virgl_egl_supports_fences\(egl\)\) \{)",
+        (
+            r"\1"
+            '\n      egl->funcs.eglDestroySyncKHR = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");'
+            "\n      if (!egl->funcs.eglDestroySyncKHR)"
+            '\n         egl->funcs.eglDestroySyncKHR = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySync");'
+        ),
+        txt,
+    )
+    assert n == 1, f"Patch (e3c-2) virgl_egl_supports_fences anchor expected 1 match, got {n}"
+    changed = True
+
+if "egl->funcs.eglDestroySyncKHR(egl->egl_display, egl->signaled_fence);" not in txt:
+    txt, n = re.subn(
+        r"(?<!\.)eglDestroySyncKHR\(egl->egl_display, egl->signaled_fence\);",
+        (
+            "if (egl->funcs.eglDestroySyncKHR)\n"
+            "         egl->funcs.eglDestroySyncKHR(egl->egl_display, egl->signaled_fence);\n"
+            "      egl->signaled_fence = EGL_NO_SYNC_KHR;"
+        ),
+        txt,
+    )
+    assert n == 1, f"Patch (e3c-3) virgl_egl_destroy sync anchor expected 1 match, got {n}"
+    changed = True
+
+if "egl->funcs.eglDestroySyncKHR(egl->egl_display, fence);" not in txt:
+    txt, n = re.subn(
+        r"(?<!\.)eglDestroySyncKHR\(egl->egl_display, fence\);",
+        (
+            "if (egl && fence != EGL_NO_SYNC_KHR && egl->funcs.eglDestroySyncKHR)\n"
+            "      egl->funcs.eglDestroySyncKHR(egl->egl_display, fence);"
+        ),
+        txt,
+    )
+    assert n == 1, f"Patch (e3c-4) virgl_egl_fence_destroy sync anchor expected 1 match, got {n}"
+    changed = True
+
+assert (
+    "PFNEGLDESTROYSYNCKHRPROC eglDestroySyncKHR;" in txt
+    and 'eglGetProcAddress("eglDestroySyncKHR")' in txt
+    and 'eglGetProcAddress("eglDestroySync")' in txt
+    and "egl->funcs.eglDestroySyncKHR(egl->egl_display, egl->signaled_fence);" in txt
+    and "egl->signaled_fence = EGL_NO_SYNC_KHR;" in txt
+    and "if (egl && fence != EGL_NO_SYNC_KHR && egl->funcs.eglDestroySyncKHR)" in txt
+    and "egl->funcs.eglDestroySyncKHR(egl->egl_display, fence);" in txt
+    and not re.search(r"(?<!\.)eglDestroySyncKHR\(", txt)
+), "Patch (e3c) verification failed in vrend_winsys_egl.c"
+
 if changed:
     open(p, "w", encoding="utf-8").write(txt)
 print(">>> Applied idempotent Android patches to virglrenderer")

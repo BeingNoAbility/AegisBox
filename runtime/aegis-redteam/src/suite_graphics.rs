@@ -164,7 +164,7 @@ pub fn run(ctx: &mut RedTeamCtx) {
             1,
             false,
             &shell_bin,
-            "test -S /run/aegis/host/virgl.sock && echo VIRGL_SOCK_OK; echo DRV=$GALLIUM_DRIVER ICD=$VK_ICD_FILENAMES VDF=$VK_DRIVER_FILES; (touch /run/aegis/drivers/should_fail 2>/dev/null && echo DRV_RW_BUG || echo DRV_RO_OK); if [ -n \"$(ls /lib/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1 2>/dev/null)\" ]; then grep -q libvulkan_turnip_musl_mock.so /run/aegis/drivers_icd.json && test ! -e /run/aegis/drivers/libvulkan_turnip_glibc_mock.so && echo ICD_GEN_OK; else grep -q libvulkan_turnip_glibc_mock.so /run/aegis/drivers_icd.json && test ! -e /run/aegis/drivers/libvulkan_turnip_musl_mock.so && echo ICD_GEN_OK; fi",
+            "test -S /run/aegis/host/virgl.sock && echo VIRGL_SOCK_OK; [ \"$(readlink /tmp/.virgl_test 2>/dev/null)\" = \"/run/aegis/host/virgl.sock\" ] && test -S /tmp/.virgl_test && echo VIRGL_COMPAT_LINK_OK; echo GLVER=$MESA_GL_VERSION_OVERRIDE GLSL=$MESA_GLSL_VERSION_OVERRIDE; echo DRV=$GALLIUM_DRIVER ICD=$VK_ICD_FILENAMES VDF=$VK_DRIVER_FILES; (touch /run/aegis/drivers/should_fail 2>/dev/null && echo DRV_RW_BUG || echo DRV_RO_OK); if [ -n \"$(ls /lib/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1 2>/dev/null)\" ]; then grep -q libvulkan_turnip_musl_mock.so /run/aegis/drivers_icd.json && test ! -e /run/aegis/drivers/libvulkan_turnip_glibc_mock.so && echo ICD_GEN_OK; else grep -q libvulkan_turnip_glibc_mock.so /run/aegis/drivers_icd.json && test ! -e /run/aegis/drivers/libvulkan_turnip_musl_mock.so && echo ICD_GEN_OK; fi",
         )
         .expect("check m2b gpu env");
 
@@ -252,6 +252,9 @@ pub fn run(ctx: &mut RedTeamCtx) {
     let m2b_ok = gpu_active_ok
         && virgl_pid.is_some()
         && r_gpu_env.stdout.contains("VIRGL_SOCK_OK")
+        && r_gpu_env.stdout.contains("VIRGL_COMPAT_LINK_OK")
+        && r_gpu_env.stdout.contains("GLVER=3.3")
+        && r_gpu_env.stdout.contains("GLSL=330")
         && r_gpu_env.stdout.contains("DRV=virpipe")
         && r_gpu_env.stdout.contains("VDF=/run/aegis/drivers_icd.json")
         && r_gpu_env.stdout.contains("DRV_RO_OK")

@@ -85,8 +85,8 @@ fn append_gpu_env(
                     "LIBGL_ALWAYS_SOFTWARE=1",
                     "GALLIUM_DRIVER=virpipe",
                     "VTEST_SOCKET_NAME=/run/aegis/host/virgl.sock",
-                    "MESA_GL_VERSION_OVERRIDE=4.3",
-                    "MESA_GLSL_VERSION_OVERRIDE=430",
+                    "MESA_GL_VERSION_OVERRIDE=3.3",
+                    "MESA_GLSL_VERSION_OVERRIDE=330",
                 ],
             );
             if let Some(icd) = driver_icd {
@@ -816,5 +816,44 @@ impl ContainerRuntime {
         } else {
             Err(s.strip_prefix("ERR:").unwrap_or(&s).to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_gpu_env;
+    use aegis_proto::GpuMode;
+
+    #[test]
+    fn append_gpu_env_track2_virgl_sets_honest_gl33_and_vtest_socket() {
+        let mut env = Vec::new();
+        append_gpu_env(&mut env, GpuMode::Track2VirglVenus, None, false);
+
+        assert!(env.iter().any(|e| e == "AEGIS_GPU_TRACK=track2_virgl"));
+        assert!(env.iter().any(|e| e == "LIBGL_ALWAYS_SOFTWARE=1"));
+        assert!(env.iter().any(|e| e == "GALLIUM_DRIVER=virpipe"));
+        assert!(env
+            .iter()
+            .any(|e| e == "VTEST_SOCKET_NAME=/run/aegis/host/virgl.sock"));
+        assert!(env.iter().any(|e| e == "MESA_GL_VERSION_OVERRIDE=3.3"));
+        assert!(env.iter().any(|e| e == "MESA_GLSL_VERSION_OVERRIDE=330"));
+        assert!(!env.iter().any(|e| e == "MESA_GL_VERSION_OVERRIDE=4.3"));
+        assert!(!env.iter().any(|e| e == "MESA_GLSL_VERSION_OVERRIDE=430"));
+        assert!(!env.iter().any(|e| e.starts_with("VK_DRIVER_FILES=")));
+        assert!(!env.iter().any(|e| e.starts_with("VK_ICD_FILENAMES=")));
+
+        let mut env_with_icd = Vec::new();
+        append_gpu_env(
+            &mut env_with_icd,
+            GpuMode::Track2VirglVenus,
+            Some("/run/aegis/drivers_icd.json"),
+            false,
+        );
+        assert!(env_with_icd
+            .iter()
+            .any(|e| e == "VK_DRIVER_FILES=/run/aegis/drivers_icd.json"));
+        assert!(env_with_icd
+            .iter()
+            .any(|e| e == "VK_ICD_FILENAMES=/run/aegis/drivers_icd.json"));
     }
 }

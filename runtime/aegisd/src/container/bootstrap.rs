@@ -272,8 +272,21 @@ pub(super) fn run_container_leader_child(
 
     bind_mount(&params.host_socket_dir, &host_dst, false, true)?;
     let tmp_dir = format!("{newroot}/tmp");
-    let _ = fs::create_dir_all(&tmp_dir);
+    match fs::symlink_metadata(&tmp_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err("container /tmp must be a non-symlink directory".into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&tmp_dir).map_err(|e| format!("create container /tmp failed: {e}"))?;
+        }
+        Err(e) => return Err(format!("inspect container /tmp failed: {e}")),
+    }
     if let Ok(tc) = CString::new(tmp_dir.as_str()) {
+        // Own `/tmp` as `root:root` BEFORE setting sticky `01777` so `fs.protected_symlinks = 1`
+        // allows Lane A (`UID 8001+`) to follow our `root:root` compat symlink while preventing
+        // Lane A from unlinking or replacing it.
+        let _ = chown_cstr(&tc, 0, 0);
         let _ = chmod_cstr(&tc, 0o1777);
     }
     if oci_spec.is_none() {
@@ -283,8 +296,29 @@ pub(super) fn run_container_leader_child(
         );
         let x11_host_src = format!("{}/X11-unix", params.host_socket_dir);
         let x11_dst = format!("{newroot}/tmp/.X11-unix");
-        let _ = fs::create_dir_all(&x11_dst);
+        match fs::symlink_metadata(&x11_dst) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err("container /tmp/.X11-unix must be a non-symlink directory".into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&x11_dst)
+                    .map_err(|e| format!("create container /tmp/.X11-unix failed: {e}"))?;
+            }
+            Err(e) => return Err(format!("inspect container /tmp/.X11-unix failed: {e}")),
+        }
         bind_mount(&x11_host_src, &x11_dst, false, true)?;
+
+        // Debian 12 Mesa 22.3.6 (`virgl_vtest_socket.c`) ignores `VTEST_SOCKET_NAME` and hardcodes
+        // `/tmp/.virgl_test`. Always clear any stale non-directory entry first so switching to
+        // Track 1 Turnip or Track 3 Software never leaves a stale symlink behind.
+        let virgl_compat_link = format!("{newroot}/tmp/.virgl_test");
+        if fs::symlink_metadata(&virgl_compat_link).is_ok_and(|meta| !meta.is_dir()) {
+            let _ = fs::remove_file(&virgl_compat_link);
+        }
+        if effective_gpu_mode == GpuMode::Track2VirglVenus {
+            let _ = std::os::unix::fs::symlink("/run/aegis/host/virgl.sock", &virgl_compat_link);
+        }
     }
 
     for (src_name, dst_name) in [
