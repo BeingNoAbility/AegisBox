@@ -53,16 +53,38 @@ fun SettingsAboutSection(
         modifier = Modifier.fillMaxWidth().testTag("settings_about_section").padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(stringResource(R.string.settings_about_title), style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
-                Text(stringResource(R.string.settings_about_subtitle), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_about_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = cs.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).testTag("settings_about_title"),
+                )
+                Text(
+                    text = "v$versionName",
+                    style = MaterialTheme.typography.labelMedium.tabular(),
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.testTag("settings_about_version"),
+                )
             }
-            Text("v$versionName", style = MaterialTheme.typography.labelMedium.tabular(), color = cs.onSurfaceVariant, maxLines = 1)
+            Text(
+                text = stringResource(R.string.settings_about_subtitle),
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.onSurfaceVariant,
+                modifier = Modifier.fillMaxWidth().testTag("settings_about_subtitle"),
+            )
         }
 
         FilledTonalButton(

@@ -52,10 +52,11 @@
   2. 选区水滴拖动手柄尺寸偏大且内置浮动 `Copy`/`⋮` FAB 无法通过 API 关闭（`D2-T1-04`）。
 - **触发条件**：关注 `org.connectbot:termlib` 后续版本更新，若上游修复 `libvterm` reflow 或暴露选区手柄/菜单定制参数即跟进升级。
 
-### 9. 细节体验打磨 Backlog
-- **大字号「关于 AegisBox」卡片断行微调**（`D2-T1-05`）：`1.3x` 字号下将版本号移至标题行右侧或放宽简介宽度，避免中文词语中间断行。
+### 9. 细节体验打磨与上游跟踪 Backlog
 - **更多安全 USB 外设白名单调研**：在严格维持 3 层 sysfs / 驱动白名单 / 多配置描述符审计与三道红线的前提下，视用户真实硬件需求评估其他用户态安全外设类型（如特定调试探针、音频/MIDI/智能卡接口等）。
-- **Track 2 VirGL 下 Ubuntu 24.04 Qt5 `Falkon`（`QtWebEngine`）FBO 兼容调研**：在 VirGL 模式（非 Turnip）下，Ubuntu 24.04 Qt5 `Falkon` 创建 `QOpenGLFramebufferObject` 时会触发 `virgl_vtest` `No headers available / failed to get fd`（而同机 Chromium 136/156/159、Blender 3.4.1、SuperTuxKart、GIMP 及 Turnip 下的 Falkon 均 100% 正常）；后续可抓一次 `libaegis_virgl.so` 前台 `stderr` 定位 `vrend_resource_create` 参数（如 `nr_samples` 或零尺寸初始 FBO）以进一步提升老旧 Qt5 WebEngine 应用在非 Adreno 设备上的兼容性。
+- **上游 Mesa `virgl_vtest` 多线程无锁 `sock_fd` 竞态跟踪（Track 2 VirGL 下 Ubuntu 24.04 Qt5 `Falkon` / `QtWebEngine`）**：
+  - **已实证根因**：已通过实机 `VTEST_SOCKET_NAME` 协议抓包、`ulimit -n`（`32768`）排除与 Mesa `25.2.8` / `main` 源码核查确认——宿主机 `libaegis_virgl.so` 协议包完全合法且零崩溃；根因位于客体上游 Mesa `src/gallium/winsys/virgl/vtest/virgl_vtest_socket.c`（全文件无互斥锁保护 `vws->sock_fd`，`virgl_vtest_winsys.c` 仅锁 `cache`）。`Qt5WebEngine`（`Falkon`）在单进程内让 Qt5 GUI 线程与内置 Chromium GPU 线程并发共用同一 `QOpenGLContext` / `vws->sock_fd`，导致 `read()` 与 `recvmsg(SCM_RIGHTS)` 互相交错丢弃 FD（`No headers available / failed to get fd` → 随机 `SIGSEGV` / `SIGBUS` / `ECONNRESET 104`），且上游无序列化开关（`mesa_glthread` 在 `virpipe` 上亦已硬编码关闭）。
+  - **当前覆盖与缓解**：高通 Adreno 机型默认走官方 Turnip（`zink` 线程安全，不经 `virgl_vtest`），`Falkon` 以 `60 FPS` 100% 正常运行；非 Adreno 机型 Track 2 VirGL 下独立多进程浏览器 Chromium 136/156/159（GPU 线程位于独立单线程 `--type=gpu-process`）以 `91–95 FPS` 100% 正常运行，Firefox 亦正常；若非 Adreno 机型确需在 VirGL 下运行 `Qt5WebEngine` 应用，可附加 `QTWEBENGINE_CHROMIUM_FLAGS="--disable-gpu"`。持续跟踪上游 Mesa 为 `virgl_vtest_winsys` 补齐 `sock_fd` 互斥锁（拒绝高风险 `LD_PRELOAD` 拦截 hack）。
 
 ---
 

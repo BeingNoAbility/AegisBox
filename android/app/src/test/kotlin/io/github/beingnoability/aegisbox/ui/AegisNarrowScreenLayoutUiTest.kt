@@ -731,4 +731,33 @@ class AegisNarrowScreenLayoutUiTest {
         val updateBounds = rule.onNodeWithTag("settings_check_updates_btn").performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
         assertTrue("settings_check_updates_btn right ${updateBounds.right} exceeds 360dp root ${rootBounds.right}", updateBounds.right <= rootBounds.right + 1.dp)
     }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w360dp-h640dp-xxhdpi")
+    fun settingsAboutHeaderPlacesVersionBesideTitleAndGivesSubtitleFullWidthAt130PercentZhCn() {
+        setNarrowContent {
+            io.github.beingnoability.aegisbox.ui.settings.SettingsAboutSection(
+                updateState = AppUpdateUiState.Idle,
+                onCheckForUpdates = {},
+                onOpenReleasePage = {},
+                versionName = "1.3.0-debug",
+            )
+        }
+
+        val rootBounds = rule.onNodeWithTag("narrow_viewport").getUnclippedBoundsInRoot()
+        val titleBounds = rule.onNodeWithTag("settings_about_title").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val versionBounds = rule.onNodeWithTag("settings_about_version").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val subtitleBounds = rule.onNodeWithTag("settings_about_subtitle").assertIsDisplayed().getUnclippedBoundsInRoot()
+
+        assertTrue("Version must sit to the right of title on the header row", versionBounds.left >= titleBounds.right - 1.dp)
+        assertTrue("Version right ${versionBounds.right} must fit inside 360dp viewport", versionBounds.right <= rootBounds.right + 1.dp)
+        assertTrue("Subtitle top ${subtitleBounds.top} must sit below header row bottom ${titleBounds.bottom}", subtitleBounds.top >= titleBounds.bottom - 1.dp)
+        assertTrue(
+            "Subtitle right ${subtitleBounds.right} must span full card width to version right ${versionBounds.right} (past title right ${titleBounds.right})",
+            subtitleBounds.right >= versionBounds.right - 1.dp &&
+                subtitleBounds.right > titleBounds.right + 11.dp &&
+                subtitleBounds.right <= rootBounds.right + 1.dp,
+        )
+        assertSingleLineText("settings_about_version")
+    }
 }
