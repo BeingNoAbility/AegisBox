@@ -4,22 +4,42 @@
   for Android NDK r28c as 16KB-aligned PIE executables (`jniLibs/<abi>/libaegis_xlorie.so`) for arm64-v8a & x86_64.
 #>
 param(
-    [string]$ThirdPartyDir = "C:\Workspace\aegis-thirdparty",
+    [string]$ThirdPartyDir = $(if ($env:AEGIS_THIRDPARTY_DIR) { $env:AEGIS_THIRDPARTY_DIR } else { Join-Path $env:TEMP 'aegis-thirdparty' }),
     [switch]$Clean
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$sdkRoot = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
 
 if (-not $env:ANDROID_NDK_HOME) {
-    $env:ANDROID_NDK_HOME = "C:\Workspace\android-sdk\ndk\28.2.13676358"
+    $ndkParent = Join-Path $sdkRoot 'ndk'
+    $latestNdk = if (Test-Path $ndkParent) { Get-ChildItem $ndkParent -Directory | Sort-Object Name -Descending | Select-Object -First 1 } else { $null }
+    if (-not $latestNdk) {
+        throw "ANDROID_NDK_HOME is not set and no NDK was found under '$ndkParent'. Set ANDROID_NDK_HOME or ANDROID_HOME."
+    }
+    $env:ANDROID_NDK_HOME = $latestNdk.FullName
 }
 $ndkBin = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin"
-$cmakeExe = (Get-ChildItem 'C:\Workspace\android-sdk\cmake' -Recurse -Filter 'cmake.exe' | Select-Object -First 1).FullName
-$ninjaExe = (Get-ChildItem 'C:\Workspace\android-sdk\cmake' -Recurse -Filter 'ninja.exe' | Select-Object -First 1).FullName
-if (-not $cmakeExe -or -not $ninjaExe) { throw "Android SDK cmake/ninja not found" }
+$sdkCmakeDir = Join-Path $sdkRoot 'cmake'
+$cmakeExe = if (Test-Path $sdkCmakeDir) {
+    (Get-ChildItem $sdkCmakeDir -Recurse -Filter 'cmake.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+} else { $null }
+if (-not $cmakeExe) {
+    $cmakeCmd = Get-Command cmake -ErrorAction SilentlyContinue
+    if ($cmakeCmd) { $cmakeExe = $cmakeCmd.Source }
+}
+$ninjaExe = if (Test-Path $sdkCmakeDir) {
+    (Get-ChildItem $sdkCmakeDir -Recurse -Filter 'ninja.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+} else { $null }
+if (-not $ninjaExe) {
+    $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
+    if ($ninjaCmd) { $ninjaExe = $ninjaCmd.Source }
+}
+if (-not $cmakeExe -or -not $ninjaExe) { throw "Android SDK cmake/ninja not found under '$sdkCmakeDir' or PATH" }
 
 # Ensure Git's patch.exe is in PATH so termux-x11's find_package(Patch) succeeds on Windows
-$gitUsrBin = "C:\Program Files\Git\usr\bin"
+$gitCmd = Get-Command git -ErrorAction SilentlyContinue
+$gitUsrBin = if ($gitCmd) { Join-Path (Split-Path -Parent (Split-Path -Parent $gitCmd.Source)) 'usr\bin' } else { Join-Path $env:ProgramFiles 'Git\usr\bin' }
 if (Test-Path $gitUsrBin) {
     $env:PATH = "$gitUsrBin;$(Split-Path -Parent $ninjaExe);$env:PATH"
 } else {
@@ -33,8 +53,12 @@ if (-not (Test-Path $x11Src)) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 # Ensure pinned commit is present even when upstream has moved past shallow --depth 1 HEAD!
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 git -C $x11Src cat-file -e "$PinnedCommit^{commit}" 2>$null
-if ($LASTEXITCODE -ne 0) {
+$hasCommit = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $prevEap
+if (-not $hasCommit) {
     git -C $x11Src fetch --depth 1 origin $PinnedCommit
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }

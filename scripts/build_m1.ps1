@@ -11,9 +11,18 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$env:Path = "C:\Users\Agent\.cargo\bin;$env:Path"
+$cargoBin = if ($env:CARGO_HOME) { Join-Path $env:CARGO_HOME 'bin' } else { Join-Path $env:USERPROFILE '.cargo\bin' }
+if (Test-Path $cargoBin) {
+    $env:Path = "$cargoBin;$env:Path"
+}
 if (-not $env:ANDROID_NDK_HOME) {
-    $env:ANDROID_NDK_HOME = "C:\Workspace\android-sdk\ndk\28.2.13676358"
+    $sdkRoot = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
+    $ndkParent = Join-Path $sdkRoot 'ndk'
+    $latestNdk = if (Test-Path $ndkParent) { Get-ChildItem $ndkParent -Directory | Sort-Object Name -Descending | Select-Object -First 1 } else { $null }
+    if (-not $latestNdk) {
+        throw "ANDROID_NDK_HOME is not set and no NDK was found under '$ndkParent'. Set ANDROID_NDK_HOME or ANDROID_HOME."
+    }
+    $env:ANDROID_NDK_HOME = $latestNdk.FullName
 }
 # Portable NDK CC/AR/Cargo linker overrides across developer workstations
 $ndkToolBin = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin"
@@ -131,9 +140,12 @@ $assembleTask = "assemble${flavorCap}${typeCap}"
 
 Write-Host ">>> Building Android APK ($assembleTask)..." -ForegroundColor Cyan
 if (-not $env:JAVA_HOME) {
-    $jdk = Get-ChildItem 'C:\Program Files\Eclipse Adoptium' -Directory | Sort-Object Name -Descending | Select-Object -First 1
-    $env:JAVA_HOME = $jdk.FullName
-    $env:Path = "$($jdk.FullName)\bin;$env:Path"
+    $adoptiumRoot = Join-Path $env:ProgramFiles 'Eclipse Adoptium'
+    $jdk = if (Test-Path $adoptiumRoot) { Get-ChildItem $adoptiumRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1 } else { $null }
+    if ($jdk) {
+        $env:JAVA_HOME = $jdk.FullName
+        $env:Path = "$($jdk.FullName)\bin;$env:Path"
+    }
 }
 Set-Location (Join-Path $root 'android')
 .\gradlew.bat $assembleTask

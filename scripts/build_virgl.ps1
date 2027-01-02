@@ -4,19 +4,36 @@
   as standalone 16KB-aligned PIE binaries (`jniLibs/<abi>/libaegis_virgl.so`) for arm64-v8a & x86_64.
 #>
 param(
-    [string]$ThirdPartyDir = "C:\Workspace\aegis-thirdparty",
+    [string]$ThirdPartyDir = $(if ($env:AEGIS_THIRDPARTY_DIR) { $env:AEGIS_THIRDPARTY_DIR } else { Join-Path $env:TEMP 'aegis-thirdparty' }),
     [switch]$Clean
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$sdkRoot = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
 
 if (-not $env:ANDROID_NDK_HOME) {
-    $env:ANDROID_NDK_HOME = "C:\Workspace\android-sdk\ndk\28.2.13676358"
+    $ndkParent = Join-Path $sdkRoot 'ndk'
+    $latestNdk = if (Test-Path $ndkParent) { Get-ChildItem $ndkParent -Directory | Sort-Object Name -Descending | Select-Object -First 1 } else { $null }
+    if (-not $latestNdk) {
+        throw "ANDROID_NDK_HOME is not set and no NDK was found under '$ndkParent'. Set ANDROID_NDK_HOME or ANDROID_HOME."
+    }
+    $env:ANDROID_NDK_HOME = $latestNdk.FullName
 }
 $ndkBin = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin"
-$ninjaExe = (Get-ChildItem 'C:\Workspace\android-sdk\cmake' -Recurse -Filter 'ninja.exe' | Select-Object -First 1).FullName
-if (-not $ninjaExe) { throw "ninja.exe not found under Android SDK cmake" }
-$env:PATH = "$(Split-Path -Parent $ninjaExe);C:\Users\Agent\AppData\Local\Programs\Python\Python312\Scripts;$env:PATH"
+$sdkCmakeDir = Join-Path $sdkRoot 'cmake'
+$ninjaExe = if (Test-Path $sdkCmakeDir) {
+    (Get-ChildItem $sdkCmakeDir -Recurse -Filter 'ninja.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+} else { $null }
+if (-not $ninjaExe) {
+    $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
+    if ($ninjaCmd) { $ninjaExe = $ninjaCmd.Source }
+}
+if (-not $ninjaExe) { throw "ninja.exe not found under '$sdkCmakeDir' or PATH" }
+$env:PATH = "$(Split-Path -Parent $ninjaExe);$env:PATH"
+if (-not (Get-Command meson -ErrorAction SilentlyContinue)) {
+    $pyScripts = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python*\Scripts') -Directory -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+    if ($pyScripts) { $env:PATH = "$($pyScripts.FullName);$env:PATH" }
+}
 
 $mesonExe = (Get-Command meson -ErrorAction Stop).Source
 $pkgCfgBat = Join-Path $ThirdPartyDir 'cross_pkg_config.bat'

@@ -10,7 +10,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$env:PATH = "C:\Users\Agent\.cargo\bin;$env:PATH"
+$cargoBin = if ($env:CARGO_HOME) { Join-Path $env:CARGO_HOME 'bin' } else { Join-Path $env:USERPROFILE '.cargo\bin' }
+if (Test-Path $cargoBin) {
+    $env:PATH = "$cargoBin;$env:PATH"
+}
 $failures = New-Object System.Collections.Generic.List[string]
 
 function Step-Header($title) {
@@ -36,7 +39,15 @@ try {
     try {
         cargo test -p aegis-proto -p aegis-init -p aegis-sudo
         if ($LASTEXITCODE -ne 0) { $failures.Add("cargo test -p aegis-proto -p aegis-init -p aegis-sudo failed ($LASTEXITCODE)") }
-        if (-not $env:ANDROID_NDK_HOME) { $env:ANDROID_NDK_HOME = "C:\Workspace\android-sdk\ndk\28.2.13676358" }
+        if (-not $env:ANDROID_NDK_HOME) {
+            $sdkRoot = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
+            $ndkParent = Join-Path $sdkRoot 'ndk'
+            $latestNdk = if (Test-Path $ndkParent) { Get-ChildItem $ndkParent -Directory | Sort-Object Name -Descending | Select-Object -First 1 } else { $null }
+            if (-not $latestNdk) {
+                throw "ANDROID_NDK_HOME is not set and no NDK was found under '$ndkParent'. Set ANDROID_NDK_HOME or ANDROID_HOME."
+            }
+            $env:ANDROID_NDK_HOME = $latestNdk.FullName
+        }
         $ndkToolBin = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin"
         $env:CC_x86_64_linux_android = "$ndkToolBin\x86_64-linux-android33-clang.cmd"
         $env:AR_x86_64_linux_android = "$ndkToolBin\llvm-ar.exe"

@@ -25,3 +25,8 @@ Thumbs.db
 *.mp4
 *.png
 !docs/assets/**/*.png
+
+# Local AI agent rules, skills & internal QA helpers (kept locally, not published)
+GEMINI.md
+.agents/
+scripts/qa_referee.ps1
